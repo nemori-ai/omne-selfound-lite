@@ -1,0 +1,18 @@
+__pycache__/
+*.py[cod]
+.pytest_cache/
+.venv/
+node_modules/
+target/
+dist/
+build/
+tmp/
+/.worktrees/
+.env
+.DS_Store
+
+# Lean 的构建产物，可由 lake build 重建。
+.lake/
+
+# 形式化件复跑时写出的记录与反例，属于验证记录，不入库。
+/docs/architecture/verification/**/out/
