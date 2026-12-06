@@ -1,0 +1,266 @@
+//! The MCP face.
+//!
+//! Seven tool definitions come from the contract; each call is authenticated
+//! from the request's own headers, authorized against the tool's verb, and
+//! then dispatched to the tenant's services. The tool result carries the
+//! contract's own result JSON: no shape is invented here.
+
+use std::collections::BTreeMap;
+use std::sync::{Arc, RwLock};
+
+use engram_boundary::{BoundaryError, Principal, Tokens, Verb, authorize};
+use engram_contract::{
+    ItemId, ItemListRequest, ItemListResult, TOOL_SCHEMAS, TextAppendRequest, TextPutRequest,
+    TextReadRequest, TextReadResult,
+};
+use engram_data::{Committer, CurrentState, list_items, read_text};
+use engram_kernel::{Attribution, Batch, Envelope, MutationKind, Payload};
+use http::request::Parts;
+use rmcp::model::{
+    CallToolRequestParams, CallToolResponse, CallToolResult, ContentBlock, ErrorData,
+    ListToolsResult, PaginatedRequestParams, ServerCapabilities, ServerConfig, Tool,
+};
+use rmcp::{RoleServer, ServerHandler};
+use serde_json::{Value, json};
+
+/// One tenant's services. A committer is tenant-scoped by construction.
+pub struct TenantRuntime {
+    pub committer: Committer,
+    pub state: Arc<RwLock<CurrentState>>,
+}
+
+/// The tenants this daemon serves, keyed by tenant id.
+pub struct Runtime {
+    tenants: BTreeMap<String, Arc<TenantRuntime>>,
+}
+
+impl Runtime {
+    pub fn new(tenants: BTreeMap<String, Arc<TenantRuntime>>) -> Self {
+        Self { tenants }
+    }
+
+    pub fn tenant(&self, tenant: &engram_contract::TenantId) -> Option<Arc<TenantRuntime>> {
+        let key = tenant.to_string();
+        self.tenants.get(&key).cloned()
+    }
+}
+
+/// The tools this slice exposes. The media tools arrive with the media
+/// slice; the contract already declares them.
+const EXPOSED_TOOLS: [&str; 4] = ["text_write", "text_append", "text_read", "item_list"];
+
+pub struct EngramMcp {
+    runtime: Arc<Runtime>,
+    tokens: Tokens,
+}
+
+impl EngramMcp {
+    pub fn new(runtime: Arc<Runtime>, tokens: Tokens) -> Self {
+        Self { runtime, tokens }
+    }
+
+    fn principal(
+        &self,
+        context: &rmcp::service::RequestContext<RoleServer>,
+    ) -> Result<Principal, BoundaryError> {
+        let parts = context
+            .extensions
+            .get::<Parts>()
+            .ok_or(BoundaryError::NoGrant)?;
+        self.tokens.authenticate(&parts.headers)
+    }
+
+    fn tool_schemas() -> Vec<Tool> {
+        let document: Value = serde_json::from_str(TOOL_SCHEMAS).expect("the contract parses");
+        let tools = document["tools"].as_array().expect("tools is an array");
+        tools
+            .iter()
+            .filter(|tool| {
+                tool["name"]
+                    .as_str()
+                    .is_some_and(|name| EXPOSED_TOOLS.contains(&name))
+            })
+            .map(|tool| {
+                let schema = tool["input_schema"]
+                    .as_object()
+                    .expect("an input schema is an object")
+                    .clone();
+                Tool::new(
+                    tool["name"].as_str().expect("a tool has a name").to_owned(),
+                    tool["description"]
+                        .as_str()
+                        .expect("a tool has a description")
+                        .to_owned(),
+                    Arc::new(schema),
+                )
+            })
+            .collect()
+    }
+
+    fn dispatch(
+        &self,
+        principal: &Principal,
+        tool: &str,
+        arguments: Value,
+    ) -> Result<Value, BoundaryError> {
+        let verb = match tool {
+            "text_write" | "text_append" => Verb::Write,
+            "text_read" | "item_list" => Verb::Read,
+            other => {
+                return Err(BoundaryError::InvalidRequest(format!(
+                    "unknown tool `{other}`"
+                )));
+            }
+        };
+        authorize(principal, verb)?;
+        let tenant = principal.tenant.clone();
+        let runtime = self.runtime.tenant(&tenant).ok_or(BoundaryError::NoGrant)?;
+
+        match tool {
+            "text_write" => {
+                let request: TextPutRequest = serde_json::from_value(arguments)
+                    .map_err(|error| BoundaryError::InvalidRequest(error.to_string()))?;
+                let envelope = Envelope {
+                    kind: MutationKind::TextPut,
+                    item_id: ItemId::try_from(runtime.committer.mint_item_id())
+                        .map_err(|error| BoundaryError::InvalidRequest(error.to_string()))?,
+                    path: request.path.clone(),
+                    payload: Payload::Text {
+                        body: request.body.clone(),
+                    },
+                    based_on: request.based_on.clone(),
+                    attribution: attribution(&principal.subject, tool),
+                };
+                let result = runtime.committer.submit(
+                    &tenant,
+                    request.operation_id.clone(),
+                    &Batch {
+                        envelopes: vec![envelope],
+                    },
+                );
+                Ok(to_value(&result))
+            }
+            "text_append" => {
+                let request: TextAppendRequest = serde_json::from_value(arguments)
+                    .map_err(|error| BoundaryError::InvalidRequest(error.to_string()))?;
+                let envelope = Envelope {
+                    kind: MutationKind::TextAppend,
+                    item_id: ItemId::try_from(runtime.committer.mint_item_id())
+                        .map_err(|error| BoundaryError::InvalidRequest(error.to_string()))?,
+                    path: request.path.clone(),
+                    payload: Payload::TextAppend {
+                        addition: request.addition.clone(),
+                    },
+                    based_on: None,
+                    attribution: attribution(&principal.subject, tool),
+                };
+                let result = runtime.committer.submit(
+                    &tenant,
+                    request.operation_id.clone(),
+                    &Batch {
+                        envelopes: vec![envelope],
+                    },
+                );
+                Ok(to_value(&result))
+            }
+            "text_read" => {
+                let request: TextReadRequest = serde_json::from_value(arguments)
+                    .map_err(|error| BoundaryError::InvalidRequest(error.to_string()))?;
+                let state = runtime.state.read().map_err(|_| {
+                    BoundaryError::InvalidRequest("the current state lock is poisoned".to_owned())
+                })?;
+                let result: TextReadResult =
+                    read_text(&state, &request.path, request.at_least.as_ref())
+                        .map_err(|error| BoundaryError::Named(error.code, error.message))?;
+                Ok(to_value(&result))
+            }
+            "item_list" => {
+                let request: ItemListRequest = serde_json::from_value(arguments)
+                    .map_err(|error| BoundaryError::InvalidRequest(error.to_string()))?;
+                let state = runtime.state.read().map_err(|_| {
+                    BoundaryError::InvalidRequest("the current state lock is poisoned".to_owned())
+                })?;
+                let result: ItemListResult = list_items(
+                    &state,
+                    request
+                        .prefix
+                        .as_ref()
+                        .map(|prefix| String::from(prefix.clone()))
+                        .unwrap_or_default()
+                        .as_str(),
+                    request.kind.map(|kind| match kind {
+                        engram_contract::ItemListRequestKind::Text => engram_data::ItemKind::Text,
+                        engram_contract::ItemListRequestKind::Media => engram_data::ItemKind::Media,
+                    }),
+                    request.cursor.as_ref(),
+                    request.limit.map(|limit| limit.get()),
+                    request.at_least.as_ref(),
+                )
+                .map_err(|error| BoundaryError::Named(error.code, error.message))?;
+                Ok(to_value(&result))
+            }
+            _ => Err(BoundaryError::InvalidRequest(format!(
+                "unknown tool `{tool}`"
+            ))),
+        }
+    }
+}
+
+fn attribution(subject: &str, tool: &str) -> Attribution {
+    let occurred_at = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|elapsed| format!("unix:{}", elapsed.as_secs()))
+        .unwrap_or_else(|_| "unix:0".to_owned());
+    Attribution {
+        initiated_by: subject.to_owned(),
+        intent: format!("tool:{tool}"),
+        occurred_at,
+        parent_tx: None,
+    }
+}
+
+fn to_value<T: serde::Serialize>(value: &T) -> Value {
+    serde_json::to_value(value).unwrap_or_else(
+        |error| json!({"error": {"code": "internal", "message": error.to_string()}}),
+    )
+}
+
+impl ServerHandler for EngramMcp {
+    fn get_info(&self) -> ServerConfig {
+        ServerConfig::new(ServerCapabilities::builder().enable_tools().build())
+    }
+
+    async fn list_tools(
+        &self,
+        _request: Option<PaginatedRequestParams>,
+        _context: rmcp::service::RequestContext<RoleServer>,
+    ) -> Result<ListToolsResult, ErrorData> {
+        Ok(ListToolsResult {
+            tools: Self::tool_schemas(),
+            ..Default::default()
+        })
+    }
+
+    async fn call_tool(
+        &self,
+        request: CallToolRequestParams,
+        context: rmcp::service::RequestContext<RoleServer>,
+    ) -> Result<CallToolResponse, ErrorData> {
+        let principal = match self.principal(&context) {
+            Ok(principal) => principal,
+            Err(error) => return Ok(tool_error(&error)),
+        };
+        let arguments = Value::Object(request.arguments.unwrap_or_default());
+        match self.dispatch(&principal, &request.name, arguments) {
+            Ok(result) => {
+                Ok(CallToolResult::success(vec![ContentBlock::text(result.to_string())]).into())
+            }
+            Err(error) => Ok(tool_error(&error)),
+        }
+    }
+}
+
+fn tool_error(error: &BoundaryError) -> CallToolResponse {
+    let body = to_value(&error.to_error());
+    CallToolResult::error(vec![ContentBlock::text(body.to_string())]).into()
+}

@@ -1,0 +1,103 @@
+//! The engram daemon.
+//!
+//! One process, bound to loopback, serving the MCP face from configuration:
+//! a data root, a token table and body limits. Tenants come from the token
+//! table, never from a request.
+
+use std::collections::BTreeMap;
+use std::process::ExitCode;
+use std::sync::{Arc, RwLock};
+
+use engram_boundary::Tokens;
+use engram_data::{Committer, UuidIds, load};
+use engram_kernel::{ActiveModel, History, Limits, Policy};
+use engram_mcp::{EngramMcp, Runtime, TenantRuntime};
+use engram_store_fs::{FileLog, FileState};
+use rmcp::transport::streamable_http_server::session::local::LocalSessionManager;
+use rmcp::transport::streamable_http_server::{StreamableHttpServerConfig, StreamableHttpService};
+use tokio::net::TcpListener;
+
+const DEFAULT_BIND: &str = "127.0.0.1:8787";
+const DEFAULT_TEXT_BODY_BYTES: u64 = 1_048_576;
+const DEFAULT_MEDIA_BYTES: u64 = 67_108_864;
+
+#[tokio::main]
+async fn main() -> ExitCode {
+    match run().await {
+        Ok(()) => ExitCode::SUCCESS,
+        Err(message) => {
+            eprintln!("engramd: {message}");
+            ExitCode::FAILURE
+        }
+    }
+}
+
+async fn run() -> Result<(), String> {
+    let data_root = std::env::var("ENGRAM_DATA_ROOT")
+        .map_err(|_| "ENGRAM_DATA_ROOT must name the data directory".to_owned())?;
+    let bind = std::env::var("ENGRAM_BIND").unwrap_or_else(|_| DEFAULT_BIND.to_owned());
+    let tokens_json = std::env::var("ENGRAM_TOKENS")
+        .map_err(|_| "ENGRAM_TOKENS must carry the token table".to_owned())?;
+    let tokens = Tokens::from_json(&tokens_json)?;
+    let model = ActiveModel {
+        domain: "default".to_owned(),
+        limits: Limits {
+            text_body_bytes: env_u64("ENGRAM_TEXT_BODY_BYTES", DEFAULT_TEXT_BODY_BYTES)?,
+            media_bytes: env_u64("ENGRAM_MEDIA_BYTES", DEFAULT_MEDIA_BYTES)?,
+        },
+        policy: Policy {
+            text_history: History::Versioned,
+            media_bytes_immutable: true,
+        },
+    };
+
+    let log = Arc::new(FileLog::new(&data_root));
+    let states = Arc::new(FileState::new(&data_root));
+    let mut tenants = BTreeMap::new();
+    for grant in tokens.grants() {
+        let tenant = grant.tenant.clone();
+        let tenant_id = tenant.to_string();
+        if tenants.contains_key(&tenant_id) {
+            continue;
+        }
+        let current = load(&tenant, log.as_ref(), states.as_ref())
+            .map_err(|error| format!("cannot load tenant {tenant_id}: {error:?}"))?;
+        let state = Arc::new(RwLock::new(current));
+        let committer = Committer::new(
+            log.clone(),
+            states.clone(),
+            model.clone(),
+            state.clone(),
+            Arc::new(UuidIds),
+        );
+        tenants.insert(tenant_id, Arc::new(TenantRuntime { committer, state }));
+    }
+    let runtime = Arc::new(Runtime::new(tenants));
+    let tokens = tokens.clone();
+
+    let service: StreamableHttpService<EngramMcp, LocalSessionManager> = StreamableHttpService::new(
+        move || Ok(EngramMcp::new(runtime.clone(), tokens.clone())),
+        Arc::new(LocalSessionManager::default()),
+        StreamableHttpServerConfig::default(),
+    );
+    let router = axum::Router::new().nest_service("/mcp", service);
+    let listener = TcpListener::bind(&bind)
+        .await
+        .map_err(|error| format!("cannot bind {bind}: {error}"))?;
+    let address = listener
+        .local_addr()
+        .map_err(|error| format!("cannot read the bound address: {error}"))?;
+    println!("LISTENING {address}");
+    axum::serve(listener, router)
+        .await
+        .map_err(|error| format!("the server stopped: {error}"))
+}
+
+fn env_u64(name: &str, default: u64) -> Result<u64, String> {
+    match std::env::var(name) {
+        Ok(raw) => raw
+            .parse::<u64>()
+            .map_err(|error| format!("{name} is not a byte count: {error}")),
+        Err(_) => Ok(default),
+    }
+}

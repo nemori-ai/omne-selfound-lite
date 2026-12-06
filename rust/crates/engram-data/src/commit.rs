@@ -1,0 +1,293 @@
+//! The commit coordinator: one tenant, one writer, one append per batch.
+//!
+//! Order is the design: take the writer lock, repair the tail, answer a
+//! replay, run the kernel, append the record, materialize, snapshot. A
+//! snapshot that fails does not undo the commit; the receipt carries a
+//! warning instead.
+
+use std::collections::HashMap;
+use std::sync::{Arc, RwLock};
+
+use engram_contract::{
+    OperationId, Position, Receipt, SubmitResult, TenantId, Violation as WireViolation, Warning,
+    WarningCode,
+};
+use engram_kernel::{
+    ActiveModel, AtomicOp, Batch, ItemValue, ItemView, Need, NodeValue, Step, Supplied, Verdict,
+    start,
+};
+
+use crate::current::CurrentState;
+use crate::ports::{LogStore, StateStore};
+use crate::record::{
+    AttributionRecord, LogRecord, RecordedEffect, RecordedValue, canonical_batch, fingerprint,
+};
+
+/// Mints the item ids the kernel refuses to invent.
+pub trait IdSource: Send + Sync {
+    fn item_id(&self) -> String;
+}
+
+#[derive(Debug, Default)]
+pub struct UuidIds;
+
+impl IdSource for UuidIds {
+    fn item_id(&self) -> String {
+        uuid::Uuid::new_v4().to_string()
+    }
+}
+
+pub struct Committer {
+    log: Arc<dyn LogStore>,
+    states: Arc<dyn StateStore>,
+    model: ActiveModel,
+    state: Arc<RwLock<CurrentState>>,
+    ids: Arc<dyn IdSource>,
+}
+
+impl Committer {
+    pub fn new(
+        log: Arc<dyn LogStore>,
+        states: Arc<dyn StateStore>,
+        model: ActiveModel,
+        state: Arc<RwLock<CurrentState>>,
+        ids: Arc<dyn IdSource>,
+    ) -> Self {
+        Self {
+            log,
+            states,
+            model,
+            state,
+            ids,
+        }
+    }
+
+    pub fn model(&self) -> &ActiveModel {
+        &self.model
+    }
+
+    pub fn mint_item_id(&self) -> String {
+        self.ids.item_id()
+    }
+
+    pub fn submit(
+        &self,
+        tenant: &TenantId,
+        operation: Option<OperationId>,
+        batch: &Batch,
+    ) -> SubmitResult {
+        if batch.envelopes.is_empty() {
+            return SubmitResult::NotServable {
+                code: engram_contract::ErrorCode::InvalidRequest,
+                message: "a batch carries at least one envelope".to_owned(),
+            };
+        }
+
+        let request = fingerprint(&batch.envelopes);
+        let guard = match self.log.write_lock(tenant) {
+            Ok(guard) => guard,
+            Err(error) => {
+                return SubmitResult::NotServable {
+                    code: engram_contract::ErrorCode::Maintenance,
+                    message: format!("cannot take the writer lock: {error:?}"),
+                };
+            }
+        };
+
+        let head = match self.log.repair_tail(tenant) {
+            Ok(head) => head,
+            Err(error) => {
+                return SubmitResult::NotServable {
+                    code: engram_contract::ErrorCode::Maintenance,
+                    message: format!("cannot repair the log tail: {error:?}"),
+                };
+            }
+        };
+
+        if let Some(operation) = &operation {
+            match self.log.receipt(tenant, operation) {
+                Ok(Some((recorded, receipt))) => {
+                    if recorded == request {
+                        return SubmitResult::Replayed { receipt };
+                    }
+                    let mut details = HashMap::new();
+                    details.insert("operation_id".to_owned(), operation.to_string());
+                    return SubmitResult::Conflict {
+                        code: engram_contract::ErrorCode::InvalidRequest,
+                        message: "the operation id already names another request".to_owned(),
+                        details,
+                    };
+                }
+                Ok(None) => {}
+                Err(error) => {
+                    return SubmitResult::NotServable {
+                        code: engram_contract::ErrorCode::Maintenance,
+                        message: format!("cannot read receipts: {error:?}"),
+                    };
+                }
+            }
+        }
+
+        let state = match self.state.read() {
+            Ok(state) => state,
+            Err(_) => {
+                return SubmitResult::NotServable {
+                    code: engram_contract::ErrorCode::Internal,
+                    message: "the current state lock is poisoned".to_owned(),
+                };
+            }
+        };
+        let verdict = decide(&self.model, batch, &state);
+        drop(state);
+
+        let (effects, violations) = match verdict {
+            Verdict::Accept { effects, .. } => (effects, Vec::new()),
+            Verdict::Reject { violations } => (Vec::new(), violations),
+        };
+        if !violations.is_empty() {
+            return SubmitResult::Rejected {
+                violations: violations
+                    .into_iter()
+                    .map(|violation| WireViolation {
+                        code: violation.code,
+                        message: violation.message,
+                        path: Some(violation.path),
+                    })
+                    .collect(),
+            };
+        }
+
+        let Some(first) = effects.first() else {
+            return SubmitResult::NotServable {
+                code: engram_contract::ErrorCode::Internal,
+                message: "an accepted batch produced no effects".to_owned(),
+            };
+        };
+        let AtomicOp::PutNode(node) = first;
+        let position = Position::from(head.0 + 1);
+        let mut receipt = Receipt {
+            position: position.clone(),
+            operation_id: operation.clone(),
+            item_id: node.item_id.clone(),
+            version: node.version.clone(),
+            warnings: Vec::new(),
+        };
+
+        let mut record = LogRecord {
+            position: position.0,
+            operation_id: operation.clone(),
+            fingerprint: request,
+            batch: canonical_batch(&batch.envelopes),
+            attribution: batch
+                .envelopes
+                .iter()
+                .map(|envelope| AttributionRecord {
+                    initiated_by: envelope.attribution.initiated_by.clone(),
+                    intent: envelope.attribution.intent.clone(),
+                    occurred_at: envelope.attribution.occurred_at.clone(),
+                    parent_tx: envelope.attribution.parent_tx.clone(),
+                })
+                .collect(),
+            effects: effects.iter().map(recorded_effect).collect(),
+            receipt: receipt.clone(),
+            checksum: String::new(),
+        };
+        record.checksum = record.computed_checksum();
+
+        if let Err(error) = self.log.append(tenant, head, &record) {
+            return SubmitResult::NotServable {
+                code: engram_contract::ErrorCode::Maintenance,
+                message: format!("cannot append the record: {error:?}"),
+            };
+        }
+
+        {
+            let mut state = match self.state.write() {
+                Ok(state) => state,
+                Err(_) => {
+                    return SubmitResult::NotServable {
+                        code: engram_contract::ErrorCode::Internal,
+                        message: "the current state lock is poisoned".to_owned(),
+                    };
+                }
+            };
+            state.apply(&record);
+        }
+
+        if let Err(error) = self.states.save(tenant, &self.snapshot()) {
+            receipt.warnings.push(Warning {
+                code: WarningCode::try_from("snapshot_stale").expect("the code is non-empty"),
+                message: format!("the current state was not saved: {error:?}"),
+            });
+        }
+
+        let _ = &guard;
+        SubmitResult::Applied { receipt }
+    }
+
+    fn snapshot(&self) -> CurrentState {
+        match self.state.read() {
+            Ok(state) => state.clone(),
+            Err(_) => CurrentState::default(),
+        }
+    }
+}
+
+fn decide(model: &ActiveModel, batch: &Batch, state: &CurrentState) -> Verdict {
+    let mut session = start(model, batch);
+    let mut reply = session.step(Supplied::Missing);
+    loop {
+        match reply {
+            Step::Need(needs) => {
+                let supplied = match needs.first() {
+                    Some(need) => supply(state, need),
+                    None => Supplied::Missing,
+                };
+                reply = session.step(supplied);
+            }
+            Step::Done(verdict) => return verdict,
+        }
+    }
+}
+
+fn supply(state: &CurrentState, need: &Need) -> Supplied {
+    match need {
+        Need::ItemByPath { path, .. } => match state.item_at(path) {
+            None => Supplied::Item(None),
+            Some((reference, item)) => Supplied::Item(Some(ItemView {
+                item_id: reference.item_id.clone(),
+                version: reference.version.clone(),
+                value: match item.kind {
+                    crate::current::ItemKind::Text => ItemValue::Text {
+                        body: item.body.clone().unwrap_or_default(),
+                    },
+                    crate::current::ItemKind::Media => ItemValue::Media,
+                },
+            })),
+        },
+    }
+}
+
+fn recorded_effect(effect: &AtomicOp) -> RecordedEffect {
+    match effect {
+        AtomicOp::PutNode(node) => RecordedEffect::PutNode {
+            item_id: node.item_id.clone(),
+            path: node.path.clone(),
+            version: node.version.clone(),
+            value: match &node.value {
+                NodeValue::Text { body } => RecordedValue::Text { body: body.clone() },
+                NodeValue::Media {
+                    media_type,
+                    size,
+                    digest,
+                    title,
+                } => RecordedValue::Media {
+                    media_type: media_type.clone(),
+                    size: *size,
+                    digest: digest.to_string(),
+                    title: title.clone(),
+                },
+            },
+        },
+    }
+}

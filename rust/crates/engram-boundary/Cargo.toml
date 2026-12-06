@@ -1,0 +1,12 @@
+[package]
+name = "engram-boundary"
+version = "0.1.0"
+edition.workspace = true
+rust-version.workspace = true
+description = "Credential, principal and grant checks at the agent-facing boundary."
+
+[dependencies]
+engram-contract.workspace = true
+http = "1"
+serde = { workspace = true }
+serde_json.workspace = true

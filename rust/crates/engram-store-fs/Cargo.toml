@@ -1,0 +1,17 @@
+[package]
+name = "engram-store-fs"
+version = "0.1.0"
+edition.workspace = true
+rust-version.workspace = true
+description = "File-directory implementations of the engram log and state ports."
+
+[dependencies]
+engram-contract.workspace = true
+engram-data.workspace = true
+fs2.workspace = true
+serde_json.workspace = true
+uuid.workspace = true
+
+[dev-dependencies]
+engram-kernel.workspace = true
+tempfile.workspace = true

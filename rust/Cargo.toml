@@ -1,6 +1,15 @@
 [workspace]
 resolver = "3"
-members = ["crates/engram-contract", "tools/contract-gen"]
+members = [
+    "crates/engram-contract",
+    "crates/engram-kernel",
+    "crates/engram-data",
+    "crates/engram-store-fs",
+    "crates/engram-boundary",
+    "crates/engram-mcp",
+    "crates/engramd",
+    "tools/contract-gen",
+]
 
 [workspace.package]
 edition = "2024"
@@ -9,5 +18,17 @@ rust-version = "1.100"
 [workspace.dependencies]
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
+sha2 = "0.10"
+fs2 = "0.4.3"
+uuid = { version = "1", features = ["v4"] }
+tempfile = "3"
 schemars = "0.8.22"
 typify = "0.10.2"
+engram-contract = { path = "crates/engram-contract" }
+engram-kernel = { path = "crates/engram-kernel" }
+engram-data = { path = "crates/engram-data" }
+engram-store-fs = { path = "crates/engram-store-fs" }
+engram-boundary = { path = "crates/engram-boundary" }
+engram-mcp = { path = "crates/engram-mcp" }
+rmcp = { version = "3.12.1", features = ["transport-streamable-http-server"] }
+axum = "0.8.9"

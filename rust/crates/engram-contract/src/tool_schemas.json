@@ -115,7 +115,6 @@
             "type": "string"
           },
           "limit": {
-            "maximum": 200,
             "minimum": 1,
             "type": "integer"
           },
