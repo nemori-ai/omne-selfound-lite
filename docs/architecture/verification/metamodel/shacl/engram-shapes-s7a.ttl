@@ -1,0 +1,26 @@
+@prefix eng:   <https://example.org/omne/engram#> .
+@prefix engsh: <https://example.org/omne/engram-shapes#> .
+@prefix owl:   <http://www.w3.org/2002/07/owl#> .
+@prefix rdfs:  <http://www.w3.org/2000/01/rdf-schema#> .
+@prefix sh:    <http://www.w3.org/ns/shacl#> .
+@prefix xsd:   <http://www.w3.org/2001/XMLSchema#> .
+
+<https://example.org/omne/engram-shapes-s7a> a owl:Ontology ;
+    sh:declare [ sh:prefix "eng" ; sh:namespace "https://example.org/omne/engram#"^^xsd:anyURI ] .
+
+engsh:S7a a sh:NodeShape ;
+    rdfs:comment "Depth-one approximation of S7 (recorded limitation I-28): a direct source must be effective raw evidence." ;
+    sh:targetClass eng:Derived ;
+    sh:sparql engsh:S7a-direct-source .
+engsh:S7a-direct-source a sh:SPARQLConstraint ;
+    sh:message "No direct source of this derived node is effective raw evidence." ;
+    sh:prefixes <https://example.org/omne/engram-shapes-s7a> ;
+    sh:select """
+        SELECT $this WHERE {
+            $this a eng:Derived .
+            FILTER NOT EXISTS {
+                $this eng:derivedFrom ?raw .
+                ?raw a eng:RawEvidence ; eng:effective true .
+            }
+        }
+    """ .

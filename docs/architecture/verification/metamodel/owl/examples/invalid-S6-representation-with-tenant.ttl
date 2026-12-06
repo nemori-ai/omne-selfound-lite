@@ -1,0 +1,8 @@
+@prefix eng: <https://example.org/omne/engram#> .
+@prefix ex:  <https://example.org/omne/example#> .
+@prefix xsd: <http://www.w3.org/2001/XMLSchema#> .
+
+ex:Doc a eng:NodeType .
+ex:n1 a eng:Node ; eng:instanceOf ex:Doc ; eng:inTenant ex:t1 ; eng:inDomain ex:d1 ; eng:stampedSchemaVersion "1" .
+ex:vp1 a eng:VectorPoint ; eng:represents ex:n1 ; eng:atWatermark "7"^^xsd:nonNegativeInteger ;
+    eng:inTenant ex:t1 .

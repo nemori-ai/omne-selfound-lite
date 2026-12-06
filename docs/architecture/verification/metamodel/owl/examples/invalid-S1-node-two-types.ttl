@@ -1,0 +1,7 @@
+@prefix eng: <https://example.org/omne/engram#> .
+@prefix ex:  <https://example.org/omne/example#> .
+
+ex:Doc a eng:NodeType .
+ex:Note a eng:NodeType .
+ex:n1 a eng:Node ; eng:instanceOf ex:Doc, ex:Note ; eng:inTenant ex:t1 ; eng:inDomain ex:d1 ;
+    eng:stampedSchemaVersion "1" .

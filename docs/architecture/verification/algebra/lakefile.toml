@@ -1,0 +1,6 @@
+name = "OmneModel"
+version = "0.1.0"
+defaultTargets = ["OmneModel"]
+
+[[lean_lib]]
+name = "OmneModel"

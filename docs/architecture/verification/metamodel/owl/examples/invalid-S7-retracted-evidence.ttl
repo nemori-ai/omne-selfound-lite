@@ -1,0 +1,10 @@
+@prefix eng: <https://example.org/omne/engram#> .
+@prefix ex:  <https://example.org/omne/example#> .
+
+ex:Doc a eng:NodeType .
+ex:raw1 a eng:RawEvidence ; eng:instanceOf ex:Doc ; eng:inTenant ex:t1 ; eng:inDomain ex:d1 ;
+    eng:stampedSchemaVersion "1" ; eng:effective false .
+ex:der1 a eng:Derived ; eng:instanceOf ex:Doc ; eng:inTenant ex:t1 ; eng:inDomain ex:d1 ;
+    eng:stampedSchemaVersion "1" ; eng:effective true ; eng:derivedFrom ex:raw1 .
+ex:der2 a eng:Derived ; eng:instanceOf ex:Doc ; eng:inTenant ex:t1 ; eng:inDomain ex:d1 ;
+    eng:stampedSchemaVersion "1" ; eng:effective true ; eng:derivedFrom ex:der1 .

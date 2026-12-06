@@ -1,0 +1,50 @@
+@prefix eng: <https://example.org/omne/engram#> .
+@prefix ex:  <https://example.org/omne/example#> .
+@prefix xsd: <http://www.w3.org/2001/XMLSchema#> .
+
+ex:t1 a eng:Tenant .
+ex:t2 a eng:Tenant .
+ex:cov1 a eng:Covenant .
+ex:cov2 a eng:Covenant .
+
+ex:d1 a eng:Domain ; eng:inTenant ex:t1 ; eng:activeCovenant ex:cov1 ; eng:activeSchema ex:schema1 .
+ex:d2 a eng:Domain ; eng:inTenant ex:t2 ; eng:activeCovenant ex:cov2 .
+
+ex:schema1 a eng:Schema ; eng:hasNodeType ex:Doc ; eng:hasEdgeType ex:Cites .
+ex:Doc a eng:NodeType ; eng:hasField ex:f-title, ex:f-body, ex:f-legacy .
+ex:Cites a eng:EdgeType .
+ex:f-title a eng:Field ; eng:fieldId "1"^^xsd:positiveInteger .
+ex:f-body a eng:Field ; eng:fieldId "2"^^xsd:positiveInteger .
+ex:f-legacy a eng:Field ; eng:fieldId "3"^^xsd:positiveInteger ; eng:tombstoned true .
+
+ex:n1 a eng:Node ; eng:instanceOf ex:Doc ; eng:inTenant ex:t1 ; eng:inDomain ex:d1 ; eng:stampedSchemaVersion "1" .
+ex:n2 a eng:Node ; eng:instanceOf ex:Doc ; eng:inTenant ex:t1 ; eng:inDomain ex:d1 ; eng:stampedSchemaVersion "1" .
+ex:n3 a eng:Node ; eng:instanceOf ex:Doc ; eng:inTenant ex:t2 ; eng:inDomain ex:d2 ; eng:stampedSchemaVersion "1" .
+
+ex:e1 a eng:Edge ; eng:instanceOf ex:Cites ; eng:inTenant ex:t1 ; eng:inDomain ex:d1 ;
+    eng:source ex:n1 ; eng:target ex:n2 .
+
+ex:agent1 a eng:Initiator .
+ex:tx1 a eng:Transaction .
+ex:m1 a eng:Mutation ; eng:mutationKind "graph.node.add" ; eng:mutationId "m-0001" ;
+    eng:initiatedBy ex:agent1 ; eng:occurredAt "2026-09-01T10:00:00Z"^^xsd:dateTime ;
+    eng:targets ex:n1 ; eng:partOfTransaction ex:tx1 .
+ex:m2 a eng:Mutation ; eng:mutationKind "schema.field.tombstone" ; eng:mutationId "m-0002" ;
+    eng:initiatedBy ex:agent1 ; eng:occurredAt "2026-09-01T10:01:00Z"^^xsd:dateTime ;
+    eng:targets ex:schema1 ; eng:partOfTransaction ex:tx1 .
+
+ex:vp1 a eng:VectorPoint ; eng:represents ex:n1 ; eng:atWatermark "7"^^xsd:nonNegativeInteger .
+
+ex:raw1 a eng:RawEvidence ; eng:instanceOf ex:Doc ; eng:inTenant ex:t1 ; eng:inDomain ex:d1 ;
+    eng:stampedSchemaVersion "1" ; eng:effective true .
+ex:der1 a eng:Derived ; eng:instanceOf ex:Doc ; eng:inTenant ex:t1 ; eng:inDomain ex:d1 ;
+    eng:stampedSchemaVersion "1" ; eng:effective true ; eng:derivedFrom ex:raw1 .
+ex:der2 a eng:Derived ; eng:instanceOf ex:Doc ; eng:inTenant ex:t1 ; eng:inDomain ex:d1 ;
+    eng:stampedSchemaVersion "1" ; eng:effective true ; eng:derivedFrom ex:der1 .
+
+ex:p1 a ex:Person .
+ex:p2 a ex:Person ; ex:childOf ex:p1 .
+ex:p3 a ex:Person ; ex:childOf ex:p1 .
+ex:p4 a ex:Person ; ex:childOf ex:p2 .
+ex:p5 a ex:Person .
+ex:p6 a ex:Person ; ex:childOf ex:p5 .

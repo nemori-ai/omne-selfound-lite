@@ -1,0 +1,4 @@
+@prefix eng: <https://example.org/omne/engram#> .
+@prefix ex:  <https://example.org/omne/example#> .
+
+ex:both a eng:Node, eng:Mutation .

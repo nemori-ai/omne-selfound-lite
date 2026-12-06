@@ -1,0 +1,5 @@
+@prefix ex: <https://example.org/omne/example#> .
+
+ex:p1 a ex:Person .
+ex:p2 a ex:Person .
+ex:p3 a ex:Person ; ex:childOf ex:p1, ex:p2 .

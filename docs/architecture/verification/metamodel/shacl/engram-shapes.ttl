@@ -1,0 +1,124 @@
+@prefix eng:   <https://example.org/omne/engram#> .
+@prefix engsh: <https://example.org/omne/engram-shapes#> .
+@prefix owl:   <http://www.w3.org/2002/07/owl#> .
+@prefix rdfs:  <http://www.w3.org/2000/01/rdf-schema#> .
+@prefix sh:    <http://www.w3.org/ns/shacl#> .
+@prefix xsd:   <http://www.w3.org/2001/XMLSchema#> .
+
+<https://example.org/omne/engram-shapes> a owl:Ontology ;
+    sh:declare [ sh:prefix "eng" ; sh:namespace "https://example.org/omne/engram#"^^xsd:anyURI ] .
+
+engsh:S1 a sh:NodeShape ;
+    rdfs:comment "I-18: a node is typed, tenanted, domained and schema-stamped exactly once." ;
+    sh:targetClass eng:Node ;
+    sh:property engsh:S1-instanceOf, engsh:S1-inTenant, engsh:S1-inDomain, engsh:S1-stampedSchemaVersion .
+engsh:S1-instanceOf a sh:PropertyShape ; sh:path eng:instanceOf ; sh:minCount 1 ; sh:maxCount 1 ; sh:class eng:NodeType .
+engsh:S1-inTenant a sh:PropertyShape ; sh:path eng:inTenant ; sh:minCount 1 ; sh:maxCount 1 .
+engsh:S1-inDomain a sh:PropertyShape ; sh:path eng:inDomain ; sh:minCount 1 ; sh:maxCount 1 .
+engsh:S1-stampedSchemaVersion a sh:PropertyShape ; sh:path eng:stampedSchemaVersion ; sh:minCount 1 ; sh:maxCount 1 ; sh:datatype xsd:string .
+
+engsh:S2 a sh:NodeShape ;
+    rdfs:comment "I-18: an edge has one source and one target and lives in the tenant of both." ;
+    sh:targetClass eng:Edge ;
+    sh:property engsh:S2-source, engsh:S2-target, engsh:S2-instanceOf, engsh:S2-inTenant ;
+    sh:sparql engsh:S2-same-tenant .
+engsh:S2-source a sh:PropertyShape ; sh:path eng:source ; sh:minCount 1 ; sh:maxCount 1 ; sh:class eng:Node .
+engsh:S2-target a sh:PropertyShape ; sh:path eng:target ; sh:minCount 1 ; sh:maxCount 1 ; sh:class eng:Node .
+engsh:S2-instanceOf a sh:PropertyShape ; sh:path eng:instanceOf ; sh:minCount 1 ; sh:maxCount 1 ; sh:class eng:EdgeType .
+engsh:S2-inTenant a sh:PropertyShape ; sh:path eng:inTenant ; sh:minCount 1 ; sh:maxCount 1 .
+engsh:S2-same-tenant a sh:SPARQLConstraint ;
+    sh:message "Edge, source and target must share one tenant." ;
+    sh:prefixes <https://example.org/omne/engram-shapes> ;
+    sh:select """
+        SELECT $this ?value WHERE {
+            $this eng:inTenant ?edgeTenant ; eng:source ?s ; eng:target ?t .
+            ?s eng:inTenant ?sourceTenant .
+            ?t eng:inTenant ?targetTenant .
+            FILTER (?edgeTenant != ?sourceTenant || ?edgeTenant != ?targetTenant)
+            BIND (?s AS ?value)
+        }
+    """ .
+
+engsh:S3 a sh:NodeShape ;
+    rdfs:comment "I-6: every mutation names its kind, identity, initiator, time and at least one target." ;
+    sh:targetClass eng:Mutation ;
+    sh:property engsh:S3-mutationKind, engsh:S3-mutationId, engsh:S3-initiatedBy, engsh:S3-occurredAt, engsh:S3-targets .
+engsh:S3-mutationKind a sh:PropertyShape ; sh:path eng:mutationKind ; sh:minCount 1 ; sh:maxCount 1 ;
+    sh:datatype xsd:string ; sh:pattern "^(graph|schema)\\.[a-z-]+\\.[a-z_]+$" .
+engsh:S3-mutationId a sh:PropertyShape ; sh:path eng:mutationId ; sh:minCount 1 ; sh:maxCount 1 ; sh:datatype xsd:string .
+engsh:S3-initiatedBy a sh:PropertyShape ; sh:path eng:initiatedBy ; sh:minCount 1 ; sh:maxCount 1 ; sh:class eng:Initiator .
+engsh:S3-occurredAt a sh:PropertyShape ; sh:path eng:occurredAt ; sh:minCount 1 ; sh:maxCount 1 ; sh:datatype xsd:dateTime .
+engsh:S3-targets a sh:PropertyShape ; sh:path eng:targets ; sh:minCount 1 .
+
+engsh:S4 a sh:NodeShape ;
+    rdfs:comment "I-11: two distinct fields under one schema never share a field id." ;
+    sh:targetClass eng:Schema ;
+    sh:sparql engsh:S4-unique-field-id .
+engsh:S4-unique-field-id a sh:SPARQLConstraint ;
+    sh:message "Two distinct fields of one schema share a field id." ;
+    sh:prefixes <https://example.org/omne/engram-shapes> ;
+    sh:select """
+        SELECT $this ?value WHERE {
+            $this eng:hasNodeType ?nodeType1 .
+            ?nodeType1 eng:hasField ?field1 .
+            ?field1 eng:fieldId ?id .
+            $this eng:hasNodeType ?nodeType2 .
+            ?nodeType2 eng:hasField ?field2 .
+            ?field2 eng:fieldId ?id .
+            FILTER (?field1 != ?field2)
+            BIND (?field1 AS ?value)
+        }
+    """ .
+
+engsh:S5 a sh:NodeShape ;
+    rdfs:comment "I-11: a field has one id and at most one tombstone flag." ;
+    sh:targetClass eng:Field ;
+    sh:property engsh:S5-fieldId, engsh:S5-tombstoned .
+engsh:S5-fieldId a sh:PropertyShape ; sh:path eng:fieldId ; sh:minCount 1 ; sh:maxCount 1 ; sh:datatype xsd:positiveInteger .
+engsh:S5-tombstoned a sh:PropertyShape ; sh:path eng:tombstoned ; sh:maxCount 1 ; sh:datatype xsd:boolean .
+
+engsh:S6 a sh:NodeShape ;
+    rdfs:comment "I-13: a representation reaches its tenant only through the node it represents." ;
+    sh:targetClass eng:Representation ;
+    sh:property engsh:S6-represents, engsh:S6-atWatermark ;
+    sh:sparql engsh:S6-no-own-tenant .
+engsh:S6-represents a sh:PropertyShape ; sh:path eng:represents ; sh:minCount 1 ; sh:maxCount 1 ; sh:class eng:Node .
+engsh:S6-atWatermark a sh:PropertyShape ; sh:path eng:atWatermark ; sh:minCount 1 ; sh:maxCount 1 ; sh:datatype xsd:nonNegativeInteger .
+engsh:S6-no-own-tenant a sh:SPARQLConstraint ;
+    sh:message "A representation must not carry a tenant of its own." ;
+    sh:prefixes <https://example.org/omne/engram-shapes> ;
+    sh:select """
+        SELECT $this ?value WHERE {
+            $this eng:inTenant ?value .
+        }
+    """ .
+
+engsh:S7 a sh:NodeShape ;
+    rdfs:comment "I-20: a derived node reaches an effective raw evidence through nodes that are all effective." ;
+    sh:targetClass eng:Derived ;
+    sh:sparql engsh:S7-grounded .
+engsh:S7-grounded a sh:SPARQLConstraint ;
+    sh:message "No chain of effective nodes grounds this derived node in effective raw evidence." ;
+    sh:prefixes <https://example.org/omne/engram-shapes> ;
+    sh:select """
+        SELECT $this WHERE {
+            $this a eng:Derived .
+            FILTER NOT EXISTS {
+                $this eng:derivedFrom+ ?raw .
+                ?raw a eng:RawEvidence .
+                FILTER NOT EXISTS {
+                    $this eng:derivedFrom+ ?mid .
+                    ?mid eng:derivedFrom* ?raw .
+                    FILTER NOT EXISTS { ?mid eng:effective true }
+                }
+            }
+        }
+    """ .
+
+engsh:S8 a sh:NodeShape ;
+    rdfs:comment "I-9: a domain has one covenant, at most one active schema and one tenant." ;
+    sh:targetClass eng:Domain ;
+    sh:property engsh:S8-activeCovenant, engsh:S8-activeSchema, engsh:S8-inTenant .
+engsh:S8-activeCovenant a sh:PropertyShape ; sh:path eng:activeCovenant ; sh:minCount 1 ; sh:maxCount 1 .
+engsh:S8-activeSchema a sh:PropertyShape ; sh:path eng:activeSchema ; sh:maxCount 1 .
+engsh:S8-inTenant a sh:PropertyShape ; sh:path eng:inTenant ; sh:minCount 1 ; sh:maxCount 1 .

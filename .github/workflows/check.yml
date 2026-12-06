@@ -1,0 +1,90 @@
+name: check
+
+on:
+  pull_request:
+    paths:
+      - "docs/**"
+      - ".meta_harness/**"
+      - "scripts/**"
+      - "tests/**"
+      - "rust/**"
+      - "rust-toolchain.toml"
+      - "pyproject.toml"
+      - "uv.lock"
+      - "AGENTS.md"
+      - "CONTRIBUTING.md"
+      - "README.md"
+      - ".github/workflows/check.yml"
+  push:
+    branches: [main]
+
+permissions:
+  contents: read
+
+jobs:
+  documents:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          submodules: recursive
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - name: T0 documents and design
+        run: |
+          python3 scripts/check_docs.py
+          python3 scripts/check_design.py
+      - name: T2 document negative controls
+        run: python3 scripts/check_negative_controls.py
+
+  static:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - uses: astral-sh/setup-uv@v5
+      - name: Python environment
+        run: uv sync --locked
+      - name: Rust toolchain from rust-toolchain.toml
+        run: rustup show
+      - name: T1 static
+        run: python3 scripts/check.py --tier t1
+
+  formal:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Java and the model-checker jars
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq openjdk-21-jre-headless
+          sudo mkdir -p /opt/tlaplus /opt/alloy
+          sudo curl -fsSL -o /opt/tlaplus/tla2tools.jar \
+            https://github.com/tlaplus/tlaplus/releases/download/v1.8.0/tla2tools.jar
+          sudo curl -fsSL -o /opt/alloy/alloy.jar \
+            https://github.com/AlloyTools/org.alloytools.alloy/releases/download/v6.2.0/org.alloytools.alloy.dist.jar
+          printf '#!/bin/sh\nexec java -jar /opt/alloy/alloy.jar "$@"\n' | sudo tee /usr/local/bin/alloy >/dev/null
+          sudo chmod +x /usr/local/bin/alloy
+      - uses: leanprover/lean-action@v1
+        with:
+          auto-config: false
+          build: false
+          use-github-cache: true
+          lake-package-directory: docs/architecture/verification/algebra
+      - uses: astral-sh/setup-uv@v5
+      - name: T2 Lean negative controls
+        run: python3 scripts/check_lean_mutants.py
+      - name: T3 formal artifacts
+        run: scripts/check_formal.sh
+
+  tests:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: astral-sh/setup-uv@v5
+      - name: Python environment
+        run: uv sync --locked
+      - name: T4 through T7
+        run: python3 scripts/check.py --tier t4 --tier t5 --tier t6 --tier t7 --strict --no-fail-fast
