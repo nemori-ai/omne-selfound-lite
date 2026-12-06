@@ -33,7 +33,11 @@
 
 ## 心智模型
 
-这一领域的统一语言是 Domain、covenant 与它的六个 facet、schema、声明包、changeset、激活、符合性。
+这一领域的统一语言是 Domain、covenant 与它的六个 facet、schema、声明包、changeset、激活、符合性、默认域。
+
+建模不是使用系统的前提。一个域可以以空声明存在：没有类型，没有约束，没有声明的访问路径。空声明是一份合法的现行定义，它接纳文本条目。每个租户有一个默认域，它就以空声明存在，所以 agent 第一次写不需要任何前置动作。
+
+从空声明往上长是一连串的演化。加类型、加可选字段是放宽，不查已有数据。agent 可以停在任何一步。
 
 把约束集记作 C，把它接纳的状态集记作 Mod(C)。约束越多，接纳的状态越少。这是一个 Galois 对应。它推出四条治理规则：
 
@@ -74,8 +78,10 @@
 - 草稿不被当现行定义服务。
 - 演化分类只实现一次，在语义内核里。
 - 试算不提交任何东西。
+- 没有「必须先建模」这道门。空声明的域与别的域走同一套激活规则。
 
 ## 不变式
 
 - **I-9 唯一现行定义，原子激活。** 每个域任一时刻恰有一个现行 schema 与一个现行 covenant，二者互相符合。草稿不被当现行定义服务。激活失败保留原版本。重试与重启收敛。见 [protocols/formal-mapping.md](../../architecture/verification/protocols/formal-mapping.md)、[metamodel/formal-mapping.md](../../architecture/verification/metamodel/formal-mapping.md)。
 - **I-10 演化分类健全。** 性质见[语义内核的不变式](../semantic-kernel/README.md#不变式)。模型治理只在分类为放宽，或已有数据的符合性成立之后，让一次模型变更生效。
+- **I-27 文本为底。** 性质见[语义内核的不变式](../semantic-kernel/README.md#不变式)。模型治理保证空声明能成为现行定义，并且每个租户有默认域。

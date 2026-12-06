@@ -1,0 +1,7 @@
+@prefix eng:  <https://example.org/omne/engram#> .
+@prefix rdfs: <http://www.w3.org/2000/01/rdf-schema#> .
+
+# Individuals the metamodel puts into every data graph. They need no declaration.
+
+eng:Text a eng:NodeType ; rdfs:label "Text" ;
+    rdfs:comment "The base type built into every schema, so an empty schema still admits text items." .

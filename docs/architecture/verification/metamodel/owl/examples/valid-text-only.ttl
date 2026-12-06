@@ -1,0 +1,21 @@
+# A domain with an empty declaration: no node type, no edge type, no field. It holds text items only.
+@prefix eng: <https://example.org/omne/engram#> .
+@prefix ex:  <https://example.org/omne/example#> .
+@prefix xsd: <http://www.w3.org/2001/XMLSchema#> .
+
+ex:t1 a eng:Tenant .
+ex:cov0 a eng:Covenant .
+ex:schema0 a eng:Schema .
+ex:d1 a eng:Domain ; eng:inTenant ex:t1 ; eng:activeCovenant ex:cov0 ; eng:activeSchema ex:schema0 .
+ex:cov00 a eng:Covenant .
+ex:schema00 a eng:Schema .
+ex:d2 a eng:Domain ; eng:inTenant ex:t1 ; eng:activeCovenant ex:cov00 ; eng:activeSchema ex:schema00 .
+
+ex:x1 a eng:TextItem ; eng:instanceOf eng:Text ; eng:inTenant ex:t1 ; eng:inDomain ex:d1 ;
+    eng:stampedSchemaVersion "0" ; eng:path "notes/a.md" ; eng:body "一段自然语言文本。" .
+ex:x2 a eng:TextItem ; eng:instanceOf eng:Text ; eng:inTenant ex:t1 ; eng:inDomain ex:d1 ;
+    eng:stampedSchemaVersion "0" ; eng:path "notes/b.md" ; eng:body "一段自然语言文本。" .
+
+# The same path in another domain is a different item.
+ex:x3 a eng:TextItem ; eng:instanceOf eng:Text ; eng:inTenant ex:t1 ; eng:inDomain ex:d2 ;
+    eng:stampedSchemaVersion "0" ; eng:path "notes/a.md" ; eng:body "一段自然语言文本。" .

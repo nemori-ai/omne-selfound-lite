@@ -71,6 +71,7 @@ sys.modules["gen_topology_shapes"] = gen
 spec.loader.exec_module(gen)
 
 ONTOLOGY = load(HERE / "engram-meta.ttl")
+BUILTIN = load(HERE / "builtin.ttl")
 MAIN = load(SHAPES_MAIN)
 S7A = load(SHAPES_S7A)
 FOREST = Graph().parse(
@@ -81,7 +82,7 @@ FOREST = Graph().parse(
 
 def validate(data: Graph, shapes: Graph) -> tuple[bool, set[Finding]]:
     conforms, report, _ = pyshacl.validate(
-        data,
+        data + BUILTIN,
         shacl_graph=shapes,
         ont_graph=ONTOLOGY,
         inference="none",
@@ -322,6 +323,41 @@ def _() -> str | None:
     errors = inconsistencies(closure(ONTOLOGY, load(EXAMPLES / "invalid-disjoint-node-mutation.ttl")))
     named = [e for e in errors if "Disjoint classes" in e and "#both" in e]
     return None if named else f"error triples: {errors}"
+
+
+conforms_check(
+    "valid-text-only.ttl conforms: an empty declaration admits text items",
+    "valid-text-only.ttl",
+    MAIN,
+)
+
+
+@check("valid-text-only.ttl declares no type and holds a focus node for S9")
+def _() -> str | None:
+    data = load(EXAMPLES / "valid-text-only.ttl")
+    declared = list(data.subject_objects(ENG.hasNodeType)) + list(data.subject_objects(ENG.hasEdgeType))
+    items = set(data.subjects(RDF.type, ENG.TextItem))
+    return None if not declared and len(items) == 3 else f"declared {declared}, items {len(items)}"
+
+
+rejected_check(
+    "invalid-S9-duplicate-path.ttl is rejected by S9",
+    "invalid-S9-duplicate-path.ttl",
+    MAIN,
+    {("S9", "SPARQLConstraintComponent", "x1"), ("S9", "SPARQLConstraintComponent", "x2")},
+)
+rejected_check(
+    "invalid-S9-retyped-text.ttl is rejected by S9",
+    "invalid-S9-retyped-text.ttl",
+    MAIN,
+    {("S9", "HasValueConstraintComponent", "x1")},
+)
+
+
+@check("OWL-RL closure of valid-text-only.ttl is consistent")
+def _() -> str | None:
+    errors = inconsistencies(closure(ONTOLOGY, load(EXAMPLES / "valid-text-only.ttl")))
+    return None if not errors else f"error triples: {errors}"
 
 
 @check("OWL-RL closure of valid.ttl is consistent")

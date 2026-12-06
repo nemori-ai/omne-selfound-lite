@@ -8,6 +8,8 @@
 
 认知域不持有图。它的所有读写都经 engram 的契约与 web client 完成。
 
+认知域是底座上的一个内置域，不是使用底座的前提。agent 可以不用它，只在自己的域里存文本、立结构。
+
 ## 领域边界
 
 认知域拥有：
@@ -20,7 +22,7 @@
 - 图与日志。它们属于 engram。
 - 对批次的裁决。裁决属于[语义内核](../semantic-kernel/README.md)。
 
-认知域只认识 engram 的契约与 web client，不导入 engram 的内部。plugin 依赖认知域，认知域不依赖 plugin。
+认知域只认识 engram 的契约与 web client，不导入 engram 的内部。产品壳依赖认知域，认知域不依赖产品壳。
 
 ## 心智模型
 

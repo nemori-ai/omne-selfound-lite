@@ -1,38 +1,63 @@
 # 产品壳
 
-本页回答：plugin 作为产品壳负责什么，它与认知域和 engram 怎样分工，以及巩固与暴露必须遵守什么规则。
+本页回答：系统怎样作为产品交付，两张对外的面各面向谁、怎样分工，以及巩固与暴露必须遵守什么规则。
 
 ## 总体架构
 
-产品壳是 plugin 与控制台。plugin 是本地守护进程，职责是：
+产品壳把底座交付成产品。它由两张面、它们背后的服务进程与控制台组成。
 
-- 监督子服务。
-- 提供两个 MCP 工具。
-- 运行 procedure gate。
-- 运行 spool。
-- 协调巩固。
-- 提供控制台接口。
+- **MCP 面。** 面向任意 agent 宿主。它不假设宿主是谁，按地址可达，不依赖宿主替它启动进程。
+- **plugin 面。** 面向 `omne-harness-lite`。它是那个宿主的一份 plugin 资产，用那个宿主的拓展点。
+- **服务进程。** 监督子服务，运行 procedure gate 与 spool，协调巩固，提供控制台接口。
 
-agent 宿主与控制台前端经 plugin 使用系统。plugin 依赖[认知域](../cognition/README.md)与 engram 的契约及 web client。分层见 [layers-and-dependencies.md](../../architecture/layers-and-dependencies.md)，协作见 [structure.md](../../architecture/structure.md)。
+两张面与控制台前端经服务进程使用系统。服务进程依赖[认知域](../cognition/README.md)与 engram 的契约及 web client。分层见 [layers-and-dependencies.md](../../architecture/layers-and-dependencies.md)，协作见 [structure.md](../../architecture/structure.md)。
 
 ## 领域边界
 
 产品壳拥有：
 
-- 两个 MCP 工具构成的工具面。
+- 两张面的工具面。面上有哪些工具以源码为准。
+- plugin 资产的清单与它放在宿主拓展点上的成员。
 - procedure gate、spool、巩固协调者与控制台接口。
 
-产品壳不拥有图、日志与认知的语义。这些属于 engram 与认知域。
+产品壳不拥有图、日志与认知的语义。这些属于 engram 与认知域。两张面都不拥有知识语义。
 
 产品壳只经两个 web client 与已发布的契约访问下层，不导入它们的内部。
 
 ## 心智模型
 
-本页不规定。
+一张面是已发布契约的一个消费者，不是语义的拥有者。两张面背后是同一个底座、同一份裁决。
+
+| | MCP 面 | plugin 面 |
+| --- | --- | --- |
+| 面向谁 | 任意 agent 宿主 | `omne-harness-lite` |
+| 怎样到达 | 按地址连到服务进程 | 作为一份资产装进宿主 |
+| 知识能力 | 全部已暴露的能力 | 不多于 MCP 面 |
+| 多出来的 | 无 | 宿主特有的时机与呈现 |
+
+plugin 面多出来的东西只有两类。
+
+- **时机。** 在宿主的事件上采集证据，或在宿主的写文件事件上触发收编。有了后一样，agent 用宿主自带的文件工具直接改物化目录也成立。收编记在触发它的主体名下。巩固仍然只在被显式调用或单独授权时发生。
+- **呈现。** 提供设置；往宿主的运行时上下文里放一段说明这张面怎么用的块。块里不放系统替 agent 挑选的知识，知识的交付仍然只应显式的请求。
+
+它们都落成契约里的请求，不带来另一套知识语义。
 
 ## 应然设计
 
-工具面的写回执必须带位置。读可以带位置令牌。位置与位置令牌的含义见[统一语言](../../../.meta_harness/design/ubiquitous_language/README.md)，读的准入规则见[投影与读面](../projection-and-read/README.md)。
+### 面上的操作
+
+- 写的回执必须带位置。读可以带位置令牌。位置与位置令牌的含义见[统一语言](../../../.meta_harness/design/ubiquitous_language/README.md)，读的准入规则见[投影与读面](../projection-and-read/README.md)。
+- 文本的写、追加、读、列、搜、移、删在面上形如文件操作。调用方不需要知道任何类型，也不需要先做任何声明。
+- 覆盖写与删除可以带它所基于的版本。版本已变时面如实返回冲突。规则见[语义内核](../semantic-kernel/README.md#文本条目)。
+- 一次接入可以被限成只读。只读接入上的写具名拒绝。
+- 一种检索方式在现行搭配里没有后端提供时，面如实返回具名的不支持。面不把它换成别的检索方式。
+- 面能查看现行的存储搭配、每种能力由谁提供，以及缺哪些能力。搭配的规则见[存储后端与搭配](../storage-backends/README.md)。
+
+### 两张面的关系
+
+- 两张面消费同一套已发布的契约。同一个请求经任一张面得到同一个裁决与同一种回执。
+- plugin 面能改变的知识状态，MCP 面都能表达。没有只有 plugin 面才能做的知识操作。
+- plugin 面离开 `omne-harness-lite` 不成立。别的宿主用 MCP 面。
 
 本页不规定 procedure gate、spool 与控制台接口的内部设计。
 
@@ -42,9 +67,12 @@ agent 宿主与控制台前端经 plugin 使用系统。plugin 依赖[认知域]
 - 巩固失败不毁证据。证据留在窗口里，重跑时仍可被巩固。失败归巩固协调者。
 - 上游公开的方法必须在已消费、带理由的豁免两者之中恰好出现一次。
 - 工作项可以重复派发，完成只被接受一次。租约规则见 [cross-cutting-concepts.md](../../architecture/cross-cutting-concepts.md)。
+- plugin 面的时机与呈现不绕过请求驱动：不替 agent 预测并推送知识，不在没有授权时巩固。
 
 ## 不变式
 
-**I-23 暴露账本等式。** 上游公开方法的集合，等于已消费集合并上带理由的豁免集合，两者不相交。违反时，能力停在链的中段而无人知晓。守它的是 plugin，由反射闸检查。
+**I-23 暴露账本等式。** 上游公开方法的集合，等于已消费集合并上带理由的豁免集合，两者不相交。等式对 MCP 面成立。违反时，能力停在链的中段而无人知晓。守它的是产品壳，由反射闸检查。
 
-**I-24 至少一次派发加围栏完成，等于恰好一次可见。** spool、投影、评测主干的工作项可以重复派发。完成只被接受一次，过期租约持有者的写入被拒。守它的是各自的协调者，在 plugin 里是 spool。它由 TLA+ 模型守着，见 [protocols/formal-mapping.md](../../architecture/verification/protocols/formal-mapping.md)。
+**I-24 至少一次派发加围栏完成，等于恰好一次可见。** spool、投影、评测主干的工作项可以重复派发。完成只被接受一次，过期租约持有者的写入被拒。守它的是各自的协调者，在产品壳里是 spool。它由 TLA+ 模型守着，见 [protocols/formal-mapping.md](../../architecture/verification/protocols/formal-mapping.md)。
+
+**I-32 两张面语义同一。** 同一个请求经任一张面得到同一个裁决。plugin 面不提供 MCP 面没有的知识语义。它由单一语义权威与暴露账本推出，见[语义内核的不变式](../semantic-kernel/README.md#不变式)。
