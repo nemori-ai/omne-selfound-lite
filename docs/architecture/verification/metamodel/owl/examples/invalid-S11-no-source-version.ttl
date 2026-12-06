@@ -1,0 +1,21 @@
+@prefix eng: <https://example.org/omne/engram#> .
+@prefix ex:  <https://example.org/omne/example#> .
+@prefix xsd: <http://www.w3.org/2001/XMLSchema#> .
+
+ex:t1 a eng:Tenant .
+ex:cov1 a eng:Covenant .
+ex:schema1 a eng:Schema ; eng:hasNodeType ex:Doc .
+ex:d1 a eng:Domain ; eng:inTenant ex:t1 ; eng:activeCovenant ex:cov1 ; eng:activeSchema ex:schema1 .
+ex:Doc a eng:NodeType .
+
+ex:media1 a eng:MediaItem ; eng:instanceOf eng:Media ; eng:inTenant ex:t1 ; eng:inDomain ex:d1 ;
+    eng:stampedSchemaVersion "1" ; eng:path "docs/report.pdf" ;
+    eng:digest "sha256:8f14e45fceea167a5a36dedd4bea2543" ;
+    eng:mediaType "application/pdf" ; eng:size "4096"^^xsd:nonNegativeInteger ;
+    eng:effective true .
+
+ex:ext1 a eng:Extraction ; eng:instanceOf ex:Doc ; eng:inTenant ex:t1 ; eng:inDomain ex:d1 ;
+    eng:stampedSchemaVersion "1" ; eng:effective true ; eng:derivedFrom ex:media1 ;
+    eng:sourceItem ex:media1 ;
+    eng:rangeStart "0"^^xsd:nonNegativeInteger ; eng:rangeEnd "1200"^^xsd:nonNegativeInteger ;
+    eng:receipt "ocr-run-1" ; eng:body "缺少来源版本的转写。" .

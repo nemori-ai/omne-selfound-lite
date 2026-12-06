@@ -106,8 +106,8 @@ def admits [DecidableEq T] (declared : List T) : Option T → Bool
 theorem text_always_admitted [DecidableEq T] (declared : List T) :
     admits declared none = true := rfl
 
-/-- T-TEXT-8 空声明只接纳文本。 -/
-theorem empty_admits_only_text [DecidableEq T] (t : T) :
+/-- T-TEXT-8 空声明不接纳任何声明出来的类型。原件的内置接纳在 Content 与元模型里另有样例。 -/
+theorem empty_admits_no_declared_type [DecidableEq T] (t : T) :
     admits ([] : List T) (some t) = false := by
   simp [admits]
 

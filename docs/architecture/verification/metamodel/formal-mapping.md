@@ -14,7 +14,9 @@ OWL 只固定范畴并对齐 PROV-O，不推导领域结论。SHACL 对断言做
 | I-13 | S6 | 表象带它所表示的节点与水位，租户信息只经被表示的节点取得 |
 | I-20 | S7 | 派生节点沿派生关系到达有效的原始证据，路径上每个节点都有效 |
 | I-9 | S8 | 每个域恰有一个生效的 covenant、至多一个生效的 schema |
-| I-27、I-29 | S9、`valid-text-only` | 文本条目恰有一个路径，类型是内置的文本基类型，同一个域里不与别的文本条目共用路径；一个没有声明任何类型的域合法地持有文本条目 |
+| I-27、I-29 | S9、S10、`valid-text-only`、`valid-media-only` | 文本与原件条目各恰有一个路径，类型分别是内置的文本基类型与原件基类型；同一个域里不与别的命名条目共用路径；一个没有声明任何类型的域合法地持有文本与原件 |
+| I-38、I-39 | S10、`valid-media` | 原件条目带媒体类型、字节数与内容摘要；摘要非空；原件是原始证据，不是派生 |
+| I-40 | S11、`valid-media` | 抽取产物带源原件、源版本、区间、正文与处理回执；它不占路径，经依据边指回源 |
 | I-7 | 拓扑形状 | 边类型的函数性、逆函数性、无环与度数界，由生成器按原子性质集合生成 |
 | I-12 | 形状图自校验、`meta-schema.ttl` | 形状图本身合法；描述元模型的 schema 用元模型自己的词汇写成，并通过 S4 与 S5，所以元模型有底 |
 
@@ -27,7 +29,10 @@ OWL 只固定范畴并对齐 PROV-O，不推导领域结论。SHACL 对断言做
 | `eng:Schema`、`eng:NodeType`、`eng:EdgeType`、`eng:Field` | schema、节点类型、边类型、字段 |
 | `eng:Representation` | 旁路表象 |
 | `eng:TextItem`、`eng:path`、`eng:body` | 文本条目、路径、正文。文本条目是节点的子类，属于持续体 |
+| `eng:MediaItem`、`eng:digest`、`eng:mediaType`、`eng:size` | 原件条目与它的内容摘要、媒体类型、字节数。原件是原始证据，字节按摘要寻址 |
+| `eng:Extraction`、`eng:sourceItem`、`eng:sourceVersion`、`eng:rangeStart`、`eng:rangeEnd`、`eng:receipt` | 抽取产物与它的源原件、源版本、区间、处理回执。抽取产物是派生，不占路径 |
 | `eng:Text`，在 `builtin.ttl` 里 | 元模型自带的文本基类型。校验器把内置件并进每个数据图，对应「每个 schema 里都有」 |
+| `eng:Media`，在 `builtin.ttl` 里 | 元模型自带的原件基类型。空声明也接纳原件 |
 | `eng:Derived`、`eng:RawEvidence`、`derivedFrom` | 派生元素、原始证据、依据关系 |
 | `eng:Domain`、`activeCovenant`、`activeSchema` | 域与它生效的 covenant 和 schema |
 | `prov:Activity`、`prov:wasAssociatedWith` | 变更是活动，发起者是关联主体 |
@@ -57,6 +62,8 @@ OWL 只固定范畴并对齐 PROV-O，不推导领域结论。SHACL 对断言做
 | `invalid-S8-two-active-covenants` | 唯一生效定义 | 一个域有两个生效的 covenant |
 | `invalid-S9-duplicate-path` | 路径唯一 | 同一个域里两个文本条目同路径 |
 | `invalid-S9-retyped-text` | 文本不改类型 | 一个文本条目的类型被换成了声明出来的类型 |
+| `invalid-S10-duplicate-path` | 路径唯一跨文本与原件 | 同一个域里一个文本条目与一个原件条目同路径 |
+| `invalid-S11-no-source-version` | 抽取钉住源版本 | 抽取产物缺少源版本 |
 | `invalid-T-forest-cycle` | 森林无环 | 森林类型的边成环 |
 | `invalid-T-forest-two-parents` | 森林函数性 | 森林里一个节点有两个父 |
 | `invalid-disjoint-node-mutation` | 范畴不交 | 同一个体既是节点又是变更，OWL-RL 闭包判它不一致 |

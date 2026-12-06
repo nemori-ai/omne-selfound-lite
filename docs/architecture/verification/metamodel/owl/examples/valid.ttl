@@ -42,6 +42,17 @@ ex:der1 a eng:Derived ; eng:instanceOf ex:Doc ; eng:inTenant ex:t1 ; eng:inDomai
 ex:der2 a eng:Derived ; eng:instanceOf ex:Doc ; eng:inTenant ex:t1 ; eng:inDomain ex:d1 ;
     eng:stampedSchemaVersion "1" ; eng:effective true ; eng:derivedFrom ex:der1 .
 
+ex:media1 a eng:MediaItem ; eng:instanceOf eng:Media ; eng:inTenant ex:t1 ; eng:inDomain ex:d1 ;
+    eng:stampedSchemaVersion "1" ; eng:path "docs/report.pdf" ;
+    eng:digest "sha256:8f14e45fceea167a5a36dedd4bea2543" ;
+    eng:mediaType "application/pdf" ; eng:size "4096"^^xsd:nonNegativeInteger ;
+    eng:effective true .
+ex:ext1 a eng:Extraction ; eng:instanceOf ex:Doc ; eng:inTenant ex:t1 ; eng:inDomain ex:d1 ;
+    eng:stampedSchemaVersion "1" ; eng:effective true ; eng:derivedFrom ex:media1 ;
+    eng:sourceItem ex:media1 ; eng:sourceVersion "1"^^xsd:nonNegativeInteger ;
+    eng:rangeStart "0"^^xsd:nonNegativeInteger ; eng:rangeEnd "1200"^^xsd:nonNegativeInteger ;
+    eng:receipt "ocr-run-1" ; eng:body "第一页的转写文本。" .
+
 ex:p1 a ex:Person .
 ex:p2 a ex:Person ; ex:childOf ex:p1 .
 ex:p3 a ex:Person ; ex:childOf ex:p1 .

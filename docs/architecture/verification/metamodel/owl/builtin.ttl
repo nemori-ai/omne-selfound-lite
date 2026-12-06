@@ -5,3 +5,6 @@
 
 eng:Text a eng:NodeType ; rdfs:label "Text" ;
     rdfs:comment "The base type built into every schema, so an empty schema still admits text items." .
+
+eng:Media a eng:NodeType ; rdfs:label "Media" ;
+    rdfs:comment "The base type built into every schema, so an empty schema still admits media items addressed by content digest." .

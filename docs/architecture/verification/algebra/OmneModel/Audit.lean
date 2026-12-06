@@ -14,6 +14,8 @@ import OmneModel.Aggregate
 import OmneModel.TopK
 import OmneModel.Capability
 import OmneModel.Text
+import OmneModel.Content
+import OmneModel.Policy
 
 /-! 公理审计：对骨架里的每条定理打印它依赖的公理。 -/
 
@@ -123,10 +125,28 @@ import OmneModel.Text
 #print axioms Omne.Text.move_keeps_identity
 #print axioms Omne.Text.unchecked_put_breaks
 #print axioms Omne.Text.text_always_admitted
-#print axioms Omne.Text.empty_admits_only_text
+#print axioms Omne.Text.empty_admits_no_declared_type
 #print axioms Omne.Text.growth_keeps_admitted
 #print axioms Omne.Text.empty_is_bottom
 #print axioms Omne.Text.stale_write_rejected
 #print axioms Omne.Text.second_writer_conflicts
 #print axioms Omne.Text.appends_both_land
 #print axioms Omne.Text.blind_overwrite_loses
+#print axioms Omne.Content.put_new
+#print axioms Omne.Content.put_keeps_old
+#print axioms Omne.Content.put_idempotent
+#print axioms Omne.Content.put_preserves_other
+#print axioms Omne.Content.missing_is_none
+#print axioms Omne.Content.blind_put_changes
+#print axioms Omne.Content.erased_source_loses_grounding
+#print axioms Omne.Content.citation_uses_pinned_version
+#print axioms Omne.Policy.immutable_rejects_overwrite
+#print axioms Omne.Policy.latest_allows_overwrite
+#print axioms Omne.Policy.full_needs_history
+#print axioms Omne.Policy.full_with_version
+#print axioms Omne.Policy.no_lineage_any_history
+#print axioms Omne.Policy.legal_hold_blocks_purge
+#print axioms Omne.Policy.no_hold_allows_purge
+#print axioms Omne.Policy.asof_needs_retention
+#print axioms Omne.Policy.asof_within_retention
+#print axioms Omne.Policy.asof_beyond_retention

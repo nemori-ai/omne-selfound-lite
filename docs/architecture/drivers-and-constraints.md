@@ -8,7 +8,7 @@
 
 ### A1 模型与它描述的数据同权
 
-模型元素（类型、字段、关系、约束、访问路径）是数据。它可寻址、有版本、有来源，经同一种 envelope 变更，经同一种读面查询。
+模型元素（类型、字段、关系、约束、访问路径、知识策略）是数据。它可寻址、有版本、有来源，经同一种 envelope 变更，经同一种读面查询。
 
 不存在只有人能走的模型变更旁路。凡是改变现行定义的动作，都是带归因的治理变更。
 
@@ -42,7 +42,7 @@ agent 能成批生成候选模型，瓶颈在验证。底座提供不提交的�
 
 agent 以后还会重新建模，所以底座留住足以重新推导的原始信息。原始观察不可变、可寻址。每个建模后的元素指回它的来源。巩固不销毁原始证据，除非经治理的清除。
 
-派生关系是良基的。每个派生元素沿派生边走有限步能到达原始证据。认知层的「有效依据」是同一个结构，只多了「当前有效」这个条件。
+派生关系是良基的。每个派生元素沿派生边走有限步能到达原始证据。抽取产物是派生元素的一种，它指回原件的某个版本与区间，而不是只指回「那个文件」。
 
 ### A6 多个 agent，多个模型
 
@@ -62,6 +62,12 @@ agent 的知识大多先以自然语言出现。要求先建模再存，会把�
 
 最简的知识是一段无结构的文本，放在一个路径上。底座把它当成完整的知识来存取，不当成没建完的半成品。结构是 agent 后来按需要立的，立了也不替换文本。从只有文本到任意复杂的领域是一条连续的坡，agent 可以停在任何一处，往上长的每一步都是一次普通的模型演化。
 
+### A9 知识不只有文字
+
+企业知识库、科研、个人代理的很多知识先以原件出现：合同、扫描件、图表、录音、视频、数据集。把原件只当成抽取文字的原料，会丢掉原件本身：版式、笔迹、声音、时间轴、原始数值都可能是依据。
+
+底座因此把原件当成一等知识：字节按摘要保存，不可改写；抽取产物是派生，指回原件的确切版本与区间。只存抽取文字、不存原件，等于把证据换成了摘要。
+
 ## 驱动因素：本体论
 
 本体论先问四件事：存在什么，凭什么算同一个，怎样变化，彼此怎样依赖。
@@ -72,7 +78,7 @@ agent 的知识大多先以自然语言出现。要求先建模再存，会把�
 
 | 范畴 | 含义 | engram 里的对应 |
 | --- | --- | --- |
-| 持续体 | 穿过变化保持同一的东西 | Node，含文本条目 |
+| 持续体 | 穿过变化保持同一的东西 | Node，含文本条目、原件条目与抽取产物 |
 | 关系体 | 把持续体连起来、自身也有属性的关系实例 | Edge |
 | 共相 | 类型 | NodeType、EdgeType、Field |
 | 语境 | 语义与隔离的边界 | Tenant、Domain、Schema、Covenant |
@@ -83,7 +89,7 @@ agent 的知识大多先以自然语言出现。要求先建模再存，会把�
 
 「图是唯一事实源」是一条本体依赖陈述。旁路存储里的记录是表象，离开图上的持续体就不存在。
 
-文本条目不另设范畴。它是持续体：身份穿过正文的修订与路径的移动保持不变。目录不是实体，只是路径的前缀。
+文本条目不另设范畴。它是持续体：身份穿过正文的修订与路径的移动保持不变。原件条目同样是持续体：身份不变，版本换摘要。目录不是实体，只是路径的前缀。
 
 ### B2 同一性要有判据
 
@@ -136,11 +142,11 @@ engram 不裁决真假。这条驱动因素决定了系统的范围，见 [上�
 
 ### B7 认识状态分层
 
-原始观察、记忆、整理过的知识，是同一批信息在不同认识状态上的形态。层与层之间是派生关系。原件字节、抽取产物、可弃的查询投影、认知主张四者保持可区分。
+原始观察、记忆、整理过的知识，是同一批信息在不同认识状态上的形态。层与层之间是派生关系。原件字节、抽取产物、可弃的查询投影、派生主张四者保持可区分。
 
 ### 合题
 
-agent 写领域本体。底座提供一个最小的、内容中立的元模型，加一套演化演算，机械地判定一次改写安不安全、代价多大、能不能撤。
+agent 写领域本体。底座提供一个最小的、内容中立的元模型，加一套演化演算，机械地判定一次改写安不安全、代价多大、能不能撤；再加一套内容寻址与派生规则，让原件与它的抽取产物都成为可治理的知识。
 
 自主演化与本体论这两组驱动因素在三处相交：
 
@@ -150,21 +156,27 @@ agent 写领域本体。底座提供一个最小的、内容中立的元模型�
 
 ## 驱动因素：产品定位
 
+### D0 存是为了更好地读和使用
+
+知识底座的价值不在存了多少，而在 agent 需要时能不能找到、读到、用上。写是手段，读与使用是目的。每一种存储形态、每一条写路径、每一个后端能力，都要指向它使能的读；没有读路径的存储不进来。读的结果要有界、可引用、可继续取用，否则存下来的东西对 agent 等于不存在。
+
+这条是产品化的第一性原理。它决定了读面是产品的中心，写面、存储搭配与模型治理都围着「以后怎样读得到、读得准、读得起」来设计。
+
 ### D1 它是生产系统
 
 每条承诺都要有失败语义、恢复路径与可核对的证据。隔离、恢复、重放、可观测与性能是必须兑现的承诺，不是愿望。形式化件与分层检查为此服务。
 
-### D2 它是产品，有两张面
+### D2 它就是 engram，产品化是两张面
 
-产品对外有两张面。MCP 面向任意 agent 宿主，不假设宿主是谁。plugin 面向 `omne-harness-lite`，可以用那个宿主特有的能力。两张面背后是同一个底座、同一份裁决。面不拥有语义，所以多一张面不多一份语义。
+产品里只有一个知识底座：engram。认知、评测、过程运行时不是产品的组成部分；如果存在，它们是 engram 的外部消费者。
 
-底座与两张面是产品本身。认知域是底座上的一个内置域，评测是证明手段。
+两张面是 engram 的交付面。MCP 面向任意 agent 宿主，不假设宿主是谁。plugin 面向 `omne-harness-lite`，可以用那个宿主特有的能力。两张面背后是同一个底座、同一份裁决。面不拥有语义，所以多一张面不多一份语义。
 
 ### D3 存储靠声明接入
 
 系统要在很不一样的部署里运行：从一个本地文件目录，到一组专门的存储服务。所以哪种存储担任什么职责不能写死。
 
-存储能力靠三份声明对上：域声明需要什么，后端声明提供什么，部署声明谁在场。日志是唯一的权威，其余后端的内容都能由日志重建，所以它们可以增加、减少与替换。缺的能力具名拒绝，不悄悄降级。agent 不点名用哪种存储。
+存储能力靠三份声明对上：域声明需要什么，后端声明提供什么，部署声明谁在场。日志是知识语义的唯一权威；原件的字节由内容角色持有，按摘要校验，不能由日志重建；其余后端的内容都能由日志重建，所以它们可以增加、减少与替换。缺的能力具名拒绝，不悄悄降级。agent 不点名用哪种存储。
 
 ## 公理
 
@@ -179,7 +191,7 @@ agent 写领域本体。底座提供一个最小的、内容中立的元模型�
 | P5 标识单调 | 字段、类型、节点与边的标识一经分配永不复用。墓碑永久 |
 | P6 租户即积 | 全局状态是按租户索引的积。读与写都先取分量再操作 |
 | P7 表象即折叠 | 每个旁路视图是日志前缀的折叠，前缀长度是它的水位。旁路视图不是事实源，承载它的旁路产物只拥有内容与水位 |
-| P8 历史只增 | 事务时间上的记录只追加，不改写 |
+| P8 历史只增 | 事务时间上的记录只追加，不改写。治理清除与运维回收各自留下记录 |
 | P9 派生良基 | 派生关系没有无穷下降链 |
 | P10 观察有界 | 每一层向上一层暴露的是有界的摘要加可续取的句柄 |
 | P11 能力覆盖 | 一条访问路径可服务，当且仅当它需要的每种能力在现行搭配里有后端声明提供。每个租户恰有一个后端担任日志角色 |
@@ -189,7 +201,7 @@ agent 写领域本体。底座提供一个最小的、内容中立的元模型�
 
 ## 不变式
 
-「谁守」指领域或接缝。I-1 到 I-20 与 I-27 到 I-33 的完整陈述归它所属领域的领域页，本表只索引；I-21 到 I-26 跨领域，完整陈述在本表。有形式化件守着的，最后一列链接到对应的形式化映射。
+「谁守」指领域或接缝。I-1 到 I-20 与 I-27 到 I-41 的完整陈述归它所属领域的领域页，本表只索引；I-21 到 I-26 跨领域，完整陈述在本表。有形式化件守着的，最后一列链接到对应的形式化映射。
 
 | 编号 | 性质 | 谁守 | 形式化 |
 | --- | --- | --- | --- |
@@ -212,13 +224,13 @@ agent 写领域本体。底座提供一个最小的、内容中立的元模型�
 | I-17 | 见[它所属领域](../domains/projection-and-read/README.md)的不变式一节 | [投影与读面](../domains/projection-and-read/README.md)、[边界层](../domains/access-boundary/README.md) | [algebra](verification/algebra/formal-mapping.md) |
 | I-18 | 见[它所属领域](../domains/access-boundary/README.md)的不变式一节 | 存储端口的类型结构、[边界层](../domains/access-boundary/README.md) | [algebra](verification/algebra/formal-mapping.md)、[structures](verification/structures/formal-mapping.md) |
 | I-19 | 见[它所属领域](../domains/commit-and-ledger/README.md)的不变式一节 | [提交与账本](../domains/commit-and-ledger/README.md) | [algebra](verification/algebra/formal-mapping.md)、[structures](verification/structures/formal-mapping.md) |
-| I-20 | 见[它所属领域](../domains/cognition/README.md)的不变式一节 | [认知域](../domains/cognition/README.md) | [algebra](verification/algebra/formal-mapping.md)、[structures](verification/structures/formal-mapping.md) |
+| I-20 | 见[它所属领域](../domains/semantic-kernel/README.md)的不变式一节 | [语义内核](../domains/semantic-kernel/README.md)、[模型治理](../domains/model-governance/README.md) | [algebra](verification/algebra/formal-mapping.md)、[structures](verification/structures/formal-mapping.md)、[metamodel](verification/metamodel/formal-mapping.md) |
 | I-21 | 真值与效用中立。系统不因真假、信念或预期效用拒绝、降级、归档或删除知识。 | engram 的边界，见 [上下文与范围](context-and-scope.md) |  |
-| I-22 | 依赖单向。消费者只经已发布的契约与客户端越界。评测不读被测对象的内部与持久化。 | 构建图，见 [分层与依赖](layers-and-dependencies.md) |  |
+| I-22 | 依赖单向。消费者只经已发布的契约与客户端越界，不读内部与持久化。 | 构建图，见 [分层与依赖](layers-and-dependencies.md) |  |
 | I-23 | 暴露账本等式。上游的公开方法集合等于已消费的集合加带理由的豁免集合，两者不相交。 | [产品壳](../domains/product-shell/README.md) |  |
 | I-24 | 至少一次派发加围栏完成，等于恰好一次可见。完成只被接受一次，过期租约持有者的写入被拒。 | 各自的协调者，见 [横切概念](cross-cutting-concepts.md#工作项租约) | [protocols](verification/protocols/formal-mapping.md) |
-| I-25 | 观察即证据。评测封存的是评测自己观察到的，未计量的调用不铸回执。 | [评测框架](../domains/evaluation/README.md) |  |
-| I-26 | 回执先于状态确认。过程运行时在默认配置下，只有外部动作回执成功之后才确认状态。 | [过程运行时](../domains/procedural-runtime/README.md) |  |
+| I-25 | 观察即证据。任何进入知识的外部观察带可核对的回执；未经计量的调用不铸回执。 | [产品壳](../domains/product-shell/README.md)、抽取协调者 |  |
+| I-26 | 回执先于状态确认。先执行外部动作再记知识的接入，只有外部动作回执成功之后才提交知识。 | [产品壳](../domains/product-shell/README.md)、[提交与账本](../domains/commit-and-ledger/README.md) |  |
 | I-27 | 见[它所属领域](../domains/semantic-kernel/README.md)的不变式一节 | [语义内核](../domains/semantic-kernel/README.md)、[模型治理](../domains/model-governance/README.md) | [algebra](verification/algebra/formal-mapping.md)、[metamodel](verification/metamodel/formal-mapping.md) |
 | I-28 | 见[它所属领域](../domains/semantic-kernel/README.md)的不变式一节 | [语义内核](../domains/semantic-kernel/README.md) | [algebra](verification/algebra/formal-mapping.md) |
 | I-29 | 见[它所属领域](../domains/semantic-kernel/README.md)的不变式一节 | [语义内核](../domains/semantic-kernel/README.md) | [algebra](verification/algebra/formal-mapping.md)、[metamodel](verification/metamodel/formal-mapping.md) |
@@ -226,6 +238,14 @@ agent 写领域本体。底座提供一个最小的、内容中立的元模型�
 | I-31 | 见[它所属领域](../domains/storage-backends/README.md)的不变式一节 | [存储后端与搭配](../domains/storage-backends/README.md)、[提交与账本](../domains/commit-and-ledger/README.md) | [algebra](verification/algebra/formal-mapping.md) |
 | I-32 | 见[它所属领域](../domains/product-shell/README.md)的不变式一节 | [产品壳](../domains/product-shell/README.md) |  |
 | I-33 | 见[它所属领域](../domains/storage-backends/README.md)的不变式一节 | [存储后端与搭配](../domains/storage-backends/README.md) |  |
+| I-34 | 见[它所属领域](../domains/model-governance/README.md)的不变式一节 | [模型治理](../domains/model-governance/README.md)、[投影与读面](../domains/projection-and-read/README.md) | [algebra](verification/algebra/formal-mapping.md) |
+| I-35 | 见[它所属领域](../domains/commit-and-ledger/README.md)的不变式一节 | [提交与账本](../domains/commit-and-ledger/README.md)、[存储后端与搭配](../domains/storage-backends/README.md) |  |
+| I-36 | 见[它所属领域](../domains/model-governance/README.md)的不变式一节 | [模型治理](../domains/model-governance/README.md)、[提交与账本](../domains/commit-and-ledger/README.md) | [algebra](verification/algebra/formal-mapping.md) |
+| I-37 | 见[它所属领域](../domains/access-boundary/README.md)的不变式一节 | [边界层](../domains/access-boundary/README.md)、[投影与读面](../domains/projection-and-read/README.md) |  |
+| I-38 | 见[它所属领域](../domains/semantic-kernel/README.md)的不变式一节 | [语义内核](../domains/semantic-kernel/README.md)、[存储后端与搭配](../domains/storage-backends/README.md) | [algebra](verification/algebra/formal-mapping.md) |
+| I-39 | 见[它所属领域](../domains/storage-backends/README.md)的不变式一节 | [存储后端与搭配](../domains/storage-backends/README.md)、[提交与账本](../domains/commit-and-ledger/README.md) | [algebra](verification/algebra/formal-mapping.md) |
+| I-40 | 见[它所属领域](../domains/semantic-kernel/README.md)的不变式一节 | [语义内核](../domains/semantic-kernel/README.md)、[提交与账本](../domains/commit-and-ledger/README.md) | [algebra](verification/algebra/formal-mapping.md)、[metamodel](verification/metamodel/formal-mapping.md) |
+| I-41 | 见[它所属领域](../domains/semantic-kernel/README.md)的不变式一节 | [语义内核](../domains/semantic-kernel/README.md)、[边界层](../domains/access-boundary/README.md)、[产品壳](../domains/product-shell/README.md) |  |
 
 ## 性能类
 
@@ -235,7 +255,7 @@ agent 写领域本体。底座提供一个最小的、内容中立的元模型�
 | --- | --- | --- |
 | C1 计算受限，在请求路径上 | 每个请求做确定量的纯计算。延迟敏感，分配密集 | 语义内核 |
 | C2 IO 受限，交互延迟 | 时间花在等存储 | 提交、读、模型治理 |
-| C3 IO 受限，吞吐 | 时间花在等外部供应商。要重试、限流、背压 | 投影，尤其是向量 |
-| C4 编排，长时 | 一次运行以分钟到小时计，被模型调用支配 | 评测、巩固 |
+| C3 IO 受限，吞吐 | 时间花在等外部供应商。要重试、限流、背压 | 投影，尤其是向量；原件的分块读写 |
+| C4 编排，长时 | 一次运行以分钟到小时计，被模型调用支配 | 抽取、批量导入 |
 | C5 启动延迟敏感 | 每次调用都是一个新进程 | 命令行、宿主钩子 |
 | C6 交互界面 | 运行在浏览器里 | 控制台 |
