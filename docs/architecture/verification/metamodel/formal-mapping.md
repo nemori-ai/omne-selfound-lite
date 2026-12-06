@@ -14,6 +14,7 @@ OWL 只固定范畴并对齐 PROV-O，不推导领域结论。SHACL 对断言做
 | I-13 | S6 | 表象带它所表示的节点与水位，租户信息只经被表示的节点取得 |
 | I-20 | S7 | 派生节点沿派生关系到达有效的原始证据，路径上每个节点都有效 |
 | I-9 | S8 | 每个域恰有一个生效的 covenant、至多一个生效的 schema |
+| I-27、I-29 | S9、`valid-text-only` | 文本条目恰有一个路径，类型是内置的文本基类型，同一个域里不与别的文本条目共用路径；一个没有声明任何类型的域合法地持有文本条目 |
 | I-7 | 拓扑形状 | 边类型的函数性、逆函数性、无环与度数界，由生成器按原子性质集合生成 |
 | I-12 | 形状图自校验、`meta-schema.ttl` | 形状图本身合法；描述元模型的 schema 用元模型自己的词汇写成，并通过 S4 与 S5，所以元模型有底 |
 
@@ -25,6 +26,8 @@ OWL 只固定范畴并对齐 PROV-O，不推导领域结论。SHACL 对断言做
 | `eng:Node`、`eng:Edge`、`eng:Mutation` | 节点、边、变更 |
 | `eng:Schema`、`eng:NodeType`、`eng:EdgeType`、`eng:Field` | schema、节点类型、边类型、字段 |
 | `eng:Representation` | 旁路表象 |
+| `eng:TextItem`、`eng:path`、`eng:body` | 文本条目、路径、正文。文本条目是节点的子类，属于持续体 |
+| `eng:Text`，在 `builtin.ttl` 里 | 元模型自带的文本基类型。校验器把内置件并进每个数据图，对应「每个 schema 里都有」 |
 | `eng:Derived`、`eng:RawEvidence`、`derivedFrom` | 派生元素、原始证据、依据关系 |
 | `eng:Domain`、`activeCovenant`、`activeSchema` | 域与它生效的 covenant 和 schema |
 | `prov:Activity`、`prov:wasAssociatedWith` | 变更是活动，发起者是关联主体 |
@@ -35,6 +38,7 @@ OWL 只固定范畴并对齐 PROV-O，不推导领域结论。SHACL 对断言做
 - S7a 刻画的是「直接来源必须是原始证据」这条更严的规则，不是深度一依据规则。深度一规则由代数模型的 `DepthOne` 与结构模型的 `depthOneActive` 刻画。
 - 词汇里没有给边类型指定端点节点类型的属性，三种关系的端点只写在注释里。
 - OWL-RL 闭包只用来检测范畴不交与 PROV 对齐，不用来推导领域结论。
+- 路径唯一只在一个数据图给出的现行条目之间检查。被删除的条目与历史版本不在样例的范围内。
 
 ## 预期违反的配置
 
@@ -51,6 +55,8 @@ OWL 只固定范畴并对齐 PROV-O，不推导领域结论。SHACL 对断言做
 | `invalid-S7-ungrounded-cycle` | 派生有根 | 两个派生节点互相派生，够不到原始证据 |
 | `invalid-S7-retracted-evidence` | 证据有效 | 派生链的原始证据已撤回 |
 | `invalid-S8-two-active-covenants` | 唯一生效定义 | 一个域有两个生效的 covenant |
+| `invalid-S9-duplicate-path` | 路径唯一 | 同一个域里两个文本条目同路径 |
+| `invalid-S9-retyped-text` | 文本不改类型 | 一个文本条目的类型被换成了声明出来的类型 |
 | `invalid-T-forest-cycle` | 森林无环 | 森林类型的边成环 |
 | `invalid-T-forest-two-parents` | 森林函数性 | 森林里一个节点有两个父 |
 | `invalid-disjoint-node-mutation` | 范畴不交 | 同一个体既是节点又是变更，OWL-RL 闭包判它不一致 |

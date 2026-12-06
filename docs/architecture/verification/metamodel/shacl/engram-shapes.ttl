@@ -122,3 +122,21 @@ engsh:S8 a sh:NodeShape ;
 engsh:S8-activeCovenant a sh:PropertyShape ; sh:path eng:activeCovenant ; sh:minCount 1 ; sh:maxCount 1 .
 engsh:S8-activeSchema a sh:PropertyShape ; sh:path eng:activeSchema ; sh:maxCount 1 .
 engsh:S8-inTenant a sh:PropertyShape ; sh:path eng:inTenant ; sh:minCount 1 ; sh:maxCount 1 .
+
+engsh:S9 a sh:NodeShape ;
+    rdfs:comment "I-27, I-29: a text item has one path, keeps the built-in base type, and shares its path with no other text item of its domain." ;
+    sh:targetClass eng:TextItem ;
+    sh:property engsh:S9-path, engsh:S9-instanceOf ;
+    sh:sparql engsh:S9-unique-path .
+engsh:S9-path a sh:PropertyShape ; sh:path eng:path ; sh:minCount 1 ; sh:maxCount 1 ; sh:datatype xsd:string ; sh:minLength 1 .
+engsh:S9-instanceOf a sh:PropertyShape ; sh:path eng:instanceOf ; sh:hasValue eng:Text .
+engsh:S9-unique-path a sh:SPARQLConstraint ;
+    sh:message "Two text items of one domain share a path." ;
+    sh:prefixes <https://example.org/omne/engram-shapes> ;
+    sh:select """
+        SELECT $this ?value WHERE {
+            $this eng:inDomain ?domain ; eng:path ?value .
+            ?other a eng:TextItem ; eng:inDomain ?domain ; eng:path ?value .
+            FILTER (?other != $this)
+        }
+    """ .

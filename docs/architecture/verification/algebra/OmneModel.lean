@@ -12,4 +12,6 @@ import OmneModel.Grounding
 import OmneModel.Temporal
 import OmneModel.Aggregate
 import OmneModel.TopK
+import OmneModel.Capability
+import OmneModel.Text
 import OmneModel.Audit

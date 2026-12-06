@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Show that the Lean model fails when a protected definition is weakened.
 
-Each mutant changes one definition in a copy of the algebra project and must
+Each mutant weakens one definition in a copy of the algebra project and must
 make `lake build` fail in the named module. Before mutating, the script checks
 that the source carries no `sorry` or `admit` and no declared axiom.
 
@@ -46,6 +46,18 @@ MUTANTS = [
         "OmneModel/Aggregate.lean",
         "| [] => [(k, 1)]",
         "| [] => [(k, 2)]",
+    ),
+    Mutant(
+        "gap-lists-the-covered",
+        "OmneModel/Capability.lean",
+        "need.filter (fun c => !covered provides bs c)",
+        "need.filter (fun c => covered provides bs c)",
+    ),
+    Mutant(
+        "effect-hits-every-id",
+        "OmneModel/Text.lean",
+        "fun i => if i = e.1 then e.2 else s i",
+        "fun i => if i = e.1 then e.2 else e.2",
     ),
     Mutant(
         "projection-keeps-watermark",

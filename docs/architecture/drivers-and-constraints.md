@@ -1,6 +1,6 @@
 # 驱动因素与约束
 
-本文回答：哪些驱动因素与假设决定了架构。它列出两组驱动因素、十条公理、全系统的不变式与六个性能类。
+本文回答：哪些驱动因素与假设决定了架构。它列出三组驱动因素、十二条公理、全系统的不变式与六个性能类。
 
 ## 驱动因素：自主演化的知识建模
 
@@ -56,6 +56,12 @@ agent 的上下文是有限资源。每个面向 agent 的响应有与数据量�
 
 违反聚合不是界面修饰，是接口契约。
 
+### A8 建模不是前提
+
+agent 的知识大多先以自然语言出现。要求先建模再存，会把最常见的用法挡在门外。
+
+最简的知识是一段无结构的文本，放在一个路径上。底座把它当成完整的知识来存取，不当成没建完的半成品。结构是 agent 后来按需要立的，立了也不替换文本。从只有文本到任意复杂的领域是一条连续的坡，agent 可以停在任何一处，往上长的每一步都是一次普通的模型演化。
+
 ## 驱动因素：本体论
 
 本体论先问四件事：存在什么，凭什么算同一个，怎样变化，彼此怎样依赖。
@@ -66,7 +72,7 @@ agent 的上下文是有限资源。每个面向 agent 的响应有与数据量�
 
 | 范畴 | 含义 | engram 里的对应 |
 | --- | --- | --- |
-| 持续体 | 穿过变化保持同一的东西 | Node |
+| 持续体 | 穿过变化保持同一的东西 | Node，含文本条目 |
 | 关系体 | 把持续体连起来、自身也有属性的关系实例 | Edge |
 | 共相 | 类型 | NodeType、EdgeType、Field |
 | 语境 | 语义与隔离的边界 | Tenant、Domain、Schema、Covenant |
@@ -76,6 +82,8 @@ agent 的上下文是有限资源。每个面向 agent 的响应有与数据量�
 | 表象 | 依附于持续体的派生表示，没有独立身份 | 向量、关键词文档、关系行 |
 
 「图是唯一事实源」是一条本体依赖陈述。旁路存储里的记录是表象，离开图上的持续体就不存在。
+
+文本条目不另设范畴。它是持续体：身份穿过正文的修订与路径的移动保持不变。目录不是实体，只是路径的前缀。
 
 ### B2 同一性要有判据
 
@@ -134,15 +142,33 @@ engram 不裁决真假。这条驱动因素决定了系统的范围，见 [上�
 
 agent 写领域本体。底座提供一个最小的、内容中立的元模型，加一套演化演算，机械地判定一次改写安不安全、代价多大、能不能撤。
 
-两组驱动因素在三处相交：
+自主演化与本体论这两组驱动因素在三处相交：
 
 1. **演化演算。** 约束集与被接纳状态集之间是反序的对应。放宽就是安全，其余必须查。
 2. **身份与时间。** 稳定标识、双时态、派生良基，使系统可以重新建模。
 3. **有界观察。** 每层只向上一层暴露有界的摘要与可续取的句柄。
 
-## 十条公理
+## 驱动因素：产品定位
 
-系统必须让下面十条成立。定理从它们的形式定义推出，见 [algebra/formal-mapping.md](verification/algebra/formal-mapping.md)。
+### D1 它是生产系统
+
+每条承诺都要有失败语义、恢复路径与可核对的证据。隔离、恢复、重放、可观测与性能是必须兑现的承诺，不是愿望。形式化件与分层检查为此服务。
+
+### D2 它是产品，有两张面
+
+产品对外有两张面。MCP 面向任意 agent 宿主，不假设宿主是谁。plugin 面向 `omne-harness-lite`，可以用那个宿主特有的能力。两张面背后是同一个底座、同一份裁决。面不拥有语义，所以多一张面不多一份语义。
+
+底座与两张面是产品本身。认知域是底座上的一个内置域，评测是证明手段。
+
+### D3 存储靠声明接入
+
+系统要在很不一样的部署里运行：从一个本地文件目录，到一组专门的存储服务。所以哪种存储担任什么职责不能写死。
+
+存储能力靠三份声明对上：域声明需要什么，后端声明提供什么，部署声明谁在场。日志是唯一的权威，其余后端的内容都能由日志重建，所以它们可以增加、减少与替换。缺的能力具名拒绝，不悄悄降级。agent 不点名用哪种存储。
+
+## 公理
+
+系统必须让下面十二条成立。定理从它们的形式定义推出，见 [algebra/formal-mapping.md](verification/algebra/formal-mapping.md)。
 
 | 公理 | 陈述 |
 | --- | --- |
@@ -156,12 +182,14 @@ agent 写领域本体。底座提供一个最小的、内容中立的元模型�
 | P8 历史只增 | 事务时间上的记录只追加，不改写 |
 | P9 派生良基 | 派生关系没有无穷下降链 |
 | P10 观察有界 | 每一层向上一层暴露的是有界的摘要加可续取的句柄 |
+| P11 能力覆盖 | 一条访问路径可服务，当且仅当它需要的每种能力在现行搭配里有后端声明提供。每个租户恰有一个后端担任日志角色 |
+| P12 文本为底 | 空声明是合法的现行定义，它接纳文本条目。它是模型演化次序的底：从它出发只增不减的声明，接纳的东西只增不减 |
 
 约束的局部性决定增量检查的代价。这一条从 P4 推出，对应 I-8。
 
 ## 不变式
 
-「谁守」指领域或接缝。I-1 到 I-20 的完整陈述归它所属领域的领域页，本表只索引；I-21 到 I-26 跨领域，完整陈述在本表。有形式化件守着的，最后一列链接到对应的形式化映射。
+「谁守」指领域或接缝。I-1 到 I-20 与 I-27 到 I-33 的完整陈述归它所属领域的领域页，本表只索引；I-21 到 I-26 跨领域，完整陈述在本表。有形式化件守着的，最后一列链接到对应的形式化映射。
 
 | 编号 | 性质 | 谁守 | 形式化 |
 | --- | --- | --- | --- |
@@ -191,6 +219,13 @@ agent 写领域本体。底座提供一个最小的、内容中立的元模型�
 | I-24 | 至少一次派发加围栏完成，等于恰好一次可见。完成只被接受一次，过期租约持有者的写入被拒。 | 各自的协调者，见 [横切概念](cross-cutting-concepts.md#工作项租约) | [protocols](verification/protocols/formal-mapping.md) |
 | I-25 | 观察即证据。评测封存的是评测自己观察到的，未计量的调用不铸回执。 | [评测框架](../domains/evaluation/README.md) |  |
 | I-26 | 回执先于状态确认。过程运行时在默认配置下，只有外部动作回执成功之后才确认状态。 | [过程运行时](../domains/procedural-runtime/README.md) |  |
+| I-27 | 见[它所属领域](../domains/semantic-kernel/README.md)的不变式一节 | [语义内核](../domains/semantic-kernel/README.md)、[模型治理](../domains/model-governance/README.md) | [algebra](verification/algebra/formal-mapping.md)、[metamodel](verification/metamodel/formal-mapping.md) |
+| I-28 | 见[它所属领域](../domains/semantic-kernel/README.md)的不变式一节 | [语义内核](../domains/semantic-kernel/README.md) | [algebra](verification/algebra/formal-mapping.md) |
+| I-29 | 见[它所属领域](../domains/semantic-kernel/README.md)的不变式一节 | [语义内核](../domains/semantic-kernel/README.md) | [algebra](verification/algebra/formal-mapping.md)、[metamodel](verification/metamodel/formal-mapping.md) |
+| I-30 | 见[它所属领域](../domains/semantic-kernel/README.md)的不变式一节 | [语义内核](../domains/semantic-kernel/README.md)（规划）、[投影与读面](../domains/projection-and-read/README.md)、[存储后端与搭配](../domains/storage-backends/README.md) | [algebra](verification/algebra/formal-mapping.md) |
+| I-31 | 见[它所属领域](../domains/storage-backends/README.md)的不变式一节 | [存储后端与搭配](../domains/storage-backends/README.md)、[提交与账本](../domains/commit-and-ledger/README.md) | [algebra](verification/algebra/formal-mapping.md) |
+| I-32 | 见[它所属领域](../domains/product-shell/README.md)的不变式一节 | [产品壳](../domains/product-shell/README.md) |  |
+| I-33 | 见[它所属领域](../domains/storage-backends/README.md)的不变式一节 | [存储后端与搭配](../domains/storage-backends/README.md) |  |
 
 ## 性能类
 

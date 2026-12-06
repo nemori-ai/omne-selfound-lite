@@ -54,6 +54,8 @@ eng:RelationalRow a owl:Class ; rdfs:subClassOf eng:Representation .
 eng:RawEvidence a owl:Class ; rdfs:subClassOf eng:Node ; owl:disjointWith eng:Derived .
 eng:Derived a owl:Class ; rdfs:subClassOf eng:Node .
 
+eng:TextItem a owl:Class ; rdfs:subClassOf eng:Node ; rdfs:label "Text item" ;
+    rdfs:comment "A path and a natural-language body. It is a node, so it is a continuant; its identity is the node, not the path." .
 eng:instanceOf a owl:ObjectProperty, owl:FunctionalProperty ;
     rdfs:domain [ a owl:Class ; owl:unionOf ( eng:Node eng:Edge ) ] ;
     rdfs:range [ a owl:Class ; owl:unionOf ( eng:NodeType eng:EdgeType ) ] .
@@ -110,3 +112,6 @@ eng:effective a owl:DatatypeProperty, owl:FunctionalProperty ; rdfs:domain eng:N
 
 eng:represents a owl:ObjectProperty, owl:FunctionalProperty ; rdfs:domain eng:Representation ; rdfs:range eng:Node .
 eng:atWatermark a owl:DatatypeProperty, owl:FunctionalProperty ; rdfs:domain eng:Representation ; rdfs:range xsd:nonNegativeInteger .
+
+eng:path a owl:DatatypeProperty, owl:FunctionalProperty ; rdfs:domain eng:TextItem ; rdfs:range xsd:string .
+eng:body a owl:DatatypeProperty, owl:FunctionalProperty ; rdfs:domain eng:TextItem ; rdfs:range xsd:string .

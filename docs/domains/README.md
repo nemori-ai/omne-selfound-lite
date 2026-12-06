@@ -7,9 +7,10 @@
 | 阅读组 | 入口 |
 | --- | --- |
 | 知识底座的核心 | [语义内核](semantic-kernel/README.md)、[提交与账本](commit-and-ledger/README.md)、[投影与读面](projection-and-read/README.md)、[模型治理](model-governance/README.md) |
-| 知识底座的边界 | [访问边界](access-boundary/README.md) |
+| 知识底座的边界 | [访问边界](access-boundary/README.md)、[存储后端与搭配](storage-backends/README.md) |
 | 底座之上的领域 | [认知](cognition/README.md) |
-| 产品与运行 | [产品壳](product-shell/README.md)、[过程运行时](procedural-runtime/README.md) |
+| 产品的两张面 | [产品壳](product-shell/README.md) |
+| 底座的消费者 | [过程运行时](procedural-runtime/README.md) |
 | 评测 | [评测](evaluation/README.md) |
 
 这些是初始的责任入口，不是固定数量的包、服务或进程。新责任按知识与维护的需要增加。

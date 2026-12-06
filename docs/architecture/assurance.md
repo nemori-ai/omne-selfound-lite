@@ -9,10 +9,13 @@
 | 不变式 | 守它的东西 | 件 |
 | --- | --- | --- |
 | I-3、I-9、I-14、I-24 | TLA+ 规格，在有限规模内检查协议次序 | [`protocols/`](verification/protocols/formal-mapping.md) |
-| I-4、I-5、I-7、I-8、I-10、I-11、I-13、I-15、I-17、I-18、I-19 | Lean 定理，对任意规模成立 | [`algebra/`](verification/algebra/formal-mapping.md) |
+| I-4、I-5、I-7、I-8、I-10、I-11、I-13、I-15、I-17、I-18、I-19、I-27、I-28、I-29、I-30、I-31 | Lean 定理，对任意规模成立 | [`algebra/`](verification/algebra/formal-mapping.md) |
 | I-12 | 形状图的自校验 | [`metamodel/`](verification/metamodel/formal-mapping.md) |
+| I-27、I-29 | 文本条目的形状与一个零声明域的合法样例 | [`metamodel/`](verification/metamodel/formal-mapping.md) |
 | I-1、I-22 | 静态检查：构建图里只有一份语义内核；依赖方向检查 | [layers-and-dependencies.md](layers-and-dependencies.md) |
 | I-23 | 静态检查：暴露账本的反射闸 | [`product-shell`](../domains/product-shell/README.md) |
+| I-32 | 契约测试：同一个请求经两张面得到同一个裁决 | [`product-shell`](../domains/product-shell/README.md) |
+| I-33 | 契约测试：端口符合性用例与隔离契约，每种后端跑同一套 | [`storage-backends`](../domains/storage-backends/README.md) |
 | I-2、I-6、I-16 | 规格，由类型守：穷尽的和类型，envelope 的必填字段 | [`semantic-kernel`](../domains/semantic-kernel/README.md) |
 | I-20、I-21、I-25、I-26 | 规格，写在各自领域页 | [`cognition`](../domains/cognition/README.md)、[`evaluation`](../domains/evaluation/README.md)、[`procedural-runtime`](../domains/procedural-runtime/README.md) |
 
@@ -61,6 +64,8 @@ T2 先于 T3。一条检查必须先在坏输入上红过，它在好输入上�
 - 认知层的语义，如置信度、矛盾、衰减，不在形式化件之内。engram 不裁决真假与效用（I-21），认知层的这些机制只有规范。
 - CEL 表达式的语义没有被形式化。第二层约束在模型里只被当作一个谓词。
 - 哈希的抗碰撞性是假设。
+- 日志角色的迁移协议没有建模。它的规则只有规格。
+- 一种后端的声明是否如实，不由模型回答，由端口符合性用例回答。模型只说声明如实时规划满足什么。
 - 不靠模型守的不变式，靠构建结构、依赖方向检查、反射闸、差分符合性套件与评审。
 
 复跑方式与所需工具见 [`scripts/check_formal.sh`](../../scripts/check_formal.sh) 的用法说明。
