@@ -1,0 +1,8 @@
+@prefix eng: <https://example.org/omne/engram#> .
+@prefix ex:  <https://example.org/omne/example#> .
+@prefix xsd: <http://www.w3.org/2001/XMLSchema#> .
+
+ex:schema1 a eng:Schema ; eng:hasNodeType ex:Doc .
+ex:Doc a eng:NodeType ; eng:hasField ex:f-title, ex:f-body .
+ex:f-title a eng:Field ; eng:fieldId "1"^^xsd:positiveInteger .
+ex:f-body a eng:Field ; eng:fieldId "1"^^xsd:positiveInteger .

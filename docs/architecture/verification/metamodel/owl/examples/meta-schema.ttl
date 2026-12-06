@@ -1,0 +1,32 @@
+@prefix eng: <https://example.org/omne/engram#> .
+@prefix ms:  <https://example.org/omne/meta-schema#> .
+@prefix rdfs: <http://www.w3.org/2000/01/rdf-schema#> .
+@prefix xsd: <http://www.w3.org/2001/XMLSchema#> .
+
+ms:EngramMeta a eng:Schema ;
+    rdfs:label "engram-meta" ;
+    eng:hasNodeType ms:Schema, ms:NodeType, ms:EdgeType, ms:Field ;
+    eng:hasEdgeType ms:hasNodeType, ms:hasEdgeType, ms:hasField .
+
+ms:Schema a eng:NodeType ; rdfs:label "Schema" ;
+    eng:hasField ms:Schema-id .
+ms:NodeType a eng:NodeType ; rdfs:label "NodeType" ;
+    eng:hasField ms:NodeType-name .
+ms:EdgeType a eng:NodeType ; rdfs:label "EdgeType" ;
+    eng:hasField ms:EdgeType-name .
+ms:Field a eng:NodeType ; rdfs:label "Field" ;
+    eng:hasField ms:Field-id, ms:Field-tombstoned, ms:Field-retired-alias .
+
+ms:hasNodeType a eng:EdgeType ; rdfs:label "hasNodeType" ;
+    rdfs:comment "from Schema to NodeType" .
+ms:hasEdgeType a eng:EdgeType ; rdfs:label "hasEdgeType" ;
+    rdfs:comment "from Schema to EdgeType" .
+ms:hasField a eng:EdgeType ; rdfs:label "hasField" ;
+    rdfs:comment "from NodeType to Field" .
+
+ms:Schema-id a eng:Field ; eng:fieldId "1"^^xsd:positiveInteger .
+ms:NodeType-name a eng:Field ; eng:fieldId "2"^^xsd:positiveInteger .
+ms:EdgeType-name a eng:Field ; eng:fieldId "3"^^xsd:positiveInteger .
+ms:Field-id a eng:Field ; eng:fieldId "4"^^xsd:positiveInteger .
+ms:Field-tombstoned a eng:Field ; eng:fieldId "5"^^xsd:positiveInteger .
+ms:Field-retired-alias a eng:Field ; eng:fieldId "6"^^xsd:positiveInteger ; eng:tombstoned true .

@@ -1,0 +1,7 @@
+@prefix eng: <https://example.org/omne/engram#> .
+@prefix ex:  <https://example.org/omne/example#> .
+@prefix xsd: <http://www.w3.org/2001/XMLSchema#> .
+
+ex:agent1 a eng:Initiator .
+ex:m1 a eng:Mutation ; eng:mutationKind "graph.node" ; eng:mutationId "m-0001" ;
+    eng:initiatedBy ex:agent1 ; eng:occurredAt "2026-09-01T10:00:00Z"^^xsd:dateTime ; eng:targets ex:n1 .

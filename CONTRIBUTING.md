@@ -1,0 +1,77 @@
+# 参与 omne-selfound-lite 的研发
+
+这份文件说明怎样准备环境、怎样形成一份可审阅的交付。项目的心智模型与知识的位置见 [AGENTS.md](AGENTS.md)。
+
+## 开始工作
+
+检出时带上子模块：
+
+```bash
+git clone --recurse-submodules <仓库地址>
+```
+
+已有检出补子模块用 `git submodule update --init`。
+
+### coding agent 的技能
+
+研发流程用 pqw-skills。仓库用子模块钉住它的版本，位置是 `.meta_harness/agents/vendor/pqw-skills`。在宿主里安装时指向这个目录，装法见该目录的 `README.md`。
+
+### 形式工具链
+
+形式化件在 `docs/architecture/verification/` 下。复跑全部件：
+
+```bash
+scripts/check_formal.sh
+```
+
+需要的工具：
+
+| 工具 | 用途 | 版本从哪来 |
+| --- | --- | --- |
+| `uv` | Python 环境、依赖与一次性形式化环境 | 本机安装；依赖由 `uv.lock` 锁定 |
+| Python 3.12 | 检查脚本与测试 | `uv` 按 `pyproject.toml` 的 `requires-python` 取，不依赖系统 Python |
+| Lean 4 与 `lake` | 代数定理 | 版本由 `docs/architecture/verification/algebra/lean-toolchain` 钉住 |
+| JDK 21 与 TLA+ 的 `tlc` | 协议模型 | `tla2tools.jar`；版本记在 `scripts/check_formal.sh` 的用法说明里 |
+| Alloy 6 | 结构模型 | Alloy 的发行包 |
+| Rust 1.100.1 | Rust 树 | 版本由仓库根的 `rust-toolchain.toml` 钉住；`rustup` 按它安装 |
+| Node 与 npm | TypeScript 树的类型检查与 lint | 随 `web/package.json` 钉 |
+
+缺少某个工具时，如实报告哪一类件没有跑。不把没跑的检查写成通过。
+
+### 检查的层级
+
+`scripts/check.py` 按代价从便宜到贵串起全部检查，单层、组合或全量都能跑：
+
+```bash
+python3 scripts/check.py                 # T0 到 T3，第一处红就停
+python3 scripts/check.py --tier t4       # 只跑一层
+python3 scripts/check.py --all --strict  # 合入用：全部层，空层算失败
+python3 scripts/check.py --all --strict --no-fail-fast   # 取基线失败清单
+```
+
+层次、每层守什么与判定标准见[保证](docs/architecture/assurance.md#检查与测试的层级)。T2 的负对照会复制仓库并在副本上故意改坏一处；它要求每条检查都在坏输入上红过。T3 复跑形式化件。T4 起是 `tests/` 下的 pytest 层，目录不存在时报 SKIP。
+
+### 过程材料
+
+一程自己用的材料放在工作树的 `tmp/<任务>/`。这个目录被忽略，不提交。
+
+## 形成可审阅的交付
+
+- 一个 PR 只做一件事。改承诺先改它的拥有者，再改引用它的地方。
+- 提交前跑 `python3 scripts/check.py --all --strict`，把结果贴进 PR 评论。只改文档时至少跑 `python3 scripts/check.py --tier t0 --tier t2`。
+- 提交标题用「类型: 做了什么」的形式，类型取 `feat`、`fix`、`docs`、`chore`、`refactor`、`test` 之一。正文说明为什么，不复述 diff。
+
+使用 AI 辅助不改变权责归属。指导和调用工具的人对最终内容、事实来源和验证声明负责，生成成功不等于验证。
+
+工作分支名以负责人的 git username 开头，写成 `<username>/<主题>`。不用 `claude/`、`codex/`、`cursor/` 这类工具或 agent 前缀。
+
+commit 的 author 与 committer 只有实际负责的人。GitHub 协作者只加真人账号。commit、PR 标题和描述不写 `Co-Authored-By: Claude`、`Generated with <agent>` 等作者式工具署名；宿主自动附加的同类提示也不采用。agent 参与产出的提交在信息末尾带两条来源 trailer：
+
+- `Harness: <宿主名>`，例如 `claude-code` 或 `codex`。
+- `Agent-Role: <角色名>`，主会话写 `main`。
+
+署名回答谁负责，来源回答怎样产生；来源不表示作者身份，也不转移责任。`scripts/check_commits.py` 查当前提交可达的全部历史，拦作者式工具署名；它不能判断哪些提交实际有 agent 参与，也不核对来源 trailer 是否如实填写。
+
+## 评审与接受
+
+评审核的是承诺有没有做到：对照正文、形式化件与检查的结果逐条核。检查通过与评审通过都不等于接受。架构与领域正文由仓库负责人接受，正文以仓库里已提交的版本为准。

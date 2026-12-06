@@ -1,0 +1,103 @@
+import OmneModel.Replay
+import OmneModel.Projection
+import OmneModel.Receipt
+import OmneModel.Compensation
+import OmneModel.Transaction
+import OmneModel.Constraint
+import OmneModel.Shape
+import OmneModel.Incremental
+import OmneModel.Tenant
+import OmneModel.Identity
+import OmneModel.Grounding
+import OmneModel.Temporal
+import OmneModel.Aggregate
+import OmneModel.TopK
+
+/-! 公理审计：对骨架里的每条定理打印它依赖的公理。 -/
+
+#print axioms Omne.Replay.replay_append
+#print axioms Omne.Replay.replay_split
+#print axioms Omne.Replay.gap_changes_result
+#print axioms Omne.Replay.order_matters
+#print axioms Omne.Projection.deliver_consistent
+#print axioms Omne.Projection.prefix_consistent
+#print axioms Omne.Projection.wm_monotone
+#print axioms Omne.Projection.deliver_old_noop
+#print axioms Omne.Projection.rebuild_eq
+#print axioms Omne.Projection.in_order_complete
+#print axioms Omne.Projection.gate_sound
+#print axioms Omne.Projection.blind_breaks
+#print axioms Omne.Receipt.replay_returns_original
+#print axioms Omne.Receipt.conflict_no_effect
+#print axioms Omne.Receipt.at_most_once
+#print axioms Omne.Receipt.other_keys_untouched
+#print axioms Omne.Receipt.naive_double_applies
+#print axioms Omne.Compensation.lifo_restores
+#print axioms Omne.Compensation.all_or_nothing
+#print axioms Omne.Compensation.unsound_breaks
+#print axioms Omne.Compensation.interleaving_breaks
+#print axioms Omne.Transaction.commit_keeps_ok
+#print axioms Omne.Transaction.log_keeps_ok
+#print axioms Omne.Transaction.commit_all_or_nothing
+#print axioms Omne.Transaction.rejected_leaves_no_trace
+#print axioms Omne.Transaction.unchecked_breaks
+#print axioms Omne.Constraint.mod_antitone
+#print axioms Omne.Constraint.galois
+#print axioms Omne.Constraint.mod_union
+#print axioms Omne.Constraint.baseline_not_weakened
+#print axioms Omne.Constraint.relaxation_safe
+#print axioms Omne.Constraint.tightening_not_safe
+#print axioms Omne.Constraint.closure_extensive
+#print axioms Omne.Constraint.mod_closure
+#print axioms Omne.Constraint.no_recheck_iff
+#print axioms Omne.Shape.relax_safe
+#print axioms Omne.Shape.relaxes_trans
+#print axioms Omne.Shape.ladder
+#print axioms Omne.Shape.tighten_not_safe
+#print axioms Omne.Shape.path_reach
+#print axioms Omne.Shape.reach_trans
+#print axioms Omne.Incremental.functional_incremental
+#print axioms Omne.Incremental.invFunctional_incremental
+#print axioms Omne.Incremental.acyclic_incremental
+#print axioms Omne.Incremental.remove_preserves
+#print axioms Omne.Incremental.acyclic_needs_pre
+#print axioms Omne.Tenant.read_noninterference
+#print axioms Omne.Tenant.write_confined
+#print axioms Omne.Tenant.write_invisible_to_others
+#print axioms Omne.Tenant.lookup_indistinguishable
+#print axioms Omne.Tenant.read_own_write
+#print axioms Omne.Tenant.shared_store_leaks
+#print axioms Omne.Identity.wf_empty
+#print axioms Omne.Identity.wf_step
+#print axioms Omne.Identity.wf_run
+#print axioms Omne.Identity.dead_forever
+#print axioms Omne.Identity.never_reused
+#print axioms Omne.Identity.next_monotone
+#print axioms Omne.Identity.add_is_fresh
+#print axioms Omne.Identity.allocated_stays
+#print axioms Omne.Identity.name_addressing_reuses
+#print axioms Omne.Grounding.grounded_of_wf
+#print axioms Omne.Grounding.grounded_mono
+#print axioms Omne.Grounding.grounded_eff
+#print axioms Omne.Grounding.retraction_ungrounds
+#print axioms Omne.Grounding.cycle_not_grounded
+#print axioms Omne.Grounding.depth_one_incomplete
+#print axioms Omne.Temporal.asOf_stable
+#print axioms Omne.Temporal.axes_commute
+#print axioms Omne.Temporal.known_monotone
+#print axioms Omne.Temporal.late_correction
+#print axioms Omne.Temporal.overwrite_breaks
+#print axioms Omne.Aggregate.total_aggregate
+#print axioms Omne.Aggregate.key_present
+#print axioms Omne.Aggregate.no_phantom
+#print axioms Omne.Aggregate.project_bounded
+#print axioms Omne.Aggregate.project_honest
+#print axioms Omne.Aggregate.project_total
+#print axioms Omne.Aggregate.silent_truncation_hides
+#print axioms Omne.TopK.filterThenTake_full
+#print axioms Omne.TopK.takeThenFilter_le
+#print axioms Omne.TopK.takeThenFilter_short
+#print axioms Omne.TopK.refill_converges
+#print axioms Omne.TopK.refill_early_stop
+#print axioms Omne.Grounding.depth_one_necessary
+#print axioms Omne.Grounding.depth_one_not_sufficient

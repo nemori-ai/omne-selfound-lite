@@ -1,0 +1,4 @@
+@prefix eng: <https://example.org/omne/engram#> .
+@prefix ex:  <https://example.org/omne/example#> .
+
+ex:d1 a eng:Domain ; eng:inTenant ex:t1 ; eng:activeCovenant ex:cov1, ex:cov2 .

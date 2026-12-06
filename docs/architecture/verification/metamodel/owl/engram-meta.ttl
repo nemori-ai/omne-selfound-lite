@@ -1,0 +1,112 @@
+@prefix eng:  <https://example.org/omne/engram#> .
+@prefix owl:  <http://www.w3.org/2002/07/owl#> .
+@prefix rdf:  <http://www.w3.org/1999/02/22-rdf-syntax-ns#> .
+@prefix rdfs: <http://www.w3.org/2000/01/rdf-schema#> .
+@prefix xsd:  <http://www.w3.org/2001/XMLSchema#> .
+@prefix prov: <http://www.w3.org/ns/prov#> .
+
+<https://example.org/omne/engram> a owl:Ontology ;
+    rdfs:label "Engram metamodel" ;
+    rdfs:comment "Categories and properties of the engram substrate. Used to fix categories and align with PROV-O, not to derive domain conclusions." .
+
+prov:Entity a owl:Class .
+prov:Activity a owl:Class .
+prov:Agent a owl:Class .
+prov:wasDerivedFrom a owl:ObjectProperty .
+prov:wasRevisionOf a owl:ObjectProperty .
+prov:wasAssociatedWith a owl:ObjectProperty .
+
+eng:Continuant a owl:Class ; rdfs:label "Continuant" .
+eng:Relator a owl:Class ; rdfs:label "Relator" .
+eng:Universal a owl:Class ; rdfs:label "Universal" .
+eng:Context a owl:Class ; rdfs:label "Context" .
+eng:Occurrent a owl:Class ; rdfs:label "Occurrent" .
+eng:Agent a owl:Class ; rdfs:subClassOf prov:Agent ; rdfs:label "Agent" .
+eng:Representation a owl:Class ; rdfs:label "Representation" ;
+    rdfs:comment "Depends on a continuant; carries no tenant of its own." .
+
+[] a owl:AllDisjointClasses ;
+    owl:members ( eng:Continuant eng:Relator eng:Universal eng:Context eng:Occurrent eng:Agent eng:Representation ) .
+
+eng:Node a owl:Class ; rdfs:subClassOf eng:Continuant, prov:Entity,
+    [ a owl:Restriction ; owl:onProperty eng:instanceOf ; owl:allValuesFrom eng:NodeType ] .
+eng:Edge a owl:Class ; rdfs:subClassOf eng:Relator,
+    [ a owl:Restriction ; owl:onProperty eng:instanceOf ; owl:allValuesFrom eng:EdgeType ] .
+
+eng:NodeType a owl:Class ; rdfs:subClassOf eng:Universal .
+eng:EdgeType a owl:Class ; rdfs:subClassOf eng:Universal .
+eng:Field a owl:Class ; rdfs:subClassOf eng:Universal .
+
+eng:Tenant a owl:Class ; rdfs:subClassOf eng:Context .
+eng:Domain a owl:Class ; rdfs:subClassOf eng:Context .
+eng:Schema a owl:Class ; rdfs:subClassOf eng:Context .
+eng:Covenant a owl:Class ; rdfs:subClassOf eng:Context .
+
+eng:Mutation a owl:Class ; rdfs:subClassOf eng:Occurrent, prov:Activity .
+eng:Transaction a owl:Class ; rdfs:subClassOf eng:Occurrent, prov:Activity .
+
+eng:Initiator a owl:Class ; rdfs:subClassOf eng:Agent .
+
+eng:VectorPoint a owl:Class ; rdfs:subClassOf eng:Representation .
+eng:KeywordDocument a owl:Class ; rdfs:subClassOf eng:Representation .
+eng:RelationalRow a owl:Class ; rdfs:subClassOf eng:Representation .
+
+eng:RawEvidence a owl:Class ; rdfs:subClassOf eng:Node ; owl:disjointWith eng:Derived .
+eng:Derived a owl:Class ; rdfs:subClassOf eng:Node .
+
+eng:instanceOf a owl:ObjectProperty, owl:FunctionalProperty ;
+    rdfs:domain [ a owl:Class ; owl:unionOf ( eng:Node eng:Edge ) ] ;
+    rdfs:range [ a owl:Class ; owl:unionOf ( eng:NodeType eng:EdgeType ) ] .
+
+eng:inTenant a owl:ObjectProperty, owl:FunctionalProperty ;
+    rdfs:domain [ a owl:Class ; owl:unionOf ( eng:Node eng:Edge eng:Domain ) ] ;
+    rdfs:range eng:Tenant .
+
+eng:inDomain a owl:ObjectProperty, owl:FunctionalProperty ;
+    rdfs:domain [ a owl:Class ; owl:unionOf ( eng:Node eng:Edge ) ] ;
+    rdfs:range eng:Domain .
+
+eng:source a owl:ObjectProperty, owl:FunctionalProperty ; rdfs:domain eng:Edge ; rdfs:range eng:Node .
+eng:target a owl:ObjectProperty, owl:FunctionalProperty ; rdfs:domain eng:Edge ; rdfs:range eng:Node .
+
+eng:hasNodeType a owl:ObjectProperty ; rdfs:domain eng:Schema ; rdfs:range eng:NodeType .
+eng:hasEdgeType a owl:ObjectProperty ; rdfs:domain eng:Schema ; rdfs:range eng:EdgeType .
+
+eng:hasField a owl:ObjectProperty, owl:InverseFunctionalProperty ; rdfs:domain eng:NodeType ; rdfs:range eng:Field .
+
+eng:fieldId a owl:DatatypeProperty, owl:FunctionalProperty ; rdfs:domain eng:Field ; rdfs:range xsd:positiveInteger .
+eng:tombstoned a owl:DatatypeProperty, owl:FunctionalProperty ; rdfs:domain eng:Field ; rdfs:range xsd:boolean .
+eng:stampedSchemaVersion a owl:DatatypeProperty, owl:FunctionalProperty ; rdfs:domain eng:Node ; rdfs:range xsd:string .
+
+eng:activeSchema a owl:ObjectProperty, owl:FunctionalProperty ; rdfs:domain eng:Domain ; rdfs:range eng:Schema .
+eng:activeCovenant a owl:ObjectProperty, owl:FunctionalProperty ; rdfs:domain eng:Domain ; rdfs:range eng:Covenant .
+
+eng:targets a owl:ObjectProperty ; rdfs:domain eng:Mutation ;
+    rdfs:range [ a owl:Class ; owl:unionOf ( eng:Node eng:Edge eng:Schema ) ] .
+
+eng:mutationKind a owl:DatatypeProperty, owl:FunctionalProperty ; rdfs:domain eng:Mutation ; rdfs:range xsd:string .
+eng:mutationId a owl:DatatypeProperty, owl:FunctionalProperty ; rdfs:domain eng:Mutation ; rdfs:range xsd:string .
+eng:occurredAt a owl:DatatypeProperty, owl:FunctionalProperty ; rdfs:domain eng:Mutation ; rdfs:range xsd:dateTime .
+
+eng:initiatedBy a owl:ObjectProperty, owl:FunctionalProperty ;
+    rdfs:domain eng:Mutation ; rdfs:range eng:Initiator ;
+    rdfs:subPropertyOf prov:wasAssociatedWith .
+
+eng:partOfTransaction a owl:ObjectProperty, owl:FunctionalProperty ; rdfs:domain eng:Mutation ; rdfs:range eng:Transaction .
+
+eng:derivedFrom a owl:ObjectProperty, owl:IrreflexiveProperty ;
+    rdfs:domain eng:Node ; rdfs:range eng:Node ;
+    rdfs:subPropertyOf prov:wasDerivedFrom .
+
+eng:revises a owl:ObjectProperty ;
+    rdfs:domain eng:Node ; rdfs:range eng:Node ;
+    rdfs:subPropertyOf prov:wasRevisionOf .
+
+eng:supersedes a owl:ObjectProperty, owl:AsymmetricProperty, owl:IrreflexiveProperty ;
+    rdfs:domain eng:Node ; rdfs:range eng:Node ;
+    rdfs:subPropertyOf prov:wasDerivedFrom .
+
+eng:effective a owl:DatatypeProperty, owl:FunctionalProperty ; rdfs:domain eng:Node ; rdfs:range xsd:boolean .
+
+eng:represents a owl:ObjectProperty, owl:FunctionalProperty ; rdfs:domain eng:Representation ; rdfs:range eng:Node .
+eng:atWatermark a owl:DatatypeProperty, owl:FunctionalProperty ; rdfs:domain eng:Representation ; rdfs:range xsd:nonNegativeInteger .

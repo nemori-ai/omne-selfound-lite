@@ -1,0 +1,9 @@
+@prefix eng: <https://example.org/omne/engram#> .
+@prefix ex:  <https://example.org/omne/example#> .
+
+ex:Doc a eng:NodeType .
+ex:Cites a eng:EdgeType .
+ex:n1 a eng:Node ; eng:instanceOf ex:Doc ; eng:inTenant ex:t1 ; eng:inDomain ex:d1 ; eng:stampedSchemaVersion "1" .
+ex:n2 a eng:Node ; eng:instanceOf ex:Doc ; eng:inTenant ex:t2 ; eng:inDomain ex:d2 ; eng:stampedSchemaVersion "1" .
+ex:e1 a eng:Edge ; eng:instanceOf ex:Cites ; eng:inTenant ex:t1 ; eng:inDomain ex:d1 ;
+    eng:source ex:n1 ; eng:target ex:n2 .
