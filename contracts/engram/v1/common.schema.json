@@ -1,0 +1,180 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://omne-selfound.local/contracts/engram/v1/common.schema.json",
+  "$defs": {
+    "TenantId": {
+      "description": "Tenant identifier. It is derived from the request's credential and never from a request body.",
+      "type": "string",
+      "minLength": 1,
+      "maxLength": 64
+    },
+    "Path": {
+      "description": "Item path. Text and media share one path space; one path holds at most one current item.",
+      "type": "string",
+      "minLength": 1,
+      "maxLength": 1024
+    },
+    "ItemId": {
+      "description": "Opaque identifier the server mints for an item.",
+      "type": "string",
+      "minLength": 1,
+      "maxLength": 64
+    },
+    "Version": {
+      "description": "Per-item version. A new item starts at 1 and each accepted mutation increments it.",
+      "type": "integer",
+      "minimum": 1
+    },
+    "Position": {
+      "description": "Log position. 0 is the empty log; every accepted write appends one record.",
+      "type": "integer",
+      "minimum": 0
+    },
+    "Digest": {
+      "description": "Content digest written as sha256:<64 lowercase hex characters>.",
+      "type": "string",
+      "minLength": 71,
+      "maxLength": 71
+    },
+    "OperationId": {
+      "description": "Caller-supplied identifier that makes a retried write return its original receipt.",
+      "type": "string",
+      "minLength": 1,
+      "maxLength": 128
+    },
+    "ErrorCode": {
+      "description": "The closed set of wire error codes.",
+      "type": "string",
+      "enum": [
+        "invalid_request",
+        "no_grant",
+        "not_found",
+        "wrong_kind",
+        "path_occupied",
+        "version_conflict",
+        "body_too_large",
+        "media_too_large",
+        "range_invalid",
+        "range_too_large",
+        "limit_too_large",
+        "content_missing",
+        "content_corrupt",
+        "not_caught_up",
+        "unsupported",
+        "extraction_undeclared",
+        "maintenance",
+        "internal"
+      ]
+    },
+    "Warning": {
+      "description": "A non-fatal note attached to a receipt, such as a snapshot that could not be written.",
+      "type": "object",
+      "properties": {
+        "code": { "type": "string", "minLength": 1 },
+        "message": { "type": "string" }
+      },
+      "required": ["code", "message"],
+      "additionalProperties": false
+    },
+    "Violation": {
+      "description": "A named reason a mutation was rejected.",
+      "type": "object",
+      "properties": {
+        "code": { "$ref": "#/$defs/ErrorCode" },
+        "message": { "type": "string" },
+        "path": { "$ref": "#/$defs/Path" }
+      },
+      "required": ["code", "message"],
+      "additionalProperties": false
+    },
+    "Error": {
+      "description": "The error body carried by tool errors and by the content endpoint.",
+      "type": "object",
+      "properties": {
+        "code": { "$ref": "#/$defs/ErrorCode" },
+        "message": { "type": "string" },
+        "details": {
+          "type": "object",
+          "additionalProperties": { "type": "string" }
+        }
+      },
+      "required": ["code", "message"],
+      "additionalProperties": false
+    },
+    "Receipt": {
+      "description": "What an accepted write returns. Its position lets a later read ask for at least this view.",
+      "type": "object",
+      "properties": {
+        "position": { "$ref": "#/$defs/Position" },
+        "operation_id": { "$ref": "#/$defs/OperationId" },
+        "item_id": { "$ref": "#/$defs/ItemId" },
+        "version": { "$ref": "#/$defs/Version" },
+        "warnings": {
+          "type": "array",
+          "items": { "$ref": "#/$defs/Warning" }
+        }
+      },
+      "required": ["position", "item_id", "version", "warnings"],
+      "additionalProperties": false
+    },
+    "SubmitResult": {
+      "description": "The outcome of a write request. There is no fourth empty success.",
+      "oneOf": [
+        {
+          "type": "object",
+          "properties": {
+            "outcome": { "const": "applied" },
+            "receipt": { "$ref": "#/$defs/Receipt" }
+          },
+          "required": ["outcome", "receipt"],
+          "additionalProperties": false
+        },
+        {
+          "type": "object",
+          "properties": {
+            "outcome": { "const": "replayed" },
+            "receipt": { "$ref": "#/$defs/Receipt" }
+          },
+          "required": ["outcome", "receipt"],
+          "additionalProperties": false
+        },
+        {
+          "type": "object",
+          "properties": {
+            "outcome": { "const": "rejected" },
+            "violations": {
+              "type": "array",
+              "items": { "$ref": "#/$defs/Violation" }
+            }
+          },
+          "required": ["outcome", "violations"],
+          "additionalProperties": false
+        },
+        {
+          "type": "object",
+          "properties": {
+            "outcome": { "const": "conflict" },
+            "code": { "$ref": "#/$defs/ErrorCode" },
+            "message": { "type": "string" },
+            "details": {
+              "type": "object",
+              "additionalProperties": { "type": "string" }
+            }
+          },
+          "required": ["outcome", "code", "message"],
+          "additionalProperties": false
+        },
+        {
+          "type": "object",
+          "properties": {
+            "outcome": { "const": "not_servable" },
+            "code": { "$ref": "#/$defs/ErrorCode" },
+            "message": { "type": "string" }
+          },
+          "required": ["outcome", "code", "message"],
+          "additionalProperties": false
+        }
+      ]
+    }
+  }
+}

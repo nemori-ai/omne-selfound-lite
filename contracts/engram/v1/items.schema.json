@@ -1,0 +1,61 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://omne-selfound.local/contracts/engram/v1/items.schema.json",
+  "$defs": {
+    "ItemSummary": {
+      "description": "One row of a list. It names the item's kind so a caller knows which read to use next.",
+      "type": "object",
+      "properties": {
+        "item_id": { "$ref": "common.schema.json#/$defs/ItemId" },
+        "path": { "$ref": "common.schema.json#/$defs/Path" },
+        "kind": { "type": "string", "enum": ["text", "media"] },
+        "version": { "$ref": "common.schema.json#/$defs/Version" }
+      },
+      "required": ["item_id", "path", "kind", "version"],
+      "additionalProperties": false
+    },
+    "ItemListRequest": {
+      "description": "List items under a path prefix in lexicographic order. An absent limit means 50; more than 200 is refused, never truncated.",
+      "type": "object",
+      "properties": {
+        "prefix": { "type": "string", "maxLength": 1024 },
+        "kind": { "type": "string", "enum": ["text", "media"] },
+        "cursor": { "$ref": "common.schema.json#/$defs/Path" },
+        "limit": { "type": "integer", "minimum": 1, "maximum": 200 },
+        "at_least": { "$ref": "common.schema.json#/$defs/Position" }
+      },
+      "additionalProperties": false
+    },
+    "ItemListResult": {
+      "description": "A bounded list. total and partial are always present; next appears exactly when partial is true.",
+      "oneOf": [
+        {
+          "type": "object",
+          "properties": {
+            "outcome": { "const": "served" },
+            "items": {
+              "type": "array",
+              "items": { "$ref": "#/$defs/ItemSummary" }
+            },
+            "total": { "type": "integer", "minimum": 0 },
+            "partial": { "type": "boolean" },
+            "next": { "$ref": "common.schema.json#/$defs/Path" },
+            "position": { "$ref": "common.schema.json#/$defs/Position" }
+          },
+          "required": ["outcome", "items", "total", "partial", "position"],
+          "additionalProperties": false
+        },
+        {
+          "type": "object",
+          "properties": {
+            "outcome": { "const": "not_caught_up" },
+            "watermark": { "$ref": "common.schema.json#/$defs/Position" },
+            "requested": { "$ref": "common.schema.json#/$defs/Position" }
+          },
+          "required": ["outcome", "watermark", "requested"],
+          "additionalProperties": false
+        }
+      ]
+    }
+  }
+}

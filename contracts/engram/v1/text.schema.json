@@ -1,0 +1,94 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://omne-selfound.local/contracts/engram/v1/text.schema.json",
+  "$defs": {
+    "TextItem": {
+      "description": "A current text item as served by a read.",
+      "type": "object",
+      "properties": {
+        "item_id": { "$ref": "common.schema.json#/$defs/ItemId" },
+        "path": { "$ref": "common.schema.json#/$defs/Path" },
+        "version": { "$ref": "common.schema.json#/$defs/Version" },
+        "body": { "type": "string" }
+      },
+      "required": ["item_id", "path", "version", "body"],
+      "additionalProperties": false
+    },
+    "TextPutRequest": {
+      "description": "Replace or create the text at a path. Omitting based_on overwrites blindly; supplying it makes a stale base a version conflict.",
+      "type": "object",
+      "properties": {
+        "path": { "$ref": "common.schema.json#/$defs/Path" },
+        "body": { "type": "string" },
+        "based_on": { "$ref": "common.schema.json#/$defs/Version" },
+        "operation_id": { "$ref": "common.schema.json#/$defs/OperationId" }
+      },
+      "required": ["path", "body"],
+      "additionalProperties": false
+    },
+    "TextAppendRequest": {
+      "description": "Append to the text at a path. The new body is computed in the decision, never by the caller.",
+      "type": "object",
+      "properties": {
+        "path": { "$ref": "common.schema.json#/$defs/Path" },
+        "addition": { "type": "string" },
+        "operation_id": { "$ref": "common.schema.json#/$defs/OperationId" }
+      },
+      "required": ["path", "addition"],
+      "additionalProperties": false
+    },
+    "TextReadRequest": {
+      "description": "Read the text at a path, optionally demanding at least a given log position.",
+      "type": "object",
+      "properties": {
+        "path": { "$ref": "common.schema.json#/$defs/Path" },
+        "at_least": { "$ref": "common.schema.json#/$defs/Position" }
+      },
+      "required": ["path"],
+      "additionalProperties": false
+    },
+    "TextReadResult": {
+      "description": "The closed outcome set of a text read.",
+      "oneOf": [
+        {
+          "type": "object",
+          "properties": {
+            "outcome": { "const": "served" },
+            "item": { "$ref": "#/$defs/TextItem" },
+            "position": { "$ref": "common.schema.json#/$defs/Position" }
+          },
+          "required": ["outcome", "item", "position"],
+          "additionalProperties": false
+        },
+        {
+          "type": "object",
+          "properties": {
+            "outcome": { "const": "not_caught_up" },
+            "watermark": { "$ref": "common.schema.json#/$defs/Position" },
+            "requested": { "$ref": "common.schema.json#/$defs/Position" }
+          },
+          "required": ["outcome", "watermark", "requested"],
+          "additionalProperties": false
+        },
+        {
+          "type": "object",
+          "properties": {
+            "outcome": { "const": "not_found" },
+            "path": { "$ref": "common.schema.json#/$defs/Path" }
+          },
+          "required": ["outcome", "path"],
+          "additionalProperties": false
+        },
+        {
+          "type": "object",
+          "properties": {
+            "outcome": { "const": "wrong_kind" },
+            "actual": { "const": "media" }
+          },
+          "required": ["outcome", "actual"],
+          "additionalProperties": false
+        }
+      ]
+    }
+  }
+}

@@ -2,6 +2,8 @@
 
 本目录装语义内核、数据面、边界层、认知服务与产品壳的 Rust crate。一个 crate 在有了第一个真实类型或行为时才建，不为对称先建空包。
 
+现有的 crate：`crates/engram-contract`（[契约](../contracts/README.md)生成的线上类型）与 `tools/contract-gen`（生成器）。线上类型不手写：改 `contracts/engram/v1/*.schema.json`，跑 `cargo run -p contract-gen`，把生成物一起提交。
+
 ## 工作区
 
 根 `Cargo.toml` 是虚拟工作区，成员逐个加入。工具链钉在仓库根的 `rust-toolchain.toml`，格式与 lint 用同一份配置。

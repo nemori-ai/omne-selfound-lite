@@ -1,0 +1,158 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://omne-selfound.local/contracts/engram/v1/media.schema.json",
+  "$defs": {
+    "MediaItem": {
+      "description": "A current media item. Its bytes live in the content store, addressed by digest.",
+      "type": "object",
+      "properties": {
+        "item_id": { "$ref": "common.schema.json#/$defs/ItemId" },
+        "path": { "$ref": "common.schema.json#/$defs/Path" },
+        "version": { "$ref": "common.schema.json#/$defs/Version" },
+        "media_type": { "type": "string", "minLength": 1, "maxLength": 128 },
+        "size": { "type": "integer", "minimum": 0 },
+        "digest": { "$ref": "common.schema.json#/$defs/Digest" },
+        "title": { "type": "string" }
+      },
+      "required": ["item_id", "path", "version", "media_type", "size", "digest"],
+      "additionalProperties": false
+    },
+    "MediaPutRequest": {
+      "description": "Register media bytes already uploaded to the content endpoint. The bytes never travel through this request.",
+      "type": "object",
+      "properties": {
+        "path": { "$ref": "common.schema.json#/$defs/Path" },
+        "media_type": { "type": "string", "minLength": 1, "maxLength": 128 },
+        "size": { "type": "integer", "minimum": 0 },
+        "digest": { "$ref": "common.schema.json#/$defs/Digest" },
+        "title": { "type": "string" },
+        "based_on": { "$ref": "common.schema.json#/$defs/Version" },
+        "operation_id": { "$ref": "common.schema.json#/$defs/OperationId" }
+      },
+      "required": ["path", "media_type", "size", "digest"],
+      "additionalProperties": false
+    },
+    "MediaStatRequest": {
+      "description": "Read the current media item's metadata at a path.",
+      "type": "object",
+      "properties": {
+        "path": { "$ref": "common.schema.json#/$defs/Path" },
+        "at_least": { "$ref": "common.schema.json#/$defs/Position" }
+      },
+      "required": ["path"],
+      "additionalProperties": false
+    },
+    "MediaStatResult": {
+      "description": "The closed outcome set of a media metadata read.",
+      "oneOf": [
+        {
+          "type": "object",
+          "properties": {
+            "outcome": { "const": "served" },
+            "item": { "$ref": "#/$defs/MediaItem" },
+            "position": { "$ref": "common.schema.json#/$defs/Position" }
+          },
+          "required": ["outcome", "item", "position"],
+          "additionalProperties": false
+        },
+        {
+          "type": "object",
+          "properties": {
+            "outcome": { "const": "not_caught_up" },
+            "watermark": { "$ref": "common.schema.json#/$defs/Position" },
+            "requested": { "$ref": "common.schema.json#/$defs/Position" }
+          },
+          "required": ["outcome", "watermark", "requested"],
+          "additionalProperties": false
+        },
+        {
+          "type": "object",
+          "properties": {
+            "outcome": { "const": "not_found" },
+            "path": { "$ref": "common.schema.json#/$defs/Path" }
+          },
+          "required": ["outcome", "path"],
+          "additionalProperties": false
+        },
+        {
+          "type": "object",
+          "properties": {
+            "outcome": { "const": "wrong_kind" },
+            "actual": { "const": "text" }
+          },
+          "required": ["outcome", "actual"],
+          "additionalProperties": false
+        }
+      ]
+    },
+    "MediaRangeRequest": {
+      "description": "Resolve a byte range of the media at a path. The bytes come from the content endpoint, not from this call.",
+      "type": "object",
+      "properties": {
+        "path": { "$ref": "common.schema.json#/$defs/Path" },
+        "start": { "type": "integer", "minimum": 0 },
+        "end": { "type": "integer", "minimum": 0 },
+        "at_least": { "$ref": "common.schema.json#/$defs/Position" }
+      },
+      "required": ["path", "start", "end"],
+      "additionalProperties": false
+    },
+    "MediaRangeResult": {
+      "description": "How to fetch a resolved byte range: an absolute URL, its bounds, the item's size and digest.",
+      "oneOf": [
+        {
+          "type": "object",
+          "properties": {
+            "outcome": { "const": "served" },
+            "url": { "type": "string", "minLength": 1 },
+            "start": { "type": "integer", "minimum": 0 },
+            "end": { "type": "integer", "minimum": 0 },
+            "size": { "type": "integer", "minimum": 0 },
+            "digest": { "$ref": "common.schema.json#/$defs/Digest" },
+            "media_type": { "type": "string", "minLength": 1, "maxLength": 128 },
+            "position": { "$ref": "common.schema.json#/$defs/Position" }
+          },
+          "required": [
+            "outcome",
+            "url",
+            "start",
+            "end",
+            "size",
+            "digest",
+            "media_type",
+            "position"
+          ],
+          "additionalProperties": false
+        },
+        {
+          "type": "object",
+          "properties": {
+            "outcome": { "const": "not_caught_up" },
+            "watermark": { "$ref": "common.schema.json#/$defs/Position" },
+            "requested": { "$ref": "common.schema.json#/$defs/Position" }
+          },
+          "required": ["outcome", "watermark", "requested"],
+          "additionalProperties": false
+        },
+        {
+          "type": "object",
+          "properties": {
+            "outcome": { "const": "not_found" },
+            "path": { "$ref": "common.schema.json#/$defs/Path" }
+          },
+          "required": ["outcome", "path"],
+          "additionalProperties": false
+        },
+        {
+          "type": "object",
+          "properties": {
+            "outcome": { "const": "wrong_kind" },
+            "actual": { "const": "text" }
+          },
+          "required": ["outcome", "actual"],
+          "additionalProperties": false
+        }
+      ]
+    }
+  }
+}
