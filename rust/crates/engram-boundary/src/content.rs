@@ -1,0 +1,260 @@
+//! The content endpoint.
+//!
+//! Bytes travel here rather than through MCP's JSON: `PUT /content/<digest>`
+//! stores bytes that hash to the digest, `GET /content/<digest>` serves them,
+//! optionally as a `Range` slice. Authentication and tenancy are the same as
+//! the MCP face: the tenant comes from the bearer token.
+
+use std::sync::Arc;
+
+use axum::Router;
+use axum::body::Body;
+use axum::extract::{Path, State};
+use axum::http::{HeaderMap, StatusCode, header};
+use axum::response::{IntoResponse, Response};
+use axum::routing::put;
+use engram_contract::{Digest, Error, ErrorCode};
+use engram_data::ports::{ContentError, ContentStore};
+
+use crate::{BoundaryError, Tokens, Verb, authorize};
+
+#[derive(Clone)]
+pub struct ContentState {
+    pub tokens: Tokens,
+    pub content: Arc<dyn ContentStore>,
+    /// The largest body or range one call may carry.
+    pub max_bytes: u64,
+}
+
+pub fn content_router(state: ContentState) -> Router {
+    Router::new()
+        .route("/content/{digest}", put(put_content).get(get_content))
+        .with_state(state)
+}
+
+fn error_response(status: StatusCode, code: ErrorCode, message: impl Into<String>) -> Response {
+    let body = Error {
+        code,
+        message: message.into(),
+        details: Default::default(),
+    };
+    let payload = serde_json::json!({ "error": body });
+    (status, axum::Json(payload)).into_response()
+}
+
+fn grant(
+    tokens: &Tokens,
+    headers: &HeaderMap,
+    verb: Verb,
+) -> Result<crate::Principal, BoundaryError> {
+    let principal = tokens.authenticate(headers)?;
+    authorize(&principal, verb)?;
+    Ok(principal)
+}
+
+async fn put_content(
+    State(state): State<ContentState>,
+    Path(digest): Path<String>,
+    headers: HeaderMap,
+    body: Body,
+) -> Response {
+    let principal = match grant(&state.tokens, &headers, Verb::Write) {
+        Ok(principal) => principal,
+        Err(error) => {
+            return error_response(
+                StatusCode::UNAUTHORIZED,
+                error.to_error().code,
+                error.to_error().message,
+            );
+        }
+    };
+    let digest = match Digest::try_from(digest) {
+        Ok(digest) => digest,
+        Err(error) => {
+            return error_response(
+                StatusCode::BAD_REQUEST,
+                ErrorCode::InvalidRequest,
+                error.to_string(),
+            );
+        }
+    };
+    // Read with a ceiling of our own so an oversized body is a named refusal
+    // rather than the framework's generic limit error.
+    let body =
+        match axum::body::to_bytes(body, usize::try_from(state.max_bytes).unwrap_or(usize::MAX))
+            .await
+        {
+            Ok(bytes) => bytes,
+            Err(_) => {
+                return error_response(
+                    StatusCode::PAYLOAD_TOO_LARGE,
+                    ErrorCode::MediaTooLarge,
+                    format!("the body is over the {} byte limit", state.max_bytes),
+                );
+            }
+        };
+    let existed = match state.content.size(&principal.tenant, &digest) {
+        Ok(size) => size.is_some(),
+        Err(error) => {
+            return error_response(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                ErrorCode::Internal,
+                format!("{error:?}"),
+            );
+        }
+    };
+    match state.content.put(&principal.tenant, &digest, &body) {
+        Ok(()) => (if existed {
+            StatusCode::OK
+        } else {
+            StatusCode::CREATED
+        },)
+            .into_response(),
+        Err(ContentError::Corrupt(detail)) => {
+            error_response(StatusCode::BAD_REQUEST, ErrorCode::ContentCorrupt, detail)
+        }
+        Err(error) => error_response(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            ErrorCode::Internal,
+            format!("{error:?}"),
+        ),
+    }
+}
+
+async fn get_content(
+    State(state): State<ContentState>,
+    Path(digest): Path<String>,
+    headers: HeaderMap,
+) -> Response {
+    let principal = match grant(&state.tokens, &headers, Verb::Read) {
+        Ok(principal) => principal,
+        Err(error) => {
+            return error_response(
+                StatusCode::UNAUTHORIZED,
+                error.to_error().code,
+                error.to_error().message,
+            );
+        }
+    };
+    let digest = match Digest::try_from(digest) {
+        Ok(digest) => digest,
+        Err(error) => {
+            return error_response(
+                StatusCode::BAD_REQUEST,
+                ErrorCode::InvalidRequest,
+                error.to_string(),
+            );
+        }
+    };
+    let size = match state.content.size(&principal.tenant, &digest) {
+        Ok(Some(size)) => size,
+        Ok(None) => {
+            return error_response(
+                StatusCode::NOT_FOUND,
+                ErrorCode::ContentMissing,
+                "the digest has no bytes",
+            );
+        }
+        Err(error) => {
+            return error_response(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                ErrorCode::Internal,
+                format!("{error:?}"),
+            );
+        }
+    };
+    if let Err(ContentError::Corrupt(detail)) = state.content.verify(&principal.tenant, &digest) {
+        return error_response(StatusCode::CONFLICT, ErrorCode::ContentCorrupt, detail);
+    }
+
+    let requested = headers
+        .get(header::RANGE)
+        .and_then(|value| value.to_str().ok())
+        .map(parse_range);
+
+    let (start, end, status, content_range) = match requested {
+        None => {
+            if size == 0 {
+                (0, 0, StatusCode::OK, None)
+            } else {
+                (0, size - 1, StatusCode::OK, None)
+            }
+        }
+        Some(None) => {
+            return error_response(
+                StatusCode::RANGE_NOT_SATISFIABLE,
+                ErrorCode::RangeInvalid,
+                "the Range header is not `bytes=start-end`",
+            );
+        }
+        Some(Some((start, end))) => {
+            if start > end || end >= size {
+                return error_response(
+                    StatusCode::RANGE_NOT_SATISFIABLE,
+                    ErrorCode::RangeInvalid,
+                    format!("bytes {start}-{end} are outside a {size}-byte object"),
+                );
+            }
+            (
+                start,
+                end,
+                StatusCode::PARTIAL_CONTENT,
+                Some(format!("bytes {start}-{end}/{size}")),
+            )
+        }
+    };
+    let length = if size == 0 { 0 } else { end - start + 1 };
+    if length > state.max_bytes {
+        return error_response(
+            StatusCode::PAYLOAD_TOO_LARGE,
+            ErrorCode::RangeTooLarge,
+            format!(
+                "the range is {length} bytes; the limit is {}",
+                state.max_bytes
+            ),
+        );
+    }
+    let bytes = if size == 0 {
+        Vec::new()
+    } else {
+        match state
+            .content
+            .read_range(&principal.tenant, &digest, start, end)
+        {
+            Ok(bytes) => bytes,
+            Err(ContentError::Missing) => {
+                return error_response(
+                    StatusCode::NOT_FOUND,
+                    ErrorCode::ContentMissing,
+                    "the digest has no bytes",
+                );
+            }
+            Err(error) => {
+                return error_response(
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    ErrorCode::Internal,
+                    format!("{error:?}"),
+                );
+            }
+        }
+    };
+    let mut response = (status, bytes).into_response();
+    if let Some(content_range) = content_range
+        && let Ok(value) = content_range.parse()
+    {
+        response.headers_mut().insert(header::CONTENT_RANGE, value);
+    }
+    response.headers_mut().insert(
+        header::CONTENT_TYPE,
+        header::HeaderValue::from_static("application/octet-stream"),
+    );
+    response
+}
+
+/// Parse `bytes=start-end`. A suffix or open-ended range is refused: the
+/// consumer of this face is a program, not a download manager.
+fn parse_range(value: &str) -> Option<(u64, u64)> {
+    let spec = value.strip_prefix("bytes=")?;
+    let (start, end) = spec.split_once('-')?;
+    Some((start.trim().parse().ok()?, end.trim().parse().ok()?))
+}

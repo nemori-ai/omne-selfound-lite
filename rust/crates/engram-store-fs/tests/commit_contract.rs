@@ -16,7 +16,7 @@ use engram_data::{Committer, CurrentState, ItemKind, UuidIds, load, read_text};
 use engram_kernel::{
     ActiveModel, Attribution, Batch, Envelope, History, Limits, MutationKind, Payload, Policy,
 };
-use engram_store_fs::{FileLog, FileState};
+use engram_store_fs::{FileContent, FileLog, FileState};
 use tempfile::TempDir;
 
 const TENANT: &str = "tenant-a";
@@ -51,6 +51,7 @@ fn harness_with(text_bytes: u64) -> Harness {
     let committer = Committer::new(
         log.clone(),
         states.clone(),
+        Arc::new(FileContent::new(dir.path())),
         model(text_bytes),
         state.clone(),
         Arc::new(UuidIds),
@@ -75,7 +76,14 @@ fn reopen(harness: &Harness) -> (Committer, Arc<RwLock<CurrentState>>) {
     let states = Arc::new(FileState::new(harness.dir.path()));
     let current = load(&tenant(TENANT), log.as_ref(), states.as_ref()).unwrap();
     let state = Arc::new(RwLock::new(current));
-    let committer = Committer::new(log, states, model(1024), state.clone(), Arc::new(UuidIds));
+    let committer = Committer::new(
+        log,
+        states,
+        Arc::new(FileContent::new(harness.dir.path())),
+        model(1024),
+        state.clone(),
+        Arc::new(UuidIds),
+    );
     (committer, state)
 }
 
@@ -471,6 +479,7 @@ fn two_tenants_cannot_see_or_overwrite_each_other() {
     let other_committer = Committer::new(
         harness.log.clone(),
         harness.states.clone(),
+        Arc::new(FileContent::new(harness.dir.path())),
         model(1024),
         other_state.clone(),
         Arc::new(UuidIds),

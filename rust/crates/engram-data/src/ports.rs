@@ -18,6 +18,14 @@ pub enum LogError {
 }
 
 #[derive(Debug)]
+pub enum ContentError {
+    Io(String),
+    Missing,
+    Corrupt(String),
+    InvalidRange(String),
+}
+
+#[derive(Debug)]
 pub enum StateError {
     Io(String),
     Corrupt(String),
@@ -57,6 +65,43 @@ pub trait LogStore: Send + Sync {
     fn repair_tail(&self, tenant: &TenantId) -> Result<Position, LogError>;
     /// Take the per-tenant writer lock. Held across the whole submit.
     fn write_lock(&self, tenant: &TenantId) -> Result<Box<dyn WriteLock>, LogError>;
+}
+
+/// The content role: bytes addressed by digest, written once, read back and
+/// checked. Every method is tenant-scoped.
+pub trait ContentStore: Send + Sync {
+    /// Whether the digest has bytes of exactly this size.
+    fn has(
+        &self,
+        tenant: &TenantId,
+        digest: &engram_contract::Digest,
+        size: u64,
+    ) -> Result<bool, ContentError>;
+    fn put(
+        &self,
+        tenant: &TenantId,
+        digest: &engram_contract::Digest,
+        bytes: &[u8],
+    ) -> Result<(), ContentError>;
+    /// The stored byte size, if the digest is present.
+    fn size(
+        &self,
+        tenant: &TenantId,
+        digest: &engram_contract::Digest,
+    ) -> Result<Option<u64>, ContentError>;
+    fn verify(
+        &self,
+        tenant: &TenantId,
+        digest: &engram_contract::Digest,
+    ) -> Result<(), ContentError>;
+    /// Bytes `start..=end`, both inclusive.
+    fn read_range(
+        &self,
+        tenant: &TenantId,
+        digest: &engram_contract::Digest,
+        start: u64,
+        end: u64,
+    ) -> Result<Vec<u8>, ContentError>;
 }
 
 /// The current-state snapshot. It is a cache of the log's fold, never the

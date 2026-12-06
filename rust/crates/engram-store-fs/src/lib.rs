@@ -5,7 +5,7 @@
 //! writer lock; the snapshot is written to a temporary file and renamed.
 
 use std::fs::{self, File, OpenOptions};
-use std::io::{Read, Write};
+use std::io::{Read, Seek, Write};
 use std::path::PathBuf;
 
 use engram_contract::{OperationId, Position, Receipt, TenantId};
@@ -305,5 +305,172 @@ impl StateStore for FileState {
             let _ = dir_handle.sync_all();
         }
         Ok(())
+    }
+}
+
+pub struct FileContent {
+    root: PathBuf,
+}
+
+impl FileContent {
+    pub fn new(root: impl Into<PathBuf>) -> Self {
+        Self { root: root.into() }
+    }
+
+    fn tenant_dir(&self, tenant: &TenantId) -> Result<PathBuf, engram_data::ports::ContentError> {
+        let name = tenant.to_string();
+        if name.is_empty()
+            || !name
+                .chars()
+                .all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_')
+        {
+            return Err(engram_data::ports::ContentError::Io(format!(
+                "tenant id `{name}` is not a safe directory name"
+            )));
+        }
+        Ok(self.root.join(name).join("content").join("sha256"))
+    }
+
+    fn path_for(
+        &self,
+        tenant: &TenantId,
+        digest: &engram_contract::Digest,
+    ) -> Result<PathBuf, engram_data::ports::ContentError> {
+        use engram_data::ports::ContentError;
+        let hex = digest.to_string();
+        let hex = hex
+            .strip_prefix("sha256:")
+            .filter(|rest| rest.len() == 64 && rest.chars().all(|c| c.is_ascii_hexdigit()))
+            .ok_or_else(|| {
+                ContentError::Corrupt(format!(
+                    "`{}` is not sha256:<hex>",
+                    String::from(digest.clone())
+                ))
+            })?;
+        Ok(self.tenant_dir(tenant)?.join(hex))
+    }
+}
+
+impl engram_data::ports::ContentStore for FileContent {
+    fn has(
+        &self,
+        tenant: &TenantId,
+        digest: &engram_contract::Digest,
+        size: u64,
+    ) -> Result<bool, engram_data::ports::ContentError> {
+        Ok(self
+            .size(tenant, digest)?
+            .is_some_and(|stored| stored == size))
+    }
+
+    fn put(
+        &self,
+        tenant: &TenantId,
+        digest: &engram_contract::Digest,
+        bytes: &[u8],
+    ) -> Result<(), engram_data::ports::ContentError> {
+        use engram_data::ports::ContentError;
+        let target = self.path_for(tenant, digest)?;
+        let computed = format!("sha256:{}", engram_data::record::sha256_hex(bytes));
+        if computed != digest.to_string() {
+            return Err(ContentError::Corrupt(format!(
+                "the bytes digest to {computed}, not {}",
+                String::from(digest.clone())
+            )));
+        }
+        if target.exists() {
+            let stored = fs::read(&target).map_err(|error| ContentError::Io(error.to_string()))?;
+            let stored_digest = format!("sha256:{}", engram_data::record::sha256_hex(&stored));
+            return if stored_digest == digest.to_string() {
+                Ok(())
+            } else {
+                Err(ContentError::Corrupt(
+                    "the stored bytes disagree with the digest".to_owned(),
+                ))
+            };
+        }
+        let dir = target
+            .parent()
+            .ok_or_else(|| ContentError::Io("the content path has no directory".to_owned()))?;
+        fs::create_dir_all(dir).map_err(|error| ContentError::Io(error.to_string()))?;
+        let staging = dir.join(format!("tmp-{}", uuid::Uuid::new_v4()));
+        {
+            let mut file =
+                File::create(&staging).map_err(|error| ContentError::Io(error.to_string()))?;
+            file.write_all(bytes)
+                .map_err(|error| ContentError::Io(error.to_string()))?;
+            file.sync_all()
+                .map_err(|error| ContentError::Io(error.to_string()))?;
+        }
+        fs::rename(&staging, &target).map_err(|error| ContentError::Io(error.to_string()))?;
+        Ok(())
+    }
+
+    fn size(
+        &self,
+        tenant: &TenantId,
+        digest: &engram_contract::Digest,
+    ) -> Result<Option<u64>, engram_data::ports::ContentError> {
+        let path = self.path_for(tenant, digest)?;
+        match fs::metadata(&path) {
+            Ok(metadata) => Ok(Some(metadata.len())),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(None),
+            Err(error) => Err(engram_data::ports::ContentError::Io(error.to_string())),
+        }
+    }
+
+    fn verify(
+        &self,
+        tenant: &TenantId,
+        digest: &engram_contract::Digest,
+    ) -> Result<(), engram_data::ports::ContentError> {
+        use engram_data::ports::ContentError;
+        let path = self.path_for(tenant, digest)?;
+        let bytes = match fs::read(&path) {
+            Ok(bytes) => bytes,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                return Err(ContentError::Missing);
+            }
+            Err(error) => return Err(ContentError::Io(error.to_string())),
+        };
+        let computed = format!("sha256:{}", engram_data::record::sha256_hex(&bytes));
+        if computed == digest.to_string() {
+            Ok(())
+        } else {
+            Err(ContentError::Corrupt(format!(
+                "the bytes digest to {computed}, not {}",
+                String::from(digest.clone())
+            )))
+        }
+    }
+
+    fn read_range(
+        &self,
+        tenant: &TenantId,
+        digest: &engram_contract::Digest,
+        start: u64,
+        end: u64,
+    ) -> Result<Vec<u8>, engram_data::ports::ContentError> {
+        use engram_data::ports::ContentError;
+        if start > end {
+            return Err(ContentError::InvalidRange(format!(
+                "start {start} is after end {end}"
+            )));
+        }
+        let path = self.path_for(tenant, digest)?;
+        let mut file = match File::open(&path) {
+            Ok(file) => file,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                return Err(ContentError::Missing);
+            }
+            Err(error) => return Err(ContentError::Io(error.to_string())),
+        };
+        let length = end - start + 1;
+        let mut buffer = vec![0u8; usize::try_from(length).unwrap_or(0)];
+        file.seek(std::io::SeekFrom::Start(start))
+            .map_err(|error| ContentError::Io(error.to_string()))?;
+        file.read_exact(&mut buffer)
+            .map_err(|error| ContentError::Io(error.to_string()))?;
+        Ok(buffer)
     }
 }

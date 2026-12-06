@@ -12,5 +12,5 @@ pub mod record;
 pub use commit::{Committer, IdSource, UuidIds};
 pub use current::{CurrentState, ItemKind, ItemRef, StoredItem, StoredMedia, StoredReceipt, load};
 pub use ports::{Fingerprint, LoadError, LogError, LogStore, StateError, StateStore, WriteLock};
-pub use read::{ReadError, list_items, read_text};
+pub use read::{ReadError, list_items, read_media_range, read_text, stat_media};
 pub use record::{CanonicalEnvelope, CanonicalPayload, LogRecord, RecordedEffect, RecordedValue};

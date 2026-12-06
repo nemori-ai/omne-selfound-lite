@@ -18,7 +18,7 @@ use engram_kernel::{
 };
 
 use crate::current::CurrentState;
-use crate::ports::{LogStore, StateStore};
+use crate::ports::{ContentError, ContentStore, LogStore, StateStore};
 use crate::record::{
     AttributionRecord, LogRecord, RecordedEffect, RecordedValue, canonical_batch, fingerprint,
 };
@@ -40,6 +40,7 @@ impl IdSource for UuidIds {
 pub struct Committer {
     log: Arc<dyn LogStore>,
     states: Arc<dyn StateStore>,
+    content: Arc<dyn ContentStore>,
     model: ActiveModel,
     state: Arc<RwLock<CurrentState>>,
     ids: Arc<dyn IdSource>,
@@ -49,6 +50,7 @@ impl Committer {
     pub fn new(
         log: Arc<dyn LogStore>,
         states: Arc<dyn StateStore>,
+        content: Arc<dyn ContentStore>,
         model: ActiveModel,
         state: Arc<RwLock<CurrentState>>,
         ids: Arc<dyn IdSource>,
@@ -56,6 +58,7 @@ impl Committer {
         Self {
             log,
             states,
+            content,
             model,
             state,
             ids,
@@ -126,6 +129,12 @@ impl Committer {
                     };
                 }
             }
+        }
+
+        if let Some(violation) = self.verify_content(tenant, batch) {
+            return SubmitResult::Rejected {
+                violations: vec![violation],
+            };
         }
 
         let state = match self.state.read() {
@@ -225,11 +234,61 @@ impl Committer {
         SubmitResult::Applied { receipt }
     }
 
+    /// Media bytes must already be stored and must match their digest before
+    /// the decision runs.
+    fn verify_content(&self, tenant: &TenantId, batch: &Batch) -> Option<WireViolation> {
+        for envelope in &batch.envelopes {
+            let engram_kernel::Payload::Media { digest, size, .. } = &envelope.payload else {
+                continue;
+            };
+            let violation = |code, message: &str| WireViolation {
+                code,
+                message: message.to_owned(),
+                path: Some(envelope.path.clone()),
+            };
+            match self.content.size(tenant, digest) {
+                Ok(None) => {
+                    return Some(violation(
+                        engram_contract::ErrorCode::ContentMissing,
+                        "the digest has no bytes",
+                    ));
+                }
+                Ok(Some(stored)) if stored != *size => {
+                    return Some(violation(
+                        engram_contract::ErrorCode::ContentCorrupt,
+                        "the stored size differs from the declared size",
+                    ));
+                }
+                Ok(Some(_)) => {}
+                Err(error) => return Some(io_violation(envelope, error)),
+            }
+            match self.content.verify(tenant, digest) {
+                Ok(()) => {}
+                Err(ContentError::Corrupt(detail)) => {
+                    return Some(violation(
+                        engram_contract::ErrorCode::ContentCorrupt,
+                        &detail,
+                    ));
+                }
+                Err(error) => return Some(io_violation(envelope, error)),
+            }
+        }
+        None
+    }
+
     fn snapshot(&self) -> CurrentState {
         match self.state.read() {
             Ok(state) => state.clone(),
             Err(_) => CurrentState::default(),
         }
+    }
+}
+
+fn io_violation(envelope: &engram_kernel::Envelope, error: ContentError) -> WireViolation {
+    WireViolation {
+        code: engram_contract::ErrorCode::Maintenance,
+        message: format!("the content store failed: {error:?}"),
+        path: Some(envelope.path.clone()),
     }
 }
 

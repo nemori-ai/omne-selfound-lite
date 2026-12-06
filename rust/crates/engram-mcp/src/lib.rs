@@ -10,10 +10,10 @@ use std::sync::{Arc, RwLock};
 
 use engram_boundary::{BoundaryError, Principal, Tokens, Verb, authorize};
 use engram_contract::{
-    ItemId, ItemListRequest, ItemListResult, TOOL_SCHEMAS, TextAppendRequest, TextPutRequest,
-    TextReadRequest, TextReadResult,
+    ItemId, ItemListRequest, ItemListResult, MediaPutRequest, MediaRangeRequest, MediaStatRequest,
+    TOOL_SCHEMAS, TextAppendRequest, TextPutRequest, TextReadRequest, TextReadResult,
 };
-use engram_data::{Committer, CurrentState, list_items, read_text};
+use engram_data::{Committer, CurrentState, list_items, read_media_range, read_text, stat_media};
 use engram_kernel::{Attribution, Batch, Envelope, MutationKind, Payload};
 use http::request::Parts;
 use rmcp::model::{
@@ -32,11 +32,23 @@ pub struct TenantRuntime {
 /// The tenants this daemon serves, keyed by tenant id.
 pub struct Runtime {
     tenants: BTreeMap<String, Arc<TenantRuntime>>,
+    /// The loopback base URL the content endpoint is reachable at.
+    pub content_base: String,
+    /// The largest byte range one `media_read` may resolve.
+    pub range_limit: u64,
 }
 
 impl Runtime {
-    pub fn new(tenants: BTreeMap<String, Arc<TenantRuntime>>) -> Self {
-        Self { tenants }
+    pub fn new(
+        tenants: BTreeMap<String, Arc<TenantRuntime>>,
+        content_base: String,
+        range_limit: u64,
+    ) -> Self {
+        Self {
+            tenants,
+            content_base,
+            range_limit,
+        }
     }
 
     pub fn tenant(&self, tenant: &engram_contract::TenantId) -> Option<Arc<TenantRuntime>> {
@@ -45,9 +57,16 @@ impl Runtime {
     }
 }
 
-/// The tools this slice exposes. The media tools arrive with the media
-/// slice; the contract already declares them.
-const EXPOSED_TOOLS: [&str; 4] = ["text_write", "text_append", "text_read", "item_list"];
+/// The seven agent tools the contract declares.
+const EXPOSED_TOOLS: [&str; 7] = [
+    "text_write",
+    "text_append",
+    "text_read",
+    "item_list",
+    "media_write",
+    "media_stat",
+    "media_read",
+];
 
 pub struct EngramMcp {
     runtime: Arc<Runtime>,
@@ -104,8 +123,8 @@ impl EngramMcp {
         arguments: Value,
     ) -> Result<Value, BoundaryError> {
         let verb = match tool {
-            "text_write" | "text_append" => Verb::Write,
-            "text_read" | "item_list" => Verb::Read,
+            "text_write" | "text_append" | "media_write" => Verb::Write,
+            "text_read" | "item_list" | "media_stat" | "media_read" => Verb::Read,
             other => {
                 return Err(BoundaryError::InvalidRequest(format!(
                     "unknown tool `{other}`"
@@ -172,6 +191,60 @@ impl EngramMcp {
                 let result: TextReadResult =
                     read_text(&state, &request.path, request.at_least.as_ref())
                         .map_err(|error| BoundaryError::Named(error.code, error.message))?;
+                Ok(to_value(&result))
+            }
+            "media_write" => {
+                let request: MediaPutRequest = serde_json::from_value(arguments)
+                    .map_err(|error| BoundaryError::InvalidRequest(error.to_string()))?;
+                let envelope = Envelope {
+                    kind: MutationKind::MediaPut,
+                    item_id: ItemId::try_from(runtime.committer.mint_item_id())
+                        .map_err(|error| BoundaryError::InvalidRequest(error.to_string()))?,
+                    path: request.path.clone(),
+                    payload: Payload::Media {
+                        media_type: String::from(request.media_type.clone()),
+                        size: request.size,
+                        digest: request.digest.clone(),
+                        title: request.title.clone(),
+                    },
+                    based_on: request.based_on.clone(),
+                    attribution: attribution(&principal.subject, tool),
+                };
+                let result = runtime.committer.submit(
+                    &tenant,
+                    request.operation_id.clone(),
+                    &Batch {
+                        envelopes: vec![envelope],
+                    },
+                );
+                Ok(to_value(&result))
+            }
+            "media_stat" => {
+                let request: MediaStatRequest = serde_json::from_value(arguments)
+                    .map_err(|error| BoundaryError::InvalidRequest(error.to_string()))?;
+                let state = runtime.state.read().map_err(|_| {
+                    BoundaryError::InvalidRequest("the current state lock is poisoned".to_owned())
+                })?;
+                let result = stat_media(&state, &request.path, request.at_least.as_ref())
+                    .map_err(|error| BoundaryError::Named(error.code, error.message))?;
+                Ok(to_value(&result))
+            }
+            "media_read" => {
+                let request: MediaRangeRequest = serde_json::from_value(arguments)
+                    .map_err(|error| BoundaryError::InvalidRequest(error.to_string()))?;
+                let state = runtime.state.read().map_err(|_| {
+                    BoundaryError::InvalidRequest("the current state lock is poisoned".to_owned())
+                })?;
+                let result = read_media_range(
+                    &state,
+                    &request.path,
+                    request.start,
+                    request.end,
+                    request.at_least.as_ref(),
+                    &self.runtime.content_base,
+                    self.runtime.range_limit,
+                )
+                .map_err(|error| BoundaryError::Named(error.code, error.message))?;
                 Ok(to_value(&result))
             }
             "item_list" => {

@@ -142,3 +142,6 @@ pub fn authorize(principal: &Principal, verb: Verb) -> Result<(), BoundaryError>
         Err(BoundaryError::NoGrant)
     }
 }
+
+pub mod content;
+pub use content::content_router;

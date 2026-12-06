@@ -346,10 +346,13 @@ dependencies = [
 name = "engram-boundary"
 version = "0.1.0"
 dependencies = [
+ "axum",
  "engram-contract",
+ "engram-data",
  "http",
  "serde",
  "serde_json",
+ "tokio",
 ]
 
 [[package]]

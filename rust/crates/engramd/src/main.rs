@@ -8,11 +8,11 @@ use std::collections::BTreeMap;
 use std::process::ExitCode;
 use std::sync::{Arc, RwLock};
 
-use engram_boundary::Tokens;
+use engram_boundary::{Tokens, content::ContentState, content_router};
 use engram_data::{Committer, UuidIds, load};
 use engram_kernel::{ActiveModel, History, Limits, Policy};
 use engram_mcp::{EngramMcp, Runtime, TenantRuntime};
-use engram_store_fs::{FileLog, FileState};
+use engram_store_fs::{FileContent, FileLog, FileState};
 use rmcp::transport::streamable_http_server::session::local::LocalSessionManager;
 use rmcp::transport::streamable_http_server::{StreamableHttpServerConfig, StreamableHttpService};
 use tokio::net::TcpListener;
@@ -20,6 +20,7 @@ use tokio::net::TcpListener;
 const DEFAULT_BIND: &str = "127.0.0.1:8787";
 const DEFAULT_TEXT_BODY_BYTES: u64 = 1_048_576;
 const DEFAULT_MEDIA_BYTES: u64 = 67_108_864;
+const DEFAULT_RANGE_BYTES: u64 = 16_777_216;
 
 #[tokio::main]
 async fn main() -> ExitCode {
@@ -39,11 +40,13 @@ async fn run() -> Result<(), String> {
     let tokens_json = std::env::var("ENGRAM_TOKENS")
         .map_err(|_| "ENGRAM_TOKENS must carry the token table".to_owned())?;
     let tokens = Tokens::from_json(&tokens_json)?;
+    let media_bytes = env_u64("ENGRAM_MEDIA_BYTES", DEFAULT_MEDIA_BYTES)?;
+    let range_bytes = env_u64("ENGRAM_RANGE_BYTES", DEFAULT_RANGE_BYTES)?;
     let model = ActiveModel {
         domain: "default".to_owned(),
         limits: Limits {
             text_body_bytes: env_u64("ENGRAM_TEXT_BODY_BYTES", DEFAULT_TEXT_BODY_BYTES)?,
-            media_bytes: env_u64("ENGRAM_MEDIA_BYTES", DEFAULT_MEDIA_BYTES)?,
+            media_bytes,
         },
         policy: Policy {
             text_history: History::Versioned,
@@ -51,8 +54,19 @@ async fn run() -> Result<(), String> {
         },
     };
 
+    // Bind first: `media_read` hands out absolute content URLs, so the
+    // runtime must know the address it is actually reachable at.
+    let listener = TcpListener::bind(&bind)
+        .await
+        .map_err(|error| format!("cannot bind {bind}: {error}"))?;
+    let address = listener
+        .local_addr()
+        .map_err(|error| format!("cannot read the bound address: {error}"))?;
+    let content_base = format!("http://{address}");
+
     let log = Arc::new(FileLog::new(&data_root));
     let states = Arc::new(FileState::new(&data_root));
+    let content = Arc::new(FileContent::new(&data_root));
     let mut tenants = BTreeMap::new();
     for grant in tokens.grants() {
         let tenant = grant.tenant.clone();
@@ -66,13 +80,19 @@ async fn run() -> Result<(), String> {
         let committer = Committer::new(
             log.clone(),
             states.clone(),
+            content.clone(),
             model.clone(),
             state.clone(),
             Arc::new(UuidIds),
         );
         tenants.insert(tenant_id, Arc::new(TenantRuntime { committer, state }));
     }
-    let runtime = Arc::new(Runtime::new(tenants));
+    let runtime = Arc::new(Runtime::new(tenants, content_base, range_bytes));
+    let content_state = ContentState {
+        tokens: tokens.clone(),
+        content: content.clone(),
+        max_bytes: media_bytes,
+    };
     let tokens = tokens.clone();
 
     let service: StreamableHttpService<EngramMcp, LocalSessionManager> = StreamableHttpService::new(
@@ -80,13 +100,12 @@ async fn run() -> Result<(), String> {
         Arc::new(LocalSessionManager::default()),
         StreamableHttpServerConfig::default(),
     );
-    let router = axum::Router::new().nest_service("/mcp", service);
-    let listener = TcpListener::bind(&bind)
-        .await
-        .map_err(|error| format!("cannot bind {bind}: {error}"))?;
-    let address = listener
-        .local_addr()
-        .map_err(|error| format!("cannot read the bound address: {error}"))?;
+    let router = axum::Router::new()
+        .nest_service("/mcp", service)
+        .merge(content_router(content_state))
+        .layer(axum::extract::DefaultBodyLimit::max(
+            usize::try_from(media_bytes).unwrap_or(usize::MAX),
+        ));
     println!("LISTENING {address}");
     axum::serve(listener, router)
         .await
