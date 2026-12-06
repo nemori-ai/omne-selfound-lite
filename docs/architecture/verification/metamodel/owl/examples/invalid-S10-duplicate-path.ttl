@@ -1,0 +1,16 @@
+@prefix eng: <https://example.org/omne/engram#> .
+@prefix ex:  <https://example.org/omne/example#> .
+@prefix xsd: <http://www.w3.org/2001/XMLSchema#> .
+
+ex:t1 a eng:Tenant .
+ex:cov1 a eng:Covenant .
+ex:schema1 a eng:Schema .
+ex:d1 a eng:Domain ; eng:inTenant ex:t1 ; eng:activeCovenant ex:cov1 ; eng:activeSchema ex:schema1 .
+
+ex:text1 a eng:TextItem ; eng:instanceOf eng:Text ; eng:inTenant ex:t1 ; eng:inDomain ex:d1 ;
+    eng:stampedSchemaVersion "0" ; eng:path "notes/a.md" ; eng:body "一段文本。" .
+
+ex:media1 a eng:MediaItem ; eng:instanceOf eng:Media ; eng:inTenant ex:t1 ; eng:inDomain ex:d1 ;
+    eng:stampedSchemaVersion "0" ; eng:path "notes/a.md" ;
+    eng:digest "sha256:aaaa" ; eng:mediaType "text/markdown" ;
+    eng:size "12"^^xsd:nonNegativeInteger ; eng:effective true .

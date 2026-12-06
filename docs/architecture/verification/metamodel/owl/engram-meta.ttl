@@ -56,6 +56,12 @@ eng:Derived a owl:Class ; rdfs:subClassOf eng:Node .
 
 eng:TextItem a owl:Class ; rdfs:subClassOf eng:Node ; rdfs:label "Text item" ;
     rdfs:comment "A path and a natural-language body. It is a node, so it is a continuant; its identity is the node, not the path." .
+
+eng:MediaItem a owl:Class ; rdfs:subClassOf eng:RawEvidence ; rdfs:label "Media item" ;
+    rdfs:comment "A path, a media type, a size and a content digest. It is raw evidence: the bytes are addressed by digest and never rewritten." .
+
+eng:Extraction a owl:Class ; rdfs:subClassOf eng:Derived ; rdfs:label "Extraction artifact" ;
+    rdfs:comment "A derived text segment citing a source media item version and range, with a processing receipt. It carries no path of its own." .
 eng:instanceOf a owl:ObjectProperty, owl:FunctionalProperty ;
     rdfs:domain [ a owl:Class ; owl:unionOf ( eng:Node eng:Edge ) ] ;
     rdfs:range [ a owl:Class ; owl:unionOf ( eng:NodeType eng:EdgeType ) ] .
@@ -113,5 +119,19 @@ eng:effective a owl:DatatypeProperty, owl:FunctionalProperty ; rdfs:domain eng:N
 eng:represents a owl:ObjectProperty, owl:FunctionalProperty ; rdfs:domain eng:Representation ; rdfs:range eng:Node .
 eng:atWatermark a owl:DatatypeProperty, owl:FunctionalProperty ; rdfs:domain eng:Representation ; rdfs:range xsd:nonNegativeInteger .
 
-eng:path a owl:DatatypeProperty, owl:FunctionalProperty ; rdfs:domain eng:TextItem ; rdfs:range xsd:string .
-eng:body a owl:DatatypeProperty, owl:FunctionalProperty ; rdfs:domain eng:TextItem ; rdfs:range xsd:string .
+eng:path a owl:DatatypeProperty, owl:FunctionalProperty ;
+    rdfs:domain [ a owl:Class ; owl:unionOf ( eng:TextItem eng:MediaItem ) ] ;
+    rdfs:range xsd:string .
+eng:body a owl:DatatypeProperty, owl:FunctionalProperty ;
+    rdfs:domain [ a owl:Class ; owl:unionOf ( eng:TextItem eng:Extraction ) ] ;
+    rdfs:range xsd:string .
+
+eng:digest a owl:DatatypeProperty, owl:FunctionalProperty ; rdfs:domain eng:MediaItem ; rdfs:range xsd:string .
+eng:mediaType a owl:DatatypeProperty, owl:FunctionalProperty ; rdfs:domain eng:MediaItem ; rdfs:range xsd:string .
+eng:size a owl:DatatypeProperty, owl:FunctionalProperty ; rdfs:domain eng:MediaItem ; rdfs:range xsd:nonNegativeInteger .
+
+eng:sourceItem a owl:ObjectProperty, owl:FunctionalProperty ; rdfs:domain eng:Extraction ; rdfs:range eng:MediaItem .
+eng:sourceVersion a owl:DatatypeProperty, owl:FunctionalProperty ; rdfs:domain eng:Extraction ; rdfs:range xsd:nonNegativeInteger .
+eng:rangeStart a owl:DatatypeProperty, owl:FunctionalProperty ; rdfs:domain eng:Extraction ; rdfs:range xsd:nonNegativeInteger .
+eng:rangeEnd a owl:DatatypeProperty, owl:FunctionalProperty ; rdfs:domain eng:Extraction ; rdfs:range xsd:nonNegativeInteger .
+eng:receipt a owl:DatatypeProperty, owl:FunctionalProperty ; rdfs:domain eng:Extraction ; rdfs:range xsd:string .

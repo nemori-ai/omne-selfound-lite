@@ -65,6 +65,24 @@ MUTANTS = [
         "if i = v.wm then ⟨v.wm + 1, f v.val e⟩ else v",
         "if i = v.wm then ⟨v.wm, f v.val e⟩ else v",
     ),
+    Mutant(
+        "content-put-overwrites",
+        "OmneModel/Content.lean",
+        "| some old => old",
+        "| some _ => bytes",
+    ),
+    Mutant(
+        "immutable-overwrite-allowed",
+        "OmneModel/Policy.lean",
+        "| .immutable => false",
+        "| .immutable => true",
+    ),
+    Mutant(
+        "full-lineage-without-history",
+        "OmneModel/Policy.lean",
+        "| .full => historyAtLeastVersioned h",
+        "| .full => true",
+    ),
 ]
 
 BANNED = re.compile(r"\b(sorry|admit)\b|^axiom\s", re.MULTILINE)

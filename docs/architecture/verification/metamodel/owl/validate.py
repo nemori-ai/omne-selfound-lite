@@ -145,6 +145,8 @@ COVERED = {
     "S6": ENG.Representation,
     "S7": ENG.Derived,
     "S8": ENG.Domain,
+    "S10": ENG.MediaItem,
+    "S11": ENG.Extraction,
 }
 for shape, cls in COVERED.items():
 
@@ -229,6 +231,30 @@ rejected_check(
     "invalid-S8-two-active-covenants.ttl",
     MAIN,
     {("S8", "MaxCountConstraintComponent", "d1")},
+)
+conforms_check("valid-media.ttl conforms to the main shapes (S10 and S11)", "valid-media.ttl", MAIN)
+conforms_check(
+    "valid-media-only.ttl conforms: an empty declaration admits media items",
+    "valid-media-only.ttl",
+    MAIN,
+)
+
+
+@check("valid-media-only.ttl declares no node type")
+def _() -> str | None:
+    graph = load(EXAMPLES / "valid-media-only.ttl")
+    return None if not list(graph.subjects(ENG.hasNodeType, None)) else "declares a node type"
+rejected_check(
+    "invalid-S10-duplicate-path.ttl is rejected by S10",
+    "invalid-S10-duplicate-path.ttl",
+    MAIN,
+    {("S10", "SPARQLConstraintComponent", "media1")},
+)
+rejected_check(
+    "invalid-S11-no-source-version.ttl is rejected by S11",
+    "invalid-S11-no-source-version.ttl",
+    MAIN,
+    {("S11", "MinCountConstraintComponent", "ext1")},
 )
 
 

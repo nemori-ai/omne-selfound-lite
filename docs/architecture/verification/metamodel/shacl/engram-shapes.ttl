@@ -140,3 +140,55 @@ engsh:S9-unique-path a sh:SPARQLConstraint ;
             FILTER (?other != $this)
         }
     """ .
+
+engsh:S10 a sh:NodeShape ;
+    rdfs:comment "I-27, I-29, I-38, I-39: a media item has one path, the built-in media type, a digest, a media type and a size, and shares its path with no other named item of its domain." ;
+    sh:targetClass eng:MediaItem ;
+    sh:property engsh:S10-path, engsh:S10-instanceOf, engsh:S10-digest, engsh:S10-mediaType, engsh:S10-size ;
+    sh:sparql engsh:S10-unique-path .
+engsh:S10-path a sh:PropertyShape ; sh:path eng:path ; sh:minCount 1 ; sh:maxCount 1 ;
+    sh:datatype xsd:string ; sh:minLength 1 .
+engsh:S10-instanceOf a sh:PropertyShape ; sh:path eng:instanceOf ; sh:hasValue eng:Media .
+engsh:S10-digest a sh:PropertyShape ; sh:path eng:digest ; sh:minCount 1 ; sh:maxCount 1 ;
+    sh:datatype xsd:string ; sh:minLength 1 .
+engsh:S10-mediaType a sh:PropertyShape ; sh:path eng:mediaType ; sh:minCount 1 ; sh:maxCount 1 ;
+    sh:datatype xsd:string ; sh:minLength 1 .
+engsh:S10-size a sh:PropertyShape ; sh:path eng:size ; sh:minCount 1 ; sh:maxCount 1 ;
+    sh:datatype xsd:nonNegativeInteger .
+engsh:S10-unique-path a sh:SPARQLConstraint ;
+    sh:message "Two named items of one domain share a path." ;
+    sh:prefixes <https://example.org/omne/engram-shapes> ;
+    sh:select """
+        SELECT $this ?value WHERE {
+            $this eng:inDomain ?domain ; eng:path ?value .
+            ?other eng:inDomain ?domain ; eng:path ?value .
+            FILTER (?other != $this)
+        }
+    """ .
+
+engsh:S11 a sh:NodeShape ;
+    rdfs:comment "I-40: an extraction artifact cites a source media item version, a range and a receipt, and carries no path of its own." ;
+    sh:targetClass eng:Extraction ;
+    sh:property engsh:S11-source, engsh:S11-sourceVersion, engsh:S11-rangeStart, engsh:S11-rangeEnd,
+        engsh:S11-receipt, engsh:S11-body ;
+    sh:sparql engsh:S11-no-path .
+engsh:S11-source a sh:PropertyShape ; sh:path eng:sourceItem ; sh:minCount 1 ; sh:maxCount 1 ;
+    sh:class eng:MediaItem .
+engsh:S11-sourceVersion a sh:PropertyShape ; sh:path eng:sourceVersion ; sh:minCount 1 ; sh:maxCount 1 ;
+    sh:datatype xsd:nonNegativeInteger .
+engsh:S11-rangeStart a sh:PropertyShape ; sh:path eng:rangeStart ; sh:minCount 1 ; sh:maxCount 1 ;
+    sh:datatype xsd:nonNegativeInteger .
+engsh:S11-rangeEnd a sh:PropertyShape ; sh:path eng:rangeEnd ; sh:minCount 1 ; sh:maxCount 1 ;
+    sh:datatype xsd:nonNegativeInteger .
+engsh:S11-receipt a sh:PropertyShape ; sh:path eng:receipt ; sh:minCount 1 ; sh:maxCount 1 ;
+    sh:datatype xsd:string ; sh:minLength 1 .
+engsh:S11-body a sh:PropertyShape ; sh:path eng:body ; sh:minCount 1 ; sh:maxCount 1 ;
+    sh:datatype xsd:string .
+engsh:S11-no-path a sh:SPARQLConstraint ;
+    sh:message "An extraction artifact must not carry a path of its own." ;
+    sh:prefixes <https://example.org/omne/engram-shapes> ;
+    sh:select """
+        SELECT $this ?value WHERE {
+            $this eng:path ?value .
+        }
+    """ .
