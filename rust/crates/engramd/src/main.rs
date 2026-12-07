@@ -105,6 +105,7 @@ async fn run() -> Result<(), String> {
             Arc::new(TenantRuntime {
                 committer,
                 state,
+                log: log.clone(),
                 projector: projector.clone(),
             }),
         );

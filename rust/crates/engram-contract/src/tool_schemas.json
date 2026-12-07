@@ -66,10 +66,10 @@
       "name": "text_append"
     },
     {
-      "description": "Read the text at a path. Supply start and end as a byte-closed range, both ends inclusive and on character boundaries, to read only that slice; the reply then carries the range and the body size. A bad range is refused with range_invalid. Supply at_least with a position from an earlier receipt to demand a view that has incorporated it; when the materialized view is behind, the call returns not_caught_up with the current watermark and the requested position. A path holding media returns wrong_kind.",
+      "description": "Read the text at a path. Supply start and end as a byte-closed range, both ends inclusive and on character boundaries, to read only that slice; the reply then carries the range and the body size. A bad range is refused with range_invalid. Supply at_least with a position from an earlier receipt to demand a view that has incorporated it; when the materialized view is behind, the call returns not_caught_up with the current watermark and the requested position. A path holding media returns wrong_kind. Instead of path you may address the item by item_id, optionally with version, to read any version the item ever had, even after it was overwritten, moved or deleted; the reply then also carries latest_version and deleted. version requires item_id; supplying both path and item_id, or neither, is refused with invalid_request. An address that lands on a deletion returns deleted with the tombstone version and the last path.",
       "input_schema": {
         "additionalProperties": false,
-        "description": "Read the text at a path, optionally narrowing to a byte-closed range and optionally demanding at least a given log position. Both range ends are inclusive and must lie on character boundaries; start after end, an end at or past the body size, or an end inside a character is refused with range_invalid.",
+        "description": "Read text by address: either path (the current item there) or item_id, optionally with version (any version the item ever had; version requires item_id). Supplying both path and item_id, or neither, is refused with invalid_request. Read the text at the address, optionally narrowing to a byte-closed range and optionally demanding at least a given log position. Both range ends are inclusive and must lie on character boundaries; start after end, an end at or past the body size, or an end inside a character is refused with range_invalid.",
         "properties": {
           "at_least": {
             "description": "Log position. 0 is the empty log; every accepted write appends one record.",
@@ -80,6 +80,12 @@
             "minimum": 0,
             "type": "integer"
           },
+          "item_id": {
+            "description": "Opaque identifier the server mints for an item.",
+            "maxLength": 64,
+            "minLength": 1,
+            "type": "string"
+          },
           "path": {
             "description": "Item path. Text and media share one path space; one path holds at most one current item.",
             "maxLength": 1024,
@@ -89,11 +95,13 @@
           "start": {
             "minimum": 0,
             "type": "integer"
+          },
+          "version": {
+            "description": "Per-item version. A new item starts at 1 and each accepted mutation increments it.",
+            "minimum": 1,
+            "type": "integer"
           }
         },
-        "required": [
-          "path"
-        ],
         "type": "object"
       },
       "name": "text_read"
@@ -188,35 +196,43 @@
       "name": "media_write"
     },
     {
-      "description": "Read the metadata of the media at a path: media type, byte size, digest and version. Supply at_least with a position from an earlier receipt to demand a view that has incorporated it. A path holding text returns wrong_kind.",
+      "description": "Read the metadata of the media at a path: media type, byte size, digest and version. Supply at_least with a position from an earlier receipt to demand a view that has incorporated it. A path holding text returns wrong_kind. Instead of path you may address the item by item_id, optionally with version, to read any version the item ever had, even after it was overwritten, moved or deleted; the reply then also carries latest_version and deleted. version requires item_id; supplying both path and item_id, or neither, is refused with invalid_request. An address that lands on a deletion returns deleted with the tombstone version and the last path.",
       "input_schema": {
         "additionalProperties": false,
-        "description": "Read the current media item's metadata at a path.",
+        "description": "Read a media item's metadata by address: either path (the current item there) or item_id, optionally with version (version requires item_id). Supplying both path and item_id, or neither, is refused with invalid_request.",
         "properties": {
           "at_least": {
             "description": "Log position. 0 is the empty log; every accepted write appends one record.",
             "minimum": 0,
             "type": "integer"
           },
+          "item_id": {
+            "description": "Opaque identifier the server mints for an item.",
+            "maxLength": 64,
+            "minLength": 1,
+            "type": "string"
+          },
           "path": {
             "description": "Item path. Text and media share one path space; one path holds at most one current item.",
             "maxLength": 1024,
             "minLength": 1,
             "type": "string"
+          },
+          "version": {
+            "description": "Per-item version. A new item starts at 1 and each accepted mutation increments it.",
+            "minimum": 1,
+            "type": "integer"
           }
         },
-        "required": [
-          "path"
-        ],
         "type": "object"
       },
       "name": "media_stat"
     },
     {
-      "description": "Resolve a byte range of the media at a path. The call returns an absolute URL, the resolved start and end offsets, the item's size, digest and media type; fetch the bytes from that URL with a Range header. An out-of-bounds or inverted range is refused with range_invalid, a range wider than the configured limit with range_too_large. A path holding text returns wrong_kind.",
+      "description": "Resolve a byte range of the media at a path. The call returns an absolute URL, the resolved start and end offsets, the item's size, digest and media type; fetch the bytes from that URL with a Range header. An out-of-bounds or inverted range is refused with range_invalid, a range wider than the configured limit with range_too_large. A path holding text returns wrong_kind. Instead of path you may address the item by item_id, optionally with version, to read any version the item ever had, even after it was overwritten, moved or deleted; the reply then also carries latest_version and deleted. version requires item_id; supplying both path and item_id, or neither, is refused with invalid_request. An address that lands on a deletion returns deleted with the tombstone version and the last path.",
       "input_schema": {
         "additionalProperties": false,
-        "description": "Resolve a byte range of the media at a path. The bytes come from the content endpoint, not from this call.",
+        "description": "Resolve a byte range of the media at an address: either path or item_id, optionally with version (version requires item_id). The bytes come from the content endpoint, not from this call.",
         "properties": {
           "at_least": {
             "description": "Log position. 0 is the empty log; every accepted write appends one record.",
@@ -227,6 +243,12 @@
             "minimum": 0,
             "type": "integer"
           },
+          "item_id": {
+            "description": "Opaque identifier the server mints for an item.",
+            "maxLength": 64,
+            "minLength": 1,
+            "type": "string"
+          },
           "path": {
             "description": "Item path. Text and media share one path space; one path holds at most one current item.",
             "maxLength": 1024,
@@ -236,10 +258,14 @@
           "start": {
             "minimum": 0,
             "type": "integer"
+          },
+          "version": {
+            "description": "Per-item version. A new item starts at 1 and each accepted mutation increments it.",
+            "minimum": 1,
+            "type": "integer"
           }
         },
         "required": [
-          "path",
           "start",
           "end"
         ],
@@ -297,6 +323,112 @@
         "type": "object"
       },
       "name": "search"
+    },
+    {
+      "description": "Move the item at from to the path to. The item keeps its item_id and its value, and its version increments, so references by item_id stay valid. Text and media both move. A missing source is refused with not_found, a target already holding another item with path_occupied, and a supplied based_on that is no longer the current version with version_conflict. Moving an item to the path it already has returns unchanged: nothing is written and the version does not move. A supplied operation_id makes a retried call return its original receipt.",
+      "input_schema": {
+        "additionalProperties": false,
+        "description": "Move the item at one path to another. The item keeps its id and its value; its version increments. Supplying based_on makes a stale base a version conflict.",
+        "properties": {
+          "based_on": {
+            "description": "Per-item version. A new item starts at 1 and each accepted mutation increments it.",
+            "minimum": 1,
+            "type": "integer"
+          },
+          "from": {
+            "description": "Item path. Text and media share one path space; one path holds at most one current item.",
+            "maxLength": 1024,
+            "minLength": 1,
+            "type": "string"
+          },
+          "operation_id": {
+            "description": "Caller-supplied identifier that makes a retried write return its original receipt.",
+            "maxLength": 128,
+            "minLength": 1,
+            "type": "string"
+          },
+          "to": {
+            "description": "Item path. Text and media share one path space; one path holds at most one current item.",
+            "maxLength": 1024,
+            "minLength": 1,
+            "type": "string"
+          }
+        },
+        "required": [
+          "from",
+          "to"
+        ],
+        "type": "object"
+      },
+      "name": "item_move"
+    },
+    {
+      "description": "Delete the item at a path. This is a logical delete: the item stops being read, listed or found by search, and its path becomes free for a new item with a new item_id. It is not a purge: the deletion is recorded as the item's last version, and every earlier version stays readable by item_id and version. The receipt carries the item_id and the tombstone version. A missing path is refused with not_found and a supplied based_on that is no longer the current version with version_conflict. A supplied operation_id makes a retried call return its original receipt.",
+      "input_schema": {
+        "additionalProperties": false,
+        "description": "Logically delete the item at a path. The deletion is the item's last version; earlier versions stay readable by item id and version.",
+        "properties": {
+          "based_on": {
+            "description": "Per-item version. A new item starts at 1 and each accepted mutation increments it.",
+            "minimum": 1,
+            "type": "integer"
+          },
+          "operation_id": {
+            "description": "Caller-supplied identifier that makes a retried write return its original receipt.",
+            "maxLength": 128,
+            "minLength": 1,
+            "type": "string"
+          },
+          "path": {
+            "description": "Item path. Text and media share one path space; one path holds at most one current item.",
+            "maxLength": 1024,
+            "minLength": 1,
+            "type": "string"
+          }
+        },
+        "required": [
+          "path"
+        ],
+        "type": "object"
+      },
+      "name": "item_delete"
+    },
+    {
+      "description": "List the versions of one item, newest first. Address it by path (the current item there) or by item_id (which also reaches deleted items). Each entry carries the version, the log position it was committed at, the change (created, written, moved or deleted), the path the item had at that version, who initiated it, the intent and the time. The reply carries latest_version and deleted, always total and partial, and next (a version number to pass as cursor) when partial is true. A limit above 200 is refused with limit_too_large rather than truncated. Pass an entry's version with item_id to text_read, media_stat or media_read to read that version.",
+      "input_schema": {
+        "additionalProperties": false,
+        "description": "List the versions of one item, newest first. Address the item by path (the current item there) or by item_id (also reaches deleted items); supplying both or neither is refused with invalid_request. cursor is a version number: the page holds versions older than it. An absent limit means 50; more than 200 is refused, never truncated.",
+        "properties": {
+          "at_least": {
+            "description": "Log position. 0 is the empty log; every accepted write appends one record.",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "cursor": {
+            "description": "Per-item version. A new item starts at 1 and each accepted mutation increments it.",
+            "minimum": 1,
+            "type": "integer"
+          },
+          "item_id": {
+            "description": "Opaque identifier the server mints for an item.",
+            "maxLength": 64,
+            "minLength": 1,
+            "type": "string"
+          },
+          "limit": {
+            "minimum": 1,
+            "type": "integer"
+          },
+          "path": {
+            "description": "Item path. Text and media share one path space; one path holds at most one current item.",
+            "maxLength": 1024,
+            "minLength": 1,
+            "type": "string"
+          }
+        },
+        "type": "object"
+      },
+      "name": "item_history"
     }
   ]
 }

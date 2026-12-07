@@ -1,15 +1,24 @@
 //! The read face.
 //!
-//! Admission order is grant (at the boundary), watermark, item, kind. Every
-//! collection leaves through a bounded shape: total and partial are always
-//! present, and a limit above the ceiling is refused, never truncated.
+//! Admission order is grant (at the boundary), watermark, address, kind.
+//! Every read of one item takes an [`Address`] and goes through [`locate`];
+//! the value of a past version is then fetched from the log at the position
+//! its row names, and checked before it is served. Every collection leaves
+//! through a bounded shape: total and partial are always present, and a
+//! limit above the ceiling is refused, never truncated.
+
+use std::sync::RwLock;
 
 use engram_contract::{
-    ErrorCode, ItemListResult, ItemSummary, ItemSummaryKind, Path, Position, TextItem,
-    TextReadResult, TextReadResultActual,
+    ErrorCode, ItemHistoryResult, ItemHistoryResultKind, ItemId, ItemListResult, ItemSummary,
+    ItemSummaryKind, Path, Position, TenantId, TextItem, TextReadResult, TextReadResultActual,
+    Version, VersionEntry, VersionEntryChange,
 };
 
-use crate::current::{CurrentState, ItemKind};
+use crate::current::{Change, CurrentState, ItemKind, StoredItem, VersionRow};
+use crate::locate::{Address, Located, locate};
+use crate::ports::LogStore;
+use crate::record::{RecordedEffect, RecordedValue};
 
 /// The default page size when the caller does not name one.
 pub const DEFAULT_LIMIT: u64 = 50;
@@ -31,84 +40,316 @@ impl ReadError {
     }
 }
 
+/// What a read of one item reads from: the tenant's current state, and its
+/// log for the values of past versions.
+pub struct Source<'a> {
+    pub tenant: &'a TenantId,
+    pub state: &'a RwLock<CurrentState>,
+    pub log: &'a dyn LogStore,
+}
+
 fn not_caught_up(state: &CurrentState, at_least: Option<&Position>) -> Option<Position> {
     let requested = at_least?;
     (requested.0 > state.watermark.0).then(|| requested.clone())
 }
 
-pub fn read_text(
-    state: &CurrentState,
-    path: &Path,
-    at_least: Option<&Position>,
-) -> Result<TextReadResult, ReadError> {
-    read_text_range(state, path, None, None, at_least)
+fn maintenance(message: impl Into<String>) -> ReadError {
+    ReadError::new(ErrorCode::Maintenance, message)
 }
 
-/// Read the text at a path, optionally narrowed to a byte-closed range.
+/// Where the value of an admitted version is.
+enum Held {
+    Now(RecordedValue),
+    At(VersionRow),
+}
+
+/// One version of one item, admitted for reading.
+struct Target {
+    item_id: ItemId,
+    path: Path,
+    version: Version,
+    kind: ItemKind,
+    held: Held,
+    /// The item's latest version, when the address named the item rather
+    /// than a path. Only then does the reply say how far the item moved on.
+    latest: Option<Version>,
+    /// Whether the item's latest version is a tombstone.
+    deleted: bool,
+    position: Position,
+}
+
+impl Target {
+    /// `latest_version` and `deleted` travel together, and only for reads
+    /// addressed by item id.
+    fn progress(&self) -> (Option<Version>, Option<bool>) {
+        (
+            self.latest.clone(),
+            self.latest.as_ref().map(|_| self.deleted),
+        )
+    }
+}
+
+/// The version a deletion left, as a read answers it.
+struct Tombstone {
+    item_id: ItemId,
+    version: Version,
+    path: Path,
+    kind: ItemKind,
+    position: Position,
+}
+
+enum Admitted {
+    NotCaughtUp {
+        requested: Position,
+        watermark: Position,
+    },
+    Absent,
+    Tombstone(Tombstone),
+    Found(Box<Target>),
+}
+
+fn current_value(item: &StoredItem) -> Result<RecordedValue, ReadError> {
+    match item.kind {
+        ItemKind::Text => Ok(RecordedValue::Text {
+            body: item.body.clone().unwrap_or_default(),
+        }),
+        ItemKind::Media => {
+            let media = item
+                .media
+                .as_ref()
+                .ok_or_else(|| maintenance("a media item carries no media metadata"))?;
+            Ok(RecordedValue::Media {
+                media_type: media.media_type.clone(),
+                size: media.size,
+                digest: media.digest.clone(),
+                title: media.title.clone(),
+            })
+        }
+    }
+}
+
+/// Watermark, then address. The state lock is released before this returns,
+/// so fetching a past value never holds it: the log is append-only and the
+/// record at a row's position does not change.
+fn admit(
+    source: &Source<'_>,
+    address: &Address,
+    at_least: Option<&Position>,
+) -> Result<Admitted, ReadError> {
+    let state = source
+        .state
+        .read()
+        .map_err(|_| ReadError::new(ErrorCode::Internal, "the current state lock is poisoned"))?;
+    if let Some(requested) = not_caught_up(&state, at_least) {
+        return Ok(Admitted::NotCaughtUp {
+            requested,
+            watermark: state.watermark.clone(),
+        });
+    }
+    let by_item = matches!(address, Address::Item { .. });
+    let target = match locate(&state, address) {
+        Located::Absent => return Ok(Admitted::Absent),
+        Located::Tombstone { item_id, row, kind } => {
+            return Ok(Admitted::Tombstone(Tombstone {
+                item_id: item_id.clone(),
+                version: row.version.clone(),
+                path: row.path.clone(),
+                kind,
+                position: state.watermark.clone(),
+            }));
+        }
+        Located::Live(item) => Target {
+            item_id: item.item_id.clone(),
+            path: item.path.clone(),
+            version: item.version.clone(),
+            kind: item.kind,
+            held: Held::Now(current_value(item)?),
+            latest: by_item.then(|| item.version.clone()),
+            deleted: false,
+            position: state.watermark.clone(),
+        },
+        Located::Past {
+            item_id,
+            row,
+            kind,
+            latest,
+            deleted,
+        } => Target {
+            item_id: item_id.clone(),
+            path: row.path.clone(),
+            version: row.version.clone(),
+            kind,
+            held: Held::At(row.clone()),
+            latest: Some(latest),
+            deleted,
+            position: state.watermark.clone(),
+        },
+    };
+    Ok(Admitted::Found(Box::new(target)))
+}
+
+/// The value of a past version, from the log.
+///
+/// The row says at which position the version was committed. The record
+/// there must sit at that position, match its checksum and carry this
+/// item's node at this version; anything else is refused by name. A read
+/// never answers with an empty value or with another version's value.
+pub fn past_value(
+    log: &dyn LogStore,
+    tenant: &TenantId,
+    item_id: &ItemId,
+    row: &VersionRow,
+) -> Result<RecordedValue, ReadError> {
+    let at = row.position.0;
+    let record = log
+        .read(tenant, row.position.clone(), 1)
+        .map_err(|error| maintenance(format!("cannot read the log at {at}: {error:?}")))?
+        .into_iter()
+        .next()
+        .ok_or_else(|| maintenance(format!("the log has no record at {at}")))?;
+    if record.position != at {
+        return Err(maintenance(format!(
+            "expected the record at {at}, found {}",
+            record.position
+        )));
+    }
+    if !record.checksum_matches() {
+        return Err(maintenance(format!("record {at} fails its checksum")));
+    }
+    record
+        .effects
+        .into_iter()
+        .find_map(|effect| match effect {
+            RecordedEffect::PutNode {
+                item_id: id,
+                version,
+                value,
+                ..
+            } if &id == item_id && version.get() == row.version.get() => Some(value),
+            _ => None,
+        })
+        .ok_or_else(|| {
+            maintenance(format!(
+                "record {at} does not carry version {} of the item",
+                row.version.get()
+            ))
+        })
+}
+
+fn value_of(source: &Source<'_>, target: &Target) -> Result<RecordedValue, ReadError> {
+    match &target.held {
+        Held::Now(value) => Ok(value.clone()),
+        Held::At(row) => past_value(source.log, source.tenant, &target.item_id, row),
+    }
+}
+
+/// What a not_found reply echoes: the address as the caller spelled it.
+fn echo(address: &Address) -> (Option<Path>, Option<ItemId>, Option<Version>) {
+    match address {
+        Address::Path(path) => (Some(path.clone()), None, None),
+        Address::Item { item_id, version } => (None, Some(item_id.clone()), version.clone()),
+    }
+}
+
+pub fn read_text(
+    source: &Source<'_>,
+    address: &Address,
+    at_least: Option<&Position>,
+) -> Result<TextReadResult, ReadError> {
+    read_text_range(source, address, None, None, at_least)
+}
+
+/// Read the text at an address, optionally narrowed to a byte-closed range.
 ///
 /// Both ends are inclusive. Supplying one end without the other, start after
 /// end, an end at or past the body size, or an end inside a character is
 /// refused with `range_invalid`.
 pub fn read_text_range(
-    state: &CurrentState,
-    path: &Path,
+    source: &Source<'_>,
+    address: &Address,
     start: Option<u64>,
     end: Option<u64>,
     at_least: Option<&Position>,
 ) -> Result<TextReadResult, ReadError> {
-    if let Some(requested) = not_caught_up(state, at_least) {
-        return Ok(TextReadResult::NotCaughtUp {
+    let target = match admit(source, address, at_least)? {
+        Admitted::NotCaughtUp {
             requested,
-            watermark: state.watermark.clone(),
+            watermark,
+        } => {
+            return Ok(TextReadResult::NotCaughtUp {
+                requested,
+                watermark,
+            });
+        }
+        Admitted::Absent => {
+            let (path, item_id, version) = echo(address);
+            return Ok(TextReadResult::NotFound {
+                path,
+                item_id,
+                version,
+            });
+        }
+        // An item's kind never changes, so it is judged before the version.
+        Admitted::Tombstone(tombstone) if tombstone.kind == ItemKind::Media => {
+            return Ok(TextReadResult::WrongKind {
+                actual: TextReadResultActual::Media,
+            });
+        }
+        Admitted::Tombstone(tombstone) => {
+            return Ok(TextReadResult::Deleted {
+                item_id: tombstone.item_id,
+                version: tombstone.version,
+                path: tombstone.path,
+                position: tombstone.position,
+            });
+        }
+        Admitted::Found(target) => target,
+    };
+    if target.kind == ItemKind::Media {
+        return Ok(TextReadResult::WrongKind {
+            actual: TextReadResultActual::Media,
         });
     }
-    match state.item_at(path) {
-        None => Ok(TextReadResult::NotFound { path: path.clone() }),
-        Some((_, item)) => match item.kind {
-            ItemKind::Media => Ok(TextReadResult::WrongKind {
-                actual: TextReadResultActual::Media,
-            }),
-            ItemKind::Text => {
-                let body = item.body.clone().unwrap_or_default();
-                let size = body.len() as u64;
-                let (slice, range) = match (start, end) {
-                    (None, None) => (body, None),
-                    (Some(start), Some(end)) => {
-                        validate_range(start, end, size)?;
-                        if !body.is_char_boundary(start as usize)
-                            || !body.is_char_boundary(end as usize + 1)
-                        {
-                            return Err(ReadError::new(
-                                ErrorCode::RangeInvalid,
-                                "the range does not fall on character boundaries",
-                            ));
-                        }
-                        (
-                            body[start as usize..=end as usize].to_owned(),
-                            Some(engram_contract::ByteRange { start, end }),
-                        )
-                    }
-                    _ => {
-                        return Err(ReadError::new(
-                            ErrorCode::InvalidRequest,
-                            "start and end must be supplied together",
-                        ));
-                    }
-                };
-                Ok(TextReadResult::Served {
-                    item: TextItem {
-                        body: slice,
-                        item_id: item.item_id.clone(),
-                        path: item.path.clone(),
-                        version: item.version.clone(),
-                    },
-                    range,
-                    size: Some(size),
-                    position: state.watermark.clone(),
-                })
+    let RecordedValue::Text { body } = value_of(source, &target)? else {
+        return Err(maintenance("a text version holds no text"));
+    };
+    let size = body.len() as u64;
+    let (slice, range) = match (start, end) {
+        (None, None) => (body, None),
+        (Some(start), Some(end)) => {
+            validate_range(start, end, size)?;
+            if !body.is_char_boundary(start as usize) || !body.is_char_boundary(end as usize + 1) {
+                return Err(ReadError::new(
+                    ErrorCode::RangeInvalid,
+                    "the range does not fall on character boundaries",
+                ));
             }
+            (
+                body[start as usize..=end as usize].to_owned(),
+                Some(engram_contract::ByteRange { start, end }),
+            )
+        }
+        _ => {
+            return Err(ReadError::new(
+                ErrorCode::InvalidRequest,
+                "start and end must be supplied together",
+            ));
+        }
+    };
+    let (latest_version, deleted) = target.progress();
+    Ok(TextReadResult::Served {
+        item: TextItem {
+            body: slice,
+            item_id: target.item_id,
+            path: target.path,
+            version: target.version,
         },
-    }
+        range,
+        size: Some(size),
+        deleted,
+        latest_version,
+        position: target.position,
+    })
 }
 
 pub fn list_items(
@@ -201,59 +442,134 @@ fn validate_range(start: u64, end: u64, size: u64) -> Result<(), ReadError> {
     Ok(())
 }
 
-/// The media metadata read. Admission is watermark, item, kind.
+/// The media a version holds, once kind and value are settled.
+struct MediaVersion {
+    target: Target,
+    media_type: String,
+    size: u64,
+    digest: engram_contract::Digest,
+    title: Option<String>,
+}
+
+enum MediaAdmitted {
+    NotCaughtUp {
+        requested: Position,
+        watermark: Position,
+    },
+    Absent,
+    Text,
+    Tombstone(Tombstone),
+    Found(Box<MediaVersion>),
+}
+
+/// The admission both media reads share: watermark, address, kind, value.
+fn admit_media(
+    source: &Source<'_>,
+    address: &Address,
+    at_least: Option<&Position>,
+) -> Result<MediaAdmitted, ReadError> {
+    let target = match admit(source, address, at_least)? {
+        Admitted::NotCaughtUp {
+            requested,
+            watermark,
+        } => {
+            return Ok(MediaAdmitted::NotCaughtUp {
+                requested,
+                watermark,
+            });
+        }
+        Admitted::Absent => return Ok(MediaAdmitted::Absent),
+        Admitted::Tombstone(tombstone) if tombstone.kind == ItemKind::Text => {
+            return Ok(MediaAdmitted::Text);
+        }
+        Admitted::Tombstone(tombstone) => return Ok(MediaAdmitted::Tombstone(tombstone)),
+        Admitted::Found(target) => *target,
+    };
+    if target.kind == ItemKind::Text {
+        return Ok(MediaAdmitted::Text);
+    }
+    let RecordedValue::Media {
+        media_type,
+        size,
+        digest,
+        title,
+    } = value_of(source, &target)?
+    else {
+        return Err(maintenance("a media version holds no media metadata"));
+    };
+    Ok(MediaAdmitted::Found(Box::new(MediaVersion {
+        target,
+        media_type,
+        size,
+        digest: engram_contract::Digest::try_from(digest)
+            .map_err(|error| maintenance(error.to_string()))?,
+        title,
+    })))
+}
+
+/// The media metadata read. Admission is watermark, address, kind.
 pub fn stat_media(
-    state: &CurrentState,
-    path: &Path,
+    source: &Source<'_>,
+    address: &Address,
     at_least: Option<&Position>,
 ) -> Result<engram_contract::MediaStatResult, ReadError> {
     use engram_contract::{MediaItem, MediaItemMediaType, MediaStatResult, MediaStatResultActual};
-    if let Some(requested) = not_caught_up(state, at_least) {
-        return Ok(MediaStatResult::NotCaughtUp {
+    let found = match admit_media(source, address, at_least)? {
+        MediaAdmitted::NotCaughtUp {
             requested,
-            watermark: state.watermark.clone(),
-        });
-    }
-    match state.item_at(path) {
-        None => Ok(MediaStatResult::NotFound { path: path.clone() }),
-        Some((_, item)) => match item.kind {
-            ItemKind::Text => Ok(MediaStatResult::WrongKind {
+            watermark,
+        } => {
+            return Ok(MediaStatResult::NotCaughtUp {
+                requested,
+                watermark,
+            });
+        }
+        MediaAdmitted::Absent => {
+            let (path, item_id, version) = echo(address);
+            return Ok(MediaStatResult::NotFound {
+                path,
+                item_id,
+                version,
+            });
+        }
+        MediaAdmitted::Text => {
+            return Ok(MediaStatResult::WrongKind {
                 actual: MediaStatResultActual::Text,
-            }),
-            ItemKind::Media => {
-                let media = item.media.as_ref().ok_or_else(|| {
-                    ReadError::new(
-                        ErrorCode::Maintenance,
-                        "a media item carries no media metadata",
-                    )
-                })?;
-                Ok(MediaStatResult::Served {
-                    item: MediaItem {
-                        digest: engram_contract::Digest::try_from(media.digest.clone()).map_err(
-                            |error| ReadError::new(ErrorCode::Maintenance, error.to_string()),
-                        )?,
-                        item_id: item.item_id.clone(),
-                        media_type: MediaItemMediaType::try_from(media.media_type.clone())
-                            .map_err(|error| {
-                                ReadError::new(ErrorCode::Maintenance, error.to_string())
-                            })?,
-                        path: item.path.clone(),
-                        size: media.size,
-                        title: media.title.clone(),
-                        version: item.version.clone(),
-                    },
-                    position: state.watermark.clone(),
-                })
-            }
+            });
+        }
+        MediaAdmitted::Tombstone(tombstone) => {
+            return Ok(MediaStatResult::Deleted {
+                item_id: tombstone.item_id,
+                version: tombstone.version,
+                path: tombstone.path,
+                position: tombstone.position,
+            });
+        }
+        MediaAdmitted::Found(found) => *found,
+    };
+    let (latest_version, deleted) = found.target.progress();
+    Ok(MediaStatResult::Served {
+        item: MediaItem {
+            digest: found.digest,
+            item_id: found.target.item_id,
+            media_type: MediaItemMediaType::try_from(found.media_type)
+                .map_err(|error| maintenance(error.to_string()))?,
+            path: found.target.path,
+            size: found.size,
+            title: found.title,
+            version: found.target.version,
         },
-    }
+        deleted,
+        latest_version,
+        position: found.target.position,
+    })
 }
 
 /// Resolve a byte range to a content URL. The bytes never travel through
 /// this face.
 pub fn read_media_range(
-    state: &CurrentState,
-    path: &Path,
+    source: &Source<'_>,
+    address: &Address,
     start: u64,
     end: u64,
     at_least: Option<&Position>,
@@ -263,28 +579,41 @@ pub fn read_media_range(
     use engram_contract::{
         MediaRangeResult, MediaRangeResultActual, MediaRangeResultMediaType, MediaRangeResultUrl,
     };
-    if let Some(requested) = not_caught_up(state, at_least) {
-        return Ok(MediaRangeResult::NotCaughtUp {
+    let found = match admit_media(source, address, at_least)? {
+        MediaAdmitted::NotCaughtUp {
             requested,
-            watermark: state.watermark.clone(),
-        });
-    }
-    let (_, item) = match state.item_at(path) {
-        None => return Ok(MediaRangeResult::NotFound { path: path.clone() }),
-        Some(found) => found,
+            watermark,
+        } => {
+            return Ok(MediaRangeResult::NotCaughtUp {
+                requested,
+                watermark,
+            });
+        }
+        MediaAdmitted::Absent => {
+            let (path, item_id, version) = echo(address);
+            return Ok(MediaRangeResult::NotFound {
+                path,
+                item_id,
+                version,
+            });
+        }
+        MediaAdmitted::Text => {
+            return Ok(MediaRangeResult::WrongKind {
+                actual: MediaRangeResultActual::Text,
+            });
+        }
+        MediaAdmitted::Tombstone(tombstone) => {
+            return Ok(MediaRangeResult::Deleted {
+                item_id: tombstone.item_id,
+                version: tombstone.version,
+                path: tombstone.path,
+                position: tombstone.position,
+            });
+        }
+        MediaAdmitted::Found(found) => *found,
     };
-    if item.kind == ItemKind::Text {
-        return Ok(MediaRangeResult::WrongKind {
-            actual: MediaRangeResultActual::Text,
-        });
-    }
-    let media = item.media.as_ref().ok_or_else(|| {
-        ReadError::new(
-            ErrorCode::Maintenance,
-            "a media item carries no media metadata",
-        )
-    })?;
-    validate_range(start, end, media.size)?;
+    let (latest_version, deleted) = found.target.progress();
+    validate_range(start, end, found.size)?;
     let length = end - start + 1;
     if length > max_range_bytes {
         return Err(ReadError::new(
@@ -293,15 +622,106 @@ pub fn read_media_range(
         ));
     }
     Ok(MediaRangeResult::Served {
-        url: MediaRangeResultUrl::try_from(format!("{content_base}/content/{}", media.digest))
-            .map_err(|error| ReadError::new(ErrorCode::Internal, error.to_string()))?,
+        url: MediaRangeResultUrl::try_from(format!(
+            "{content_base}/content/{}",
+            found.digest.as_str()
+        ))
+        .map_err(|error| ReadError::new(ErrorCode::Internal, error.to_string()))?,
         start,
         end,
-        size: media.size,
-        digest: engram_contract::Digest::try_from(media.digest.clone())
-            .map_err(|error| ReadError::new(ErrorCode::Maintenance, error.to_string()))?,
-        media_type: MediaRangeResultMediaType::try_from(media.media_type.clone())
-            .map_err(|error| ReadError::new(ErrorCode::Maintenance, error.to_string()))?,
+        size: found.size,
+        digest: found.digest,
+        media_type: MediaRangeResultMediaType::try_from(found.media_type)
+            .map_err(|error| maintenance(error.to_string()))?,
+        deleted,
+        latest_version,
+        position: found.target.position,
+    })
+}
+
+/// List the versions of one item, newest first.
+///
+/// The cursor is a version number: a page holds the versions older than it.
+/// Committed versions never change, so pages neither skip nor repeat a
+/// version however many are written between two calls. `total` counts every
+/// version the item has now.
+pub fn list_versions(
+    state: &CurrentState,
+    address: &Address,
+    cursor: Option<&Version>,
+    limit: Option<u64>,
+    at_least: Option<&Position>,
+) -> Result<ItemHistoryResult, ReadError> {
+    if let Some(requested) = not_caught_up(state, at_least) {
+        return Ok(ItemHistoryResult::NotCaughtUp {
+            requested,
+            watermark: state.watermark.clone(),
+        });
+    }
+    let limit = limit.unwrap_or(DEFAULT_LIMIT);
+    if limit == 0 || limit > MAX_LIMIT {
+        return Err(ReadError::new(
+            ErrorCode::LimitTooLarge,
+            format!("the limit is {limit}; it must be between 1 and {MAX_LIMIT}"),
+        ));
+    }
+    let item_id = match address {
+        Address::Path(path) => state
+            .item_at(path)
+            .map(|(reference, _)| reference.item_id.clone()),
+        Address::Item { item_id, .. } => Some(item_id.clone()),
+    };
+    let found = item_id.and_then(|item_id| {
+        let history = state.history.get(&item_id)?;
+        let last = history.rows.last()?;
+        Some((item_id, history, last))
+    });
+    let Some((item_id, history, last)) = found else {
+        let (path, item_id, _) = echo(address);
+        return Ok(ItemHistoryResult::NotFound { path, item_id });
+    };
+
+    let before = cursor.map_or(u64::MAX, |cursor| cursor.get());
+    let mut older = history
+        .rows
+        .iter()
+        .rev()
+        .filter(|row| row.version.get() < before);
+    let entries: Vec<VersionEntry> = older.by_ref().take(limit as usize).map(entry).collect();
+    let partial = older.next().is_some();
+    let next = partial
+        .then(|| entries.last().map(|entry| entry.version.clone()))
+        .flatten();
+
+    Ok(ItemHistoryResult::Served {
+        item_id,
+        kind: match history.kind {
+            ItemKind::Text => ItemHistoryResultKind::Text,
+            ItemKind::Media => ItemHistoryResultKind::Media,
+        },
+        entries,
+        total: history.rows.len() as u64,
+        partial,
+        next,
+        latest_version: last.version.clone(),
+        deleted: last.change == Change::Deleted,
         position: state.watermark.clone(),
     })
+}
+
+fn entry(row: &VersionRow) -> VersionEntry {
+    VersionEntry {
+        version: row.version.clone(),
+        position: row.position.clone(),
+        change: match row.change {
+            Change::Created => VersionEntryChange::Created,
+            Change::Written => VersionEntryChange::Written,
+            Change::Moved => VersionEntryChange::Moved,
+            Change::Deleted => VersionEntryChange::Deleted,
+        },
+        path: row.path.clone(),
+        initiated_by: row.initiated_by.clone(),
+        intent: row.intent.clone(),
+        occurred_at: row.occurred_at.clone(),
+    }
 }

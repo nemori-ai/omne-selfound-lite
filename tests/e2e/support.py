@@ -17,6 +17,22 @@ BINARY = pathlib.Path(
     os.environ.get("ENGRAM_BINARY", REPO / "rust" / "target" / "debug" / "engramd")
 )
 
+# The tools the MCP face lists, in the contract's order. Every suite and
+# acceptance script that pins the face compares against this one list.
+TOOLS = [
+    "text_write",
+    "text_append",
+    "text_read",
+    "item_list",
+    "media_write",
+    "media_stat",
+    "media_read",
+    "search",
+    "item_move",
+    "item_delete",
+    "item_history",
+]
+
 TOKENS = {
     "token-a": {"tenant": "tenant-a", "subject": "agent-a", "verbs": ["read", "write"]},
     "token-a-read": {"tenant": "tenant-a", "subject": "agent-a", "verbs": ["read"]},

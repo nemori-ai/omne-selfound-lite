@@ -12,7 +12,7 @@
 | `text.schema.json` | 文本条目、写入、追加、读取请求与读取结果 |
 | `media.schema.json` | 原件条目、登记、元数据读取、区间读取请求与结果 |
 | `items.schema.json` | 列举行、列举请求与有界列举结果 |
-| `tools.schema.json` | 七个 agent 工具的名字、描述与输入 Schema；输入用 `$ref` 指向上面的定义 |
+| `tools.schema.json` | 全部 agent 工具的名字、描述与输入 Schema；输入用 `$ref` 指向上面的定义 |
 
 五份定义文件合并成一个命名空间；`tools.schema.json` 不参与类型生成，它的 `$ref` 在生成时被就地展开，交给 MCP 面的是自足的 JSON Schema。
 
@@ -25,7 +25,7 @@ cargo run --manifest-path rust/Cargo.toml -p contract-gen
 生成两个入库文件：
 
 - `rust/crates/engram-contract/src/generated.rs`：Rust 类型，只依赖 `serde`。
-- `rust/crates/engram-contract/src/tool_schemas.json`：七个工具的输入 Schema，已内联。
+- `rust/crates/engram-contract/src/tool_schemas.json`：全部工具的输入 Schema，已内联。
 
 `--check` 重新生成到内存并逐字节比较，`python3 scripts/check.py --tier t1` 会跑它。改了 Schema 忘了重新生成，或手改了生成物，都会红。
 

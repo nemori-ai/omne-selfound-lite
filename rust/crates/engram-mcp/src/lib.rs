@@ -1,6 +1,6 @@
 //! The MCP face.
 //!
-//! Eight tool definitions come from the contract; each call is authenticated
+//! The tool definitions come from the contract; each call is authenticated
 //! from the request's own headers, authorized against the tool's verb, and
 //! then dispatched to the tenant's services. The tool result carries the
 //! contract's own result JSON: no shape is invented here.
@@ -10,13 +10,15 @@ use std::sync::{Arc, RwLock};
 
 use engram_boundary::{BoundaryError, Principal, Tokens, Verb, authorize};
 use engram_contract::{
-    ErrorCode, ItemId, ItemListRequest, ItemListResult, MediaPutRequest, MediaRangeRequest,
-    MediaStatRequest, SearchRequest, SearchRequestMatch, SearchRequestMode, TOOL_SCHEMAS,
-    TextAppendRequest, TextPutRequest, TextReadRequest, TextReadResult,
+    ErrorCode, ItemDeleteRequest, ItemHistoryRequest, ItemId, ItemListRequest, ItemListResult,
+    ItemMoveRequest, MediaPutRequest, MediaRangeRequest, MediaStatRequest, SearchRequest,
+    SearchRequestMatch, SearchRequestMode, TOOL_SCHEMAS, TextAppendRequest, TextPutRequest,
+    TextReadRequest, TextReadResult,
 };
 use engram_data::{
-    Committer, CurrentState, KeywordRequest, LiteralQuery, Projector, list_items, read_media_range,
-    read_text_range, search_keyword, search_literal, stat_media,
+    Address, Committer, CurrentState, KeywordRequest, LiteralQuery, LogStore, Projector, Source,
+    list_items, list_versions, read_media_range, read_text_range, search_keyword, search_literal,
+    stat_media,
 };
 use engram_kernel::{Attribution, Batch, Envelope, MutationKind, Payload};
 use http::request::Parts;
@@ -31,6 +33,8 @@ use serde_json::{Value, json};
 pub struct TenantRuntime {
     pub committer: Committer,
     pub state: Arc<RwLock<CurrentState>>,
+    /// The tenant's log, for reading the values of past versions.
+    pub log: Arc<dyn LogStore>,
     pub projector: Option<Arc<Projector>>,
 }
 
@@ -62,8 +66,8 @@ impl Runtime {
     }
 }
 
-/// The eight agent tools the contract declares.
-const EXPOSED_TOOLS: [&str; 8] = [
+/// The eleven agent tools the contract declares.
+const EXPOSED_TOOLS: [&str; 11] = [
     "text_write",
     "text_append",
     "text_read",
@@ -72,6 +76,9 @@ const EXPOSED_TOOLS: [&str; 8] = [
     "media_stat",
     "media_read",
     "search",
+    "item_move",
+    "item_delete",
+    "item_history",
 ];
 
 pub struct EngramMcp {
@@ -129,8 +136,12 @@ impl EngramMcp {
         arguments: Value,
     ) -> Result<Value, BoundaryError> {
         let verb = match tool {
-            "text_write" | "text_append" | "media_write" => Verb::Write,
-            "text_read" | "item_list" | "media_stat" | "media_read" | "search" => Verb::Read,
+            "text_write" | "text_append" | "media_write" | "item_move" | "item_delete" => {
+                Verb::Write
+            }
+            "text_read" | "item_list" | "media_stat" | "media_read" | "search" | "item_history" => {
+                Verb::Read
+            }
             other => {
                 return Err(BoundaryError::InvalidRequest(format!(
                     "unknown tool `{other}`"
@@ -140,63 +151,52 @@ impl EngramMcp {
         authorize(principal, verb)?;
         let tenant = principal.tenant.clone();
         let runtime = self.runtime.tenant(&tenant).ok_or(BoundaryError::NoGrant)?;
+        let source = Source {
+            tenant: &tenant,
+            state: &runtime.state,
+            log: runtime.log.as_ref(),
+        };
 
         match tool {
             "text_write" => {
-                let request: TextPutRequest = serde_json::from_value(arguments)
-                    .map_err(|error| BoundaryError::InvalidRequest(error.to_string()))?;
-                let envelope = Envelope {
-                    kind: MutationKind::TextPut,
-                    item_id: ItemId::try_from(runtime.committer.mint_item_id())
-                        .map_err(|error| BoundaryError::InvalidRequest(error.to_string()))?,
-                    path: request.path.clone(),
-                    payload: Payload::Text {
-                        body: request.body.clone(),
-                    },
-                    based_on: request.based_on.clone(),
-                    attribution: attribution(&principal.subject, tool),
-                };
-                let result = runtime.committer.submit(
+                let request: TextPutRequest = parse(arguments)?;
+                commit_one(
+                    &runtime,
                     &tenant,
-                    request.operation_id.clone(),
-                    &Batch {
-                        envelopes: vec![envelope],
+                    &principal.subject,
+                    tool,
+                    Write {
+                        kind: MutationKind::TextPut,
+                        path: request.path,
+                        payload: Payload::Text { body: request.body },
+                        based_on: request.based_on,
+                        operation_id: request.operation_id,
                     },
-                );
-                Ok(to_value(&result))
+                )
             }
             "text_append" => {
-                let request: TextAppendRequest = serde_json::from_value(arguments)
-                    .map_err(|error| BoundaryError::InvalidRequest(error.to_string()))?;
-                let envelope = Envelope {
-                    kind: MutationKind::TextAppend,
-                    item_id: ItemId::try_from(runtime.committer.mint_item_id())
-                        .map_err(|error| BoundaryError::InvalidRequest(error.to_string()))?,
-                    path: request.path.clone(),
-                    payload: Payload::TextAppend {
-                        addition: request.addition.clone(),
-                    },
-                    based_on: None,
-                    attribution: attribution(&principal.subject, tool),
-                };
-                let result = runtime.committer.submit(
+                let request: TextAppendRequest = parse(arguments)?;
+                commit_one(
+                    &runtime,
                     &tenant,
-                    request.operation_id.clone(),
-                    &Batch {
-                        envelopes: vec![envelope],
+                    &principal.subject,
+                    tool,
+                    Write {
+                        kind: MutationKind::TextAppend,
+                        path: request.path,
+                        payload: Payload::TextAppend {
+                            addition: request.addition,
+                        },
+                        based_on: None,
+                        operation_id: request.operation_id,
                     },
-                );
-                Ok(to_value(&result))
+                )
             }
             "text_read" => {
-                let request: TextReadRequest = serde_json::from_value(arguments)
-                    .map_err(|error| BoundaryError::InvalidRequest(error.to_string()))?;
-                let state = runtime.state.read().map_err(|_| {
-                    BoundaryError::InvalidRequest("the current state lock is poisoned".to_owned())
-                })?;
+                let request: TextReadRequest = parse(arguments)?;
                 let result: TextReadResult = read_text_range(
-                    &state,
-                    &request.path,
+                    &source,
+                    &address(request.path, request.item_id, request.version)?,
                     request.start,
                     request.end,
                     request.at_least.as_ref(),
@@ -205,8 +205,7 @@ impl EngramMcp {
                 Ok(to_value(&result))
             }
             "search" => {
-                let request: SearchRequest = serde_json::from_value(arguments)
-                    .map_err(|error| BoundaryError::InvalidRequest(error.to_string()))?;
+                let request: SearchRequest = parse(arguments)?;
                 let mode = request.mode.unwrap_or(SearchRequestMode::Keyword);
                 if mode == SearchRequestMode::Literal && request.match_.is_some() {
                     return Err(BoundaryError::InvalidRequest(
@@ -255,50 +254,41 @@ impl EngramMcp {
                 Ok(to_value(&result))
             }
             "media_write" => {
-                let request: MediaPutRequest = serde_json::from_value(arguments)
-                    .map_err(|error| BoundaryError::InvalidRequest(error.to_string()))?;
-                let envelope = Envelope {
-                    kind: MutationKind::MediaPut,
-                    item_id: ItemId::try_from(runtime.committer.mint_item_id())
-                        .map_err(|error| BoundaryError::InvalidRequest(error.to_string()))?,
-                    path: request.path.clone(),
-                    payload: Payload::Media {
-                        media_type: String::from(request.media_type.clone()),
-                        size: request.size,
-                        digest: request.digest.clone(),
-                        title: request.title.clone(),
-                    },
-                    based_on: request.based_on.clone(),
-                    attribution: attribution(&principal.subject, tool),
-                };
-                let result = runtime.committer.submit(
+                let request: MediaPutRequest = parse(arguments)?;
+                commit_one(
+                    &runtime,
                     &tenant,
-                    request.operation_id.clone(),
-                    &Batch {
-                        envelopes: vec![envelope],
+                    &principal.subject,
+                    tool,
+                    Write {
+                        kind: MutationKind::MediaPut,
+                        path: request.path,
+                        payload: Payload::Media {
+                            media_type: String::from(request.media_type),
+                            size: request.size,
+                            digest: request.digest,
+                            title: request.title,
+                        },
+                        based_on: request.based_on,
+                        operation_id: request.operation_id,
                     },
-                );
-                Ok(to_value(&result))
+                )
             }
             "media_stat" => {
-                let request: MediaStatRequest = serde_json::from_value(arguments)
-                    .map_err(|error| BoundaryError::InvalidRequest(error.to_string()))?;
-                let state = runtime.state.read().map_err(|_| {
-                    BoundaryError::InvalidRequest("the current state lock is poisoned".to_owned())
-                })?;
-                let result = stat_media(&state, &request.path, request.at_least.as_ref())
-                    .map_err(|error| BoundaryError::Named(error.code, error.message))?;
+                let request: MediaStatRequest = parse(arguments)?;
+                let result = stat_media(
+                    &source,
+                    &address(request.path, request.item_id, request.version)?,
+                    request.at_least.as_ref(),
+                )
+                .map_err(|error| BoundaryError::Named(error.code, error.message))?;
                 Ok(to_value(&result))
             }
             "media_read" => {
-                let request: MediaRangeRequest = serde_json::from_value(arguments)
-                    .map_err(|error| BoundaryError::InvalidRequest(error.to_string()))?;
-                let state = runtime.state.read().map_err(|_| {
-                    BoundaryError::InvalidRequest("the current state lock is poisoned".to_owned())
-                })?;
+                let request: MediaRangeRequest = parse(arguments)?;
                 let result = read_media_range(
-                    &state,
-                    &request.path,
+                    &source,
+                    &address(request.path, request.item_id, request.version)?,
                     request.start,
                     request.end,
                     request.at_least.as_ref(),
@@ -309,8 +299,7 @@ impl EngramMcp {
                 Ok(to_value(&result))
             }
             "item_list" => {
-                let request: ItemListRequest = serde_json::from_value(arguments)
-                    .map_err(|error| BoundaryError::InvalidRequest(error.to_string()))?;
+                let request: ItemListRequest = parse(arguments)?;
                 let state = runtime.state.read().map_err(|_| {
                     BoundaryError::InvalidRequest("the current state lock is poisoned".to_owned())
                 })?;
@@ -333,11 +322,126 @@ impl EngramMcp {
                 .map_err(|error| BoundaryError::Named(error.code, error.message))?;
                 Ok(to_value(&result))
             }
+            "item_move" => {
+                let request: ItemMoveRequest = parse(arguments)?;
+                commit_one(
+                    &runtime,
+                    &tenant,
+                    &principal.subject,
+                    tool,
+                    Write {
+                        kind: MutationKind::ItemMove,
+                        path: request.from,
+                        payload: Payload::Move { to: request.to },
+                        based_on: request.based_on,
+                        operation_id: request.operation_id,
+                    },
+                )
+            }
+            "item_delete" => {
+                let request: ItemDeleteRequest = parse(arguments)?;
+                commit_one(
+                    &runtime,
+                    &tenant,
+                    &principal.subject,
+                    tool,
+                    Write {
+                        kind: MutationKind::ItemDelete,
+                        path: request.path,
+                        payload: Payload::Delete,
+                        based_on: request.based_on,
+                        operation_id: request.operation_id,
+                    },
+                )
+            }
+            "item_history" => {
+                let request: ItemHistoryRequest = parse(arguments)?;
+                let state = runtime.state.read().map_err(|_| {
+                    BoundaryError::InvalidRequest("the current state lock is poisoned".to_owned())
+                })?;
+                let result = list_versions(
+                    &state,
+                    &address(request.path, request.item_id, None)?,
+                    request.cursor.as_ref(),
+                    request.limit.map(|limit| limit.get()),
+                    request.at_least.as_ref(),
+                )
+                .map_err(|error| BoundaryError::Named(error.code, error.message))?;
+                Ok(to_value(&result))
+            }
             _ => Err(BoundaryError::InvalidRequest(format!(
                 "unknown tool `{tool}`"
             ))),
         }
     }
+}
+
+/// Parse the address of a read. A path names the current item there; an
+/// item id names an item for good, optionally at one version. Every other
+/// combination is refused here, so the read face only ever sees an address
+/// that means one thing.
+fn address(
+    path: Option<engram_contract::Path>,
+    item_id: Option<ItemId>,
+    version: Option<engram_contract::Version>,
+) -> Result<Address, BoundaryError> {
+    match (path, item_id, version) {
+        (Some(path), None, None) => Ok(Address::Path(path)),
+        (None, Some(item_id), version) => Ok(Address::Item { item_id, version }),
+        (Some(_), Some(_), _) => Err(BoundaryError::InvalidRequest(
+            "address the item by path or by item_id, not both".to_owned(),
+        )),
+        (Some(_), None, Some(_)) => Err(BoundaryError::InvalidRequest(
+            "a version is addressed by item_id, not by path".to_owned(),
+        )),
+        (None, None, _) => Err(BoundaryError::InvalidRequest(
+            "address the item by path or by item_id".to_owned(),
+        )),
+    }
+}
+
+/// Parse a tool's arguments into its request type; a malformed request is
+/// refused by name.
+fn parse<T: serde::de::DeserializeOwned>(arguments: Value) -> Result<T, BoundaryError> {
+    serde_json::from_value(arguments)
+        .map_err(|error| BoundaryError::InvalidRequest(error.to_string()))
+}
+
+/// One write as a tool asks for it.
+struct Write {
+    kind: MutationKind,
+    path: engram_contract::Path,
+    payload: Payload,
+    based_on: Option<engram_contract::Version>,
+    operation_id: Option<engram_contract::OperationId>,
+}
+
+/// Frame a write as a one-envelope batch and hand it to the tenant's commit
+/// coordinator. The coordinator's answer travels back unchanged.
+fn commit_one(
+    runtime: &TenantRuntime,
+    tenant: &engram_contract::TenantId,
+    subject: &str,
+    tool: &str,
+    write: Write,
+) -> Result<Value, BoundaryError> {
+    let envelope = Envelope {
+        kind: write.kind,
+        item_id: ItemId::try_from(runtime.committer.mint_item_id())
+            .map_err(|error| BoundaryError::InvalidRequest(error.to_string()))?,
+        path: write.path,
+        payload: write.payload,
+        based_on: write.based_on,
+        attribution: attribution(subject, tool),
+    };
+    let result = runtime.committer.submit(
+        tenant,
+        write.operation_id,
+        &Batch {
+            envelopes: vec![envelope],
+        },
+    );
+    Ok(to_value(&result))
 }
 
 fn attribution(subject: &str, tool: &str) -> Attribution {

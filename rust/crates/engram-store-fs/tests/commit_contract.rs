@@ -12,7 +12,7 @@ use engram_contract::{
 };
 use engram_data::ports::LogStore;
 use engram_data::record::LogRecord;
-use engram_data::{Committer, CurrentState, ItemKind, UuidIds, load, read_text};
+use engram_data::{Address, Committer, CurrentState, ItemKind, Source, UuidIds, load, read_text};
 use engram_kernel::{
     ActiveModel, Attribution, Batch, Envelope, History, Limits, MutationKind, Payload, Policy,
 };
@@ -164,9 +164,27 @@ fn receipt(result: &SubmitResult) -> &engram_contract::Receipt {
     }
 }
 
+/// Read the current text at a path the way the face does: through the
+/// tenant's state and its log in this directory.
+fn read_in(
+    harness: &Harness,
+    tenant_name: &str,
+    state: &RwLock<CurrentState>,
+    path_value: &str,
+    at_least: Option<&Position>,
+) -> TextReadResult {
+    let log = FileLog::new(harness.dir.path());
+    let tenant = tenant(tenant_name);
+    let source = Source {
+        tenant: &tenant,
+        state,
+        log: &log,
+    };
+    read_text(&source, &Address::Path(path(path_value)), at_least).unwrap()
+}
+
 fn read(harness: &Harness, path_value: &str) -> TextReadResult {
-    let state = harness.state.read().unwrap();
-    read_text(&state, &path(path_value), None).unwrap()
+    read_in(harness, TENANT, &harness.state, path_value, None)
 }
 
 fn served_body(result: &TextReadResult) -> (String, u64) {
@@ -192,7 +210,9 @@ fn a_new_tenant_accepts_text_without_any_declaration() {
 fn reading_a_missing_path_is_not_found() {
     let harness = harness();
     match read(&harness, "notes/none.md") {
-        TextReadResult::NotFound { path } => assert_eq!(path.to_string(), "notes/none.md"),
+        TextReadResult::NotFound { path, .. } => {
+            assert_eq!(path.unwrap().to_string(), "notes/none.md")
+        }
         other => panic!("expected not_found, got {other:?}"),
     }
 }
@@ -249,8 +269,13 @@ fn append_to_a_missing_path_is_refused() {
 fn a_position_token_from_a_receipt_reads_your_own_write() {
     let harness = harness();
     let received = receipt(&put(&harness, "notes/a.md", "hello", None)).clone();
-    let state = harness.state.read().unwrap();
-    match read_text(&state, &path("notes/a.md"), Some(&received.position)).unwrap() {
+    match read_in(
+        &harness,
+        TENANT,
+        &harness.state,
+        "notes/a.md",
+        Some(&received.position),
+    ) {
         TextReadResult::Served { position, .. } => {
             assert!(position.0 >= received.position.0);
         }
@@ -262,9 +287,14 @@ fn a_position_token_from_a_receipt_reads_your_own_write() {
 fn a_future_token_is_not_caught_up() {
     let harness = harness();
     put(&harness, "notes/a.md", "hello", None);
-    let state = harness.state.read().unwrap();
     let future = Position::from(99u64);
-    match read_text(&state, &path("notes/a.md"), Some(&future)).unwrap() {
+    match read_in(
+        &harness,
+        TENANT,
+        &harness.state,
+        "notes/a.md",
+        Some(&future),
+    ) {
         TextReadResult::NotCaughtUp {
             watermark,
             requested,
@@ -351,7 +381,7 @@ fn restart_reads_the_same_text_back() {
     put(&harness, "notes/b.md", "second", None);
     let (restarted, state) = reopen(&harness);
     assert_eq!(state.read().unwrap().watermark.0, 2);
-    let read_back = read_text(&state.read().unwrap(), &path("notes/a.md"), None).unwrap();
+    let read_back = read_in(&harness, TENANT, &state, "notes/a.md", None);
     assert_eq!(served_body(&read_back).0, "persisted");
     // The restarted coordinator keeps writing at the right position.
     let result = restarted.submit(
@@ -379,7 +409,7 @@ fn a_torn_tail_is_truncated_and_the_earlier_records_survive() {
     let (_, state) = reopen(&harness);
     assert_eq!(state.read().unwrap().watermark.0, 2);
     assert_eq!(
-        served_body(&read_text(&state.read().unwrap(), &path("notes/b.md"), None).unwrap()).0,
+        served_body(&read_in(&harness, TENANT, &state, "notes/b.md", None)).0,
         "two"
     );
     let repaired = std::fs::read(&log_path).unwrap();
@@ -493,20 +523,24 @@ fn two_tenants_cannot_see_or_overwrite_each_other() {
     );
     assert_eq!(receipt(&result).position.0, 1, "positions are per tenant");
 
-    let theirs = other_state.read().unwrap();
     assert_eq!(
-        served_body(&read_text(&theirs, &path("notes/a.md"), None).unwrap()).0,
+        served_body(&read_in(
+            &harness,
+            "tenant-b",
+            &other_state,
+            "notes/a.md",
+            None
+        ))
+        .0,
         "tenant-b text"
     );
-    drop(theirs);
 
-    let mine = harness.state.read().unwrap();
     assert_eq!(
-        served_body(&read_text(&mine, &path("notes/a.md"), None).unwrap()).0,
+        served_body(&read(&harness, "notes/a.md")).0,
         "tenant-a text",
         "one tenant's write must not reach another tenant"
     );
-    assert_eq!(mine.watermark.0, 1);
+    assert_eq!(harness.state.read().unwrap().watermark.0, 1);
 }
 
 #[test]
@@ -534,7 +568,7 @@ fn the_log_is_the_commit_point_so_the_snapshot_is_only_a_cache() {
     std::fs::remove_file(harness.dir.path().join(TENANT).join("state.json")).unwrap();
     let (_, state) = reopen(&harness);
     assert_eq!(
-        served_body(&read_text(&state.read().unwrap(), &path("notes/a.md"), None).unwrap()),
+        served_body(&read_in(&harness, TENANT, &state, "notes/a.md", None)),
         ("two".to_owned(), 2)
     );
 }
@@ -564,4 +598,173 @@ fn positions_are_contiguous_across_writers() {
     assert_eq!(records.len(), 2);
     assert!(records.iter().all(LogRecord::checksum_matches));
     assert!(FsPath::new(&harness.dir.path().join(TENANT)).is_dir());
+}
+
+// --- move, delete and the already-in-target-state outcome --------------------
+//
+// V-9: a request whose state already holds is answered as unchanged and
+// leaves no trace: no record, no snapshot write, no version. V-3, V-2: a
+// move and a delete land in the log and in the fold of a restarted tenant.
+
+fn item_envelope(
+    kind: MutationKind,
+    path_value: &str,
+    payload: Payload,
+    based_on: Option<u64>,
+) -> Envelope {
+    let mut base = envelope(path_value, "", based_on);
+    base.kind = kind;
+    base.payload = payload;
+    base
+}
+
+fn submit_one(harness: &Harness, envelope: Envelope, operation: Option<&str>) -> SubmitResult {
+    harness.committer.submit(
+        &tenant(TENANT),
+        operation.map(op),
+        &Batch {
+            envelopes: vec![envelope],
+        },
+    )
+}
+
+fn move_to(harness: &Harness, from: &str, to: &str, operation: Option<&str>) -> SubmitResult {
+    submit_one(
+        harness,
+        item_envelope(
+            MutationKind::ItemMove,
+            from,
+            Payload::Move { to: path(to) },
+            None,
+        ),
+        operation,
+    )
+}
+
+/// Moving an item onto its own path is unchanged: the log, its head and the
+/// snapshot on disk stay byte for byte, and the reply names the item, its
+/// version and the position the state stands at. Appending the empty
+/// verdict as a record, or saving the snapshot anyway, turns this red.
+#[test]
+fn already_in_the_target_state_writes_nothing() {
+    let harness = harness();
+    let written = receipt(&put(&harness, "notes/a.md", "body", None)).clone();
+    let tenant_dir = harness.dir.path().join(TENANT);
+    let log_before = std::fs::read(tenant_dir.join("log.jsonl")).unwrap();
+    let state_before = std::fs::read(tenant_dir.join("state.json")).unwrap();
+    let modified_before = std::fs::metadata(tenant_dir.join("state.json"))
+        .unwrap()
+        .modified()
+        .unwrap();
+
+    for operation in [None, Some("same-place")] {
+        match move_to(&harness, "notes/a.md", "notes/a.md", operation) {
+            SubmitResult::Unchanged {
+                item_id,
+                version,
+                position,
+            } => {
+                assert_eq!(item_id, written.item_id);
+                assert_eq!(version.get(), 1);
+                assert_eq!(position.0, written.position.0);
+            }
+            other => panic!("expected unchanged, got {other:?}"),
+        }
+    }
+    assert_eq!(
+        std::fs::read(tenant_dir.join("log.jsonl")).unwrap(),
+        log_before
+    );
+    assert_eq!(
+        std::fs::read(tenant_dir.join("state.json")).unwrap(),
+        state_before
+    );
+    assert_eq!(
+        std::fs::metadata(tenant_dir.join("state.json"))
+            .unwrap()
+            .modified()
+            .unwrap(),
+        modified_before
+    );
+    assert_eq!(harness.log.head(&tenant(TENANT)).unwrap().0, 1);
+    // The operation id of an unchanged request is not on the books.
+    assert!(
+        harness
+            .log
+            .receipt(&tenant(TENANT), &op("same-place"))
+            .unwrap()
+            .is_none()
+    );
+}
+
+/// A move and a delete each append one record, reach the current state at
+/// once, and come back from a restart. Leaving the old path mapped, or the
+/// deleted item current, turns this red.
+#[test]
+fn a_move_and_a_delete_land_and_survive_a_restart() {
+    let harness = harness();
+    let first = receipt(&put(&harness, "notes/a.md", "moved body", None)).clone();
+    let second = receipt(&put(&harness, "notes/b.md", "deleted body", None)).clone();
+
+    let moved = receipt(&move_to(&harness, "notes/a.md", "archive/a.md", None)).clone();
+    assert_eq!(
+        (moved.item_id.clone(), moved.version.get()),
+        (first.item_id.clone(), 2)
+    );
+    let deleted = receipt(&submit_one(
+        &harness,
+        item_envelope(
+            MutationKind::ItemDelete,
+            "notes/b.md",
+            Payload::Delete,
+            None,
+        ),
+        None,
+    ))
+    .clone();
+    assert_eq!(
+        (deleted.item_id.clone(), deleted.version.get()),
+        (second.item_id.clone(), 2)
+    );
+    assert_eq!(harness.log.head(&tenant(TENANT)).unwrap().0, 4);
+
+    let records = harness
+        .log
+        .read(&tenant(TENANT), Position::from(3u64), 2)
+        .unwrap();
+    assert_eq!(records[0].batch[0].kind, "item_move");
+    assert_eq!(records[1].batch[0].kind, "item_delete");
+    assert!(matches!(
+        records[1].effects.as_slice(),
+        [engram_data::RecordedEffect::DeleteNode { .. }]
+    ));
+
+    for state in [harness.state.clone(), reopen(&harness).1] {
+        let current = state.read().unwrap();
+        assert!(current.item_at(&path("notes/a.md")).is_none());
+        assert!(current.item_at(&path("notes/b.md")).is_none());
+        let (reference, _) = current.item_at(&path("archive/a.md")).unwrap();
+        assert_eq!(reference.item_id, first.item_id);
+        assert!(!current.items.contains_key(&second.item_id));
+        assert_eq!(current.history[&second.item_id].rows.len(), 2);
+    }
+}
+
+/// The same operation id replays a move's original receipt even though the
+/// source path is empty now; reused for another move it conflicts.
+#[test]
+fn a_move_replays_its_receipt_by_operation_id() {
+    let harness = harness();
+    put(&harness, "notes/a.md", "body", None);
+    put(&harness, "notes/c.md", "other", None);
+    let first = receipt(&move_to(&harness, "notes/a.md", "notes/b.md", Some("mv"))).clone();
+    match move_to(&harness, "notes/a.md", "notes/b.md", Some("mv")) {
+        SubmitResult::Replayed { receipt } => assert_eq!(receipt.position.0, first.position.0),
+        other => panic!("expected replayed, got {other:?}"),
+    }
+    assert!(matches!(
+        move_to(&harness, "notes/c.md", "notes/d.md", Some("mv")),
+        SubmitResult::Conflict { .. }
+    ));
+    assert_eq!(harness.log.head(&tenant(TENANT)).unwrap().0, 3);
 }

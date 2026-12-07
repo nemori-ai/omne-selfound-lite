@@ -118,6 +118,212 @@
           "additionalProperties": false
         }
       ]
+    },
+    "ItemMoveRequest": {
+      "description": "Move the item at one path to another. The item keeps its id and its value; its version increments. Supplying based_on makes a stale base a version conflict.",
+      "type": "object",
+      "properties": {
+        "from": {
+          "$ref": "common.schema.json#/$defs/Path"
+        },
+        "to": {
+          "$ref": "common.schema.json#/$defs/Path"
+        },
+        "based_on": {
+          "$ref": "common.schema.json#/$defs/Version"
+        },
+        "operation_id": {
+          "$ref": "common.schema.json#/$defs/OperationId"
+        }
+      },
+      "required": [
+        "from",
+        "to"
+      ],
+      "additionalProperties": false
+    },
+    "ItemDeleteRequest": {
+      "description": "Logically delete the item at a path. The deletion is the item's last version; earlier versions stay readable by item id and version.",
+      "type": "object",
+      "properties": {
+        "path": {
+          "$ref": "common.schema.json#/$defs/Path"
+        },
+        "based_on": {
+          "$ref": "common.schema.json#/$defs/Version"
+        },
+        "operation_id": {
+          "$ref": "common.schema.json#/$defs/OperationId"
+        }
+      },
+      "required": [
+        "path"
+      ],
+      "additionalProperties": false
+    },
+    "VersionEntry": {
+      "description": "One version of an item: where in the log it was committed, how the item changed, the path it had then, and who changed it.",
+      "type": "object",
+      "properties": {
+        "version": {
+          "$ref": "common.schema.json#/$defs/Version"
+        },
+        "position": {
+          "$ref": "common.schema.json#/$defs/Position"
+        },
+        "change": {
+          "type": "string",
+          "enum": [
+            "created",
+            "written",
+            "moved",
+            "deleted"
+          ]
+        },
+        "path": {
+          "$ref": "common.schema.json#/$defs/Path"
+        },
+        "initiated_by": {
+          "type": "string"
+        },
+        "intent": {
+          "type": "string"
+        },
+        "occurred_at": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "version",
+        "position",
+        "change",
+        "path",
+        "initiated_by",
+        "intent",
+        "occurred_at"
+      ],
+      "additionalProperties": false
+    },
+    "ItemHistoryRequest": {
+      "description": "List the versions of one item, newest first. Address the item by path (the current item there) or by item_id (also reaches deleted items); supplying both or neither is refused with invalid_request. cursor is a version number: the page holds versions older than it. An absent limit means 50; more than 200 is refused, never truncated.",
+      "type": "object",
+      "properties": {
+        "path": {
+          "$ref": "common.schema.json#/$defs/Path"
+        },
+        "item_id": {
+          "$ref": "common.schema.json#/$defs/ItemId"
+        },
+        "cursor": {
+          "$ref": "common.schema.json#/$defs/Version"
+        },
+        "limit": {
+          "type": "integer",
+          "minimum": 1
+        },
+        "at_least": {
+          "$ref": "common.schema.json#/$defs/Position"
+        }
+      },
+      "additionalProperties": false
+    },
+    "ItemHistoryResult": {
+      "description": "A bounded list of versions. total and partial are always present; next appears exactly when partial is true.",
+      "oneOf": [
+        {
+          "type": "object",
+          "properties": {
+            "outcome": {
+              "const": "served"
+            },
+            "item_id": {
+              "$ref": "common.schema.json#/$defs/ItemId"
+            },
+            "kind": {
+              "type": "string",
+              "enum": [
+                "text",
+                "media"
+              ]
+            },
+            "entries": {
+              "type": "array",
+              "items": {
+                "$ref": "#/$defs/VersionEntry"
+              }
+            },
+            "total": {
+              "type": "integer",
+              "minimum": 0
+            },
+            "partial": {
+              "type": "boolean"
+            },
+            "next": {
+              "$ref": "common.schema.json#/$defs/Version"
+            },
+            "latest_version": {
+              "$ref": "common.schema.json#/$defs/Version"
+            },
+            "deleted": {
+              "type": "boolean"
+            },
+            "position": {
+              "$ref": "common.schema.json#/$defs/Position"
+            }
+          },
+          "required": [
+            "outcome",
+            "item_id",
+            "kind",
+            "entries",
+            "total",
+            "partial",
+            "latest_version",
+            "deleted",
+            "position"
+          ],
+          "additionalProperties": false
+        },
+        {
+          "type": "object",
+          "properties": {
+            "outcome": {
+              "const": "not_caught_up"
+            },
+            "watermark": {
+              "$ref": "common.schema.json#/$defs/Position"
+            },
+            "requested": {
+              "$ref": "common.schema.json#/$defs/Position"
+            }
+          },
+          "required": [
+            "outcome",
+            "watermark",
+            "requested"
+          ],
+          "additionalProperties": false
+        },
+        {
+          "type": "object",
+          "properties": {
+            "outcome": {
+              "const": "not_found"
+            },
+            "path": {
+              "$ref": "common.schema.json#/$defs/Path"
+            },
+            "item_id": {
+              "$ref": "common.schema.json#/$defs/ItemId"
+            }
+          },
+          "required": [
+            "outcome"
+          ],
+          "additionalProperties": false
+        }
+      ]
     }
   }
 }

@@ -36,6 +36,10 @@ pub enum CanonicalPayload {
         digest: String,
         title: Option<String>,
     },
+    Move {
+        to: Path,
+    },
+    Delete,
 }
 
 /// Attribution as recorded. It never enters a fingerprint.
@@ -48,6 +52,10 @@ pub struct AttributionRecord {
 }
 
 /// One effect of an accepted batch, in the log's own vocabulary.
+///
+/// A put writes a whole node: a move is a put that gives an item another
+/// path. A delete leaves the item's tombstone version and names the path it
+/// had, so the fold can free that path without looking anything up.
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(tag = "op", rename_all = "snake_case")]
 pub enum RecordedEffect {
@@ -56,6 +64,11 @@ pub enum RecordedEffect {
         path: Path,
         version: Version,
         value: RecordedValue,
+    },
+    DeleteNode {
+        item_id: ItemId,
+        path: Path,
+        version: Version,
     },
 }
 
@@ -125,6 +138,8 @@ pub fn canonical_batch(envelopes: &[Envelope]) -> Vec<CanonicalEnvelope> {
                     digest: digest.to_string(),
                     title: title.clone(),
                 },
+                Payload::Move { to } => CanonicalPayload::Move { to: to.clone() },
+                Payload::Delete => CanonicalPayload::Delete,
             },
             based_on: envelope.based_on.clone(),
         })
@@ -163,6 +178,8 @@ fn kind_name(kind: MutationKind) -> &'static str {
         MutationKind::TextPut => "text_put",
         MutationKind::TextAppend => "text_append",
         MutationKind::MediaPut => "media_put",
+        MutationKind::ItemMove => "item_move",
+        MutationKind::ItemDelete => "item_delete",
     }
 }
 

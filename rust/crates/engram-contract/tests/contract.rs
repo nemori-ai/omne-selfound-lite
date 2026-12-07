@@ -3,9 +3,10 @@
 //! Each test names the check whose removal turns it red.
 
 use engram_contract::{
-    ErrorCode, ItemListRequest, ItemListResult, MediaPutRequest, MediaRangeRequest,
-    MediaStatRequest, SearchRequest, SearchResult, SubmitResult, TOOL_SCHEMAS, TextAppendRequest,
-    TextPutRequest, TextReadRequest, TextReadResult,
+    ErrorCode, ItemDeleteRequest, ItemHistoryRequest, ItemHistoryResult, ItemListRequest,
+    ItemListResult, ItemMoveRequest, MediaPutRequest, MediaRangeRequest, MediaRangeResult,
+    MediaStatRequest, MediaStatResult, SearchRequest, SearchResult, SubmitResult, TOOL_SCHEMAS,
+    TextAppendRequest, TextPutRequest, TextReadRequest, TextReadResult,
 };
 use serde_json::{Value, json};
 
@@ -45,6 +46,7 @@ fn submit_result_round_trips_its_variants() {
             "outcome": "replayed",
             "receipt": {"position": 3, "operation_id": "op-1", "item_id": "i1", "version": 1, "warnings": [{"code": "snapshot_stale", "message": "state not saved"}]}
         }),
+        json!({"outcome": "unchanged", "item_id": "i1", "version": 2, "position": 7}),
         json!({
             "outcome": "rejected",
             "violations": [{"code": "version_conflict", "message": "stale base", "path": "notes/a.md"}]
@@ -65,16 +67,31 @@ fn submit_result_round_trips_its_variants() {
         let parsed: SubmitResult = serde_json::from_value(case.clone()).unwrap();
         assert_eq!(serde_json::to_value(parsed).unwrap(), case);
     }
+    // "Already in the target state" names the item and where the log stood;
+    // dropping any of the three from the schema's required list turns this red.
+    for missing in ["item_id", "version", "position"] {
+        let mut broken =
+            json!({"outcome": "unchanged", "item_id": "i1", "version": 2, "position": 7});
+        broken.as_object_mut().unwrap().remove(missing);
+        assert!(
+            serde_json::from_value::<SubmitResult>(broken).is_err(),
+            "unchanged without {missing} must be refused"
+        );
+    }
 }
 
 #[test]
-fn text_read_result_has_four_named_outcomes() {
+fn text_read_result_has_five_named_outcomes() {
     let cases = [
         json!({"outcome": "served", "item": {"item_id": "i1", "path": "a", "version": 2, "body": "hi"}, "range": {"start": 0, "end": 1}, "size": 2, "position": 5}),
         json!({"outcome": "served", "item": {"item_id": "i1", "path": "a", "version": 2, "body": "hi"}, "position": 5}),
         json!({"outcome": "not_caught_up", "watermark": 4, "requested": 5}),
         json!({"outcome": "not_found", "path": "a"}),
         json!({"outcome": "wrong_kind", "actual": "media"}),
+        // Addressed by item id: the reply says how far the item has moved on.
+        json!({"outcome": "served", "item": {"item_id": "i1", "path": "old/a", "version": 1, "body": "hi"}, "latest_version": 3, "deleted": true, "position": 5}),
+        json!({"outcome": "not_found", "item_id": "i1", "version": 9}),
+        json!({"outcome": "deleted", "item_id": "i1", "version": 3, "path": "a", "position": 5}),
     ];
     for case in cases {
         let parsed: TextReadResult = serde_json::from_value(case.clone()).unwrap();
@@ -150,7 +167,7 @@ fn tool_entries() -> Vec<(String, Value)> {
 }
 
 #[test]
-fn eight_tools_carry_fully_inlined_schemas() {
+fn eleven_tools_carry_fully_inlined_schemas() {
     let tools = tool_entries();
     let names: Vec<&str> = tools.iter().map(|(name, _)| name.as_str()).collect();
     assert_eq!(
@@ -163,7 +180,10 @@ fn eight_tools_carry_fully_inlined_schemas() {
             "media_write",
             "media_stat",
             "media_read",
-            "search"
+            "search",
+            "item_move",
+            "item_delete",
+            "item_history"
         ]
     );
     for (name, schema) in &tools {
@@ -205,6 +225,12 @@ fn tool_schemas_agree_with_their_request_types() {
         ("media_stat", json!({"path": "a"})),
         ("media_read", json!({"path": "a", "start": 0, "end": 0})),
         ("search", json!({"query": "memory"})),
+        ("item_move", json!({"from": "a", "to": "b"})),
+        ("item_delete", json!({"path": "a"})),
+        (
+            "item_history",
+            json!({"item_id": "i1", "cursor": 3, "limit": 2}),
+        ),
     ];
     for (name, sample) in samples {
         let (_, schema) = tool_entries()
@@ -245,6 +271,15 @@ fn tool_schemas_agree_with_their_request_types() {
             }
             "search" => {
                 serde_json::from_value::<SearchRequest>(sample).unwrap();
+            }
+            "item_move" => {
+                serde_json::from_value::<ItemMoveRequest>(sample).unwrap();
+            }
+            "item_delete" => {
+                serde_json::from_value::<ItemDeleteRequest>(sample).unwrap();
+            }
+            "item_history" => {
+                serde_json::from_value::<ItemHistoryRequest>(sample).unwrap();
             }
             other => panic!("unexpected tool {other}"),
         }
@@ -289,4 +324,129 @@ fn search_results_round_trip_and_keep_the_address() {
     let mut bad_readiness = served;
     bad_readiness["coverage"]["readiness"] = json!("unsupported");
     assert!(serde_json::from_value::<SearchResult>(bad_readiness).is_err());
+}
+
+/// The three reads take an address: a path, or an item id with an optional
+/// version. The wire types accept either spelling and still refuse unknown
+/// fields; restoring `required: ["path"]` or dropping
+/// `additionalProperties: false` turns this red.
+#[test]
+fn reads_accept_an_item_address_and_refuse_unknown_fields() {
+    let by_id = json!({"item_id": "i1", "version": 2});
+    serde_json::from_value::<TextReadRequest>(by_id.clone()).unwrap();
+    serde_json::from_value::<MediaStatRequest>(by_id).unwrap();
+    serde_json::from_value::<MediaRangeRequest>(
+        json!({"item_id": "i1", "version": 2, "start": 0, "end": 3}),
+    )
+    .unwrap();
+    serde_json::from_value::<TextReadRequest>(json!({"path": "a"})).unwrap();
+
+    assert!(
+        serde_json::from_value::<TextReadRequest>(json!({"item_id": "i1", "extra": 1})).is_err()
+    );
+    assert!(
+        serde_json::from_value::<MediaStatRequest>(json!({"item_id": "i1", "extra": 1})).is_err()
+    );
+    assert!(
+        serde_json::from_value::<ItemHistoryRequest>(json!({"item_id": "i1", "extra": 1})).is_err()
+    );
+    assert!(
+        serde_json::from_value::<ItemMoveRequest>(json!({"from": "a", "to": "b", "extra": 1}))
+            .is_err()
+    );
+    assert!(serde_json::from_value::<ItemDeleteRequest>(json!({"path": "a", "extra": 1})).is_err());
+    // A version is at least 1 wherever it appears.
+    assert!(
+        serde_json::from_value::<TextReadRequest>(json!({"item_id": "i1", "version": 0})).is_err()
+    );
+}
+
+/// Media reads by address answer with the same closed set as text reads.
+#[test]
+fn media_results_round_trip_the_address_outcomes() {
+    let stat_cases = [
+        json!({"outcome": "served", "item": {"item_id": "i1", "path": "a", "version": 1, "media_type": "image/png", "size": 4, "digest": DIGEST}, "latest_version": 2, "deleted": false, "position": 5}),
+        json!({"outcome": "not_found", "item_id": "i1"}),
+        json!({"outcome": "deleted", "item_id": "i1", "version": 2, "path": "a", "position": 5}),
+    ];
+    for case in stat_cases {
+        let parsed: MediaStatResult = serde_json::from_value(case.clone()).unwrap();
+        assert_eq!(serde_json::to_value(parsed).unwrap(), case);
+    }
+    let range_cases = [
+        json!({"outcome": "served", "url": "http://127.0.0.1:1/content/x", "start": 0, "end": 3, "size": 4, "digest": DIGEST, "media_type": "image/png", "latest_version": 2, "deleted": true, "position": 5}),
+        json!({"outcome": "not_found", "item_id": "i1", "version": 7}),
+        json!({"outcome": "deleted", "item_id": "i1", "version": 2, "path": "a", "position": 5}),
+    ];
+    for case in range_cases {
+        let parsed: MediaRangeResult = serde_json::from_value(case.clone()).unwrap();
+        assert_eq!(serde_json::to_value(parsed).unwrap(), case);
+    }
+}
+
+/// A history page is bounded like every other list and every entry carries
+/// the whole provenance row; dropping any required field turns this red.
+#[test]
+fn history_round_trips_and_cannot_drop_its_bounds() {
+    let entry = json!({
+        "version": 2,
+        "position": 9,
+        "change": "moved",
+        "path": "notes/b.md",
+        "initiated_by": "agent-a",
+        "intent": "tool:item_move",
+        "occurred_at": "unix:1"
+    });
+    let served = json!({
+        "outcome": "served",
+        "item_id": "i1",
+        "kind": "text",
+        "entries": [entry.clone()],
+        "total": 2,
+        "partial": true,
+        "next": 2,
+        "latest_version": 2,
+        "deleted": false,
+        "position": 9
+    });
+    let parsed: ItemHistoryResult = serde_json::from_value(served.clone()).unwrap();
+    assert_eq!(serde_json::to_value(parsed).unwrap(), served);
+    for other in [
+        json!({"outcome": "not_caught_up", "watermark": 4, "requested": 5}),
+        json!({"outcome": "not_found", "item_id": "i1"}),
+        json!({"outcome": "not_found", "path": "a"}),
+    ] {
+        let parsed: ItemHistoryResult = serde_json::from_value(other.clone()).unwrap();
+        assert_eq!(serde_json::to_value(parsed).unwrap(), other);
+    }
+
+    for missing in ["total", "partial", "latest_version", "deleted", "position"] {
+        let mut broken = served.clone();
+        broken.as_object_mut().unwrap().remove(missing);
+        assert!(
+            serde_json::from_value::<ItemHistoryResult>(broken).is_err(),
+            "dropping {missing} must be refused"
+        );
+    }
+    for missing in [
+        "position",
+        "change",
+        "path",
+        "initiated_by",
+        "intent",
+        "occurred_at",
+    ] {
+        let mut broken = served.clone();
+        broken["entries"][0]
+            .as_object_mut()
+            .unwrap()
+            .remove(missing);
+        assert!(
+            serde_json::from_value::<ItemHistoryResult>(broken).is_err(),
+            "an entry without {missing} must be refused"
+        );
+    }
+    let mut unknown_change = served;
+    unknown_change["entries"][0]["change"] = json!("appended");
+    assert!(serde_json::from_value::<ItemHistoryResult>(unknown_change).is_err());
 }

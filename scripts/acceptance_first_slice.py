@@ -19,7 +19,7 @@ import sys
 REPO = pathlib.Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(REPO / "tests" / "e2e"))
 
-from support import Daemon, Mcp, build_binary  # noqa: E402  # pyright: ignore[reportMissingImports]
+from support import TOOLS, Daemon, Mcp, build_binary  # noqa: E402  # pyright: ignore[reportMissingImports]
 
 FAILURES: list[str] = []
 
@@ -242,24 +242,14 @@ def run(client: Mcp, daemon, root: pathlib.Path) -> None:
         "limit_too_large, range_invalid, body_too_large",
     )
 
-    # C13: eight tools; the content endpoint shares the MCP token and tenant.
+    # C13: the face lists exactly the tools in support.TOOLS; the content
+    # endpoint shares the MCP token and tenant.
     names = [tool["name"] for tool in client.tools()]
     anonymous = content_call(daemon, "GET", digest_of(data), token="not-a-token")[0]
     check(
         "C13",
-        names
-        == [
-            "text_write",
-            "text_append",
-            "text_read",
-            "item_list",
-            "media_write",
-            "media_stat",
-            "media_read",
-            "search",
-        ]
-        and anonymous == 401,
-        "eight tools; an unknown token is refused on the content endpoint too",
+        names == TOOLS and anonymous == 401,
+        f"{len(names)} tools as listed; an unknown token is refused on the content endpoint too",
     )
 
     # C6 last: it restarts the daemon, so everything above must already hold.

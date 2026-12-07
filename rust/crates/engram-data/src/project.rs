@@ -129,12 +129,23 @@ impl Projector {
 
 fn collect_ops(record: &crate::record::LogRecord, ops: &mut Vec<IndexOp>) {
     for effect in &record.effects {
-        let RecordedEffect::PutNode {
-            item_id,
-            path,
-            version,
-            value,
-        } = effect;
+        let (item_id, path, version, value) = match effect {
+            RecordedEffect::PutNode {
+                item_id,
+                path,
+                version,
+                value,
+            } => (item_id, path, version, value),
+            // A deleted item has no passages: replacing them with none drops
+            // every one it had.
+            RecordedEffect::DeleteNode { item_id, .. } => {
+                ops.push(IndexOp::ReplaceItem {
+                    item_id: item_id.clone(),
+                    passages: Vec::new(),
+                });
+                continue;
+            }
+        };
         let RecordedValue::Text { body } = value else {
             continue;
         };

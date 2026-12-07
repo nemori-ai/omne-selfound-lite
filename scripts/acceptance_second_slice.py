@@ -23,7 +23,7 @@ import tempfile
 REPO = pathlib.Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(REPO / "tests" / "e2e"))
 
-from support import BINARY, TOKENS, Daemon, Mcp, build_binary  # noqa: E402  # pyright: ignore[reportMissingImports]
+from support import BINARY, TOKENS, TOOLS, Daemon, Mcp, build_binary  # noqa: E402  # pyright: ignore[reportMissingImports]
 
 FAILURES: list[str] = []
 
@@ -240,19 +240,8 @@ def tenant_and_face_criteria(root: pathlib.Path) -> None:
         bad = first.call_raw("text_read", {"path": "a.md", "start": 2, "end": 1})
         check(
             "C13",
-            names
-            == [
-                "text_write",
-                "text_append",
-                "text_read",
-                "item_list",
-                "media_write",
-                "media_stat",
-                "media_read",
-                "search",
-            ]
-            and bad[1]["code"] == "range_invalid",
-            "eight tools; search is read-only; range_invalid",
+            names == TOOLS and "search" in names and bad[1]["code"] == "range_invalid",
+            f"{len(names)} tools as listed; search is read-only; range_invalid",
         )
     finally:
         server.stop()
