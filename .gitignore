@@ -21,4 +21,4 @@ tmp/
 /docs/architecture/verification/**/out/
 
 # cargo-mutants output
-mutants.out/
+mutants.out*/

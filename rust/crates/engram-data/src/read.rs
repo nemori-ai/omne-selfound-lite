@@ -23,7 +23,7 @@ pub struct ReadError {
 }
 
 impl ReadError {
-    fn new(code: ErrorCode, message: impl Into<String>) -> Self {
+    pub(crate) fn new(code: ErrorCode, message: impl Into<String>) -> Self {
         Self {
             code,
             message: message.into(),
@@ -41,6 +41,21 @@ pub fn read_text(
     path: &Path,
     at_least: Option<&Position>,
 ) -> Result<TextReadResult, ReadError> {
+    read_text_range(state, path, None, None, at_least)
+}
+
+/// Read the text at a path, optionally narrowed to a byte-closed range.
+///
+/// Both ends are inclusive. Supplying one end without the other, start after
+/// end, an end at or past the body size, or an end inside a character is
+/// refused with `range_invalid`.
+pub fn read_text_range(
+    state: &CurrentState,
+    path: &Path,
+    start: Option<u64>,
+    end: Option<u64>,
+    at_least: Option<&Position>,
+) -> Result<TextReadResult, ReadError> {
     if let Some(requested) = not_caught_up(state, at_least) {
         return Ok(TextReadResult::NotCaughtUp {
             requested,
@@ -53,17 +68,56 @@ pub fn read_text(
             ItemKind::Media => Ok(TextReadResult::WrongKind {
                 actual: TextReadResultActual::Media,
             }),
-            ItemKind::Text => Ok(TextReadResult::Served {
-                item: TextItem {
-                    body: item.body.clone().unwrap_or_default(),
-                    item_id: item.item_id.clone(),
-                    path: item.path.clone(),
-                    version: item.version.clone(),
-                },
-                range: None,
-                size: None,
-                position: state.watermark.clone(),
-            }),
+            ItemKind::Text => {
+                let body = item.body.clone().unwrap_or_default();
+                let size = body.len() as u64;
+                let (slice, range) = match (start, end) {
+                    (None, None) => (body, None),
+                    (Some(start), Some(end)) => {
+                        if start > end {
+                            return Err(ReadError::new(
+                                ErrorCode::RangeInvalid,
+                                format!("start {start} is after end {end}"),
+                            ));
+                        }
+                        if end >= size {
+                            return Err(ReadError::new(
+                                ErrorCode::RangeInvalid,
+                                format!("end {end} is at or past the size {size}"),
+                            ));
+                        }
+                        if !body.is_char_boundary(start as usize)
+                            || !body.is_char_boundary(end as usize + 1)
+                        {
+                            return Err(ReadError::new(
+                                ErrorCode::RangeInvalid,
+                                "the range does not fall on character boundaries",
+                            ));
+                        }
+                        (
+                            body[start as usize..=end as usize].to_owned(),
+                            Some(engram_contract::ByteRange { start, end }),
+                        )
+                    }
+                    _ => {
+                        return Err(ReadError::new(
+                            ErrorCode::InvalidRequest,
+                            "start and end must be supplied together",
+                        ));
+                    }
+                };
+                Ok(TextReadResult::Served {
+                    item: TextItem {
+                        body: slice,
+                        item_id: item.item_id.clone(),
+                        path: item.path.clone(),
+                        version: item.version.clone(),
+                    },
+                    range,
+                    size: Some(size),
+                    position: state.watermark.clone(),
+                })
+            }
         },
     }
 }

@@ -1,6 +1,6 @@
 //! The MCP face.
 //!
-//! Seven tool definitions come from the contract; each call is authenticated
+//! Eight tool definitions come from the contract; each call is authenticated
 //! from the request's own headers, authorized against the tool's verb, and
 //! then dispatched to the tenant's services. The tool result carries the
 //! contract's own result JSON: no shape is invented here.
@@ -10,10 +10,14 @@ use std::sync::{Arc, RwLock};
 
 use engram_boundary::{BoundaryError, Principal, Tokens, Verb, authorize};
 use engram_contract::{
-    ItemId, ItemListRequest, ItemListResult, MediaPutRequest, MediaRangeRequest, MediaStatRequest,
-    TOOL_SCHEMAS, TextAppendRequest, TextPutRequest, TextReadRequest, TextReadResult,
+    ErrorCode, ItemId, ItemListRequest, ItemListResult, MediaPutRequest, MediaRangeRequest,
+    MediaStatRequest, SearchRequest, SearchRequestMode, TOOL_SCHEMAS, TextAppendRequest,
+    TextPutRequest, TextReadRequest, TextReadResult,
 };
-use engram_data::{Committer, CurrentState, list_items, read_media_range, read_text, stat_media};
+use engram_data::{
+    Committer, CurrentState, LiteralQuery, list_items, read_media_range, read_text_range,
+    search_literal, stat_media,
+};
 use engram_kernel::{Attribution, Batch, Envelope, MutationKind, Payload};
 use http::request::Parts;
 use rmcp::model::{
@@ -57,8 +61,8 @@ impl Runtime {
     }
 }
 
-/// The seven agent tools the contract declares.
-const EXPOSED_TOOLS: [&str; 7] = [
+/// The eight agent tools the contract declares.
+const EXPOSED_TOOLS: [&str; 8] = [
     "text_write",
     "text_append",
     "text_read",
@@ -66,6 +70,7 @@ const EXPOSED_TOOLS: [&str; 7] = [
     "media_write",
     "media_stat",
     "media_read",
+    "search",
 ];
 
 pub struct EngramMcp {
@@ -124,7 +129,7 @@ impl EngramMcp {
     ) -> Result<Value, BoundaryError> {
         let verb = match tool {
             "text_write" | "text_append" | "media_write" => Verb::Write,
-            "text_read" | "item_list" | "media_stat" | "media_read" => Verb::Read,
+            "text_read" | "item_list" | "media_stat" | "media_read" | "search" => Verb::Read,
             other => {
                 return Err(BoundaryError::InvalidRequest(format!(
                     "unknown tool `{other}`"
@@ -188,9 +193,42 @@ impl EngramMcp {
                 let state = runtime.state.read().map_err(|_| {
                     BoundaryError::InvalidRequest("the current state lock is poisoned".to_owned())
                 })?;
-                let result: TextReadResult =
-                    read_text(&state, &request.path, request.at_least.as_ref())
-                        .map_err(|error| BoundaryError::Named(error.code, error.message))?;
+                let result: TextReadResult = read_text_range(
+                    &state,
+                    &request.path,
+                    request.start,
+                    request.end,
+                    request.at_least.as_ref(),
+                )
+                .map_err(|error| BoundaryError::Named(error.code, error.message))?;
+                Ok(to_value(&result))
+            }
+            "search" => {
+                let request: SearchRequest = serde_json::from_value(arguments)
+                    .map_err(|error| BoundaryError::InvalidRequest(error.to_string()))?;
+                let mode = request.mode.unwrap_or(SearchRequestMode::Keyword);
+                if mode != SearchRequestMode::Literal {
+                    return Err(BoundaryError::Named(
+                        ErrorCode::Unsupported,
+                        "no keyword index provider is installed; literal mode is available"
+                            .to_owned(),
+                    ));
+                }
+                let limit = request.limit.map(|limit| limit.get()).unwrap_or(10);
+                let state = runtime.state.read().map_err(|_| {
+                    BoundaryError::InvalidRequest("the current state lock is poisoned".to_owned())
+                })?;
+                let result = search_literal(
+                    &state,
+                    &LiteralQuery {
+                        text: request.query.to_string(),
+                        prefix: request.prefix.clone(),
+                        cursor: request.cursor.clone(),
+                        limit,
+                    },
+                    request.at_least.as_ref(),
+                )
+                .map_err(|error| BoundaryError::Named(error.code, error.message))?;
                 Ok(to_value(&result))
             }
             "media_write" => {

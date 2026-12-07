@@ -146,6 +146,7 @@ def measure() -> None:
     )
     if COMPLEXITY.exists():
         shutil.rmtree(COMPLEXITY)
+    COMPLEXITY.mkdir(parents=True)
     subprocess.run(
         [
             "rust-code-analysis-cli",
