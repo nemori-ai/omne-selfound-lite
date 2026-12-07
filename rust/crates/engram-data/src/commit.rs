@@ -3,7 +3,8 @@
 //! Order is the design: take the writer lock, repair the tail, answer a
 //! replay, run the kernel, append the record, materialize, snapshot. A
 //! snapshot that fails does not undo the commit; the receipt carries a
-//! warning instead.
+//! warning instead. A verdict with no effects means the requested state
+//! already held: it is answered as unchanged before anything is written.
 
 use std::collections::HashMap;
 use std::sync::{Arc, RwLock};
@@ -157,9 +158,11 @@ impl Committer {
         let verdict = decide(&self.model, batch, &state);
         drop(state);
 
-        let (effects, violations) = match verdict {
-            Verdict::Accept { effects, .. } => (effects, Vec::new()),
-            Verdict::Reject { violations } => (Vec::new(), violations),
+        let (effects, settled, violations) = match verdict {
+            Verdict::Accept {
+                effects, settled, ..
+            } => (effects, settled, Vec::new()),
+            Verdict::Reject { violations } => (Vec::new(), Vec::new(), violations),
         };
         if !violations.is_empty() {
             return SubmitResult::Rejected {
@@ -174,19 +177,28 @@ impl Committer {
             };
         }
 
-        let Some(first) = effects.first() else {
+        // The receipt names the item the batch's first envelope settled on.
+        let Some(first) = settled.into_iter().next() else {
             return SubmitResult::NotServable {
                 code: engram_contract::ErrorCode::Internal,
-                message: "an accepted batch produced no effects".to_owned(),
+                message: "an accepted batch settled no envelope".to_owned(),
             };
         };
-        let AtomicOp::PutNode(node) = first;
+        if effects.is_empty() {
+            // Already in the target state: no record, no snapshot, and the
+            // operation id stays off the books.
+            return SubmitResult::Unchanged {
+                item_id: first.item_id,
+                version: first.version,
+                position: head,
+            };
+        }
         let position = Position::from(head.0 + 1);
         let mut receipt = Receipt {
             position: position.clone(),
             operation_id: operation.clone(),
-            item_id: node.item_id.clone(),
-            version: node.version.clone(),
+            item_id: first.item_id,
+            version: first.version,
             warnings: Vec::new(),
         };
 
@@ -335,15 +347,39 @@ fn supply(state: &CurrentState, need: &Need) -> Supplied {
                     crate::current::ItemKind::Text => ItemValue::Text {
                         body: item.body.clone().unwrap_or_default(),
                     },
-                    crate::current::ItemKind::Media => ItemValue::Media,
+                    crate::current::ItemKind::Media => match media_value(item) {
+                        Some(value) => value,
+                        None => return Supplied::Missing,
+                    },
                 },
             })),
         },
     }
 }
 
+/// A stored media item as the kernel sees it, metadata included. A stored
+/// item that cannot be read back as media is not guessed at.
+fn media_value(item: &crate::current::StoredItem) -> Option<ItemValue> {
+    let media = item.media.as_ref()?;
+    Some(ItemValue::Media {
+        media_type: media.media_type.clone(),
+        size: media.size,
+        digest: engram_contract::Digest::try_from(media.digest.clone()).ok()?,
+        title: media.title.clone(),
+    })
+}
+
 fn recorded_effect(effect: &AtomicOp) -> RecordedEffect {
     match effect {
+        AtomicOp::DeleteNode {
+            item_id,
+            path,
+            version,
+        } => RecordedEffect::DeleteNode {
+            item_id: item_id.clone(),
+            path: path.clone(),
+            version: version.clone(),
+        },
         AtomicOp::PutNode(node) => RecordedEffect::PutNode {
             item_id: node.item_id.clone(),
             path: node.path.clone(),

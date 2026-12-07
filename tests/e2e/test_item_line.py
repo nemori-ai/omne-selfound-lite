@@ -429,12 +429,13 @@ def test_a_past_value_that_cannot_be_vouched_for_is_refused(daemon, client, tmp_
 
 # --- move and delete records, as the log spells them ----------------------
 #
-# Until the decision kernel produces moves and deletes, these tests write
-# the records the way the commit path will: a move is a put_node with the
-# same item id, a new path, the same value and the next version; a delete
-# is a delete_node carrying the tombstone version. They pin what the fold,
-# the read face and the keyword index make of those records, and that a log
-# holding them is read back after a restart.
+# These tests write the records the way the commit path spells them: a move
+# is a put_node with the same item id, a new path, the same value and the
+# next version; a delete is a delete_node carrying the tombstone version.
+# They pin what the fold, the read face and the keyword index make of those
+# records, and that a log holding them is read back after a restart.
+# `test_the_tools_write_the_spelling_the_log_tests_assume` ties the spelling
+# to what the tools actually write.
 
 
 def _append_records(log, effects_by_record: list[tuple[str, str, dict, dict]]) -> None:
@@ -647,3 +648,98 @@ def test_media_tombstones_answer_by_kind_and_keep_their_bytes(tmp_path):
         assert (status, body) == (200, data)
     finally:
         server.stop()
+
+
+# --- the write tools ------------------------------------------------------------
+
+
+def _last_record(tmp_path) -> dict:
+    lines = (tmp_path / "tenant-a" / "log.jsonl").read_text().splitlines()
+    return json.loads(lines[-1])
+
+
+def test_the_tools_write_the_spelling_the_log_tests_assume(client, tmp_path):
+    """The records item_move and item_delete append have exactly the shape
+    the crafted-record tests write, field for field."""
+    receipt = write(client, "a.md", "body")
+    moved = client.call("item_move", {"from": "a.md", "to": "b.md"})
+    assert moved["outcome"] == "applied", moved
+    record = _last_record(tmp_path)
+    assert list(record) == [
+        "position",
+        "operation_id",
+        "fingerprint",
+        "batch",
+        "attribution",
+        "effects",
+        "receipt",
+        "checksum",
+    ]
+    assert record["batch"][0]["kind"] == "item_move"
+    assert record["batch"][0]["path"] == "a.md"
+    assert record["batch"][0]["payload"] == {"form": "move", "to": "b.md"}
+    assert record["effects"] == [
+        {
+            "op": "put_node",
+            "item_id": receipt["item_id"],
+            "path": "b.md",
+            "version": 2,
+            "value": {"kind": "text", "body": "body"},
+        }
+    ]
+    assert record["attribution"][0]["intent"] == "tool:item_move"
+    assert _checksum(record) == record["checksum"]
+
+    deleted = client.call("item_delete", {"path": "b.md"})
+    assert deleted["outcome"] == "applied", deleted
+    record = _last_record(tmp_path)
+    assert record["batch"][0]["kind"] == "item_delete"
+    assert record["batch"][0]["payload"] == {"form": "delete"}
+    assert record["effects"] == [
+        {"op": "delete_node", "item_id": receipt["item_id"], "path": "b.md", "version": 3}
+    ]
+    assert record["receipt"]["version"] == 3
+
+
+def test_moving_onto_itself_is_unchanged_and_writes_nothing(client, tmp_path):
+    """C4: the requested state already holds; the reply says so and the log
+    does not grow."""
+    receipt = write(client, "a.md", "body")
+    log = tmp_path / "tenant-a" / "log.jsonl"
+    before = log.read_bytes()
+    same = client.call("item_move", {"from": "a.md", "to": "a.md", "operation_id": "same"})
+    assert same == {
+        "outcome": "unchanged",
+        "item_id": receipt["item_id"],
+        "version": 1,
+        "position": receipt["position"],
+    }
+    assert log.read_bytes() == before
+
+
+def test_a_read_grant_cannot_move_or_delete(daemon):
+    """C13, verbs: moving and deleting are writes."""
+    writer = Mcp(daemon.address, token="token-a")
+    reader = Mcp(daemon.address, token="token-a-read")
+    write(writer, "notes/a.md", "body")
+    assert error_code(reader, "item_move", {"from": "notes/a.md", "to": "b.md"}) == "no_grant"
+    assert error_code(reader, "item_delete", {"path": "notes/a.md"}) == "no_grant"
+    assert writer.call("text_read", {"path": "notes/a.md"})["item"]["version"] == 1
+
+
+def test_moves_and_deletes_replay_by_operation_id(client, tmp_path):
+    """C15: the same operation id returns the original receipt and appends
+    nothing; reused for another request it conflicts."""
+    write(client, "a.md", "a")
+    write(client, "c.md", "c")
+    log = tmp_path / "tenant-a" / "log.jsonl"
+    first = client.call("item_move", {"from": "a.md", "to": "b.md", "operation_id": "mv"})
+    lines = len(log.read_text().splitlines())
+    again = client.call("item_move", {"from": "a.md", "to": "b.md", "operation_id": "mv"})
+    assert again == {"outcome": "replayed", "receipt": first["receipt"]}
+    other = client.call("item_move", {"from": "c.md", "to": "d.md", "operation_id": "mv"})
+    assert other["outcome"] == "conflict"
+    deleted = client.call("item_delete", {"path": "b.md", "operation_id": "rm"})
+    replayed = client.call("item_delete", {"path": "b.md", "operation_id": "rm"})
+    assert replayed == {"outcome": "replayed", "receipt": deleted["receipt"]}
+    assert len(log.read_text().splitlines()) == lines + 1

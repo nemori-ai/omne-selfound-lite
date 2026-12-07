@@ -10,9 +10,10 @@ use std::sync::{Arc, RwLock};
 
 use engram_boundary::{BoundaryError, Principal, Tokens, Verb, authorize};
 use engram_contract::{
-    ErrorCode, ItemHistoryRequest, ItemId, ItemListRequest, ItemListResult, MediaPutRequest,
-    MediaRangeRequest, MediaStatRequest, SearchRequest, SearchRequestMatch, SearchRequestMode,
-    TOOL_SCHEMAS, TextAppendRequest, TextPutRequest, TextReadRequest, TextReadResult,
+    ErrorCode, ItemDeleteRequest, ItemHistoryRequest, ItemId, ItemListRequest, ItemListResult,
+    ItemMoveRequest, MediaPutRequest, MediaRangeRequest, MediaStatRequest, SearchRequest,
+    SearchRequestMatch, SearchRequestMode, TOOL_SCHEMAS, TextAppendRequest, TextPutRequest,
+    TextReadRequest, TextReadResult,
 };
 use engram_data::{
     Address, Committer, CurrentState, KeywordRequest, LiteralQuery, LogStore, Projector, Source,
@@ -65,9 +66,8 @@ impl Runtime {
     }
 }
 
-/// The tools this face serves. The contract declares eleven; a tool joins
-/// this list in the slice that implements it.
-const EXPOSED_TOOLS: [&str; 9] = [
+/// The eleven agent tools the contract declares.
+const EXPOSED_TOOLS: [&str; 11] = [
     "text_write",
     "text_append",
     "text_read",
@@ -76,6 +76,8 @@ const EXPOSED_TOOLS: [&str; 9] = [
     "media_stat",
     "media_read",
     "search",
+    "item_move",
+    "item_delete",
     "item_history",
 ];
 
@@ -134,7 +136,9 @@ impl EngramMcp {
         arguments: Value,
     ) -> Result<Value, BoundaryError> {
         let verb = match tool {
-            "text_write" | "text_append" | "media_write" => Verb::Write,
+            "text_write" | "text_append" | "media_write" | "item_move" | "item_delete" => {
+                Verb::Write
+            }
             "text_read" | "item_list" | "media_stat" | "media_read" | "search" | "item_history" => {
                 Verb::Read
             }
@@ -338,6 +342,50 @@ impl EngramMcp {
                     request.at_least.as_ref(),
                 )
                 .map_err(|error| BoundaryError::Named(error.code, error.message))?;
+                Ok(to_value(&result))
+            }
+            "item_move" => {
+                let request: ItemMoveRequest = serde_json::from_value(arguments)
+                    .map_err(|error| BoundaryError::InvalidRequest(error.to_string()))?;
+                let envelope = Envelope {
+                    kind: MutationKind::ItemMove,
+                    item_id: ItemId::try_from(runtime.committer.mint_item_id())
+                        .map_err(|error| BoundaryError::InvalidRequest(error.to_string()))?,
+                    path: request.from.clone(),
+                    payload: Payload::Move {
+                        to: request.to.clone(),
+                    },
+                    based_on: request.based_on.clone(),
+                    attribution: attribution(&principal.subject, tool),
+                };
+                let result = runtime.committer.submit(
+                    &tenant,
+                    request.operation_id.clone(),
+                    &Batch {
+                        envelopes: vec![envelope],
+                    },
+                );
+                Ok(to_value(&result))
+            }
+            "item_delete" => {
+                let request: ItemDeleteRequest = serde_json::from_value(arguments)
+                    .map_err(|error| BoundaryError::InvalidRequest(error.to_string()))?;
+                let envelope = Envelope {
+                    kind: MutationKind::ItemDelete,
+                    item_id: ItemId::try_from(runtime.committer.mint_item_id())
+                        .map_err(|error| BoundaryError::InvalidRequest(error.to_string()))?,
+                    path: request.path.clone(),
+                    payload: Payload::Delete,
+                    based_on: request.based_on.clone(),
+                    attribution: attribution(&principal.subject, tool),
+                };
+                let result = runtime.committer.submit(
+                    &tenant,
+                    request.operation_id.clone(),
+                    &Batch {
+                        envelopes: vec![envelope],
+                    },
+                );
                 Ok(to_value(&result))
             }
             "item_history" => {

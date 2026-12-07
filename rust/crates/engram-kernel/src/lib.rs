@@ -33,6 +33,11 @@ pub enum MutationKind {
     TextPut,
     TextAppend,
     MediaPut,
+    /// Give the item at the envelope's path another path. Text and media
+    /// alike; the item keeps its id and value.
+    ItemMove,
+    /// Delete the item at the envelope's path, leaving its tombstone.
+    ItemDelete,
 }
 
 #[derive(Clone, Debug)]
@@ -49,6 +54,10 @@ pub enum Payload {
         digest: Digest,
         title: Option<String>,
     },
+    Move {
+        to: Path,
+    },
+    Delete,
 }
 
 /// Who asked, how, and when. Recorded in the log; never part of the
@@ -84,10 +93,19 @@ pub struct ItemView {
     pub value: ItemValue,
 }
 
+/// The value an item holds. A move carries it to the new path unchanged,
+/// so media brings its metadata.
 #[derive(Clone, Debug)]
 pub enum ItemValue {
-    Text { body: String },
-    Media,
+    Text {
+        body: String,
+    },
+    Media {
+        media_type: String,
+        size: u64,
+        digest: Digest,
+        title: Option<String>,
+    },
 }
 
 /// The session's next step: another need, or the final verdict.
@@ -99,9 +117,14 @@ pub enum Step {
 
 #[derive(Clone, Debug)]
 pub enum Verdict {
+    /// Every envelope is admissible. `settled` names, per envelope and in
+    /// order, the item it concerns and the version that item ends at. An
+    /// envelope whose requested state already held settles without an
+    /// effect, so an accept may carry no effects at all.
     Accept {
         effects: Vec<AtomicOp>,
         warnings: Vec<Warning>,
+        settled: Vec<Settled>,
     },
     Reject {
         violations: Vec<Violation>,
@@ -115,10 +138,24 @@ pub struct Violation {
     pub message: String,
 }
 
-/// The only effects this slice produces.
+/// Where one envelope leaves its item.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Settled {
+    pub item_id: ItemId,
+    pub version: Version,
+}
+
+/// The effects a verdict can carry: a whole node written, or a node
+/// deleted. A move is a put at another path.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum AtomicOp {
     PutNode(Node),
+    /// The item's tombstone: its last version, at the path it had.
+    DeleteNode {
+        item_id: ItemId,
+        path: Path,
+        version: Version,
+    },
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]

@@ -138,6 +138,8 @@ pub fn canonical_batch(envelopes: &[Envelope]) -> Vec<CanonicalEnvelope> {
                     digest: digest.to_string(),
                     title: title.clone(),
                 },
+                Payload::Move { to } => CanonicalPayload::Move { to: to.clone() },
+                Payload::Delete => CanonicalPayload::Delete,
             },
             based_on: envelope.based_on.clone(),
         })
@@ -176,6 +178,8 @@ fn kind_name(kind: MutationKind) -> &'static str {
         MutationKind::TextPut => "text_put",
         MutationKind::TextAppend => "text_append",
         MutationKind::MediaPut => "media_put",
+        MutationKind::ItemMove => "item_move",
+        MutationKind::ItemDelete => "item_delete",
     }
 }
 

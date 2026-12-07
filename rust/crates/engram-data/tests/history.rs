@@ -119,7 +119,14 @@ fn drive(rig: &Rig, model: &Model, op: &Op) -> SubmitResult {
             *media,
             model.resolve_base(PATHS[*path], *base),
         ),
-        Op::Move { .. } | Op::Delete { .. } => unreachable!("not in this vocabulary yet"),
+        Op::Move { from, to, base } => rig.move_item(
+            PATHS[*from],
+            PATHS[*to],
+            model.resolve_base(PATHS[*from], *base),
+        ),
+        Op::Delete { path, base } => {
+            rig.delete(PATHS[*path], model.resolve_base(PATHS[*path], *base))
+        }
     }
 }
 
@@ -134,7 +141,7 @@ fn any_sequence_leaves_contiguous_rows_that_match_the_model() {
         let mut model = Model::default();
         // Model item number to the item id the committer minted for it.
         let mut ids: Vec<String> = Vec::new();
-        for (step, op) in generate(seed, STEPS, Vocabulary::Writes).iter().enumerate() {
+        for (step, op) in generate(seed, STEPS, Vocabulary::Full).iter().enumerate() {
             let result = drive(&rig, &model, op);
             let expected = model.apply(op);
             let context = format!("seed {seed} step {step} {op:?}");
@@ -145,6 +152,15 @@ fn any_sequence_leaves_contiguous_rows_that_match_the_model() {
                     }
                     assert_eq!(receipt.item_id.to_string(), ids[*item], "{context}");
                     assert_eq!(receipt.version.get(), *version, "{context}");
+                }
+                (
+                    SubmitResult::Unchanged {
+                        item_id, version, ..
+                    },
+                    Outcome::Unchanged { item, version: at },
+                ) => {
+                    assert_eq!(item_id.to_string(), ids[*item], "{context}");
+                    assert_eq!(version.get(), *at, "{context}");
                 }
                 (SubmitResult::Rejected { violations }, Outcome::Rejected(code)) => {
                     assert_eq!(violations.len(), 1, "{context}");
@@ -199,7 +215,7 @@ fn refolding_the_log_reproduces_the_running_state() {
     for seed in 0..SEEDS {
         let rig = Rig::new();
         let mut model = Model::default();
-        for op in &generate(seed, STEPS, Vocabulary::Writes) {
+        for op in &generate(seed, STEPS, Vocabulary::Full) {
             drive(&rig, &model, op);
             model.apply(op);
         }

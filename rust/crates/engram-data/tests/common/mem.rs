@@ -337,6 +337,26 @@ impl Rig {
         ))
     }
 
+    pub fn move_item(&self, from: &str, to: &str, based_on: Option<u64>) -> SubmitResult {
+        self.submit(self.envelope(
+            MutationKind::ItemMove,
+            from,
+            Payload::Move { to: path(to) },
+            based_on,
+            "tool:item_move",
+        ))
+    }
+
+    pub fn delete(&self, at: &str, based_on: Option<u64>) -> SubmitResult {
+        self.submit(self.envelope(
+            MutationKind::ItemDelete,
+            at,
+            Payload::Delete,
+            based_on,
+            "tool:item_delete",
+        ))
+    }
+
     /// The state a restarted process would fold from this log alone.
     pub fn refold(&self) -> CurrentState {
         load(&tenant(), self.log.as_ref(), &MemStates::default()).unwrap()

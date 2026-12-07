@@ -28,6 +28,8 @@ TOOLS = [
     "media_stat",
     "media_read",
     "search",
+    "item_move",
+    "item_delete",
     "item_history",
 ]
 

@@ -3,15 +3,19 @@
 //! A session asks the host for the current view of each path it has not yet
 //! seen, decides each envelope against a model, and returns one verdict for
 //! the whole batch: every accepted effect or every named violation.
+//!
+//! The session keeps one view per path: the host's answer first, then what
+//! this batch's own effects left there. A path a delete or a move vacated is
+//! known to be empty, so a later envelope in the batch sees it free.
 
 use std::collections::BTreeMap;
 use std::num::NonZeroU64;
 
-use engram_contract::{ErrorCode, Path, Version};
+use engram_contract::{ErrorCode, ItemId, Path, Version};
 
 use crate::{
     ActiveModel, AtomicOp, Batch, Envelope, ItemValue, ItemView, MutationKind, Need, Node,
-    NodeValue, Payload, Step, Supplied, Verdict, Violation,
+    NodeValue, Payload, Settled, Step, Supplied, Verdict, Violation,
 };
 
 /// Open a decision session over a batch.
@@ -21,8 +25,9 @@ pub fn start(model: &ActiveModel, batch: &Batch) -> Session {
         envelopes: batch.envelopes.clone(),
         index: 0,
         awaiting: None,
-        overlay: BTreeMap::new(),
+        views: BTreeMap::new(),
         effects: Vec::new(),
+        settled: Vec::new(),
         violations: Vec::new(),
     }
 }
@@ -32,55 +37,73 @@ pub struct Session {
     envelopes: Vec<Envelope>,
     /// Next envelope that still needs a decision.
     index: usize,
-    /// Envelope whose `Need` is outstanding, if any.
-    awaiting: Option<usize>,
-    /// Items this session has already decided to write.
-    overlay: BTreeMap<Path, ItemView>,
+    /// The path whose view the host has been asked for, if any.
+    awaiting: Option<Path>,
+    /// What each known path holds now; `None` is an empty path.
+    views: BTreeMap<Path, Option<ItemView>>,
     effects: Vec<AtomicOp>,
+    settled: Vec<Settled>,
     violations: Vec<Violation>,
 }
+
+/// What one admissible envelope comes to.
+enum Settles {
+    /// Write a whole node. A move also vacates the path it left.
+    Put { node: Node, vacates: Option<Path> },
+    Delete {
+        item_id: ItemId,
+        path: Path,
+        version: Version,
+    },
+    /// The requested state already holds.
+    Unchanged { item_id: ItemId, version: Version },
+}
+
+/// Deciding an envelope either settles, is refused, or first needs the view
+/// of one more path.
+type Attempt = Result<Result<Settles, Violation>, Path>;
 
 impl Session {
     /// Advance the session. Returns one more need, or the final verdict.
     pub fn step(&mut self, supplied: Supplied) -> Step {
-        if let Some(index) = self.awaiting.take() {
-            let view = match supplied {
-                Supplied::Item(view) => view,
+        if let Some(path) = self.awaiting.take() {
+            match supplied {
+                Supplied::Item(view) => {
+                    self.views.insert(path, view);
+                }
                 Supplied::Missing => {
                     self.violations.push(Violation {
                         code: ErrorCode::Internal,
-                        path: self.envelopes[index].path.clone(),
+                        path: self.envelopes[self.index].path.clone(),
                         message: "the host could not supply the current item".to_owned(),
                     });
-                    self.index = index + 1;
-                    return self.advance();
+                    self.index += 1;
                 }
-            };
-            self.decide(index, view);
-            self.index = index + 1;
+            }
         }
         self.advance()
     }
 
     fn advance(&mut self) -> Step {
         while self.index < self.envelopes.len() {
-            let envelope = &self.envelopes[self.index];
-            if let Some(view) = self.overlay.get(&envelope.path).cloned() {
-                self.decide(self.index, Some(view));
-                self.index += 1;
-                continue;
+            match self.attempt(&self.envelopes[self.index]) {
+                Err(path) => {
+                    self.awaiting = Some(path.clone());
+                    return Step::Need(vec![Need::ItemByPath {
+                        domain: self.model.domain.clone(),
+                        path,
+                    }]);
+                }
+                Ok(Ok(settles)) => self.settle(settles),
+                Ok(Err(violation)) => self.violations.push(violation),
             }
-            let need = Need::ItemByPath {
-                domain: self.model.domain.clone(),
-                path: envelope.path.clone(),
-            };
-            self.awaiting = Some(self.index);
-            return Step::Need(vec![need]);
+            self.index += 1;
         }
         if self.violations.is_empty() {
             Step::Done(Verdict::Accept {
                 effects: std::mem::take(&mut self.effects),
                 warnings: Vec::new(),
+                settled: std::mem::take(&mut self.settled),
             })
         } else {
             Step::Done(Verdict::Reject {
@@ -89,24 +112,150 @@ impl Session {
         }
     }
 
-    fn decide(&mut self, index: usize, current: Option<ItemView>) {
-        match decide_one(&self.model, &self.envelopes[index], current) {
-            Ok(node) => {
-                self.overlay.insert(
+    /// The view of a path, or the path itself when the host must be asked.
+    fn known(&self, path: &Path) -> Result<Option<&ItemView>, Path> {
+        match self.views.get(path) {
+            Some(view) => Ok(view.as_ref()),
+            None => Err(path.clone()),
+        }
+    }
+
+    fn attempt(&self, envelope: &Envelope) -> Attempt {
+        let current = self.known(&envelope.path)?;
+        Ok(match (envelope.kind, &envelope.payload) {
+            (MutationKind::ItemDelete, Payload::Delete) => {
+                let Some(view) = current else {
+                    return Ok(Err(violation(
+                        envelope,
+                        ErrorCode::NotFound,
+                        "the path holds no item",
+                    )));
+                };
+                check_base(envelope, &view.version).map(|()| Settles::Delete {
+                    item_id: view.item_id.clone(),
+                    path: envelope.path.clone(),
+                    version: bump(&view.version),
+                })
+            }
+            (MutationKind::ItemMove, Payload::Move { to }) => {
+                // The order of refusals is fixed: source, base, target.
+                let Some(view) = current else {
+                    return Ok(Err(violation(
+                        envelope,
+                        ErrorCode::NotFound,
+                        "the path holds no item",
+                    )));
+                };
+                if let Err(conflict) = check_base(envelope, &view.version) {
+                    return Ok(Err(conflict));
+                }
+                if to == &envelope.path {
+                    return Ok(Ok(Settles::Unchanged {
+                        item_id: view.item_id.clone(),
+                        version: view.version.clone(),
+                    }));
+                }
+                if self.known(to)?.is_some() {
+                    return Ok(Err(violation(
+                        envelope,
+                        ErrorCode::PathOccupied,
+                        format!(
+                            "the target path {} holds another item",
+                            String::from(to.clone())
+                        ),
+                    )));
+                }
+                Ok(Settles::Put {
+                    node: Node {
+                        item_id: view.item_id.clone(),
+                        path: to.clone(),
+                        value: node_value(&view.value),
+                        version: bump(&view.version),
+                    },
+                    vacates: Some(envelope.path.clone()),
+                })
+            }
+            _ => decide_one(&self.model, envelope, current.cloned()).map(|node| Settles::Put {
+                node,
+                vacates: None,
+            }),
+        })
+    }
+
+    fn settle(&mut self, settles: Settles) {
+        match settles {
+            Settles::Put { node, vacates } => {
+                if let Some(left) = vacates {
+                    self.views.insert(left, None);
+                }
+                self.views.insert(
                     node.path.clone(),
-                    ItemView {
+                    Some(ItemView {
                         item_id: node.item_id.clone(),
                         version: node.version.clone(),
-                        value: match &node.value {
-                            NodeValue::Text { body } => ItemValue::Text { body: body.clone() },
-                            NodeValue::Media { .. } => ItemValue::Media,
-                        },
-                    },
+                        value: item_value(&node.value),
+                    }),
                 );
+                self.settled.push(Settled {
+                    item_id: node.item_id.clone(),
+                    version: node.version.clone(),
+                });
                 self.effects.push(AtomicOp::PutNode(node));
             }
-            Err(violation) => self.violations.push(violation),
+            Settles::Delete {
+                item_id,
+                path,
+                version,
+            } => {
+                self.views.insert(path.clone(), None);
+                self.settled.push(Settled {
+                    item_id: item_id.clone(),
+                    version: version.clone(),
+                });
+                self.effects.push(AtomicOp::DeleteNode {
+                    item_id,
+                    path,
+                    version,
+                });
+            }
+            Settles::Unchanged { item_id, version } => {
+                self.settled.push(Settled { item_id, version });
+            }
         }
+    }
+}
+
+fn node_value(value: &ItemValue) -> NodeValue {
+    match value {
+        ItemValue::Text { body } => NodeValue::Text { body: body.clone() },
+        ItemValue::Media {
+            media_type,
+            size,
+            digest,
+            title,
+        } => NodeValue::Media {
+            media_type: media_type.clone(),
+            size: *size,
+            digest: digest.clone(),
+            title: title.clone(),
+        },
+    }
+}
+
+fn item_value(value: &NodeValue) -> ItemValue {
+    match value {
+        NodeValue::Text { body } => ItemValue::Text { body: body.clone() },
+        NodeValue::Media {
+            media_type,
+            size,
+            digest,
+            title,
+        } => ItemValue::Media {
+            media_type: media_type.clone(),
+            size: *size,
+            digest: digest.clone(),
+            title: title.clone(),
+        },
     }
 }
 
@@ -122,8 +271,22 @@ fn bump(version: &Version) -> Version {
     Version::from(NonZeroU64::new(version.get() + 1).expect("versions do not overflow"))
 }
 
-fn over_limit(body: &str, limit: u64) -> bool {
-    body.len() as u64 > limit
+/// A body over the declared limit is refused by name, never truncated.
+fn within_limit(
+    model: &ActiveModel,
+    envelope: &Envelope,
+    body: &str,
+    what: &str,
+) -> Result<(), Violation> {
+    let limit = model.limits.text_body_bytes;
+    if body.len() as u64 > limit {
+        return Err(violation(
+            envelope,
+            ErrorCode::BodyTooLarge,
+            format!("{what} {} bytes; the limit is {limit}", body.len()),
+        ));
+    }
+    Ok(())
 }
 
 /// Decide one envelope against its current view.
@@ -134,17 +297,7 @@ pub fn decide_one(
 ) -> Result<Node, Violation> {
     match (&envelope.kind, &envelope.payload, current) {
         (MutationKind::TextPut, Payload::Text { body }, None) => {
-            if over_limit(body, model.limits.text_body_bytes) {
-                return Err(violation(
-                    envelope,
-                    ErrorCode::BodyTooLarge,
-                    format!(
-                        "body is {} bytes; the limit is {}",
-                        body.len(),
-                        model.limits.text_body_bytes
-                    ),
-                ));
-            }
+            within_limit(model, envelope, body, "body is")?;
             Ok(Node {
                 item_id: envelope.item_id.clone(),
                 path: envelope.path.clone(),
@@ -153,24 +306,14 @@ pub fn decide_one(
             })
         }
         (MutationKind::TextPut, Payload::Text { body }, Some(view)) => match view.value {
-            ItemValue::Media => Err(violation(
+            ItemValue::Media { .. } => Err(violation(
                 envelope,
                 ErrorCode::PathOccupied,
                 "the path holds media",
             )),
             ItemValue::Text { .. } => {
                 check_base(envelope, &view.version)?;
-                if over_limit(body, model.limits.text_body_bytes) {
-                    return Err(violation(
-                        envelope,
-                        ErrorCode::BodyTooLarge,
-                        format!(
-                            "body is {} bytes; the limit is {}",
-                            body.len(),
-                            model.limits.text_body_bytes
-                        ),
-                    ));
-                }
+                within_limit(model, envelope, body, "body is")?;
                 Ok(Node {
                     item_id: view.item_id.clone(),
                     path: envelope.path.clone(),
@@ -186,24 +329,14 @@ pub fn decide_one(
         )),
         (MutationKind::TextAppend, Payload::TextAppend { addition }, Some(view)) => {
             match view.value {
-                ItemValue::Media => Err(violation(
+                ItemValue::Media { .. } => Err(violation(
                     envelope,
                     ErrorCode::WrongKind,
                     "the path holds media, not text",
                 )),
                 ItemValue::Text { body } => {
                     let appended = format!("{body}{addition}");
-                    if over_limit(&appended, model.limits.text_body_bytes) {
-                        return Err(violation(
-                            envelope,
-                            ErrorCode::BodyTooLarge,
-                            format!(
-                                "the appended body would be {} bytes; the limit is {}",
-                                appended.len(),
-                                model.limits.text_body_bytes
-                            ),
-                        ));
-                    }
+                    within_limit(model, envelope, &appended, "the appended body would be")?;
                     Ok(Node {
                         item_id: view.item_id.clone(),
                         path: envelope.path.clone(),
@@ -252,7 +385,7 @@ pub fn decide_one(
                         ErrorCode::PathOccupied,
                         "the path holds text",
                     )),
-                    ItemValue::Media => {
+                    ItemValue::Media { .. } => {
                         check_base(envelope, &view.version)?;
                         Ok(Node {
                             item_id: view.item_id.clone(),
@@ -387,6 +520,15 @@ mod tests {
         }))
     }
 
+    fn media_value() -> ItemValue {
+        ItemValue::Media {
+            media_type: "image/png".to_owned(),
+            size: 4,
+            digest: Digest::try_from(format!("sha256:{}", "a".repeat(64)).as_str()).unwrap(),
+            title: None,
+        }
+    }
+
     fn text(body: &str) -> ItemValue {
         ItemValue::Text {
             body: body.to_owned(),
@@ -405,7 +547,9 @@ mod tests {
 
     fn accept(step: Step) -> (Vec<AtomicOp>, Vec<engram_contract::Warning>) {
         match step {
-            Step::Done(Verdict::Accept { effects, warnings }) => (effects, warnings),
+            Step::Done(Verdict::Accept {
+                effects, warnings, ..
+            }) => (effects, warnings),
             other => panic!("expected accept, got {other:?}"),
         }
     }
@@ -536,7 +680,7 @@ mod tests {
         let violations = reject(finish(
             &model(1024),
             &case(vec![append("x")]),
-            item(version(1), ItemValue::Media),
+            item(version(1), media_value()),
         ));
         assert_eq!(violations[0].code, ErrorCode::WrongKind);
     }
@@ -546,7 +690,7 @@ mod tests {
         let violations = reject(finish(
             &model(1024),
             &case(vec![put("x", None)]),
-            item(version(1), ItemValue::Media),
+            item(version(1), media_value()),
         ));
         assert_eq!(violations[0].code, ErrorCode::PathOccupied);
     }
