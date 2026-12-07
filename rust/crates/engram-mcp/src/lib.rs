@@ -11,12 +11,12 @@ use std::sync::{Arc, RwLock};
 use engram_boundary::{BoundaryError, Principal, Tokens, Verb, authorize};
 use engram_contract::{
     ErrorCode, ItemId, ItemListRequest, ItemListResult, MediaPutRequest, MediaRangeRequest,
-    MediaStatRequest, SearchRequest, SearchRequestMode, TOOL_SCHEMAS, TextAppendRequest,
-    TextPutRequest, TextReadRequest, TextReadResult,
+    MediaStatRequest, SearchRequest, SearchRequestMatch, SearchRequestMode, TOOL_SCHEMAS,
+    TextAppendRequest, TextPutRequest, TextReadRequest, TextReadResult,
 };
 use engram_data::{
-    Committer, CurrentState, LiteralQuery, list_items, read_media_range, read_text_range,
-    search_literal, stat_media,
+    Committer, CurrentState, KeywordRequest, LiteralQuery, Projector, list_items, read_media_range,
+    read_text_range, search_keyword, search_literal, stat_media,
 };
 use engram_kernel::{Attribution, Batch, Envelope, MutationKind, Payload};
 use http::request::Parts;
@@ -31,6 +31,7 @@ use serde_json::{Value, json};
 pub struct TenantRuntime {
     pub committer: Committer,
     pub state: Arc<RwLock<CurrentState>>,
+    pub projector: Option<Arc<Projector>>,
 }
 
 /// The tenants this daemon serves, keyed by tenant id.
@@ -207,27 +208,49 @@ impl EngramMcp {
                 let request: SearchRequest = serde_json::from_value(arguments)
                     .map_err(|error| BoundaryError::InvalidRequest(error.to_string()))?;
                 let mode = request.mode.unwrap_or(SearchRequestMode::Keyword);
-                if mode != SearchRequestMode::Literal {
-                    return Err(BoundaryError::Named(
-                        ErrorCode::Unsupported,
-                        "no keyword index provider is installed; literal mode is available"
-                            .to_owned(),
+                if mode == SearchRequestMode::Literal && request.match_.is_some() {
+                    return Err(BoundaryError::InvalidRequest(
+                        "match applies to keyword mode only".to_owned(),
                     ));
                 }
                 let limit = request.limit.map(|limit| limit.get()).unwrap_or(10);
                 let state = runtime.state.read().map_err(|_| {
                     BoundaryError::InvalidRequest("the current state lock is poisoned".to_owned())
                 })?;
-                let result = search_literal(
-                    &state,
-                    &LiteralQuery {
-                        text: request.query.to_string(),
-                        prefix: request.prefix.clone(),
-                        cursor: request.cursor.clone(),
-                        limit,
-                    },
-                    request.at_least.as_ref(),
-                )
+                let result = match mode {
+                    SearchRequestMode::Literal => search_literal(
+                        &state,
+                        &LiteralQuery {
+                            text: request.query.to_string(),
+                            prefix: request.prefix.clone(),
+                            cursor: request.cursor.clone(),
+                            limit,
+                        },
+                        request.at_least.as_ref(),
+                    ),
+                    SearchRequestMode::Keyword => {
+                        let Some(projector) = &runtime.projector else {
+                            return Err(BoundaryError::Named(
+                                ErrorCode::Unsupported,
+                                "no keyword index provider is installed; literal mode is available"
+                                    .to_owned(),
+                            ));
+                        };
+                        search_keyword(
+                            &state,
+                            projector,
+                            &tenant,
+                            &KeywordRequest {
+                                text: request.query.to_string(),
+                                all_terms: request.match_ != Some(SearchRequestMatch::Any),
+                                prefix: request.prefix.clone(),
+                                cursor: request.cursor.clone(),
+                                limit,
+                            },
+                            request.at_least.as_ref(),
+                        )
+                    }
+                }
                 .map_err(|error| BoundaryError::Named(error.code, error.message))?;
                 Ok(to_value(&result))
             }

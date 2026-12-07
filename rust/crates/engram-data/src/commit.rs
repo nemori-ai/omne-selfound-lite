@@ -19,6 +19,7 @@ use engram_kernel::{
 
 use crate::current::CurrentState;
 use crate::ports::{ContentError, ContentStore, LogStore, StateStore};
+use crate::project::Projector;
 use crate::record::{
     AttributionRecord, LogRecord, RecordedEffect, RecordedValue, canonical_batch, fingerprint,
 };
@@ -44,6 +45,7 @@ pub struct Committer {
     model: ActiveModel,
     state: Arc<RwLock<CurrentState>>,
     ids: Arc<dyn IdSource>,
+    projector: Option<Arc<Projector>>,
 }
 
 impl Committer {
@@ -62,7 +64,13 @@ impl Committer {
             model,
             state,
             ids,
+            projector: None,
         }
+    }
+
+    /// Attach the keyword projector. Without one the write path is unchanged.
+    pub fn set_projector(&mut self, projector: Arc<Projector>) {
+        self.projector = Some(projector);
     }
 
     pub fn model(&self) -> &ActiveModel {
@@ -228,6 +236,13 @@ impl Committer {
                 code: WarningCode::try_from("snapshot_stale").expect("the code is non-empty"),
                 message: format!("the current state was not saved: {error:?}"),
             });
+        }
+
+        if let Some(projector) = &self.projector
+            && let Some(warning) =
+                projector.after_commit(tenant, self.log.as_ref(), position.clone())
+        {
+            receipt.warnings.push(warning);
         }
 
         let _ = &guard;

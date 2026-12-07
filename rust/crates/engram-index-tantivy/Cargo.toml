@@ -1,0 +1,19 @@
+[package]
+name = "engram-index-tantivy"
+version = "0.1.0"
+edition.workspace = true
+rust-version.workspace = true
+description = "The keyword side-band: charabia analysis over a tantivy index."
+
+[dependencies]
+engram-contract.workspace = true
+engram-data.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+tantivy = "0.27.0"
+charabia = "0.10.0"
+zhconv = "0.4.2"
+unicode-normalization = "0.1.26"
+
+[dev-dependencies]
+tempfile.workspace = true

@@ -6,12 +6,14 @@
 
 use engram_contract::{
     ByteRange, Coverage, CoverageReadiness, ErrorCode, Path, Position, SearchHit, SearchResult,
-    SearchResultMode, Snippet,
+    SearchResultMode, Snippet, TenantId,
 };
 use serde::{Deserialize, Serialize};
 
 use crate::current::{CurrentState, ItemKind};
 use crate::passage::passages;
+use crate::ports::{IndexError, KeywordQuery};
+use crate::project::{Projector, Readiness, readiness};
 use crate::read::ReadError;
 
 /// The default page size when the caller does not name one.
@@ -236,4 +238,220 @@ fn snippet(
             end: window_end as u64,
         },
     )
+}
+
+/// A keyword request, after the wire shape has been parsed.
+pub struct KeywordRequest {
+    pub text: String,
+    pub all_terms: bool,
+    pub prefix: Option<Path>,
+    pub cursor: Option<String>,
+    pub limit: u64,
+}
+
+#[derive(Debug, Serialize, Deserialize)]
+struct OffsetCursor {
+    offset: u64,
+}
+
+fn encode_offset(offset: u64) -> String {
+    serde_json::to_string(&OffsetCursor { offset }).expect("a cursor is serializable")
+}
+
+fn decode_offset(raw: &str) -> Result<u64, ReadError> {
+    let cursor: OffsetCursor = serde_json::from_str(raw).map_err(|error| {
+        ReadError::new(ErrorCode::InvalidRequest, format!("bad cursor: {error}"))
+    })?;
+    Ok(cursor.offset)
+}
+
+/// Run a keyword search through the side-band.
+///
+/// Admission order is request, readiness, position, execution. Candidates
+/// are reviewed against current state before they become hits; a page that
+/// is short after review is back-filled, at most [`MAX_BACKFILL_ROUNDS`]
+/// times. `total` is the index's match count at its watermark.
+pub fn search_keyword(
+    state: &CurrentState,
+    projector: &Projector,
+    tenant: &TenantId,
+    query: &KeywordRequest,
+    at_least: Option<&Position>,
+) -> Result<SearchResult, ReadError> {
+    admit(query.text.is_empty(), &query.text, query.limit)?;
+    let readiness = readiness(projector, state, tenant).map_err(|error| match error {
+        IndexError::Corrupt(detail) => ReadError::new(ErrorCode::Degraded, detail),
+        other => ReadError::new(
+            ErrorCode::Degraded,
+            format!("the keyword index is unusable: {other:?}"),
+        ),
+    })?;
+    // A keyword result reflects the index watermark, not the materialized
+    // head: that is what makes "stale" observable and `at_least` honest.
+    let indexed_through = projector
+        .mark(tenant)
+        .map_err(|error| ReadError::new(ErrorCode::Degraded, format!("{error:?}")))?
+        .map(|mark| mark.watermark)
+        .unwrap_or_else(|| Position::from(0u64));
+    if let Some(requested) = at_least
+        && requested.0 > indexed_through.0
+    {
+        return Ok(SearchResult::NotCaughtUp {
+            requested: requested.clone(),
+            watermark: indexed_through,
+        });
+    }
+    let mut offset = match &query.cursor {
+        Some(raw) => decode_offset(raw)?,
+        None => 0,
+    };
+    let mut hits: Vec<SearchHit> = Vec::new();
+    let mut total = 0u64;
+    let want = query.limit.saturating_mul(2);
+    for round in 0..MAX_BACKFILL_ROUNDS {
+        let page = projector
+            .index()
+            .search(
+                tenant,
+                &KeywordQuery {
+                    text: query.text.clone(),
+                    all_terms: query.all_terms,
+                    prefix: query.prefix.clone(),
+                    offset,
+                    limit: want,
+                },
+            )
+            .map_err(|error| match error {
+                IndexError::NoTerms => ReadError::new(
+                    ErrorCode::InvalidRequest,
+                    "the query carries no indexable terms",
+                ),
+                other => ReadError::new(
+                    ErrorCode::Degraded,
+                    format!("the keyword index failed: {other:?}"),
+                ),
+            })?;
+        total = page.total;
+        let mut consumed = 0u64;
+        for candidate in &page.candidates {
+            consumed += 1;
+            if let Some(hit) = review(state, projector, query, candidate) {
+                hits.push(hit);
+                if hits.len() as u64 == query.limit {
+                    break;
+                }
+            }
+        }
+        // The cursor advances past every candidate this page examined, not
+        // past the whole fetched window: a page that stopped at the limit
+        // must not skip the candidates it never looked at.
+        offset += consumed;
+        let exhausted = consumed < want || offset >= total;
+        if hits.len() as u64 == query.limit || exhausted || round + 1 == MAX_BACKFILL_ROUNDS {
+            break;
+        }
+    }
+    let partial = offset < total;
+    let next = partial.then(|| encode_offset(offset));
+    Ok(SearchResult::Served {
+        mode: SearchResultMode::Keyword,
+        hits,
+        total,
+        partial,
+        next,
+        position: indexed_through,
+        coverage: Coverage {
+            head: state.watermark.clone(),
+            readiness: CoverageReadiness::from(match readiness {
+                Readiness::Ready => Readiness::Ready,
+                Readiness::Stale => Readiness::Stale,
+            }),
+        },
+    })
+}
+
+/// The most rounds one page may spend back-filling.
+pub const MAX_BACKFILL_ROUNDS: usize = 4;
+
+fn admit(empty: bool, text: &str, limit: u64) -> Result<(), ReadError> {
+    if empty {
+        return Err(ReadError::new(
+            ErrorCode::InvalidRequest,
+            "a search query must not be empty",
+        ));
+    }
+    if text.len() > MAX_QUERY_BYTES {
+        return Err(ReadError::new(
+            ErrorCode::QueryTooLarge,
+            format!(
+                "the query is {} bytes; the limit is {MAX_QUERY_BYTES}",
+                text.len()
+            ),
+        ));
+    }
+    if limit == 0 || limit > MAX_LIMIT {
+        return Err(ReadError::new(
+            ErrorCode::LimitTooLarge,
+            format!("the limit is {limit}; it must be between 1 and {MAX_LIMIT}"),
+        ));
+    }
+    Ok(())
+}
+
+/// Review one candidate against current state. A stale version, a non-text
+/// item, or a range that no longer fits is dropped silently: the candidate
+/// page is not authority.
+fn review(
+    state: &CurrentState,
+    projector: &Projector,
+    query: &KeywordRequest,
+    candidate: &crate::ports::Candidate,
+) -> Option<SearchHit> {
+    let item = state.items.get(&candidate.item_id)?;
+    if item.kind != ItemKind::Text || item.version != candidate.version {
+        return None;
+    }
+    let body = item.body.as_deref()?;
+    let start = candidate.start as usize;
+    let end = candidate.end as usize;
+    if start > end || end >= body.len() {
+        return None;
+    }
+    if !body.is_char_boundary(start) || !body.is_char_boundary(end + 1) {
+        return None;
+    }
+    let passage = &body[start..=end];
+    let spans: Vec<(u64, u64)> = projector
+        .index()
+        .spans(&query.text, passage)
+        .into_iter()
+        .map(|(span_start, span_end)| (span_start + candidate.start, span_end + candidate.start))
+        .collect();
+    let first = spans
+        .first()
+        .copied()
+        .unwrap_or((candidate.start, candidate.end));
+    let (snippet_text, snippet_range) = snippet(body, candidate.start, candidate.end, first);
+    Some(SearchHit {
+        item_id: candidate.item_id.clone(),
+        path: item.path.clone(),
+        version: item.version.clone(),
+        range: ByteRange {
+            start: candidate.start,
+            end: candidate.end,
+        },
+        snippet: Snippet {
+            text: snippet_text,
+            range: snippet_range,
+        },
+        match_ranges: spans
+            .iter()
+            .take(MAX_MATCH_RANGES)
+            .map(|(start, end)| ByteRange {
+                start: *start,
+                end: *end,
+            })
+            .collect(),
+        score: Some(f64::from(candidate.score)),
+    })
 }

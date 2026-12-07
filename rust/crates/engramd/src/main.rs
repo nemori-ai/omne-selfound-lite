@@ -9,7 +9,8 @@ use std::process::ExitCode;
 use std::sync::{Arc, RwLock};
 
 use engram_boundary::{Tokens, content::ContentState, content_router};
-use engram_data::{Committer, UuidIds, load};
+use engram_data::{Committer, KeywordIndex, Projector, UuidIds, load};
+use engram_index_tantivy::TantivyIndex;
 use engram_kernel::{ActiveModel, History, Limits, Policy};
 use engram_mcp::{EngramMcp, Runtime, TenantRuntime};
 use engram_store_fs::{FileContent, FileLog, FileState};
@@ -67,6 +68,11 @@ async fn run() -> Result<(), String> {
     let log = Arc::new(FileLog::new(&data_root));
     let states = Arc::new(FileState::new(&data_root));
     let content = Arc::new(FileContent::new(&data_root));
+    let keyword_on = env_flag("ENGRAM_KEYWORD_INDEX", true)?;
+    let projector = keyword_on.then(|| {
+        let index: Arc<dyn KeywordIndex> = Arc::new(TantivyIndex::new(&data_root));
+        Arc::new(Projector::new(index))
+    });
     let mut tenants = BTreeMap::new();
     for grant in tokens.grants() {
         let tenant = grant.tenant.clone();
@@ -77,7 +83,7 @@ async fn run() -> Result<(), String> {
         let current = load(&tenant, log.as_ref(), states.as_ref())
             .map_err(|error| format!("cannot load tenant {tenant_id}: {error:?}"))?;
         let state = Arc::new(RwLock::new(current));
-        let committer = Committer::new(
+        let mut committer = Committer::new(
             log.clone(),
             states.clone(),
             content.clone(),
@@ -85,7 +91,20 @@ async fn run() -> Result<(), String> {
             state.clone(),
             Arc::new(UuidIds),
         );
-        tenants.insert(tenant_id, Arc::new(TenantRuntime { committer, state }));
+        if let Some(projector) = &projector {
+            committer.set_projector(projector.clone());
+            // Startup catch-up: serve only after the side-band has folded the
+            // whole log. A failure leaves it stale rather than blocking.
+            let _ = projector.project(&tenant, log.as_ref(), current_head(&state));
+        }
+        tenants.insert(
+            tenant_id,
+            Arc::new(TenantRuntime {
+                committer,
+                state,
+                projector: projector.clone(),
+            }),
+        );
     }
     let runtime = Arc::new(Runtime::new(tenants, content_base, range_bytes));
     let content_state = ContentState {
@@ -110,6 +129,24 @@ async fn run() -> Result<(), String> {
     axum::serve(listener, router)
         .await
         .map_err(|error| format!("the server stopped: {error}"))
+}
+
+fn current_head(state: &Arc<RwLock<engram_data::CurrentState>>) -> engram_contract::Position {
+    match state.read() {
+        Ok(state) => state.watermark.clone(),
+        Err(_) => engram_contract::Position::from(0u64),
+    }
+}
+
+fn env_flag(name: &str, default: bool) -> Result<bool, String> {
+    match std::env::var(name) {
+        Ok(raw) => match raw.as_str() {
+            "on" => Ok(true),
+            "off" => Ok(false),
+            other => Err(format!("{name} is {other:?}; it must be on or off")),
+        },
+        Err(_) => Ok(default),
+    }
 }
 
 fn env_u64(name: &str, default: u64) -> Result<u64, String> {

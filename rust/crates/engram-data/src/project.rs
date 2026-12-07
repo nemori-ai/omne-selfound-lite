@@ -1,0 +1,190 @@
+//! The projector: a side-band is a fold of the log.
+//!
+//! The projector reads the log from its own manifest watermark in batches
+//! and writes each batch's content and its new watermark in one store
+//! commit. A fingerprint mismatch, an unreadable index, or a watermark past
+//! the log head resets the index and starts over. A failed advance is not a
+//! failed write: the commit stands and the receipt carries `index_behind`.
+
+use std::sync::Arc;
+use std::sync::atomic::{AtomicU32, Ordering};
+
+use engram_contract::{Position, TenantId, Warning, WarningCode};
+
+use crate::current::CurrentState;
+use crate::passage::passages;
+use crate::ports::{IndexError, IndexMark, IndexOp, KeywordIndex, LogStore, PassageDoc};
+use crate::record::{RecordedEffect, RecordedValue};
+
+/// The prefix of the fingerprint the projector writes; the analysis id comes
+/// from the backend.
+const PASSAGE_RULE: &str = "passages-v1";
+/// How many log records one index commit covers.
+pub const PROJECT_BATCH: usize = 256;
+
+pub struct Projector {
+    index: Arc<dyn KeywordIndex>,
+    fingerprint: String,
+    failures: AtomicU32,
+}
+
+impl Projector {
+    pub fn new(index: Arc<dyn KeywordIndex>) -> Self {
+        let fingerprint = format!("{PASSAGE_RULE}:{}", index.analysis());
+        Self {
+            index,
+            fingerprint,
+            failures: AtomicU32::new(0),
+        }
+    }
+
+    pub fn fingerprint(&self) -> &str {
+        &self.fingerprint
+    }
+
+    /// Consecutive failed advances. Search reads this to decide between
+    /// stale and degraded.
+    pub fn failures(&self) -> u32 {
+        self.failures.load(Ordering::SeqCst)
+    }
+
+    pub fn mark(&self, tenant: &TenantId) -> Result<Option<IndexMark>, IndexError> {
+        self.index.mark(tenant)
+    }
+
+    pub fn index(&self) -> &Arc<dyn KeywordIndex> {
+        &self.index
+    }
+
+    /// Advance the index to `head`. Rebuilds it when the mark does not belong
+    /// to this fingerprint, is ahead of the log, or cannot be read.
+    pub fn project(
+        &self,
+        tenant: &TenantId,
+        log: &dyn LogStore,
+        head: Position,
+    ) -> Result<(), IndexError> {
+        let mut mark = self.index.mark(tenant)?;
+        let usable = mark
+            .as_ref()
+            .is_some_and(|mark| mark.fingerprint == self.fingerprint && mark.watermark.0 <= head.0);
+        if !usable {
+            self.index.reset(tenant, &self.fingerprint)?;
+            mark = None;
+        }
+        let mut from = mark.map(|mark| mark.watermark.0).unwrap_or(0);
+        while from < head.0 {
+            let records = log
+                .read(tenant, Position::from(from), PROJECT_BATCH)
+                .map_err(|error| IndexError::Io(format!("{error:?}")))?;
+            if records.is_empty() {
+                break;
+            }
+            let mut ops = Vec::new();
+            let mut last = from;
+            for record in &records {
+                collect_ops(record, &mut ops);
+                last = record.position;
+            }
+            let mark = IndexMark {
+                watermark: Position::from(last),
+                fingerprint: self.fingerprint.clone(),
+            };
+            self.index.apply(tenant, &ops, &mark)?;
+            from = last;
+        }
+        Ok(())
+    }
+
+    /// Advance after a committed write. A failure becomes a warning and a
+    /// counted strike; it never undoes the write.
+    pub fn after_commit(
+        &self,
+        tenant: &TenantId,
+        log: &dyn LogStore,
+        head: Position,
+    ) -> Option<Warning> {
+        match self.project(tenant, log, head) {
+            Ok(()) => {
+                self.failures.store(0, Ordering::SeqCst);
+                None
+            }
+            Err(error) => {
+                let failures = self.failures.fetch_add(1, Ordering::SeqCst) + 1;
+                Some(Warning {
+                    code: WarningCode::try_from("index_behind").expect("the code is non-empty"),
+                    message: format!(
+                        "the keyword index did not advance ({failures} in a row): {error:?}"
+                    ),
+                })
+            }
+        }
+    }
+}
+
+fn collect_ops(record: &crate::record::LogRecord, ops: &mut Vec<IndexOp>) {
+    for effect in &record.effects {
+        let RecordedEffect::PutNode {
+            item_id,
+            path,
+            version,
+            value,
+        } = effect;
+        let RecordedValue::Text { body } = value else {
+            continue;
+        };
+        let passages = passages(body)
+            .into_iter()
+            .map(|passage| PassageDoc {
+                path: path.clone(),
+                version: version.clone(),
+                start: passage.start,
+                end: passage.end,
+                text: body[passage.start as usize..=passage.end as usize].to_owned(),
+            })
+            .collect();
+        ops.push(IndexOp::ReplaceItem {
+            item_id: item_id.clone(),
+            passages,
+        });
+    }
+}
+
+/// The readiness a keyword search reports: the index has caught up, or a
+/// projection attempt failed and matches may be missing.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Readiness {
+    Ready,
+    Stale,
+}
+
+impl From<Readiness> for engram_contract::CoverageReadiness {
+    fn from(readiness: Readiness) -> Self {
+        match readiness {
+            Readiness::Ready => engram_contract::CoverageReadiness::Ready,
+            Readiness::Stale => engram_contract::CoverageReadiness::Stale,
+        }
+    }
+}
+
+/// The admission decision for a keyword search, before any candidate is read.
+pub fn readiness(
+    projector: &Projector,
+    state: &CurrentState,
+    tenant: &TenantId,
+) -> Result<Readiness, IndexError> {
+    if projector.failures() >= 3 {
+        return Err(IndexError::Corrupt(
+            "the keyword index is degraded after repeated failures".to_owned(),
+        ));
+    }
+    let caught_up = match projector.mark(tenant)? {
+        Some(mark) => mark.watermark.0 >= state.watermark.0 && projector.failures() == 0,
+        None => state.watermark.0 == 0 && projector.failures() == 0,
+    };
+    Ok(if caught_up {
+        Readiness::Ready
+    } else {
+        Readiness::Stale
+    })
+}

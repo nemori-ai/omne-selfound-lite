@@ -8,6 +8,7 @@ description = "The engram daemon: one process, loopback bind, MCP face and conte
 [dependencies]
 engram-contract.workspace = true
 engram-data.workspace = true
+engram-index-tantivy.workspace = true
 engram-kernel.workspace = true
 engram-boundary.workspace = true
 engram-mcp.workspace = true

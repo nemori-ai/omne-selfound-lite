@@ -3,7 +3,7 @@
 //! The commit coordinator owns a log port, a state port and (from the media
 //! slice) a content port. Every method takes the tenant first.
 
-use engram_contract::{OperationId, Position, Receipt, TenantId};
+use engram_contract::{OperationId, Path, Position, Receipt, TenantId};
 
 use crate::record::LogRecord;
 
@@ -113,4 +113,81 @@ pub trait StateStore: Send + Sync {
         tenant: &TenantId,
         snapshot: &crate::current::CurrentState,
     ) -> Result<(), StateError>;
+}
+
+/// One passage as the keyword side-band stores it: the body is the passage's
+/// own slice, so the index never needs a second copy of the text.
+#[derive(Clone, Debug)]
+pub struct PassageDoc {
+    pub path: Path,
+    pub version: engram_contract::Version,
+    pub start: u64,
+    pub end: u64,
+    pub text: String,
+}
+
+/// One change to a tenant's keyword index. An empty passage list only drops.
+#[derive(Clone, Debug)]
+pub enum IndexOp {
+    ReplaceItem {
+        item_id: engram_contract::ItemId,
+        passages: Vec<PassageDoc>,
+    },
+}
+
+/// The watermark and analysis a keyword index was built under. Both travel
+/// in one store commit with the content.
+#[derive(Clone, Debug)]
+pub struct IndexMark {
+    pub watermark: Position,
+    pub fingerprint: String,
+}
+
+/// A keyword search, already admitted by the read face.
+#[derive(Clone, Debug)]
+pub struct KeywordQuery {
+    pub text: String,
+    pub all_terms: bool,
+    pub prefix: Option<engram_contract::Path>,
+    pub offset: u64,
+    pub limit: u64,
+}
+
+/// A matched passage before the read face reviews it against current state.
+#[derive(Clone, Debug)]
+pub struct Candidate {
+    pub item_id: engram_contract::ItemId,
+    pub version: engram_contract::Version,
+    pub start: u64,
+    pub end: u64,
+    pub score: f32,
+}
+
+#[derive(Clone, Debug)]
+pub struct CandidatePage {
+    pub candidates: Vec<Candidate>,
+    pub total: u64,
+}
+
+#[derive(Debug)]
+pub enum IndexError {
+    Io(String),
+    Corrupt(String),
+    NoTerms,
+}
+
+/// The keyword side-band. It is a fold of the log, never the authority: a
+/// discarded index is rebuilt from the same position stream.
+pub trait KeywordIndex: Send + Sync {
+    /// The analysis this backend applies, as a stable identifier.
+    fn analysis(&self) -> String;
+    fn mark(&self, tenant: &TenantId) -> Result<Option<IndexMark>, IndexError>;
+    /// Apply the operations in order and record the mark atomically.
+    fn apply(&self, tenant: &TenantId, ops: &[IndexOp], mark: &IndexMark)
+    -> Result<(), IndexError>;
+    /// Leave an empty index at watermark 0 under this fingerprint.
+    fn reset(&self, tenant: &TenantId, fingerprint: &str) -> Result<(), IndexError>;
+    fn search(&self, tenant: &TenantId, query: &KeywordQuery) -> Result<CandidatePage, IndexError>;
+    /// Byte ranges inside `passage` that match the query's terms.
+    fn spans(&self, query: &str, passage: &str) -> Vec<(u64, u64)>;
 }
