@@ -1,6 +1,6 @@
 //! The MCP face.
 //!
-//! Eight tool definitions come from the contract; each call is authenticated
+//! The tool definitions come from the contract; each call is authenticated
 //! from the request's own headers, authorized against the tool's verb, and
 //! then dispatched to the tenant's services. The tool result carries the
 //! contract's own result JSON: no shape is invented here.
@@ -10,13 +10,14 @@ use std::sync::{Arc, RwLock};
 
 use engram_boundary::{BoundaryError, Principal, Tokens, Verb, authorize};
 use engram_contract::{
-    ErrorCode, ItemId, ItemListRequest, ItemListResult, MediaPutRequest, MediaRangeRequest,
-    MediaStatRequest, SearchRequest, SearchRequestMatch, SearchRequestMode, TOOL_SCHEMAS,
-    TextAppendRequest, TextPutRequest, TextReadRequest, TextReadResult,
+    ErrorCode, ItemHistoryRequest, ItemId, ItemListRequest, ItemListResult, MediaPutRequest,
+    MediaRangeRequest, MediaStatRequest, SearchRequest, SearchRequestMatch, SearchRequestMode,
+    TOOL_SCHEMAS, TextAppendRequest, TextPutRequest, TextReadRequest, TextReadResult,
 };
 use engram_data::{
-    Committer, CurrentState, KeywordRequest, LiteralQuery, Projector, list_items, read_media_range,
-    read_text_range, search_keyword, search_literal, stat_media,
+    Address, Committer, CurrentState, KeywordRequest, LiteralQuery, LogStore, Projector, Source,
+    list_items, list_versions, read_media_range, read_text_range, search_keyword, search_literal,
+    stat_media,
 };
 use engram_kernel::{Attribution, Batch, Envelope, MutationKind, Payload};
 use http::request::Parts;
@@ -31,6 +32,8 @@ use serde_json::{Value, json};
 pub struct TenantRuntime {
     pub committer: Committer,
     pub state: Arc<RwLock<CurrentState>>,
+    /// The tenant's log, for reading the values of past versions.
+    pub log: Arc<dyn LogStore>,
     pub projector: Option<Arc<Projector>>,
 }
 
@@ -62,8 +65,9 @@ impl Runtime {
     }
 }
 
-/// The eight agent tools the contract declares.
-const EXPOSED_TOOLS: [&str; 8] = [
+/// The tools this face serves. The contract declares eleven; a tool joins
+/// this list in the slice that implements it.
+const EXPOSED_TOOLS: [&str; 9] = [
     "text_write",
     "text_append",
     "text_read",
@@ -72,6 +76,7 @@ const EXPOSED_TOOLS: [&str; 8] = [
     "media_stat",
     "media_read",
     "search",
+    "item_history",
 ];
 
 pub struct EngramMcp {
@@ -130,7 +135,9 @@ impl EngramMcp {
     ) -> Result<Value, BoundaryError> {
         let verb = match tool {
             "text_write" | "text_append" | "media_write" => Verb::Write,
-            "text_read" | "item_list" | "media_stat" | "media_read" | "search" => Verb::Read,
+            "text_read" | "item_list" | "media_stat" | "media_read" | "search" | "item_history" => {
+                Verb::Read
+            }
             other => {
                 return Err(BoundaryError::InvalidRequest(format!(
                     "unknown tool `{other}`"
@@ -140,6 +147,11 @@ impl EngramMcp {
         authorize(principal, verb)?;
         let tenant = principal.tenant.clone();
         let runtime = self.runtime.tenant(&tenant).ok_or(BoundaryError::NoGrant)?;
+        let source = Source {
+            tenant: &tenant,
+            state: &runtime.state,
+            log: runtime.log.as_ref(),
+        };
 
         match tool {
             "text_write" => {
@@ -191,12 +203,9 @@ impl EngramMcp {
             "text_read" => {
                 let request: TextReadRequest = serde_json::from_value(arguments)
                     .map_err(|error| BoundaryError::InvalidRequest(error.to_string()))?;
-                let state = runtime.state.read().map_err(|_| {
-                    BoundaryError::InvalidRequest("the current state lock is poisoned".to_owned())
-                })?;
                 let result: TextReadResult = read_text_range(
-                    &state,
-                    &request.path,
+                    &source,
+                    &address(request.path, request.item_id, request.version)?,
                     request.start,
                     request.end,
                     request.at_least.as_ref(),
@@ -283,22 +292,20 @@ impl EngramMcp {
             "media_stat" => {
                 let request: MediaStatRequest = serde_json::from_value(arguments)
                     .map_err(|error| BoundaryError::InvalidRequest(error.to_string()))?;
-                let state = runtime.state.read().map_err(|_| {
-                    BoundaryError::InvalidRequest("the current state lock is poisoned".to_owned())
-                })?;
-                let result = stat_media(&state, &request.path, request.at_least.as_ref())
-                    .map_err(|error| BoundaryError::Named(error.code, error.message))?;
+                let result = stat_media(
+                    &source,
+                    &address(request.path, request.item_id, request.version)?,
+                    request.at_least.as_ref(),
+                )
+                .map_err(|error| BoundaryError::Named(error.code, error.message))?;
                 Ok(to_value(&result))
             }
             "media_read" => {
                 let request: MediaRangeRequest = serde_json::from_value(arguments)
                     .map_err(|error| BoundaryError::InvalidRequest(error.to_string()))?;
-                let state = runtime.state.read().map_err(|_| {
-                    BoundaryError::InvalidRequest("the current state lock is poisoned".to_owned())
-                })?;
                 let result = read_media_range(
-                    &state,
-                    &request.path,
+                    &source,
+                    &address(request.path, request.item_id, request.version)?,
                     request.start,
                     request.end,
                     request.at_least.as_ref(),
@@ -333,10 +340,50 @@ impl EngramMcp {
                 .map_err(|error| BoundaryError::Named(error.code, error.message))?;
                 Ok(to_value(&result))
             }
+            "item_history" => {
+                let request: ItemHistoryRequest = serde_json::from_value(arguments)
+                    .map_err(|error| BoundaryError::InvalidRequest(error.to_string()))?;
+                let state = runtime.state.read().map_err(|_| {
+                    BoundaryError::InvalidRequest("the current state lock is poisoned".to_owned())
+                })?;
+                let result = list_versions(
+                    &state,
+                    &address(request.path, request.item_id, None)?,
+                    request.cursor.as_ref(),
+                    request.limit.map(|limit| limit.get()),
+                    request.at_least.as_ref(),
+                )
+                .map_err(|error| BoundaryError::Named(error.code, error.message))?;
+                Ok(to_value(&result))
+            }
             _ => Err(BoundaryError::InvalidRequest(format!(
                 "unknown tool `{tool}`"
             ))),
         }
+    }
+}
+
+/// Parse the address of a read. A path names the current item there; an
+/// item id names an item for good, optionally at one version. Every other
+/// combination is refused here, so the read face only ever sees an address
+/// that means one thing.
+fn address(
+    path: Option<engram_contract::Path>,
+    item_id: Option<ItemId>,
+    version: Option<engram_contract::Version>,
+) -> Result<Address, BoundaryError> {
+    match (path, item_id, version) {
+        (Some(path), None, None) => Ok(Address::Path(path)),
+        (None, Some(item_id), version) => Ok(Address::Item { item_id, version }),
+        (Some(_), Some(_), _) => Err(BoundaryError::InvalidRequest(
+            "address the item by path or by item_id, not both".to_owned(),
+        )),
+        (Some(_), None, Some(_)) => Err(BoundaryError::InvalidRequest(
+            "a version is addressed by item_id, not by path".to_owned(),
+        )),
+        (None, None, _) => Err(BoundaryError::InvalidRequest(
+            "address the item by path or by item_id".to_owned(),
+        )),
     }
 }
 

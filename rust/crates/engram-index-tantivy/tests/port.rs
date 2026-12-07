@@ -152,3 +152,36 @@ fn a_query_without_terms_is_refused() {
         .unwrap_err();
     assert!(matches!(error, engram_data::IndexError::NoTerms));
 }
+
+/// An empty passage list only drops: a deleted item leaves no passage behind,
+/// the other items stay, and the mark still advances. Treating an empty list
+/// as nothing to do turns this red.
+#[test]
+fn an_empty_passage_list_only_drops_the_item() {
+    let directory = tempfile::tempdir().unwrap();
+    let index = TantivyIndex::new(directory.path());
+    let a = tenant("tenant-a");
+    index
+        .apply(
+            &a,
+            &[
+                op("i1", "a.md", "needle in the first"),
+                op("i2", "b.md", "needle in the second"),
+            ],
+            &index_mark(2),
+        )
+        .unwrap();
+    assert_eq!(index.search(&a, &query("needle")).unwrap().total, 2);
+
+    let drop_first = IndexOp::ReplaceItem {
+        item_id: ItemId::try_from("i1").unwrap(),
+        passages: Vec::new(),
+    };
+    index.apply(&a, &[drop_first], &index_mark(3)).unwrap();
+
+    let found = index.search(&a, &query("needle")).unwrap();
+    assert_eq!(found.total, 1);
+    assert_eq!(found.candidates[0].item_id.to_string(), "i2");
+    assert_eq!(index.search(&a, &query("first")).unwrap().total, 0);
+    assert_eq!(index.mark(&a).unwrap().unwrap().watermark.0, 3);
+}

@@ -12,7 +12,7 @@ use engram_contract::{
 };
 use engram_data::ports::LogStore;
 use engram_data::record::LogRecord;
-use engram_data::{Committer, CurrentState, ItemKind, UuidIds, load, read_text};
+use engram_data::{Address, Committer, CurrentState, ItemKind, Source, UuidIds, load, read_text};
 use engram_kernel::{
     ActiveModel, Attribution, Batch, Envelope, History, Limits, MutationKind, Payload, Policy,
 };
@@ -164,9 +164,27 @@ fn receipt(result: &SubmitResult) -> &engram_contract::Receipt {
     }
 }
 
+/// Read the current text at a path the way the face does: through the
+/// tenant's state and its log in this directory.
+fn read_in(
+    harness: &Harness,
+    tenant_name: &str,
+    state: &RwLock<CurrentState>,
+    path_value: &str,
+    at_least: Option<&Position>,
+) -> TextReadResult {
+    let log = FileLog::new(harness.dir.path());
+    let tenant = tenant(tenant_name);
+    let source = Source {
+        tenant: &tenant,
+        state,
+        log: &log,
+    };
+    read_text(&source, &Address::Path(path(path_value)), at_least).unwrap()
+}
+
 fn read(harness: &Harness, path_value: &str) -> TextReadResult {
-    let state = harness.state.read().unwrap();
-    read_text(&state, &path(path_value), None).unwrap()
+    read_in(harness, TENANT, &harness.state, path_value, None)
 }
 
 fn served_body(result: &TextReadResult) -> (String, u64) {
@@ -192,7 +210,9 @@ fn a_new_tenant_accepts_text_without_any_declaration() {
 fn reading_a_missing_path_is_not_found() {
     let harness = harness();
     match read(&harness, "notes/none.md") {
-        TextReadResult::NotFound { path } => assert_eq!(path.to_string(), "notes/none.md"),
+        TextReadResult::NotFound { path, .. } => {
+            assert_eq!(path.unwrap().to_string(), "notes/none.md")
+        }
         other => panic!("expected not_found, got {other:?}"),
     }
 }
@@ -249,8 +269,13 @@ fn append_to_a_missing_path_is_refused() {
 fn a_position_token_from_a_receipt_reads_your_own_write() {
     let harness = harness();
     let received = receipt(&put(&harness, "notes/a.md", "hello", None)).clone();
-    let state = harness.state.read().unwrap();
-    match read_text(&state, &path("notes/a.md"), Some(&received.position)).unwrap() {
+    match read_in(
+        &harness,
+        TENANT,
+        &harness.state,
+        "notes/a.md",
+        Some(&received.position),
+    ) {
         TextReadResult::Served { position, .. } => {
             assert!(position.0 >= received.position.0);
         }
@@ -262,9 +287,14 @@ fn a_position_token_from_a_receipt_reads_your_own_write() {
 fn a_future_token_is_not_caught_up() {
     let harness = harness();
     put(&harness, "notes/a.md", "hello", None);
-    let state = harness.state.read().unwrap();
     let future = Position::from(99u64);
-    match read_text(&state, &path("notes/a.md"), Some(&future)).unwrap() {
+    match read_in(
+        &harness,
+        TENANT,
+        &harness.state,
+        "notes/a.md",
+        Some(&future),
+    ) {
         TextReadResult::NotCaughtUp {
             watermark,
             requested,
@@ -351,7 +381,7 @@ fn restart_reads_the_same_text_back() {
     put(&harness, "notes/b.md", "second", None);
     let (restarted, state) = reopen(&harness);
     assert_eq!(state.read().unwrap().watermark.0, 2);
-    let read_back = read_text(&state.read().unwrap(), &path("notes/a.md"), None).unwrap();
+    let read_back = read_in(&harness, TENANT, &state, "notes/a.md", None);
     assert_eq!(served_body(&read_back).0, "persisted");
     // The restarted coordinator keeps writing at the right position.
     let result = restarted.submit(
@@ -379,7 +409,7 @@ fn a_torn_tail_is_truncated_and_the_earlier_records_survive() {
     let (_, state) = reopen(&harness);
     assert_eq!(state.read().unwrap().watermark.0, 2);
     assert_eq!(
-        served_body(&read_text(&state.read().unwrap(), &path("notes/b.md"), None).unwrap()).0,
+        served_body(&read_in(&harness, TENANT, &state, "notes/b.md", None)).0,
         "two"
     );
     let repaired = std::fs::read(&log_path).unwrap();
@@ -493,20 +523,24 @@ fn two_tenants_cannot_see_or_overwrite_each_other() {
     );
     assert_eq!(receipt(&result).position.0, 1, "positions are per tenant");
 
-    let theirs = other_state.read().unwrap();
     assert_eq!(
-        served_body(&read_text(&theirs, &path("notes/a.md"), None).unwrap()).0,
+        served_body(&read_in(
+            &harness,
+            "tenant-b",
+            &other_state,
+            "notes/a.md",
+            None
+        ))
+        .0,
         "tenant-b text"
     );
-    drop(theirs);
 
-    let mine = harness.state.read().unwrap();
     assert_eq!(
-        served_body(&read_text(&mine, &path("notes/a.md"), None).unwrap()).0,
+        served_body(&read(&harness, "notes/a.md")).0,
         "tenant-a text",
         "one tenant's write must not reach another tenant"
     );
-    assert_eq!(mine.watermark.0, 1);
+    assert_eq!(harness.state.read().unwrap().watermark.0, 1);
 }
 
 #[test]
@@ -534,7 +568,7 @@ fn the_log_is_the_commit_point_so_the_snapshot_is_only_a_cache() {
     std::fs::remove_file(harness.dir.path().join(TENANT).join("state.json")).unwrap();
     let (_, state) = reopen(&harness);
     assert_eq!(
-        served_body(&read_text(&state.read().unwrap(), &path("notes/a.md"), None).unwrap()),
+        served_body(&read_in(&harness, TENANT, &state, "notes/a.md", None)),
         ("two".to_owned(), 2)
     );
 }

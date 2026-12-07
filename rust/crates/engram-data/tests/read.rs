@@ -3,9 +3,34 @@
 //! A range is byte-closed and both ends lie on character boundaries. These
 //! tests pin the four refusals and the slice a hit address relies on.
 
-use engram_contract::{ErrorCode, ItemId, Path, TextReadResult, Version};
+mod common;
+
+use std::sync::RwLock;
+
+use common::mem::{MemLog, tenant};
+use engram_contract::{ErrorCode, ItemId, Path, Position, TextReadResult, Version};
 use engram_data::current::{CurrentState, ItemKind, ItemRef, StoredItem};
-use engram_data::read::read_text_range;
+use engram_data::read::{ReadError, Source};
+use engram_data::{Address, read};
+
+/// Read by path. These tests only read current versions, so the log stays
+/// empty and is never consulted.
+fn read_text_range(
+    state: &CurrentState,
+    path: &Path,
+    start: Option<u64>,
+    end: Option<u64>,
+    at_least: Option<&Position>,
+) -> Result<TextReadResult, ReadError> {
+    let state = RwLock::new(state.clone());
+    let tenant = tenant();
+    let source = Source {
+        tenant: &tenant,
+        state: &state,
+        log: &MemLog::default(),
+    };
+    read::read_text_range(&source, &Address::Path(path.clone()), start, end, at_least)
+}
 
 fn state(body: &str) -> CurrentState {
     let mut state = CurrentState::default();

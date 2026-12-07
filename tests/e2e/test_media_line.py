@@ -9,7 +9,7 @@ from __future__ import annotations
 import hashlib
 
 import pytest
-from support import Daemon, Mcp, build_binary
+from support import TOOLS, Daemon, Mcp, build_binary
 
 
 def digest_of(data: bytes) -> str:
@@ -57,18 +57,9 @@ def client(daemon):
     return Mcp(daemon.address)
 
 
-def test_tools_list_exposes_all_eight(client):
+def test_tools_list_exposes_the_contract_tools(client):
     names = [tool["name"] for tool in client.tools()]
-    assert names == [
-        "text_write",
-        "text_append",
-        "text_read",
-        "item_list",
-        "media_write",
-        "media_stat",
-        "media_read",
-        "search",
-    ]
+    assert names == TOOLS
 
 
 def test_upload_register_stat_and_range_read(daemon, client):

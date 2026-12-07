@@ -3,7 +3,7 @@
   "$id": "https://omne-selfound.local/contracts/engram/v1/media.schema.json",
   "$defs": {
     "MediaItem": {
-      "description": "A current media item. Its bytes live in the content store, addressed by digest.",
+      "description": "A media item: the current one, or the version the address named. Its bytes live in the content store, addressed by digest.",
       "type": "object",
       "properties": {
         "item_id": { "$ref": "common.schema.json#/$defs/ItemId" },
@@ -33,13 +33,14 @@
       "additionalProperties": false
     },
     "MediaStatRequest": {
-      "description": "Read the current media item's metadata at a path.",
+      "description": "Read a media item's metadata by address: either path (the current item there) or item_id, optionally with version (version requires item_id). Supplying both path and item_id, or neither, is refused with invalid_request.",
       "type": "object",
       "properties": {
         "path": { "$ref": "common.schema.json#/$defs/Path" },
+        "item_id": { "$ref": "common.schema.json#/$defs/ItemId" },
+        "version": { "$ref": "common.schema.json#/$defs/Version" },
         "at_least": { "$ref": "common.schema.json#/$defs/Position" }
       },
-      "required": ["path"],
       "additionalProperties": false
     },
     "MediaStatResult": {
@@ -50,6 +51,8 @@
           "properties": {
             "outcome": { "const": "served" },
             "item": { "$ref": "#/$defs/MediaItem" },
+            "latest_version": { "$ref": "common.schema.json#/$defs/Version" },
+            "deleted": { "type": "boolean" },
             "position": { "$ref": "common.schema.json#/$defs/Position" }
           },
           "required": ["outcome", "item", "position"],
@@ -69,9 +72,23 @@
           "type": "object",
           "properties": {
             "outcome": { "const": "not_found" },
-            "path": { "$ref": "common.schema.json#/$defs/Path" }
+            "path": { "$ref": "common.schema.json#/$defs/Path" },
+            "item_id": { "$ref": "common.schema.json#/$defs/ItemId" },
+            "version": { "$ref": "common.schema.json#/$defs/Version" }
           },
-          "required": ["outcome", "path"],
+          "required": ["outcome"],
+          "additionalProperties": false
+        },
+        {
+          "type": "object",
+          "properties": {
+            "outcome": { "const": "deleted" },
+            "item_id": { "$ref": "common.schema.json#/$defs/ItemId" },
+            "version": { "$ref": "common.schema.json#/$defs/Version" },
+            "path": { "$ref": "common.schema.json#/$defs/Path" },
+            "position": { "$ref": "common.schema.json#/$defs/Position" }
+          },
+          "required": ["outcome", "item_id", "version", "path", "position"],
           "additionalProperties": false
         },
         {
@@ -86,15 +103,17 @@
       ]
     },
     "MediaRangeRequest": {
-      "description": "Resolve a byte range of the media at a path. The bytes come from the content endpoint, not from this call.",
+      "description": "Resolve a byte range of the media at an address: either path or item_id, optionally with version (version requires item_id). The bytes come from the content endpoint, not from this call.",
       "type": "object",
       "properties": {
         "path": { "$ref": "common.schema.json#/$defs/Path" },
+        "item_id": { "$ref": "common.schema.json#/$defs/ItemId" },
+        "version": { "$ref": "common.schema.json#/$defs/Version" },
         "start": { "type": "integer", "minimum": 0 },
         "end": { "type": "integer", "minimum": 0 },
         "at_least": { "$ref": "common.schema.json#/$defs/Position" }
       },
-      "required": ["path", "start", "end"],
+      "required": ["start", "end"],
       "additionalProperties": false
     },
     "MediaRangeResult": {
@@ -110,6 +129,8 @@
             "size": { "type": "integer", "minimum": 0 },
             "digest": { "$ref": "common.schema.json#/$defs/Digest" },
             "media_type": { "type": "string", "minLength": 1, "maxLength": 128 },
+            "latest_version": { "$ref": "common.schema.json#/$defs/Version" },
+            "deleted": { "type": "boolean" },
             "position": { "$ref": "common.schema.json#/$defs/Position" }
           },
           "required": [
@@ -138,9 +159,23 @@
           "type": "object",
           "properties": {
             "outcome": { "const": "not_found" },
-            "path": { "$ref": "common.schema.json#/$defs/Path" }
+            "path": { "$ref": "common.schema.json#/$defs/Path" },
+            "item_id": { "$ref": "common.schema.json#/$defs/ItemId" },
+            "version": { "$ref": "common.schema.json#/$defs/Version" }
           },
-          "required": ["outcome", "path"],
+          "required": ["outcome"],
+          "additionalProperties": false
+        },
+        {
+          "type": "object",
+          "properties": {
+            "outcome": { "const": "deleted" },
+            "item_id": { "$ref": "common.schema.json#/$defs/ItemId" },
+            "version": { "$ref": "common.schema.json#/$defs/Version" },
+            "path": { "$ref": "common.schema.json#/$defs/Path" },
+            "position": { "$ref": "common.schema.json#/$defs/Position" }
+          },
+          "required": ["outcome", "item_id", "version", "path", "position"],
           "additionalProperties": false
         },
         {

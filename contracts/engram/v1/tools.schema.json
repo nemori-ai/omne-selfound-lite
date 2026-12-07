@@ -18,7 +18,7 @@
     },
     {
       "name": "text_read",
-      "description": "Read the text at a path. Supply start and end as a byte-closed range, both ends inclusive and on character boundaries, to read only that slice; the reply then carries the range and the body size. A bad range is refused with range_invalid. Supply at_least with a position from an earlier receipt to demand a view that has incorporated it; when the materialized view is behind, the call returns not_caught_up with the current watermark and the requested position. A path holding media returns wrong_kind.",
+      "description": "Read the text at a path. Supply start and end as a byte-closed range, both ends inclusive and on character boundaries, to read only that slice; the reply then carries the range and the body size. A bad range is refused with range_invalid. Supply at_least with a position from an earlier receipt to demand a view that has incorporated it; when the materialized view is behind, the call returns not_caught_up with the current watermark and the requested position. A path holding media returns wrong_kind. Instead of path you may address the item by item_id, optionally with version, to read any version the item ever had, even after it was overwritten, moved or deleted; the reply then also carries latest_version and deleted. version requires item_id; supplying both path and item_id, or neither, is refused with invalid_request. An address that lands on a deletion returns deleted with the tombstone version and the last path.",
       "input_schema": {
         "$ref": "text.schema.json#/$defs/TextReadRequest"
       }
@@ -39,14 +39,14 @@
     },
     {
       "name": "media_stat",
-      "description": "Read the metadata of the media at a path: media type, byte size, digest and version. Supply at_least with a position from an earlier receipt to demand a view that has incorporated it. A path holding text returns wrong_kind.",
+      "description": "Read the metadata of the media at a path: media type, byte size, digest and version. Supply at_least with a position from an earlier receipt to demand a view that has incorporated it. A path holding text returns wrong_kind. Instead of path you may address the item by item_id, optionally with version, to read any version the item ever had, even after it was overwritten, moved or deleted; the reply then also carries latest_version and deleted. version requires item_id; supplying both path and item_id, or neither, is refused with invalid_request. An address that lands on a deletion returns deleted with the tombstone version and the last path.",
       "input_schema": {
         "$ref": "media.schema.json#/$defs/MediaStatRequest"
       }
     },
     {
       "name": "media_read",
-      "description": "Resolve a byte range of the media at a path. The call returns an absolute URL, the resolved start and end offsets, the item's size, digest and media type; fetch the bytes from that URL with a Range header. An out-of-bounds or inverted range is refused with range_invalid, a range wider than the configured limit with range_too_large. A path holding text returns wrong_kind.",
+      "description": "Resolve a byte range of the media at a path. The call returns an absolute URL, the resolved start and end offsets, the item's size, digest and media type; fetch the bytes from that URL with a Range header. An out-of-bounds or inverted range is refused with range_invalid, a range wider than the configured limit with range_too_large. A path holding text returns wrong_kind. Instead of path you may address the item by item_id, optionally with version, to read any version the item ever had, even after it was overwritten, moved or deleted; the reply then also carries latest_version and deleted. version requires item_id; supplying both path and item_id, or neither, is refused with invalid_request. An address that lands on a deletion returns deleted with the tombstone version and the last path.",
       "input_schema": {
         "$ref": "media.schema.json#/$defs/MediaRangeRequest"
       }
@@ -56,6 +56,27 @@
       "description": "Find stored text by content. mode keyword applies the index's segmentation and normalization, so English words, CJK text, mixed scripts, full-width forms, case and diacritics all match, and mode literal matches bytes exactly and case-sensitively. match=all (the default) requires every term; match=any requires one. Each hit carries the item id, version, passage byte range, a snippet and its match ranges, so the range can be read back with text_read. The page is bounded: limit defaults to 10 and is refused above 50 with limit_too_large; the query is capped and refused with query_too_large; total is the match count before the page and next accompanies partial=true. coverage says how current the index is: ready, or stale after a projection failure, in which case matches may be missing. With no keyword backend installed, keyword mode returns unsupported and literal mode still serves.",
       "input_schema": {
         "$ref": "search.schema.json#/$defs/SearchRequest"
+      }
+    },
+    {
+      "name": "item_move",
+      "description": "Move the item at from to the path to. The item keeps its item_id and its value, and its version increments, so references by item_id stay valid. Text and media both move. A missing source is refused with not_found, a target already holding another item with path_occupied, and a supplied based_on that is no longer the current version with version_conflict. Moving an item to the path it already has returns unchanged: nothing is written and the version does not move. A supplied operation_id makes a retried call return its original receipt.",
+      "input_schema": {
+        "$ref": "items.schema.json#/$defs/ItemMoveRequest"
+      }
+    },
+    {
+      "name": "item_delete",
+      "description": "Delete the item at a path. This is a logical delete: the item stops being read, listed or found by search, and its path becomes free for a new item with a new item_id. It is not a purge: the deletion is recorded as the item's last version, and every earlier version stays readable by item_id and version. The receipt carries the item_id and the tombstone version. A missing path is refused with not_found and a supplied based_on that is no longer the current version with version_conflict. A supplied operation_id makes a retried call return its original receipt.",
+      "input_schema": {
+        "$ref": "items.schema.json#/$defs/ItemDeleteRequest"
+      }
+    },
+    {
+      "name": "item_history",
+      "description": "List the versions of one item, newest first. Address it by path (the current item there) or by item_id (which also reaches deleted items). Each entry carries the version, the log position it was committed at, the change (created, written, moved or deleted), the path the item had at that version, who initiated it, the intent and the time. The reply carries latest_version and deleted, always total and partial, and next (a version number to pass as cursor) when partial is true. A limit above 200 is refused with limit_too_large rather than truncated. Pass an entry's version with item_id to text_read, media_stat or media_read to read that version.",
+      "input_schema": {
+        "$ref": "items.schema.json#/$defs/ItemHistoryRequest"
       }
     }
   ]

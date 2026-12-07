@@ -17,7 +17,7 @@ impl PartialEq for Version {
 
 impl Eq for Version {}
 
-/// The eight agent tool definitions with their input schemas fully inlined.
+/// The eleven agent tool definitions with their input schemas fully inlined.
 ///
 /// `engram-mcp` hands each `input_schema` to the protocol layer unchanged.
 pub const TOOL_SCHEMAS: &str = include_str!("tool_schemas.json");

@@ -3,7 +3,7 @@
   "$id": "https://omne-selfound.local/contracts/engram/v1/text.schema.json",
   "$defs": {
     "TextItem": {
-      "description": "A current text item as served by a read.",
+      "description": "A text item as served by a read: the current one, or the version the address named.",
       "type": "object",
       "properties": {
         "item_id": { "$ref": "common.schema.json#/$defs/ItemId" },
@@ -38,19 +38,20 @@
       "additionalProperties": false
     },
     "TextReadRequest": {
-      "description": "Read the text at a path, optionally narrowing to a byte-closed range and optionally demanding at least a given log position. Both range ends are inclusive and must lie on character boundaries; start after end, an end at or past the body size, or an end inside a character is refused with range_invalid.",
+      "description": "Read text by address: either path (the current item there) or item_id, optionally with version (any version the item ever had; version requires item_id). Supplying both path and item_id, or neither, is refused with invalid_request. Read the text at the address, optionally narrowing to a byte-closed range and optionally demanding at least a given log position. Both range ends are inclusive and must lie on character boundaries; start after end, an end at or past the body size, or an end inside a character is refused with range_invalid.",
       "type": "object",
       "properties": {
         "path": { "$ref": "common.schema.json#/$defs/Path" },
+        "item_id": { "$ref": "common.schema.json#/$defs/ItemId" },
+        "version": { "$ref": "common.schema.json#/$defs/Version" },
         "start": { "type": "integer", "minimum": 0 },
         "end": { "type": "integer", "minimum": 0 },
         "at_least": { "$ref": "common.schema.json#/$defs/Position" }
       },
-      "required": ["path"],
       "additionalProperties": false
     },
     "TextReadResult": {
-      "description": "The closed outcome set of a text read.",
+      "description": "The closed outcome set of a text read. latest_version and deleted accompany served only when the read was addressed by item_id; deleted answers a read that lands on a tombstone.",
       "oneOf": [
         {
           "type": "object",
@@ -59,6 +60,8 @@
             "item": { "$ref": "#/$defs/TextItem" },
             "range": { "$ref": "search.schema.json#/$defs/ByteRange" },
             "size": { "type": "integer", "minimum": 0 },
+            "latest_version": { "$ref": "common.schema.json#/$defs/Version" },
+            "deleted": { "type": "boolean" },
             "position": { "$ref": "common.schema.json#/$defs/Position" }
           },
           "required": ["outcome", "item", "position"],
@@ -78,9 +81,23 @@
           "type": "object",
           "properties": {
             "outcome": { "const": "not_found" },
-            "path": { "$ref": "common.schema.json#/$defs/Path" }
+            "path": { "$ref": "common.schema.json#/$defs/Path" },
+            "item_id": { "$ref": "common.schema.json#/$defs/ItemId" },
+            "version": { "$ref": "common.schema.json#/$defs/Version" }
           },
-          "required": ["outcome", "path"],
+          "required": ["outcome"],
+          "additionalProperties": false
+        },
+        {
+          "type": "object",
+          "properties": {
+            "outcome": { "const": "deleted" },
+            "item_id": { "$ref": "common.schema.json#/$defs/ItemId" },
+            "version": { "$ref": "common.schema.json#/$defs/Version" },
+            "path": { "$ref": "common.schema.json#/$defs/Path" },
+            "position": { "$ref": "common.schema.json#/$defs/Position" }
+          },
+          "required": ["outcome", "item_id", "version", "path", "position"],
           "additionalProperties": false
         },
         {

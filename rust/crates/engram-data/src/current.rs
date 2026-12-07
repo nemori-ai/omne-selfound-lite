@@ -1,18 +1,25 @@
 //! The current state: a deterministic fold of the log.
 //!
 //! It is persisted as a snapshot to make startup cheap, but the log remains
-//! the authority: a snapshot that is behind is caught up from the log, and a
+//! the authority: a snapshot that is behind is caught up from the log, a
+//! snapshot this program cannot use is discarded and folded again, and a
 //! snapshot that is ahead of the log is refused rather than guessed about.
+//!
+//! The fold keeps two things per item: its current value, and one row per
+//! version saying where in the log that version was committed. The values of
+//! past versions are not kept here; they stay in the log, at those positions.
 
 use std::collections::BTreeMap;
 
 use engram_contract::{ItemId, OperationId, Path, Position, Receipt, Version};
 use serde::{Deserialize, Serialize};
 
-use crate::ports::{LoadError, LogStore, StateStore};
-use crate::record::{LogRecord, RecordedEffect, RecordedValue};
+use crate::ports::{LoadError, LogStore, StateError, StateStore};
+use crate::record::{AttributionRecord, LogRecord, RecordedEffect, RecordedValue};
 
-pub const STATE_FORMAT: u32 = 1;
+/// The snapshot format. 2 added the version list; a snapshot of any other
+/// format is discarded and folded again from the log.
+pub const STATE_FORMAT: u32 = 2;
 const CATCH_UP_PAGE: usize = 256;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -47,6 +54,38 @@ pub struct StoredMedia {
     pub title: Option<String>,
 }
 
+/// How a version came to be.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Change {
+    Created,
+    Written,
+    Moved,
+    Deleted,
+}
+
+/// One version of an item: where it was committed, how the item changed,
+/// the path it had then, and who asked. The value is in the log at
+/// `position`.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct VersionRow {
+    pub version: Version,
+    pub position: Position,
+    pub change: Change,
+    pub path: Path,
+    pub initiated_by: String,
+    pub intent: String,
+    pub occurred_at: String,
+}
+
+/// Every version an item ever had, version 1 first. An item's kind never
+/// changes, so it is kept once.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct ItemHistory {
+    pub kind: ItemKind,
+    pub rows: Vec<VersionRow>,
+}
+
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct StoredReceipt {
     pub fingerprint: String,
@@ -59,6 +98,8 @@ pub struct CurrentState {
     pub watermark: Position,
     pub items_by_path: BTreeMap<Path, ItemRef>,
     pub items: BTreeMap<ItemId, StoredItem>,
+    /// The version list of every item that ever existed.
+    pub history: BTreeMap<ItemId, ItemHistory>,
     pub receipts: BTreeMap<OperationId, StoredReceipt>,
 }
 
@@ -69,17 +110,92 @@ impl Default for CurrentState {
             watermark: Position::from(0u64),
             items_by_path: BTreeMap::new(),
             items: BTreeMap::new(),
+            history: BTreeMap::new(),
             receipts: BTreeMap::new(),
         }
     }
 }
 
 impl CurrentState {
+    /// Why this record cannot be the next one folded, if it cannot.
+    ///
+    /// Every effect must carry the version that follows the item's last row;
+    /// anything else would leave a hole or a duplicate in the version list.
+    /// A delete needs an item to delete, and nothing follows a tombstone:
+    /// item ids are never reused. Records the commit path writes satisfy
+    /// this by construction, so only the loader asks.
+    pub fn refuses(&self, record: &LogRecord) -> Option<String> {
+        // Per item touched by this record: versions so far, and whether the
+        // last of them is a tombstone.
+        let mut seen: BTreeMap<&ItemId, (u64, bool)> = BTreeMap::new();
+        for effect in &record.effects {
+            let (item_id, version, deletes) = match effect {
+                RecordedEffect::PutNode {
+                    item_id, version, ..
+                } => (item_id, version, false),
+                RecordedEffect::DeleteNode {
+                    item_id, version, ..
+                } => (item_id, version, true),
+            };
+            let (known, buried) = seen.entry(item_id).or_insert_with(|| {
+                self.history.get(item_id).map_or((0, false), |history| {
+                    let buried = history
+                        .rows
+                        .last()
+                        .is_some_and(|row| row.change == Change::Deleted);
+                    (history.rows.len() as u64, buried)
+                })
+            });
+            let position = record.position;
+            if *buried {
+                return Some(format!(
+                    "record {position} changes an item after its tombstone"
+                ));
+            }
+            if deletes && *known == 0 {
+                return Some(format!(
+                    "record {position} deletes an item that does not exist"
+                ));
+            }
+            if version.get() != *known + 1 {
+                return Some(format!(
+                    "record {position} carries version {} of an item with {known} versions",
+                    version.get()
+                ));
+            }
+            *known += 1;
+            *buried = deletes;
+        }
+        None
+    }
+
     /// Apply one committed record. The caller guarantees the record is the
     /// next position.
     pub fn apply(&mut self, record: &LogRecord) {
-        for effect in &record.effects {
+        for (index, effect) in record.effects.iter().enumerate() {
+            // The row of an effect names the envelope that caused it.
+            let attribution = record
+                .attribution
+                .get(index)
+                .or_else(|| record.attribution.last());
             match effect {
+                RecordedEffect::DeleteNode {
+                    item_id,
+                    path,
+                    version,
+                } => {
+                    self.items.remove(item_id);
+                    self.free_path(path, item_id);
+                    if let Some(history) = self.history.get_mut(item_id) {
+                        history.rows.push(version_row(
+                            record,
+                            attribution,
+                            version,
+                            Change::Deleted,
+                            path,
+                        ));
+                    }
+                }
                 RecordedEffect::PutNode {
                     item_id,
                     path,
@@ -104,6 +220,23 @@ impl CurrentState {
                             }),
                         ),
                     };
+                    // The same item at another path is a move: free the old one.
+                    let change = match self.items.get(item_id).map(|item| item.path.clone()) {
+                        Some(old) if &old != path => {
+                            self.free_path(&old, item_id);
+                            Change::Moved
+                        }
+                        _ if self.history.contains_key(item_id) => Change::Written,
+                        _ => Change::Created,
+                    };
+                    self.history
+                        .entry(item_id.clone())
+                        .or_insert_with(|| ItemHistory {
+                            kind,
+                            rows: Vec::new(),
+                        })
+                        .rows
+                        .push(version_row(record, attribution, version, change, path));
                     self.items.insert(
                         item_id.clone(),
                         StoredItem {
@@ -138,6 +271,17 @@ impl CurrentState {
         self.watermark = Position::from(record.position);
     }
 
+    /// Free a path, but only if it still names this item.
+    fn free_path(&mut self, path: &Path, item_id: &ItemId) {
+        if self
+            .items_by_path
+            .get(path)
+            .is_some_and(|reference| &reference.item_id == item_id)
+        {
+            self.items_by_path.remove(path);
+        }
+    }
+
     pub fn item_at(&self, path: &Path) -> Option<(&ItemRef, &StoredItem)> {
         let reference = self.items_by_path.get(path)?;
         let item = self.items.get(&reference.item_id)?;
@@ -145,24 +289,40 @@ impl CurrentState {
     }
 }
 
+fn version_row(
+    record: &LogRecord,
+    attribution: Option<&AttributionRecord>,
+    version: &Version,
+    change: Change,
+    path: &Path,
+) -> VersionRow {
+    VersionRow {
+        version: version.clone(),
+        position: Position::from(record.position),
+        change,
+        path: path.clone(),
+        initiated_by: attribution.map_or_else(String::new, |by| by.initiated_by.clone()),
+        intent: attribution.map_or_else(String::new, |by| by.intent.clone()),
+        occurred_at: attribution.map_or_else(String::new, |by| by.occurred_at.clone()),
+    }
+}
+
 /// Rebuild the tenant's current state from its snapshot and log.
+///
+/// The snapshot is a cache. One this program cannot use, because it was
+/// written in another format or does not parse, is discarded and the state
+/// is folded again from position 1. Only a snapshot that claims to be ahead
+/// of the log stops the load: that is a lost log tail, not a stale cache.
 pub fn load(
     tenant: &engram_contract::TenantId,
     log: &dyn LogStore,
     states: &dyn StateStore,
 ) -> Result<CurrentState, LoadError> {
     let head = log.repair_tail(tenant).map_err(LoadError::Log)?;
-    let mut state = match states.load(tenant).map_err(LoadError::State)? {
-        None => CurrentState::default(),
-        Some(snapshot) => {
-            if snapshot.format != STATE_FORMAT {
-                return Err(LoadError::Maintenance(format!(
-                    "state snapshot format {} is not {STATE_FORMAT}",
-                    snapshot.format
-                )));
-            }
-            snapshot
-        }
+    let mut state = match states.load(tenant) {
+        Ok(Some(snapshot)) if snapshot.format == STATE_FORMAT => snapshot,
+        Ok(_) | Err(StateError::Corrupt(_)) => CurrentState::default(),
+        Err(error @ StateError::Io(_)) => return Err(LoadError::State(error)),
     };
     if state.watermark.0 > head.0 {
         return Err(LoadError::Maintenance(format!(
@@ -191,6 +351,9 @@ pub fn load(
                 return Err(LoadError::Maintenance(format!(
                     "record {from} fails its checksum"
                 )));
+            }
+            if let Some(reason) = state.refuses(&record) {
+                return Err(LoadError::Maintenance(reason));
             }
             state.apply(&record);
             from += 1;

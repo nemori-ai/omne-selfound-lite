@@ -120,7 +120,7 @@
       "additionalProperties": false
     },
     "SubmitResult": {
-      "description": "The outcome of a write request. There is no fourth empty success.",
+      "description": "The outcome of a write request: applied, replayed, unchanged, rejected, conflict or not_servable. unchanged means the requested state already held, so nothing was appended and no version moved; it is never a silent success.",
       "oneOf": [
         {
           "type": "object",
@@ -138,6 +138,17 @@
             "receipt": { "$ref": "#/$defs/Receipt" }
           },
           "required": ["outcome", "receipt"],
+          "additionalProperties": false
+        },
+        {
+          "type": "object",
+          "properties": {
+            "outcome": { "const": "unchanged" },
+            "item_id": { "$ref": "#/$defs/ItemId" },
+            "version": { "$ref": "#/$defs/Version" },
+            "position": { "$ref": "#/$defs/Position" }
+          },
+          "required": ["outcome", "item_id", "version", "position"],
           "additionalProperties": false
         },
         {
