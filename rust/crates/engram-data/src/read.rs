@@ -74,18 +74,7 @@ pub fn read_text_range(
                 let (slice, range) = match (start, end) {
                     (None, None) => (body, None),
                     (Some(start), Some(end)) => {
-                        if start > end {
-                            return Err(ReadError::new(
-                                ErrorCode::RangeInvalid,
-                                format!("start {start} is after end {end}"),
-                            ));
-                        }
-                        if end >= size {
-                            return Err(ReadError::new(
-                                ErrorCode::RangeInvalid,
-                                format!("end {end} is at or past the size {size}"),
-                            ));
-                        }
+                        validate_range(start, end, size)?;
                         if !body.is_char_boundary(start as usize)
                             || !body.is_char_boundary(end as usize + 1)
                         {
@@ -194,6 +183,24 @@ pub fn list_items(
     })
 }
 
+/// A byte-closed range must be ordered and inside the body. Both callers
+/// share this one rule, so text and media refuse the same shapes.
+fn validate_range(start: u64, end: u64, size: u64) -> Result<(), ReadError> {
+    if start > end {
+        return Err(ReadError::new(
+            ErrorCode::RangeInvalid,
+            format!("start {start} is after end {end}"),
+        ));
+    }
+    if end >= size {
+        return Err(ReadError::new(
+            ErrorCode::RangeInvalid,
+            format!("end {end} is at or past the size {size}"),
+        ));
+    }
+    Ok(())
+}
+
 /// The media metadata read. Admission is watermark, item, kind.
 pub fn stat_media(
     state: &CurrentState,
@@ -277,18 +284,7 @@ pub fn read_media_range(
             "a media item carries no media metadata",
         )
     })?;
-    if start > end {
-        return Err(ReadError::new(
-            ErrorCode::RangeInvalid,
-            format!("start {start} is after end {end}"),
-        ));
-    }
-    if end >= media.size {
-        return Err(ReadError::new(
-            ErrorCode::RangeInvalid,
-            format!("end {end} is at or past the size {}", media.size),
-        ));
-    }
+    validate_range(start, end, media.size)?;
     let length = end - start + 1;
     if length > max_range_bytes {
         return Err(ReadError::new(

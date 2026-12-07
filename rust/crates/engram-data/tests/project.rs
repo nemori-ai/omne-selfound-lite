@@ -21,6 +21,7 @@ struct FakeIndex {
     applies: Mutex<u32>,
     resets: Mutex<u32>,
     failing: Mutex<bool>,
+    passages: Mutex<u32>,
 }
 
 impl KeywordIndex for FakeIndex {
@@ -33,11 +34,16 @@ impl KeywordIndex for FakeIndex {
     fn apply(
         &self,
         _tenant: &TenantId,
-        _ops: &[IndexOp],
+        ops: &[IndexOp],
         mark: &IndexMark,
     ) -> Result<(), IndexError> {
         if *self.failing.lock().unwrap() {
             return Err(IndexError::Io("injected".to_owned()));
+        }
+        let mut passages = self.passages.lock().unwrap();
+        for op in ops {
+            let IndexOp::ReplaceItem { passages: docs, .. } = op;
+            *passages += docs.len() as u32;
         }
         *self.mark.lock().unwrap() = Some(mark.clone());
         *self.applies.lock().unwrap() += 1;
@@ -216,4 +222,116 @@ fn an_index_ahead_of_the_log_is_reset_rather_than_trusted() {
         .project(&tenant(), &log, Position::from(1u64))
         .unwrap();
     assert_eq!(*index.resets.lock().unwrap(), 1);
+}
+
+#[test]
+fn the_fingerprint_names_the_passage_rule_and_analysis() {
+    let projector = Projector::new(Arc::new(FakeIndex::default()));
+    assert_eq!(projector.fingerprint(), "passages-v1:fake");
+}
+
+#[test]
+fn reset_leaves_the_projector_fingerprint_at_zero() {
+    let index = Arc::new(FakeIndex::default());
+    let projector = Projector::new(index.clone());
+    projector.reset(&tenant()).unwrap();
+    let mark = index.mark.lock().unwrap().clone().unwrap();
+    assert_eq!(mark.watermark.0, 0);
+    assert_eq!(mark.fingerprint, "passages-v1:fake");
+}
+
+#[test]
+fn a_text_record_becomes_passages_at_the_new_watermark() {
+    let index = Arc::new(FakeIndex::default());
+    let projector = Projector::new(index.clone());
+    let mut text = record(1);
+    text.effects
+        .push(engram_data::record::RecordedEffect::PutNode {
+            item_id: ItemId::try_from("i1").unwrap(),
+            path: engram_contract::Path::try_from("a.md").unwrap(),
+            version: Version::from(std::num::NonZeroU64::new(1).unwrap()),
+            value: engram_data::record::RecordedValue::Text {
+                body: "one\n\ntwo".to_owned(),
+            },
+        });
+    assert_eq!(engram_data::passages("one\n\ntwo").len(), 2);
+    assert_eq!(text.effects.len(), 1);
+    let log = FakeLog {
+        records: vec![text],
+    };
+    projector
+        .project(&tenant(), &log, Position::from(1u64))
+        .unwrap();
+    assert_eq!(*index.applies.lock().unwrap(), 1);
+    assert_eq!(*index.passages.lock().unwrap(), 2);
+    assert_eq!(index.mark.lock().unwrap().as_ref().unwrap().watermark.0, 1);
+}
+
+#[test]
+fn readiness_is_stale_exactly_when_the_mark_lags_or_a_strike_stands() {
+    let index = Arc::new(FakeIndex::default());
+    let projector = Projector::new(index.clone());
+    let state = CurrentState {
+        watermark: Position::from(3u64),
+        ..CurrentState::default()
+    };
+
+    assert_eq!(
+        readiness(&projector, &state, &tenant()).unwrap(),
+        Readiness::Stale,
+        "no mark while state has a watermark is stale"
+    );
+    *index.mark.lock().unwrap() = Some(IndexMark {
+        watermark: Position::from(3u64),
+        fingerprint: "passages-v1:fake".to_owned(),
+    });
+    assert_eq!(
+        readiness(&projector, &state, &tenant()).unwrap(),
+        Readiness::Ready
+    );
+    *index.mark.lock().unwrap() = Some(IndexMark {
+        watermark: Position::from(1u64),
+        fingerprint: "passages-v1:fake".to_owned(),
+    });
+    assert_eq!(
+        readiness(&projector, &state, &tenant()).unwrap(),
+        Readiness::Stale,
+        "a lagging mark is stale"
+    );
+    *index.mark.lock().unwrap() = Some(IndexMark {
+        watermark: Position::from(3u64),
+        fingerprint: "passages-v1:fake".to_owned(),
+    });
+    *index.failing.lock().unwrap() = true;
+    projector.after_commit(
+        &tenant(),
+        &FakeLog {
+            records: vec![record(4)],
+        },
+        Position::from(4u64),
+    );
+    assert_eq!(projector.failures(), 1);
+    assert_eq!(
+        readiness(&projector, &state, &tenant()).unwrap(),
+        Readiness::Stale,
+        "a caught-up mark with one strike still reports stale"
+    );
+
+    // An empty state with no mark is only ready when no strike stands.
+    let empty_index = Arc::new(FakeIndex::default());
+    let empty_projector = Projector::new(empty_index.clone());
+    *empty_index.failing.lock().unwrap() = true;
+    empty_projector.after_commit(
+        &tenant(),
+        &FakeLog {
+            records: vec![record(1)],
+        },
+        Position::from(1u64),
+    );
+    assert_eq!(empty_projector.failures(), 1);
+    assert_eq!(
+        readiness(&empty_projector, &CurrentState::default(), &tenant()).unwrap(),
+        Readiness::Stale,
+        "a strike with no mark is stale even when the state is empty"
+    );
 }

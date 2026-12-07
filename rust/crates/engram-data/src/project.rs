@@ -56,6 +56,11 @@ impl Projector {
         &self.index
     }
 
+    /// Leave an empty index under this projector's fingerprint.
+    pub fn reset(&self, tenant: &TenantId) -> Result<(), IndexError> {
+        self.index.reset(tenant, &self.fingerprint)
+    }
+
     /// Advance the index to `head`. Rebuilds it when the mark does not belong
     /// to this fingerprint, is ahead of the log, or cannot be read.
     pub fn project(

@@ -9,7 +9,7 @@ use std::process::ExitCode;
 use std::sync::{Arc, RwLock};
 
 use engram_boundary::{Tokens, content::ContentState, content_router};
-use engram_data::{Committer, KeywordIndex, Projector, UuidIds, load};
+use engram_data::{Committer, KeywordIndex, LogStore, Projector, UuidIds, load};
 use engram_index_tantivy::TantivyIndex;
 use engram_kernel::{ActiveModel, History, Limits, Policy};
 use engram_mcp::{EngramMcp, Runtime, TenantRuntime};
@@ -35,6 +35,9 @@ async fn main() -> ExitCode {
 }
 
 async fn run() -> Result<(), String> {
+    if std::env::args().nth(1).as_deref() == Some("rebuild-index") {
+        return rebuild_index();
+    }
     let data_root = std::env::var("ENGRAM_DATA_ROOT")
         .map_err(|_| "ENGRAM_DATA_ROOT must name the data directory".to_owned())?;
     let bind = std::env::var("ENGRAM_BIND").unwrap_or_else(|_| DEFAULT_BIND.to_owned());
@@ -156,4 +159,44 @@ fn env_u64(name: &str, default: u64) -> Result<u64, String> {
             .map_err(|error| format!("{name} is not a byte count: {error}")),
         Err(_) => Ok(default),
     }
+}
+
+/// Reset every tenant's keyword index and fold the log again. A running
+/// daemon holds the index writer, so this fails by name rather than forcing
+/// a second writer into the same directory.
+fn rebuild_index() -> Result<(), String> {
+    let data_root = std::env::var("ENGRAM_DATA_ROOT")
+        .map_err(|_| "ENGRAM_DATA_ROOT must name the data directory".to_owned())?;
+    let tokens_json = std::env::var("ENGRAM_TOKENS")
+        .map_err(|_| "ENGRAM_TOKENS must carry the token table".to_owned())?;
+    let tokens = Tokens::from_json(&tokens_json)?;
+    let log = FileLog::new(&data_root);
+    let index: Arc<dyn KeywordIndex> = Arc::new(TantivyIndex::new(&data_root));
+    let projector = Projector::new(index);
+    let mut seen = std::collections::BTreeSet::new();
+    for grant in tokens.grants() {
+        let tenant = grant.tenant.clone();
+        if !seen.insert(tenant.to_string()) {
+            continue;
+        }
+        let _lock = log
+            .write_lock(&tenant)
+            .map_err(|error| format!("cannot take the writer lock for {tenant:?}: {error:?}"))?;
+        projector
+            .reset(&tenant)
+            .map_err(|error| format!("cannot reset the index for {tenant:?}: {error:?}"))?;
+        let head = log
+            .head(&tenant)
+            .map_err(|error| format!("cannot read the log head for {tenant:?}: {error:?}"))?;
+        projector
+            .project(&tenant, &log, head.clone())
+            .map_err(|error| format!("cannot rebuild the index for {tenant:?}: {error:?}"))?;
+        let mark = projector
+            .mark(&tenant)
+            .map_err(|error| format!("cannot read the mark for {tenant:?}: {error:?}"))?;
+        let watermark = mark.map(|mark| mark.watermark.0).unwrap_or(0);
+        println!("{tenant:?} indexed through {watermark} of {}", head.0);
+        drop(_lock);
+    }
+    Ok(())
 }

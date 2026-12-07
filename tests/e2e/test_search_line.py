@@ -8,7 +8,7 @@ in this slice and must say so by name rather than degrade into literal.
 from __future__ import annotations
 
 import pytest
-from support import Daemon, Mcp, build_binary, TOKENS
+from support import TOKENS, Daemon, Mcp, build_binary
 
 
 @pytest.fixture()
@@ -86,13 +86,9 @@ def test_a_page_is_bounded_and_the_cursor_continues(client):
 def test_bounds_and_admission_are_named(client):
     is_error, payload = client.call_raw("search", {"query": "", "mode": "literal"})
     assert is_error and payload["code"] == "invalid_request"
-    is_error, payload = client.call_raw(
-        "search", {"query": "a", "mode": "literal", "limit": 51}
-    )
+    is_error, payload = client.call_raw("search", {"query": "a", "mode": "literal", "limit": 51})
     assert is_error and payload["code"] == "limit_too_large"
-    is_error, payload = client.call_raw(
-        "search", {"query": "a" * 1025, "mode": "literal"}
-    )
+    is_error, payload = client.call_raw("search", {"query": "a" * 1025, "mode": "literal"})
     assert is_error and payload["code"] == "query_too_large"
 
     client.call("text_write", {"path": "a.md", "body": "abc"})
@@ -151,25 +147,15 @@ def test_keyword_multilingual_matrix(client):
 
 def test_width_case_and_diacritics_match(client):
     seed(client)
-    assert "en.md" in [
-        hit["path"] for hit in client.call("search", {"query": "API"})["hits"]
-    ]
-    assert "en.md" in [
-        hit["path"] for hit in client.call("search", {"query": "cafe"})["hits"]
-    ]
-    assert "en.md" in [
-        hit["path"] for hit in client.call("search", {"query": "CAFÉ"})["hits"]
-    ]
+    assert "en.md" in [hit["path"] for hit in client.call("search", {"query": "API"})["hits"]]
+    assert "en.md" in [hit["path"] for hit in client.call("search", {"query": "cafe"})["hits"]]
+    assert "en.md" in [hit["path"] for hit in client.call("search", {"query": "CAFÉ"})["hits"]]
 
 
 def test_simplified_and_traditional_cross_and_the_trap_stays_out(client):
     seed(client)
-    assert "tw.md" in [
-        hit["path"] for hit in client.call("search", {"query": "记忆"})["hits"]
-    ]
-    assert "zh.md" in [
-        hit["path"] for hit in client.call("search", {"query": "記憶"})["hits"]
-    ]
+    assert "tw.md" in [hit["path"] for hit in client.call("search", {"query": "记忆"})["hits"]]
+    assert "zh.md" in [hit["path"] for hit in client.call("search", {"query": "記憶"})["hits"]]
     trap = client.call("search", {"query": "记忆"})
     assert "trap.md" not in [hit["path"] for hit in trap["hits"]]
 
@@ -233,9 +219,7 @@ def test_keyword_and_literal_admission(client):
 def test_search_can_demand_a_position(client):
     written = client.call("text_write", {"path": "a.md", "body": "alpha"})
     ahead = written["receipt"]["position"] + 1
-    result = client.call(
-        "search", {"query": "alpha", "mode": "literal", "at_least": ahead}
-    )
+    result = client.call("search", {"query": "alpha", "mode": "literal", "at_least": ahead})
     assert result["outcome"] == "not_caught_up"
     assert result["requested"] == ahead
 
@@ -291,3 +275,98 @@ def test_a_failed_projection_is_visible_and_recovers(tmp_path):
         assert page["coverage"]["readiness"] == "ready"
     finally:
         server.stop()
+
+
+def _search_page(client):
+    return client.call("search", {"query": "needle", "limit": 50})
+
+
+def test_deleting_the_index_and_restarting_reproduces_the_hits(tmp_path):
+    build_binary()
+    server = Daemon(tmp_path)
+    client = Mcp(server.address)
+    client.call("text_write", {"path": "a.md", "body": "first needle"})
+    client.call("text_write", {"path": "b.md", "body": "second needle"})
+    before = _search_page(client)
+    log = tmp_path / "tenant-a" / "log.jsonl"
+    log_digest = log.read_bytes()
+    server.stop()
+
+    import shutil
+
+    shutil.rmtree(tmp_path / "tenant-a" / "index" / "keyword")
+    server = Daemon(tmp_path)
+    try:
+        client = Mcp(server.address)
+        after = _search_page(client)
+        assert after["total"] == before["total"] == 2
+        assert [hit["path"] for hit in after["hits"]] == [hit["path"] for hit in before["hits"]]
+        assert after["position"] == before["position"] == after["coverage"]["head"]
+        assert log.read_bytes() == log_digest, "the log is not rewritten"
+    finally:
+        server.stop()
+
+
+def test_rebuild_index_reports_each_tenant(tmp_path):
+    build_binary()
+    server = Daemon(tmp_path)
+    client = Mcp(server.address)
+    client.call("text_write", {"path": "a.md", "body": "alpha"})
+    server.stop()
+
+    import json
+    import os
+    import subprocess
+
+    from support import BINARY, TOKENS
+
+    env = os.environ.copy()
+    env.update(
+        {
+            "ENGRAM_DATA_ROOT": str(tmp_path),
+            "ENGRAM_TOKENS": json.dumps({"tokens": TOKENS}),
+        }
+    )
+    result = subprocess.run(
+        [str(BINARY), "rebuild-index"], capture_output=True, text=True, env=env, check=False
+    )
+    assert result.returncode == 0, result.stderr
+    assert "indexed through 1 of 1" in result.stdout
+
+    server = Daemon(tmp_path)
+    try:
+        client = Mcp(server.address)
+        page = client.call("search", {"query": "alpha"})
+        assert page["total"] == 1
+        assert page["coverage"]["readiness"] == "ready"
+    finally:
+        server.stop()
+
+
+def test_a_disabled_index_catches_up_on_restart(tmp_path):
+    build_binary()
+    server = Daemon(tmp_path, {"ENGRAM_KEYWORD_INDEX": "off"})
+    try:
+        client = Mcp(server.address)
+        client.call("text_write", {"path": "a.md", "body": "alpha beta"})
+        client.call("text_write", {"path": "b.md", "body": "gamma beta"})
+        is_error, payload = client.call_raw("search", {"query": "beta"})
+        assert is_error and payload["code"] == "unsupported"
+    finally:
+        server.stop()
+
+    server = Daemon(tmp_path)
+    try:
+        client = Mcp(server.address)
+        page = client.call("search", {"query": "beta"})
+        assert page["total"] == 2
+        assert page["position"] == page["coverage"]["head"]
+    finally:
+        server.stop()
+
+
+def test_a_path_prefix_narrows_the_index(client):
+    client.call("text_write", {"path": "notes/a.md", "body": "prefix needle"})
+    client.call("text_write", {"path": "archive/b.md", "body": "prefix needle"})
+    result = client.call("search", {"query": "needle", "prefix": "notes/"})
+    assert [hit["path"] for hit in result["hits"]] == ["notes/a.md"]

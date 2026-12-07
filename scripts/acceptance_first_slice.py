@@ -242,7 +242,7 @@ def run(client: Mcp, daemon, root: pathlib.Path) -> None:
         "limit_too_large, range_invalid, body_too_large",
     )
 
-    # C13: seven tools; the content endpoint shares the MCP token and tenant.
+    # C13: eight tools; the content endpoint shares the MCP token and tenant.
     names = [tool["name"] for tool in client.tools()]
     anonymous = content_call(daemon, "GET", digest_of(data), token="not-a-token")[0]
     check(
@@ -256,9 +256,10 @@ def run(client: Mcp, daemon, root: pathlib.Path) -> None:
             "media_write",
             "media_stat",
             "media_read",
+            "search",
         ]
         and anonymous == 401,
-        "seven tools; an unknown token is refused on the content endpoint too",
+        "eight tools; an unknown token is refused on the content endpoint too",
     )
 
     # C6 last: it restarts the daemon, so everything above must already hold.
