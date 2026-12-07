@@ -60,6 +60,8 @@ pub fn read_text(
                     path: item.path.clone(),
                     version: item.version.clone(),
                 },
+                range: None,
+                size: None,
                 position: state.watermark.clone(),
             }),
         },

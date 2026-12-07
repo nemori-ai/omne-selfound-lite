@@ -4,12 +4,12 @@
 
 use engram_contract::{
     ErrorCode, ItemListRequest, ItemListResult, MediaPutRequest, MediaRangeRequest,
-    MediaStatRequest, SubmitResult, TOOL_SCHEMAS, TextAppendRequest, TextPutRequest,
-    TextReadRequest, TextReadResult,
+    MediaStatRequest, SearchRequest, SearchResult, SubmitResult, TOOL_SCHEMAS, TextAppendRequest,
+    TextPutRequest, TextReadRequest, TextReadResult,
 };
 use serde_json::{Value, json};
 
-const ERROR_CODES: [&str; 18] = [
+const ERROR_CODES: [&str; 20] = [
     "invalid_request",
     "no_grant",
     "not_found",
@@ -21,6 +21,8 @@ const ERROR_CODES: [&str; 18] = [
     "range_invalid",
     "range_too_large",
     "limit_too_large",
+    "query_too_large",
+    "degraded",
     "content_missing",
     "content_corrupt",
     "not_caught_up",
@@ -68,6 +70,7 @@ fn submit_result_round_trips_its_variants() {
 #[test]
 fn text_read_result_has_four_named_outcomes() {
     let cases = [
+        json!({"outcome": "served", "item": {"item_id": "i1", "path": "a", "version": 2, "body": "hi"}, "range": {"start": 0, "end": 1}, "size": 2, "position": 5}),
         json!({"outcome": "served", "item": {"item_id": "i1", "path": "a", "version": 2, "body": "hi"}, "position": 5}),
         json!({"outcome": "not_caught_up", "watermark": 4, "requested": 5}),
         json!({"outcome": "not_found", "path": "a"}),
@@ -147,7 +150,7 @@ fn tool_entries() -> Vec<(String, Value)> {
 }
 
 #[test]
-fn seven_tools_carry_fully_inlined_schemas() {
+fn eight_tools_carry_fully_inlined_schemas() {
     let tools = tool_entries();
     let names: Vec<&str> = tools.iter().map(|(name, _)| name.as_str()).collect();
     assert_eq!(
@@ -159,7 +162,8 @@ fn seven_tools_carry_fully_inlined_schemas() {
             "item_list",
             "media_write",
             "media_stat",
-            "media_read"
+            "media_read",
+            "search"
         ]
     );
     for (name, schema) in &tools {
@@ -200,6 +204,7 @@ fn tool_schemas_agree_with_their_request_types() {
         ),
         ("media_stat", json!({"path": "a"})),
         ("media_read", json!({"path": "a", "start": 0, "end": 0})),
+        ("search", json!({"query": "memory"})),
     ];
     for (name, sample) in samples {
         let (_, schema) = tool_entries()
@@ -238,7 +243,50 @@ fn tool_schemas_agree_with_their_request_types() {
             "media_read" => {
                 serde_json::from_value::<MediaRangeRequest>(sample).unwrap();
             }
+            "search" => {
+                serde_json::from_value::<SearchRequest>(sample).unwrap();
+            }
             other => panic!("unexpected tool {other}"),
         }
     }
+}
+
+/// A served page carries the address of every hit and the coverage it
+/// reflects; dropping any of them turns this red.
+#[test]
+fn search_results_round_trip_and_keep_the_address() {
+    let served = json!({
+        "outcome": "served",
+        "mode": "keyword",
+        "hits": [{
+            "item_id": "i1",
+            "path": "notes/a.md",
+            "version": 3,
+            "range": {"start": 10, "end": 42},
+            "snippet": {"text": "hello", "range": {"start": 10, "end": 15}},
+            "match_ranges": [{"start": 10, "end": 15}],
+            "score": 1.5
+        }],
+        "total": 1,
+        "partial": false,
+        "position": 7,
+        "coverage": {"head": 7, "readiness": "ready"}
+    });
+    let parsed: SearchResult = serde_json::from_value(served.clone()).unwrap();
+    assert_eq!(serde_json::to_value(parsed).unwrap(), served);
+
+    let behind = json!({"outcome": "not_caught_up", "watermark": 6, "requested": 7});
+    let parsed: SearchResult = serde_json::from_value(behind.clone()).unwrap();
+    assert_eq!(serde_json::to_value(parsed).unwrap(), behind);
+
+    let mut missing_range = served.clone();
+    missing_range["hits"][0]
+        .as_object_mut()
+        .unwrap()
+        .remove("range");
+    assert!(serde_json::from_value::<SearchResult>(missing_range).is_err());
+
+    let mut bad_readiness = served;
+    bad_readiness["coverage"]["readiness"] = json!("unsupported");
+    assert!(serde_json::from_value::<SearchResult>(bad_readiness).is_err());
 }

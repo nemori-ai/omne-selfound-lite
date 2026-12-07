@@ -57,6 +57,8 @@
         "range_invalid",
         "range_too_large",
         "limit_too_large",
+        "query_too_large",
+        "degraded",
         "content_missing",
         "content_corrupt",
         "not_caught_up",
@@ -67,7 +69,7 @@
       ]
     },
     "Warning": {
-      "description": "A non-fatal note attached to a receipt, such as a snapshot that could not be written.",
+      "description": "A non-fatal note attached to a receipt, such as a snapshot that could not be written or an index that fell behind. Known codes include snapshot_failed and index_behind.",
       "type": "object",
       "properties": {
         "code": { "type": "string", "minLength": 1 },

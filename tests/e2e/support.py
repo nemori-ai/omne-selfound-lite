@@ -13,7 +13,9 @@ import pathlib
 import subprocess
 
 REPO = pathlib.Path(__file__).resolve().parents[2]
-BINARY = REPO / "rust" / "target" / "debug" / "engramd"
+BINARY = pathlib.Path(
+    os.environ.get("ENGRAM_BINARY", REPO / "rust" / "target" / "debug" / "engramd")
+)
 
 TOKENS = {
     "token-a": {"tenant": "tenant-a", "subject": "agent-a", "verbs": ["read", "write"]},
@@ -25,6 +27,7 @@ TOKENS = {
 def build_binary() -> None:
     if BINARY.exists():
         return
+    assert "ENGRAM_BINARY" not in os.environ, f"ENGRAM_BINARY points at a missing binary: {BINARY}"
     subprocess.run(
         ["cargo", "build", "--quiet", "-p", "engramd"],
         cwd=REPO / "rust",

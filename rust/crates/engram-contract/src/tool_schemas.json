@@ -66,13 +66,17 @@
       "name": "text_append"
     },
     {
-      "description": "Read the text at a path. Supply at_least with a position from an earlier receipt to demand a view that has incorporated it; when the materialized view is behind, the call returns not_caught_up with the current watermark and the requested position. A path holding media returns wrong_kind.",
+      "description": "Read the text at a path. Supply start and end as a byte-closed range, both ends inclusive and on character boundaries, to read only that slice; the reply then carries the range and the body size. A bad range is refused with range_invalid. Supply at_least with a position from an earlier receipt to demand a view that has incorporated it; when the materialized view is behind, the call returns not_caught_up with the current watermark and the requested position. A path holding media returns wrong_kind.",
       "input_schema": {
         "additionalProperties": false,
-        "description": "Read the text at a path, optionally demanding at least a given log position.",
+        "description": "Read the text at a path, optionally narrowing to a byte-closed range and optionally demanding at least a given log position. Both range ends are inclusive and must lie on character boundaries; start after end, an end at or past the body size, or an end inside a character is refused with range_invalid.",
         "properties": {
           "at_least": {
             "description": "Log position. 0 is the empty log; every accepted write appends one record.",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "end": {
             "minimum": 0,
             "type": "integer"
           },
@@ -81,6 +85,10 @@
             "maxLength": 1024,
             "minLength": 1,
             "type": "string"
+          },
+          "start": {
+            "minimum": 0,
+            "type": "integer"
           }
         },
         "required": [
@@ -238,6 +246,57 @@
         "type": "object"
       },
       "name": "media_read"
+    },
+    {
+      "description": "Find stored text by content. mode keyword applies the index's segmentation and normalization, so English words, CJK text, mixed scripts, full-width forms, case and diacritics all match, and mode literal matches bytes exactly and case-sensitively. match=all (the default) requires every term; match=any requires one. Each hit carries the item id, version, passage byte range, a snippet and its match ranges, so the range can be read back with text_read. The page is bounded: limit defaults to 10 and is refused above 50 with limit_too_large; the query is capped and refused with query_too_large; total is the match count before the page and next accompanies partial=true. coverage says how current the index is: ready, or stale after a projection failure, in which case matches may be missing. With no keyword backend installed, keyword mode returns unsupported and literal mode still serves.",
+      "input_schema": {
+        "additionalProperties": false,
+        "description": "Find stored text by content. mode keyword applies the index's segmentation and normalization; mode literal matches bytes exactly and case-sensitively. Results are bounded: a limit above the ceiling is refused with limit_too_large, and a query beyond the length ceiling is refused with query_too_large.",
+        "properties": {
+          "at_least": {
+            "description": "Log position. 0 is the empty log; every accepted write appends one record.",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "cursor": {
+            "type": "string"
+          },
+          "limit": {
+            "minimum": 1,
+            "type": "integer"
+          },
+          "match": {
+            "description": "all requires every term to appear in a passage; any requires at least one. It applies to keyword mode only.",
+            "enum": [
+              "all",
+              "any"
+            ],
+            "type": "string"
+          },
+          "mode": {
+            "enum": [
+              "keyword",
+              "literal"
+            ],
+            "type": "string"
+          },
+          "prefix": {
+            "description": "Item path. Text and media share one path space; one path holds at most one current item.",
+            "maxLength": 1024,
+            "minLength": 1,
+            "type": "string"
+          },
+          "query": {
+            "minLength": 1,
+            "type": "string"
+          }
+        },
+        "required": [
+          "query"
+        ],
+        "type": "object"
+      },
+      "name": "search"
     }
   ]
 }

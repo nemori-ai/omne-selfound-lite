@@ -38,10 +38,12 @@
       "additionalProperties": false
     },
     "TextReadRequest": {
-      "description": "Read the text at a path, optionally demanding at least a given log position.",
+      "description": "Read the text at a path, optionally narrowing to a byte-closed range and optionally demanding at least a given log position. Both range ends are inclusive and must lie on character boundaries; start after end, an end at or past the body size, or an end inside a character is refused with range_invalid.",
       "type": "object",
       "properties": {
         "path": { "$ref": "common.schema.json#/$defs/Path" },
+        "start": { "type": "integer", "minimum": 0 },
+        "end": { "type": "integer", "minimum": 0 },
         "at_least": { "$ref": "common.schema.json#/$defs/Position" }
       },
       "required": ["path"],
@@ -55,6 +57,8 @@
           "properties": {
             "outcome": { "const": "served" },
             "item": { "$ref": "#/$defs/TextItem" },
+            "range": { "$ref": "search.schema.json#/$defs/ByteRange" },
+            "size": { "type": "integer", "minimum": 0 },
             "position": { "$ref": "common.schema.json#/$defs/Position" }
           },
           "required": ["outcome", "item", "position"],

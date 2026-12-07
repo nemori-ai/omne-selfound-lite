@@ -19,3 +19,6 @@ tmp/
 
 # 形式化件复跑时写出的记录与反例，属于验证记录，不入库。
 /docs/architecture/verification/**/out/
+
+# cargo-mutants output
+mutants.out/

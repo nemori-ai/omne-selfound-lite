@@ -35,6 +35,9 @@ scripts/check_formal.sh
 | Alloy 6 | 结构模型 | Alloy 的发行包 |
 | Rust 1.100.1 | Rust 树 | 版本由仓库根的 `rust-toolchain.toml` 钉住；`rustup` 按它安装 |
 | Node 与 npm | TypeScript 树的类型检查与 lint | 随 `web/package.json` 钉 |
+| `cargo-llvm-cov` | Rust 覆盖率读数 | 本机安装的 0.9.x；需要 `llvm-tools` 组件 |
+| `rust-code-analysis-cli` | 逐函数复杂度读数 | 本机安装的 0.0.25 |
+| `cargo-mutants` | Rust 差分变异 | 本机安装的 27.x |
 
 缺少某个工具时，如实报告哪一类件没有跑。不把没跑的检查写成通过。
 
@@ -49,7 +52,16 @@ python3 scripts/check.py --all --strict  # 合入用：全部层，空层算失�
 python3 scripts/check.py --all --strict --no-fail-fast   # 取基线失败清单
 ```
 
-层次、每层守什么与判定标准见[保证](docs/architecture/assurance.md#检查与测试的层级)。T2 的负对照会复制仓库并在副本上故意改坏一处；它要求每条检查都在坏输入上红过。T3 复跑形式化件。T4 起是 `tests/` 下的 pytest 层，目录不存在时报 SKIP。
+层次、每层守什么与判定标准见[保证](docs/architecture/assurance.md#检查与测试的层级)。
+
+结构读数与差分变异不进 `scripts/check.py`，它们是改进的输入而不是门禁：
+
+```bash
+python3 scripts/quality_read.py            # 覆盖率、复杂度与 CRAP 最高的一批函数
+cargo mutants --manifest-path rust/Cargo.toml --file crates/<crate>/src/<file>.rs
+```
+
+读数的来源、覆盖范围与节拍见[保证](docs/architecture/assurance.md#结构读数与差分变异)。T2 的负对照会复制仓库并在副本上故意改坏一处；它要求每条检查都在坏输入上红过。T3 复跑形式化件。T4 起是 `tests/` 下的 pytest 层，目录不存在时报 SKIP。
 
 ### 过程材料
 

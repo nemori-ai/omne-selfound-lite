@@ -97,8 +97,8 @@ pqw 技能里写「从项目接入点取」的地方都读这一节。写「未�
 | 改动成员的合入检查 | `python3 scripts/check.py --all --strict`。分层与每层的判据见[保证](docs/architecture/assurance.md#检查与测试的层级) |
 | 基线失败清单怎样取 | 改动之前跑 `python3 scripts/check.py --all --strict --no-fail-fast`，把红色行原样贴进 PR 评论；改动之后同一条命令不得多出红行 |
 | 影响面怎样算到用例文件 | 用例按层放在 `tests/<层>/`，契约用例按领域命名文件。改动沿[分层与依赖](docs/architecture/layers-and-dependencies.md)的依赖方向向下展开到调用方的用例；跨语言改动按接缝所在的领域页确认 |
-| 结构读数的覆盖率文件、范围与带位线 | 文件 `coverage.xml`；范围与带位线都在 `pyproject.toml` 的 `[tool.coverage.run]` 与 `[tool.coverage.report]` |
-| 差分变异的范围与点名文件 | 契约测试自己在文件头写明守哪条性质、去掉哪个检查会红。形式化件的变异由 `scripts/check_lean_mutants.py` 点名 |
+| 结构读数的覆盖率文件、范围与带位线 | `python3 scripts/quality_read.py`：`cargo llvm-cov` 的覆盖率与 `rust-code-analysis-cli` 的复杂度按函数连成 CRAP，报告在终端；读数是改进的输入，不是门禁，判据见[保证](docs/architecture/assurance.md#结构读数与差分变异) |
+| 差分变异的范围与点名文件 | Rust 代码用 `cargo mutants --file <文件>`，在改动 crate 下跑，存活变异体逐条处置。契约测试自己在文件头写明守哪条性质、去掉哪个检查会红。形式化件的变异由 `scripts/check_lean_mutants.py` 点名 |
 | 文档检查命令 | `python3 scripts/check.py --tier t0` |
 | 文档写作规则 | 加载 pqw `clear-writing`，照它的规则写 |
 | 三层正式文档的位置 | 项目要求 `docs/requirements.md`；架构 `docs/architecture/`；领域 `docs/domains/`；规格见上面的「知识放哪」 |

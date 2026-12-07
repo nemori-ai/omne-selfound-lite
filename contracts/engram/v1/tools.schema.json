@@ -5,37 +5,58 @@
     {
       "name": "text_write",
       "description": "Create or replace the text at a path. Omit based_on to overwrite blindly; supply the version you last read to make a stale base a version_conflict. Paths are shared with media: a path already holding media is refused with path_occupied. Bodies are measured in UTF-8 bytes and a body over the configured limit is refused with body_too_large, never truncated. A supplied operation_id makes a retried call return its original receipt.",
-      "input_schema": { "$ref": "text.schema.json#/$defs/TextPutRequest" }
+      "input_schema": {
+        "$ref": "text.schema.json#/$defs/TextPutRequest"
+      }
     },
     {
       "name": "text_append",
       "description": "Append to the text at a path. The stored body becomes the current body followed by the addition, computed by the server. The path must already hold text; a missing path or a media path is refused. A resulting body over the configured limit is refused with body_too_large, never truncated. A supplied operation_id makes a retried call return its original receipt.",
-      "input_schema": { "$ref": "text.schema.json#/$defs/TextAppendRequest" }
+      "input_schema": {
+        "$ref": "text.schema.json#/$defs/TextAppendRequest"
+      }
     },
     {
       "name": "text_read",
-      "description": "Read the text at a path. Supply at_least with a position from an earlier receipt to demand a view that has incorporated it; when the materialized view is behind, the call returns not_caught_up with the current watermark and the requested position. A path holding media returns wrong_kind.",
-      "input_schema": { "$ref": "text.schema.json#/$defs/TextReadRequest" }
+      "description": "Read the text at a path. Supply start and end as a byte-closed range, both ends inclusive and on character boundaries, to read only that slice; the reply then carries the range and the body size. A bad range is refused with range_invalid. Supply at_least with a position from an earlier receipt to demand a view that has incorporated it; when the materialized view is behind, the call returns not_caught_up with the current watermark and the requested position. A path holding media returns wrong_kind.",
+      "input_schema": {
+        "$ref": "text.schema.json#/$defs/TextReadRequest"
+      }
     },
     {
       "name": "item_list",
       "description": "List items under a path prefix in lexicographic order. The reply always carries total and partial; when partial is true, next is the cursor to pass for the following page. A limit above 200 is refused with limit_too_large rather than truncated.",
-      "input_schema": { "$ref": "items.schema.json#/$defs/ItemListRequest" }
+      "input_schema": {
+        "$ref": "items.schema.json#/$defs/ItemListRequest"
+      }
     },
     {
       "name": "media_write",
       "description": "Register media at a path. The bytes never travel through this call: upload them first with PUT /content/<digest>, then pass the same digest, its byte size and its media type here. The digest is checked against the stored bytes before the decision runs; missing bytes are refused with content_missing and mismatched bytes with content_corrupt. Paths are shared with text: a path already holding text is refused with path_occupied. A supplied operation_id makes a retried call return its original receipt.",
-      "input_schema": { "$ref": "media.schema.json#/$defs/MediaPutRequest" }
+      "input_schema": {
+        "$ref": "media.schema.json#/$defs/MediaPutRequest"
+      }
     },
     {
       "name": "media_stat",
       "description": "Read the metadata of the media at a path: media type, byte size, digest and version. Supply at_least with a position from an earlier receipt to demand a view that has incorporated it. A path holding text returns wrong_kind.",
-      "input_schema": { "$ref": "media.schema.json#/$defs/MediaStatRequest" }
+      "input_schema": {
+        "$ref": "media.schema.json#/$defs/MediaStatRequest"
+      }
     },
     {
       "name": "media_read",
       "description": "Resolve a byte range of the media at a path. The call returns an absolute URL, the resolved start and end offsets, the item's size, digest and media type; fetch the bytes from that URL with a Range header. An out-of-bounds or inverted range is refused with range_invalid, a range wider than the configured limit with range_too_large. A path holding text returns wrong_kind.",
-      "input_schema": { "$ref": "media.schema.json#/$defs/MediaRangeRequest" }
+      "input_schema": {
+        "$ref": "media.schema.json#/$defs/MediaRangeRequest"
+      }
+    },
+    {
+      "name": "search",
+      "description": "Find stored text by content. mode keyword applies the index's segmentation and normalization, so English words, CJK text, mixed scripts, full-width forms, case and diacritics all match, and mode literal matches bytes exactly and case-sensitively. match=all (the default) requires every term; match=any requires one. Each hit carries the item id, version, passage byte range, a snippet and its match ranges, so the range can be read back with text_read. The page is bounded: limit defaults to 10 and is refused above 50 with limit_too_large; the query is capped and refused with query_too_large; total is the match count before the page and next accompanies partial=true. coverage says how current the index is: ready, or stale after a projection failure, in which case matches may be missing. With no keyword backend installed, keyword mode returns unsupported and literal mode still serves.",
+      "input_schema": {
+        "$ref": "search.schema.json#/$defs/SearchRequest"
+      }
     }
   ]
 }
