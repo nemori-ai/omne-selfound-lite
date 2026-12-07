@@ -5,12 +5,23 @@
 
 pub mod commit;
 pub mod current;
+pub mod passage;
 pub mod ports;
+pub mod project;
 pub mod read;
 pub mod record;
+pub mod search;
 
 pub use commit::{Committer, IdSource, UuidIds};
 pub use current::{CurrentState, ItemKind, ItemRef, StoredItem, StoredMedia, StoredReceipt, load};
-pub use ports::{Fingerprint, LoadError, LogError, LogStore, StateError, StateStore, WriteLock};
-pub use read::{ReadError, list_items, read_media_range, read_text, stat_media};
+pub use passage::{MAX_PASSAGE_BYTES, Passage, passages};
+pub use ports::{
+    Candidate, CandidatePage, Fingerprint, IndexError, IndexMark, IndexOp, KeywordIndex,
+    KeywordQuery, LoadError, LogError, LogStore, PassageDoc, StateError, StateStore, WriteLock,
+};
+pub use project::{PROJECT_BATCH, Projector, Readiness, readiness};
+pub use read::{ReadError, list_items, read_media_range, read_text, read_text_range, stat_media};
 pub use record::{CanonicalEnvelope, CanonicalPayload, LogRecord, RecordedEffect, RecordedValue};
+pub use search::{
+    KeywordRequest, LiteralQuery, MAX_BACKFILL_ROUNDS, search_keyword, search_literal,
+};

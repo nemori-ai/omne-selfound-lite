@@ -1,0 +1,115 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://omne-selfound.local/contracts/engram/v1/search.schema.json",
+  "$defs": {
+    "ByteRange": {
+      "description": "A byte-closed interval in a text body: both ends are inclusive and lie on character boundaries. The same convention serves text reads and media range reads.",
+      "type": "object",
+      "properties": {
+        "start": { "type": "integer", "minimum": 0 },
+        "end": { "type": "integer", "minimum": 0 }
+      },
+      "required": ["start", "end"],
+      "additionalProperties": false
+    },
+    "Snippet": {
+      "description": "A bounded window of the passage around the first match. Its range is a byte-closed interval in the body, so a reader can widen it with a text read.",
+      "type": "object",
+      "properties": {
+        "text": { "type": "string" },
+        "range": { "$ref": "#/$defs/ByteRange" }
+      },
+      "required": ["text", "range"],
+      "additionalProperties": false
+    },
+    "SearchHit": {
+      "description": "One matched passage. Its identifier, version and range are an address a caller can feed straight back into text_read; score is present only for keyword matches.",
+      "type": "object",
+      "properties": {
+        "item_id": { "$ref": "common.schema.json#/$defs/ItemId" },
+        "path": { "$ref": "common.schema.json#/$defs/Path" },
+        "version": { "$ref": "common.schema.json#/$defs/Version" },
+        "range": { "$ref": "#/$defs/ByteRange" },
+        "snippet": { "$ref": "#/$defs/Snippet" },
+        "match_ranges": {
+          "type": "array",
+          "items": { "$ref": "#/$defs/ByteRange" }
+        },
+        "score": { "type": "number" }
+      },
+      "required": ["item_id", "path", "version", "range", "snippet", "match_ranges"],
+      "additionalProperties": false
+    },
+    "Coverage": {
+      "description": "How current a served result is. head is the current materialized watermark; readiness is ready when the keyword index has caught up to it and stale when a projection attempt failed, in which case matches may be missing.",
+      "type": "object",
+      "properties": {
+        "head": { "$ref": "common.schema.json#/$defs/Position" },
+        "readiness": {
+          "type": "string",
+          "enum": ["ready", "stale"]
+        }
+      },
+      "required": ["head", "readiness"],
+      "additionalProperties": false
+    },
+    "SearchRequest": {
+      "description": "Find stored text by content. mode keyword applies the index's segmentation and normalization; mode literal matches bytes exactly and case-sensitively. Results are bounded: a limit above the ceiling is refused with limit_too_large, and a query beyond the length ceiling is refused with query_too_large.",
+      "type": "object",
+      "properties": {
+        "query": { "type": "string", "minLength": 1 },
+        "mode": {
+          "type": "string",
+          "enum": ["keyword", "literal"]
+        },
+        "match": {
+          "description": "all requires every term to appear in a passage; any requires at least one. It applies to keyword mode only.",
+          "type": "string",
+          "enum": ["all", "any"]
+        },
+        "prefix": { "$ref": "common.schema.json#/$defs/Path" },
+        "limit": { "type": "integer", "minimum": 1 },
+        "cursor": { "type": "string" },
+        "at_least": { "$ref": "common.schema.json#/$defs/Position" }
+      },
+      "required": ["query"],
+      "additionalProperties": false
+    },
+    "SearchResult": {
+      "description": "The closed outcome set of a search. A served page always carries total, partial and the coverage it reflects; next appears exactly when partial is true. not_caught_up means the materialized view is behind the requested position.",
+      "oneOf": [
+        {
+          "type": "object",
+          "properties": {
+            "outcome": { "const": "served" },
+            "mode": {
+              "type": "string",
+              "enum": ["keyword", "literal"]
+            },
+            "hits": {
+              "type": "array",
+              "items": { "$ref": "#/$defs/SearchHit" }
+            },
+            "total": { "type": "integer", "minimum": 0 },
+            "partial": { "type": "boolean" },
+            "next": { "type": "string" },
+            "position": { "$ref": "common.schema.json#/$defs/Position" },
+            "coverage": { "$ref": "#/$defs/Coverage" }
+          },
+          "required": ["outcome", "mode", "hits", "total", "partial", "position", "coverage"],
+          "additionalProperties": false
+        },
+        {
+          "type": "object",
+          "properties": {
+            "outcome": { "const": "not_caught_up" },
+            "watermark": { "$ref": "common.schema.json#/$defs/Position" },
+            "requested": { "$ref": "common.schema.json#/$defs/Position" }
+          },
+          "required": ["outcome", "watermark", "requested"],
+          "additionalProperties": false
+        }
+      ]
+    }
+  }
+}

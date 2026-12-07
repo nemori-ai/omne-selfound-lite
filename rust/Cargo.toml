@@ -4,6 +4,7 @@ members = [
     "crates/engram-contract",
     "crates/engram-kernel",
     "crates/engram-data",
+    "crates/engram-index-tantivy",
     "crates/engram-store-fs",
     "crates/engram-boundary",
     "crates/engram-mcp",
@@ -27,6 +28,7 @@ typify = "0.10.2"
 engram-contract = { path = "crates/engram-contract" }
 engram-kernel = { path = "crates/engram-kernel" }
 engram-data = { path = "crates/engram-data" }
+engram-index-tantivy = { path = "crates/engram-index-tantivy" }
 engram-store-fs = { path = "crates/engram-store-fs" }
 engram-boundary = { path = "crates/engram-boundary" }
 engram-mcp = { path = "crates/engram-mcp" }

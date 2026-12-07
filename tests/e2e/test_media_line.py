@@ -57,7 +57,7 @@ def client(daemon):
     return Mcp(daemon.address)
 
 
-def test_tools_list_exposes_all_seven(client):
+def test_tools_list_exposes_all_eight(client):
     names = [tool["name"] for tool in client.tools()]
     assert names == [
         "text_write",
@@ -67,6 +67,7 @@ def test_tools_list_exposes_all_seven(client):
         "media_write",
         "media_stat",
         "media_read",
+        "search",
     ]
 
 
