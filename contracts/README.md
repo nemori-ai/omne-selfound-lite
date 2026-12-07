@@ -1,0 +1,42 @@
+# 契约
+
+这里的 JSON Schema 是 engram 线上面唯一的源头。Rust 类型、MCP 工具输入 Schema 与将来的其他语言绑定都从它生成；没有任何一份手写的线上类型与它并存。
+
+## 目录
+
+`engram/v1/` 装第一版契约，五份文件：
+
+| 文件 | 装什么 |
+| --- | --- |
+| `common.schema.json` | 租户、路径、标识、版本、位置、摘要、操作标识、错误码、警告、违规、错误体、回执、提交结果 |
+| `text.schema.json` | 文本条目、写入、追加、读取请求与读取结果 |
+| `media.schema.json` | 原件条目、登记、元数据读取、区间读取请求与结果 |
+| `items.schema.json` | 列举行、列举请求与有界列举结果 |
+| `tools.schema.json` | 七个 agent 工具的名字、描述与输入 Schema；输入用 `$ref` 指向上面的定义 |
+
+五份定义文件合并成一个命名空间；`tools.schema.json` 不参与类型生成，它的 `$ref` 在生成时被就地展开，交给 MCP 面的是自足的 JSON Schema。
+
+## 生成
+
+```bash
+cargo run --manifest-path rust/Cargo.toml -p contract-gen
+```
+
+生成两个入库文件：
+
+- `rust/crates/engram-contract/src/generated.rs`：Rust 类型，只依赖 `serde`。
+- `rust/crates/engram-contract/src/tool_schemas.json`：七个工具的输入 Schema，已内联。
+
+`--check` 重新生成到内存并逐字节比较，`python3 scripts/check.py --tier t1` 会跑它。改了 Schema 忘了重新生成，或手改了生成物，都会红。
+
+## 改契约
+
+1. 改 `engram/v1/*.schema.json`。
+2. 跑一次生成命令，把两个生成物一起提交。
+3. 跑 `cargo test -p engram-contract`；契约定下的形状由那里的用例守。
+
+## 边界
+
+- 线上形状只在这里定义。内核、提交、读面与 MCP 面消费生成的类型，不另写一份。
+- `Bounded<T>` 是 Rust 侧的泛型出口；线上以 `ItemListResult` 的 `total`、`partial`、`next` 三个字段表达同一条约束。
+- 本版契约不含抽取、正文历史、旁路检索与多节点形状；它们出现时加到下一版目录，不改 `v1`。

@@ -1,0 +1,243 @@
+{
+  "tools": [
+    {
+      "description": "Create or replace the text at a path. Omit based_on to overwrite blindly; supply the version you last read to make a stale base a version_conflict. Paths are shared with media: a path already holding media is refused with path_occupied. Bodies are measured in UTF-8 bytes and a body over the configured limit is refused with body_too_large, never truncated. A supplied operation_id makes a retried call return its original receipt.",
+      "input_schema": {
+        "additionalProperties": false,
+        "description": "Replace or create the text at a path. Omitting based_on overwrites blindly; supplying it makes a stale base a version conflict.",
+        "properties": {
+          "based_on": {
+            "description": "Per-item version. A new item starts at 1 and each accepted mutation increments it.",
+            "minimum": 1,
+            "type": "integer"
+          },
+          "body": {
+            "type": "string"
+          },
+          "operation_id": {
+            "description": "Caller-supplied identifier that makes a retried write return its original receipt.",
+            "maxLength": 128,
+            "minLength": 1,
+            "type": "string"
+          },
+          "path": {
+            "description": "Item path. Text and media share one path space; one path holds at most one current item.",
+            "maxLength": 1024,
+            "minLength": 1,
+            "type": "string"
+          }
+        },
+        "required": [
+          "path",
+          "body"
+        ],
+        "type": "object"
+      },
+      "name": "text_write"
+    },
+    {
+      "description": "Append to the text at a path. The stored body becomes the current body followed by the addition, computed by the server. The path must already hold text; a missing path or a media path is refused. A resulting body over the configured limit is refused with body_too_large, never truncated. A supplied operation_id makes a retried call return its original receipt.",
+      "input_schema": {
+        "additionalProperties": false,
+        "description": "Append to the text at a path. The new body is computed in the decision, never by the caller.",
+        "properties": {
+          "addition": {
+            "type": "string"
+          },
+          "operation_id": {
+            "description": "Caller-supplied identifier that makes a retried write return its original receipt.",
+            "maxLength": 128,
+            "minLength": 1,
+            "type": "string"
+          },
+          "path": {
+            "description": "Item path. Text and media share one path space; one path holds at most one current item.",
+            "maxLength": 1024,
+            "minLength": 1,
+            "type": "string"
+          }
+        },
+        "required": [
+          "path",
+          "addition"
+        ],
+        "type": "object"
+      },
+      "name": "text_append"
+    },
+    {
+      "description": "Read the text at a path. Supply at_least with a position from an earlier receipt to demand a view that has incorporated it; when the materialized view is behind, the call returns not_caught_up with the current watermark and the requested position. A path holding media returns wrong_kind.",
+      "input_schema": {
+        "additionalProperties": false,
+        "description": "Read the text at a path, optionally demanding at least a given log position.",
+        "properties": {
+          "at_least": {
+            "description": "Log position. 0 is the empty log; every accepted write appends one record.",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "path": {
+            "description": "Item path. Text and media share one path space; one path holds at most one current item.",
+            "maxLength": 1024,
+            "minLength": 1,
+            "type": "string"
+          }
+        },
+        "required": [
+          "path"
+        ],
+        "type": "object"
+      },
+      "name": "text_read"
+    },
+    {
+      "description": "List items under a path prefix in lexicographic order. The reply always carries total and partial; when partial is true, next is the cursor to pass for the following page. A limit above 200 is refused with limit_too_large rather than truncated.",
+      "input_schema": {
+        "additionalProperties": false,
+        "description": "List items under a path prefix in lexicographic order. An absent limit means 50; more than 200 is refused, never truncated.",
+        "properties": {
+          "at_least": {
+            "description": "Log position. 0 is the empty log; every accepted write appends one record.",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "cursor": {
+            "description": "Item path. Text and media share one path space; one path holds at most one current item.",
+            "maxLength": 1024,
+            "minLength": 1,
+            "type": "string"
+          },
+          "kind": {
+            "enum": [
+              "text",
+              "media"
+            ],
+            "type": "string"
+          },
+          "limit": {
+            "minimum": 1,
+            "type": "integer"
+          },
+          "prefix": {
+            "maxLength": 1024,
+            "type": "string"
+          }
+        },
+        "type": "object"
+      },
+      "name": "item_list"
+    },
+    {
+      "description": "Register media at a path. The bytes never travel through this call: upload them first with PUT /content/<digest>, then pass the same digest, its byte size and its media type here. The digest is checked against the stored bytes before the decision runs; missing bytes are refused with content_missing and mismatched bytes with content_corrupt. Paths are shared with text: a path already holding text is refused with path_occupied. A supplied operation_id makes a retried call return its original receipt.",
+      "input_schema": {
+        "additionalProperties": false,
+        "description": "Register media bytes already uploaded to the content endpoint. The bytes never travel through this request.",
+        "properties": {
+          "based_on": {
+            "description": "Per-item version. A new item starts at 1 and each accepted mutation increments it.",
+            "minimum": 1,
+            "type": "integer"
+          },
+          "digest": {
+            "description": "Content digest written as sha256:<64 lowercase hex characters>.",
+            "maxLength": 71,
+            "minLength": 71,
+            "type": "string"
+          },
+          "media_type": {
+            "maxLength": 128,
+            "minLength": 1,
+            "type": "string"
+          },
+          "operation_id": {
+            "description": "Caller-supplied identifier that makes a retried write return its original receipt.",
+            "maxLength": 128,
+            "minLength": 1,
+            "type": "string"
+          },
+          "path": {
+            "description": "Item path. Text and media share one path space; one path holds at most one current item.",
+            "maxLength": 1024,
+            "minLength": 1,
+            "type": "string"
+          },
+          "size": {
+            "minimum": 0,
+            "type": "integer"
+          },
+          "title": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "path",
+          "media_type",
+          "size",
+          "digest"
+        ],
+        "type": "object"
+      },
+      "name": "media_write"
+    },
+    {
+      "description": "Read the metadata of the media at a path: media type, byte size, digest and version. Supply at_least with a position from an earlier receipt to demand a view that has incorporated it. A path holding text returns wrong_kind.",
+      "input_schema": {
+        "additionalProperties": false,
+        "description": "Read the current media item's metadata at a path.",
+        "properties": {
+          "at_least": {
+            "description": "Log position. 0 is the empty log; every accepted write appends one record.",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "path": {
+            "description": "Item path. Text and media share one path space; one path holds at most one current item.",
+            "maxLength": 1024,
+            "minLength": 1,
+            "type": "string"
+          }
+        },
+        "required": [
+          "path"
+        ],
+        "type": "object"
+      },
+      "name": "media_stat"
+    },
+    {
+      "description": "Resolve a byte range of the media at a path. The call returns an absolute URL, the resolved start and end offsets, the item's size, digest and media type; fetch the bytes from that URL with a Range header. An out-of-bounds or inverted range is refused with range_invalid, a range wider than the configured limit with range_too_large. A path holding text returns wrong_kind.",
+      "input_schema": {
+        "additionalProperties": false,
+        "description": "Resolve a byte range of the media at a path. The bytes come from the content endpoint, not from this call.",
+        "properties": {
+          "at_least": {
+            "description": "Log position. 0 is the empty log; every accepted write appends one record.",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "end": {
+            "minimum": 0,
+            "type": "integer"
+          },
+          "path": {
+            "description": "Item path. Text and media share one path space; one path holds at most one current item.",
+            "maxLength": 1024,
+            "minLength": 1,
+            "type": "string"
+          },
+          "start": {
+            "minimum": 0,
+            "type": "integer"
+          }
+        },
+        "required": [
+          "path",
+          "start",
+          "end"
+        ],
+        "type": "object"
+      },
+      "name": "media_read"
+    }
+  ]
+}

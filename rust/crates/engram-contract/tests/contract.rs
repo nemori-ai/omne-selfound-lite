@@ -1,0 +1,244 @@
+//! Contract tests for the generated wire types and the inlined tool schemas.
+//!
+//! Each test names the check whose removal turns it red.
+
+use engram_contract::{
+    ErrorCode, ItemListRequest, ItemListResult, MediaPutRequest, MediaRangeRequest,
+    MediaStatRequest, SubmitResult, TOOL_SCHEMAS, TextAppendRequest, TextPutRequest,
+    TextReadRequest, TextReadResult,
+};
+use serde_json::{Value, json};
+
+const ERROR_CODES: [&str; 18] = [
+    "invalid_request",
+    "no_grant",
+    "not_found",
+    "wrong_kind",
+    "path_occupied",
+    "version_conflict",
+    "body_too_large",
+    "media_too_large",
+    "range_invalid",
+    "range_too_large",
+    "limit_too_large",
+    "content_missing",
+    "content_corrupt",
+    "not_caught_up",
+    "unsupported",
+    "extraction_undeclared",
+    "maintenance",
+    "internal",
+];
+
+const DIGEST: &str = "sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+
+#[test]
+fn submit_result_round_trips_its_variants() {
+    let cases = [
+        json!({
+            "outcome": "applied",
+            "receipt": {"position": 3, "item_id": "i1", "version": 1, "warnings": []}
+        }),
+        json!({
+            "outcome": "replayed",
+            "receipt": {"position": 3, "operation_id": "op-1", "item_id": "i1", "version": 1, "warnings": [{"code": "snapshot_stale", "message": "state not saved"}]}
+        }),
+        json!({
+            "outcome": "rejected",
+            "violations": [{"code": "version_conflict", "message": "stale base", "path": "notes/a.md"}]
+        }),
+        json!({
+            "outcome": "conflict",
+            "code": "version_conflict",
+            "message": "operation id already names another request",
+            "details": {"position": "3"}
+        }),
+        json!({
+            "outcome": "not_servable",
+            "code": "maintenance",
+            "message": "log needs repair"
+        }),
+    ];
+    for case in cases {
+        let parsed: SubmitResult = serde_json::from_value(case.clone()).unwrap();
+        assert_eq!(serde_json::to_value(parsed).unwrap(), case);
+    }
+}
+
+#[test]
+fn text_read_result_has_four_named_outcomes() {
+    let cases = [
+        json!({"outcome": "served", "item": {"item_id": "i1", "path": "a", "version": 2, "body": "hi"}, "position": 5}),
+        json!({"outcome": "not_caught_up", "watermark": 4, "requested": 5}),
+        json!({"outcome": "not_found", "path": "a"}),
+        json!({"outcome": "wrong_kind", "actual": "media"}),
+    ];
+    for case in cases {
+        let parsed: TextReadResult = serde_json::from_value(case.clone()).unwrap();
+        assert_eq!(serde_json::to_value(parsed).unwrap(), case);
+    }
+    // A fifth outcome is not a member of the closed set.
+    assert!(serde_json::from_value::<TextReadResult>(json!({"outcome": "empty"})).is_err());
+}
+
+#[test]
+fn unknown_fields_and_zero_versions_are_refused() {
+    // Removing `additionalProperties: false` or `minimum: 1` in the schema
+    // turns this red.
+    let extra = json!({
+        "outcome": "served",
+        "item": {"item_id": "i1", "path": "a", "version": 1, "body": "hi", "extra": true},
+        "position": 1
+    });
+    assert!(serde_json::from_value::<TextReadResult>(extra).is_err());
+
+    let zero = json!({
+        "outcome": "applied",
+        "receipt": {"position": 1, "item_id": "i1", "version": 0, "warnings": []}
+    });
+    assert!(serde_json::from_value::<SubmitResult>(zero).is_err());
+}
+
+#[test]
+fn error_codes_are_exactly_the_catalog() {
+    for code in ERROR_CODES {
+        let parsed: ErrorCode = serde_json::from_value(json!(code)).unwrap();
+        assert_eq!(serde_json::to_value(parsed).unwrap(), json!(code));
+    }
+    for unknown in ["nope", "NotFound", ""] {
+        assert!(serde_json::from_value::<ErrorCode>(json!(unknown)).is_err());
+    }
+}
+
+#[test]
+fn list_result_cannot_drop_total_or_partial() {
+    let base = json!({
+        "outcome": "served",
+        "items": [],
+        "total": 0,
+        "partial": false,
+        "position": 1
+    });
+    assert!(serde_json::from_value::<ItemListResult>(base.clone()).is_ok());
+
+    for missing in ["total", "partial", "position"] {
+        let mut broken = base.clone();
+        broken.as_object_mut().unwrap().remove(missing);
+        assert!(
+            serde_json::from_value::<ItemListResult>(broken).is_err(),
+            "dropping {missing} must be refused"
+        );
+    }
+}
+
+fn tool_entries() -> Vec<(String, Value)> {
+    let document: Value = serde_json::from_str(TOOL_SCHEMAS).unwrap();
+    document["tools"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|tool| {
+            (
+                tool["name"].as_str().unwrap().to_owned(),
+                tool["input_schema"].clone(),
+            )
+        })
+        .collect()
+}
+
+#[test]
+fn seven_tools_carry_fully_inlined_schemas() {
+    let tools = tool_entries();
+    let names: Vec<&str> = tools.iter().map(|(name, _)| name.as_str()).collect();
+    assert_eq!(
+        names,
+        [
+            "text_write",
+            "text_append",
+            "text_read",
+            "item_list",
+            "media_write",
+            "media_stat",
+            "media_read"
+        ]
+    );
+    for (name, schema) in &tools {
+        assert_eq!(schema["type"], "object", "{name} must be an object schema");
+        assert_eq!(
+            schema["additionalProperties"], false,
+            "{name} must refuse unknown fields"
+        );
+        assert!(
+            !contains_ref(schema),
+            "{name} must have every $ref inlined; a raw $ref would break MCP clients"
+        );
+    }
+}
+
+fn contains_ref(value: &Value) -> bool {
+    match value {
+        Value::Object(map) => map.contains_key("$ref") || map.values().any(contains_ref),
+        Value::Array(items) => items.iter().any(contains_ref),
+        _ => false,
+    }
+}
+
+/// The schema's required list is enough to build the matching request type.
+///
+/// Removing a required field from either side, or changing a bound the type
+/// validates, turns this red.
+#[test]
+fn tool_schemas_agree_with_their_request_types() {
+    let samples = [
+        ("text_write", json!({"path": "a", "body": ""})),
+        ("text_append", json!({"path": "a", "addition": ""})),
+        ("text_read", json!({"path": "a"})),
+        ("item_list", json!({})),
+        (
+            "media_write",
+            json!({"path": "a", "media_type": "image/png", "size": 0, "digest": DIGEST}),
+        ),
+        ("media_stat", json!({"path": "a"})),
+        ("media_read", json!({"path": "a", "start": 0, "end": 0})),
+    ];
+    for (name, sample) in samples {
+        let (_, schema) = tool_entries()
+            .into_iter()
+            .find(|(candidate, _)| candidate == name)
+            .unwrap_or_else(|| panic!("{name} is missing"));
+        let required: Vec<&str> = schema["required"]
+            .as_array()
+            .map(|items| items.iter().map(|item| item.as_str().unwrap()).collect())
+            .unwrap_or_default();
+        for field in &required {
+            assert!(
+                sample.get(*field).is_some(),
+                "{name}: the sample must fill required field {field}"
+            );
+        }
+        match name {
+            "text_write" => {
+                serde_json::from_value::<TextPutRequest>(sample).unwrap();
+            }
+            "text_append" => {
+                serde_json::from_value::<TextAppendRequest>(sample).unwrap();
+            }
+            "text_read" => {
+                serde_json::from_value::<TextReadRequest>(sample).unwrap();
+            }
+            "item_list" => {
+                serde_json::from_value::<ItemListRequest>(sample).unwrap();
+            }
+            "media_write" => {
+                serde_json::from_value::<MediaPutRequest>(sample).unwrap();
+            }
+            "media_stat" => {
+                serde_json::from_value::<MediaStatRequest>(sample).unwrap();
+            }
+            "media_read" => {
+                serde_json::from_value::<MediaRangeRequest>(sample).unwrap();
+            }
+            other => panic!("unexpected tool {other}"),
+        }
+    }
+}

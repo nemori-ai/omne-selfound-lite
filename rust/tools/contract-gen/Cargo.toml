@@ -1,0 +1,12 @@
+[package]
+name = "contract-gen"
+version = "0.1.0"
+edition.workspace = true
+rust-version.workspace = true
+description = "Generate Rust wire types and inlined tool schemas from contracts/engram/v1."
+publish = false
+
+[dependencies]
+schemars.workspace = true
+serde_json.workspace = true
+typify.workspace = true

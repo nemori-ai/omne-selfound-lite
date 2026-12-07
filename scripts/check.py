@@ -114,6 +114,21 @@ def steps() -> list[Step]:
                     "warnings",
                 ],
             ),
+            Step(
+                "t1",
+                "rust-contract",
+                [
+                    "cargo",
+                    "run",
+                    "--quiet",
+                    "--manifest-path",
+                    "rust/Cargo.toml",
+                    "-p",
+                    "contract-gen",
+                    "--",
+                    "--check",
+                ],
+            ),
         ]
     else:
         table.append(Step("t1", "rust", [], skip="no .rs source yet"))
@@ -130,7 +145,43 @@ def steps() -> list[Step]:
         Step("t2", "negative-controls", [sys.executable, "scripts/check_negative_controls.py"]),
         Step("t2", "lean-mutants", [sys.executable, "scripts/check_lean_mutants.py"]),
         Step("t3", "formal", ["scripts/check_formal.sh"]),
+        *(
+            [
+                Step(
+                    "t4",
+                    "rust-unit",
+                    [
+                        "cargo",
+                        "test",
+                        "--manifest-path",
+                        "rust/Cargo.toml",
+                        "--workspace",
+                        "--lib",
+                    ],
+                )
+            ]
+            if rust_sources()
+            else []
+        ),
         pytest_step("t4", "unit"),
+        *(
+            [
+                Step(
+                    "t5",
+                    "rust-tests",
+                    [
+                        "cargo",
+                        "test",
+                        "--manifest-path",
+                        "rust/Cargo.toml",
+                        "--workspace",
+                        "--tests",
+                    ],
+                )
+            ]
+            if rust_sources()
+            else []
+        ),
         pytest_step("t5", "contract"),
         pytest_step("t6", "integration"),
         pytest_step("t7", "e2e"),

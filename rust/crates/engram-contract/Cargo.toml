@@ -1,0 +1,16 @@
+[package]
+name = "engram-contract"
+version = "0.1.0"
+edition.workspace = true
+rust-version.workspace = true
+description = "Generated wire types for the engram v1 contract. Do not edit by hand."
+
+[dependencies]
+serde.workspace = true
+
+[dev-dependencies]
+serde_json.workspace = true
+
+# typify renders length checks as consecutive `if ... { return }` statements.
+[lints.clippy]
+possible_missing_else = "allow"

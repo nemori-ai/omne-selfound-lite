@@ -1,0 +1,158 @@
+"""Shared helpers for the end-to-end suites.
+
+These drive the real daemon over streamable HTTP with a standard-library MCP
+client: no in-process shortcuts, no fakes.
+"""
+
+from __future__ import annotations
+
+import http.client
+import json
+import os
+import pathlib
+import subprocess
+
+REPO = pathlib.Path(__file__).resolve().parents[2]
+BINARY = REPO / "rust" / "target" / "debug" / "engramd"
+
+TOKENS = {
+    "token-a": {"tenant": "tenant-a", "subject": "agent-a", "verbs": ["read", "write"]},
+    "token-a-read": {"tenant": "tenant-a", "subject": "agent-a", "verbs": ["read"]},
+    "token-b": {"tenant": "tenant-b", "subject": "agent-b", "verbs": ["read", "write"]},
+}
+
+
+def build_binary() -> None:
+    if BINARY.exists():
+        return
+    subprocess.run(
+        ["cargo", "build", "--quiet", "-p", "engramd"],
+        cwd=REPO / "rust",
+        check=True,
+    )
+
+
+class Daemon:
+    def __init__(self, data_root: pathlib.Path, extra_env: dict[str, str] | None = None):
+        env = os.environ.copy()
+        env.update(
+            {
+                "ENGRAM_DATA_ROOT": str(data_root),
+                "ENGRAM_BIND": "127.0.0.1:0",
+                "ENGRAM_TOKENS": json.dumps({"tokens": TOKENS}),
+            }
+        )
+        env.update(extra_env or {})
+        self.process = subprocess.Popen(
+            [str(BINARY)],
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            text=True,
+            env=env,
+        )
+        stdout = self.process.stdout
+        assert stdout is not None, "stdout is piped"
+        line = stdout.readline().strip()
+        if not line.startswith("LISTENING "):
+            stderr = self.process.stderr
+            assert stderr is not None, "stderr is piped"
+            stderr = stderr.read()
+            self.process.kill()
+            raise RuntimeError(f"the daemon did not start: {line!r} {stderr!r}")
+        self.address = line.split(" ", 1)[1]
+
+    def stop(self) -> None:
+        if self.process.poll() is None:
+            self.process.terminate()
+            try:
+                self.process.wait(timeout=10)
+            except subprocess.TimeoutExpired:
+                self.process.kill()
+                self.process.wait()
+
+
+class Mcp:
+    """The smallest MCP client that can hold a session over HTTP."""
+
+    def __init__(self, address: str, token: str | None = "token-a"):
+        host, port = address.rsplit(":", 1)
+        self.host = host
+        self.port = int(port)
+        self.token = token
+        self.session: str | None = None
+        self.next_id = 1
+        self.initialize()
+
+    def _post(self, payload: dict, *, auth: bool = True) -> tuple[int, dict, str]:
+        headers = {
+            "Content-Type": "application/json",
+            "Accept": "application/json, text/event-stream",
+            "Connection": "close",
+        }
+        if auth and self.token is not None:
+            headers["Authorization"] = f"Bearer {self.token}"
+        if self.session:
+            headers["Mcp-Session-Id"] = self.session
+            headers["MCP-Protocol-Version"] = "2025-06-18"
+        connection = http.client.HTTPConnection(self.host, self.port, timeout=10)
+        connection.request("POST", "/mcp", body=json.dumps(payload), headers=headers)
+        response = connection.getresponse()
+        body = response.read().decode()
+        response_headers = {key.lower(): value for key, value in response.getheaders()}
+        connection.close()
+        return response.status, response_headers, body
+
+    @staticmethod
+    def _message(body: str) -> dict:
+        if body.lstrip().startswith("{"):
+            return json.loads(body)
+        messages = [
+            json.loads(line[5:].strip()) for line in body.splitlines() if line.startswith("data: {")
+        ]
+        assert messages, f"no message in {body!r}"
+        return messages[-1]
+
+    def initialize(self) -> None:
+        status, headers, body = self._post(
+            {
+                "jsonrpc": "2.0",
+                "id": self.next_id,
+                "method": "initialize",
+                "params": {
+                    "protocolVersion": "2025-06-18",
+                    "capabilities": {},
+                    "clientInfo": {"name": "e2e", "version": "0"},
+                },
+            }
+        )
+        self.next_id += 1
+        assert status == 200, body
+        self.session = headers.get("mcp-session-id")
+        self._post({"jsonrpc": "2.0", "method": "notifications/initialized"})
+
+    def tools(self) -> list[dict]:
+        status, _, body = self._post({"jsonrpc": "2.0", "id": self.next_id, "method": "tools/list"})
+        self.next_id += 1
+        assert status == 200, body
+        return self._message(body)["result"]["tools"]
+
+    def call_raw(self, name: str, arguments: dict) -> tuple[bool, dict]:
+        """Return (is_error, payload)."""
+        status, _, body = self._post(
+            {
+                "jsonrpc": "2.0",
+                "id": self.next_id,
+                "method": "tools/call",
+                "params": {"name": name, "arguments": arguments},
+            }
+        )
+        self.next_id += 1
+        assert status == 200, body
+        result = self._message(body)["result"]
+        payload = json.loads(result["content"][0]["text"])
+        return bool(result.get("isError")), payload
+
+    def call(self, name: str, arguments: dict) -> dict:
+        is_error, payload = self.call_raw(name, arguments)
+        assert not is_error, f"{name} refused: {payload}"
+        return payload
