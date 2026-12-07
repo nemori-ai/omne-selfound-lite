@@ -179,6 +179,22 @@ impl CurrentState {
                 .get(index)
                 .or_else(|| record.attribution.last());
             match effect {
+                RecordedEffect::PutNode {
+                    item_id,
+                    path,
+                    version,
+                    value,
+                } => {
+                    let (kind, change) = self.put_node(item_id, path, version, value);
+                    self.history
+                        .entry(item_id.clone())
+                        .or_insert_with(|| ItemHistory {
+                            kind,
+                            rows: Vec::new(),
+                        })
+                        .rows
+                        .push(version_row(record, attribution, version, change, path));
+                }
                 RecordedEffect::DeleteNode {
                     item_id,
                     path,
@@ -196,67 +212,6 @@ impl CurrentState {
                         ));
                     }
                 }
-                RecordedEffect::PutNode {
-                    item_id,
-                    path,
-                    version,
-                    value,
-                } => {
-                    let (kind, body, media) = match value {
-                        RecordedValue::Text { body } => (ItemKind::Text, Some(body.clone()), None),
-                        RecordedValue::Media {
-                            media_type,
-                            size,
-                            digest,
-                            title,
-                        } => (
-                            ItemKind::Media,
-                            None,
-                            Some(StoredMedia {
-                                media_type: media_type.clone(),
-                                size: *size,
-                                digest: digest.clone(),
-                                title: title.clone(),
-                            }),
-                        ),
-                    };
-                    // The same item at another path is a move: free the old one.
-                    let change = match self.items.get(item_id).map(|item| item.path.clone()) {
-                        Some(old) if &old != path => {
-                            self.free_path(&old, item_id);
-                            Change::Moved
-                        }
-                        _ if self.history.contains_key(item_id) => Change::Written,
-                        _ => Change::Created,
-                    };
-                    self.history
-                        .entry(item_id.clone())
-                        .or_insert_with(|| ItemHistory {
-                            kind,
-                            rows: Vec::new(),
-                        })
-                        .rows
-                        .push(version_row(record, attribution, version, change, path));
-                    self.items.insert(
-                        item_id.clone(),
-                        StoredItem {
-                            item_id: item_id.clone(),
-                            path: path.clone(),
-                            kind,
-                            version: version.clone(),
-                            body,
-                            media,
-                        },
-                    );
-                    self.items_by_path.insert(
-                        path.clone(),
-                        ItemRef {
-                            item_id: item_id.clone(),
-                            version: version.clone(),
-                            kind,
-                        },
-                    );
-                }
             }
         }
         if let Some(operation) = &record.operation_id {
@@ -269,6 +224,47 @@ impl CurrentState {
             );
         }
         self.watermark = Position::from(record.position);
+    }
+
+    /// Make a put's node current at its path and say how the item changed:
+    /// a new item is created, the same item at another path has moved (and
+    /// frees the old one), anything else is written.
+    fn put_node(
+        &mut self,
+        item_id: &ItemId,
+        path: &Path,
+        version: &Version,
+        value: &RecordedValue,
+    ) -> (ItemKind, Change) {
+        let (kind, body, media) = stored_value(value);
+        let change = match self.items.get(item_id).map(|item| item.path.clone()) {
+            Some(old) if &old != path => {
+                self.free_path(&old, item_id);
+                Change::Moved
+            }
+            _ if self.history.contains_key(item_id) => Change::Written,
+            _ => Change::Created,
+        };
+        self.items.insert(
+            item_id.clone(),
+            StoredItem {
+                item_id: item_id.clone(),
+                path: path.clone(),
+                kind,
+                version: version.clone(),
+                body,
+                media,
+            },
+        );
+        self.items_by_path.insert(
+            path.clone(),
+            ItemRef {
+                item_id: item_id.clone(),
+                version: version.clone(),
+                kind,
+            },
+        );
+        (kind, change)
     }
 
     /// Free a path, but only if it still names this item.
@@ -286,6 +282,28 @@ impl CurrentState {
         let reference = self.items_by_path.get(path)?;
         let item = self.items.get(&reference.item_id)?;
         Some((reference, item))
+    }
+}
+
+/// A recorded value as the current state keeps it.
+fn stored_value(value: &RecordedValue) -> (ItemKind, Option<String>, Option<StoredMedia>) {
+    match value {
+        RecordedValue::Text { body } => (ItemKind::Text, Some(body.clone()), None),
+        RecordedValue::Media {
+            media_type,
+            size,
+            digest,
+            title,
+        } => (
+            ItemKind::Media,
+            None,
+            Some(StoredMedia {
+                media_type: media_type.clone(),
+                size: *size,
+                digest: digest.clone(),
+                title: title.clone(),
+            }),
+        ),
     }
 }
 

@@ -726,6 +726,24 @@ mod tests {
         assert_eq!(violations[0].code, ErrorCode::BodyTooLarge);
     }
 
+    /// The limits are inclusive: exactly at the limit is accepted. Making
+    /// either comparison strict turns this red.
+    #[test]
+    fn exactly_at_the_limit_is_accepted() {
+        let (effects, _) = accept(finish(
+            &model(5),
+            &case(vec![put("12345", None)]),
+            Supplied::Item(None),
+        ));
+        assert_eq!(effects.len(), 1);
+        let (effects, _) = accept(finish(
+            &model(1024),
+            &case(vec![media(1024)]),
+            Supplied::Item(None),
+        ));
+        assert_eq!(effects.len(), 1);
+    }
+
     #[test]
     fn media_over_the_limit_is_media_too_large() {
         let violations = reject(finish(
