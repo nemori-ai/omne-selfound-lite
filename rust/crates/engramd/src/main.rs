@@ -20,6 +20,7 @@ use tokio::net::TcpListener;
 
 const DEFAULT_BIND: &str = "127.0.0.1:8787";
 const DEFAULT_TEXT_BODY_BYTES: u64 = 1_048_576;
+const DEFAULT_SOURCES_PER_ITEM: u64 = 1024;
 const DEFAULT_MEDIA_BYTES: u64 = 67_108_864;
 const DEFAULT_RANGE_BYTES: u64 = 16_777_216;
 
@@ -51,6 +52,7 @@ async fn run() -> Result<(), String> {
         limits: Limits {
             text_body_bytes: env_u64("ENGRAM_TEXT_BODY_BYTES", DEFAULT_TEXT_BODY_BYTES)?,
             media_bytes,
+            sources_per_item: env_u64("ENGRAM_SOURCES_PER_ITEM", DEFAULT_SOURCES_PER_ITEM)?,
         },
         policy: Policy {
             text_history: History::Versioned,

@@ -11,11 +11,12 @@ use std::sync::RwLock;
 
 use engram_contract::{
     ErrorCode, ItemHistoryResult, ItemHistoryResultKind, ItemId, ItemListResult, ItemSummary,
-    ItemSummaryKind, Path, Position, TenantId, TextItem, TextReadResult, TextReadResultActual,
-    Version, VersionEntry, VersionEntryChange,
+    ItemSummaryKind, Origin, Path, Position, TenantId, TextItem, TextReadResult,
+    TextReadResultActual, Version, VersionEntry, VersionEntryChange,
 };
 
 use crate::current::{Change, CurrentState, ItemKind, StoredItem, VersionRow};
+use crate::lineage;
 use crate::locate::{Address, Located, locate};
 use crate::offset;
 use crate::ports::LogStore;
@@ -58,9 +59,16 @@ impl std::fmt::Debug for Source<'_> {
     }
 }
 
-fn not_caught_up(state: &CurrentState, at_least: Option<&Position>) -> Option<Position> {
+/// The position a read asked for, when the state has not reached it yet.
+pub(crate) fn not_caught_up(state: &CurrentState, at_least: Option<&Position>) -> Option<Position> {
+    not_reached(&state.watermark, at_least)
+}
+
+/// The position a read asked for, when `watermark` has not reached it yet.
+/// Every read's position gate is this one comparison.
+pub(crate) fn not_reached(watermark: &Position, at_least: Option<&Position>) -> Option<Position> {
     let requested = at_least?;
-    (requested.0 > state.watermark.0).then(|| requested.clone())
+    (requested.0 > watermark.0).then(|| requested.clone())
 }
 
 fn maintenance(message: impl Into<String>) -> ReadError {
@@ -118,10 +126,11 @@ enum Admitted {
     Found(Box<Target>),
 }
 
-fn current_value(item: &StoredItem) -> Result<RecordedValue, ReadError> {
+pub(crate) fn current_value(item: &StoredItem) -> Result<RecordedValue, ReadError> {
     match item.kind {
         ItemKind::Text => Ok(RecordedValue::Text {
             body: item.body.clone().unwrap_or_default(),
+            derivations: item.derivations.clone(),
         }),
         ItemKind::Media => {
             let media = item
@@ -320,7 +329,7 @@ pub fn read_text_range(
             actual: TextReadResultActual::Media,
         });
     }
-    let RecordedValue::Text { body } = value_of(source, &target)? else {
+    let RecordedValue::Text { body, derivations } = value_of(source, &target)? else {
         return Err(maintenance("a text version holds no text"));
     };
     let size = offset::wire(body.len());
@@ -359,6 +368,14 @@ pub fn read_text_range(
         size: Some(size),
         deleted,
         latest_version,
+        // No write records provenance yet, so every value is original.
+        origin: lineage::origin(&derivations),
+        sources_total: offset::wire(
+            derivations
+                .iter()
+                .map(|derivation| derivation.citations.len())
+                .sum(),
+        ),
         position: target.position,
     })
 }
@@ -419,6 +436,10 @@ pub fn list_items(
             },
             path: path.clone(),
             version: reference.version.clone(),
+            origin: state
+                .items
+                .get(&reference.item_id)
+                .map_or(Origin::Original, |item| lineage::origin(&item.derivations)),
         });
         next = Some(path.clone());
     }

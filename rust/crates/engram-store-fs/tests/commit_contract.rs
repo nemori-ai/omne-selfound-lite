@@ -19,7 +19,8 @@ use engram_data::ports::LogStore;
 use engram_data::record::LogRecord;
 use engram_data::{Address, Committer, CurrentState, ItemKind, Source, UuidIds, load, read_text};
 use engram_kernel::{
-    ActiveModel, Attribution, Batch, Envelope, History, Limits, MutationKind, Payload, Policy,
+    ActiveModel, Attribution, Batch, CitationClaim, DerivationClaim, Envelope, History, Limits,
+    MutationKind, Payload, Policy, RangeUnit, SourceRange,
 };
 use engram_store_fs::{FileContent, FileLog, FileState};
 use tempfile::TempDir;
@@ -39,6 +40,7 @@ fn model(text_bytes: u64) -> ActiveModel {
         limits: Limits {
             text_body_bytes: text_bytes,
             media_bytes: 1024,
+            sources_per_item: 1024,
         },
         policy: Policy {
             text_history: History::Versioned,
@@ -111,6 +113,7 @@ fn envelope(path_value: &str, body: &str, based_on: Option<u64>) -> Envelope {
         path: path(path_value),
         payload: Payload::Text {
             body: body.to_owned(),
+            derivation: None,
         },
         based_on: based_on
             .map(|value| engram_contract::Version::from(std::num::NonZeroU64::new(value).unwrap())),
@@ -152,6 +155,7 @@ fn append(harness: &Harness, path_value: &str, addition: &str) -> SubmitResult {
     base.kind = MutationKind::TextAppend;
     base.payload = Payload::TextAppend {
         addition: addition.to_owned(),
+        derivation: None,
     };
     harness.committer.submit(
         &tenant(TENANT),
@@ -778,4 +782,196 @@ fn a_move_replays_its_receipt_by_operation_id() {
         SubmitResult::Conflict { .. }
     ));
     assert_eq!(harness.log.head(&tenant(TENANT)).unwrap().0, 3);
+}
+
+/// A claim citing `item` at `version`, optionally narrowed to bytes.
+fn claim(
+    item: &engram_contract::ItemId,
+    version: u64,
+    bytes: Option<(u64, u64)>,
+) -> DerivationClaim {
+    DerivationClaim {
+        kind: "summary".to_owned(),
+        processor: "agent-a".to_owned(),
+        sources: vec![CitationClaim {
+            item_id: item.clone(),
+            version: engram_contract::Version::from(std::num::NonZeroU64::new(version).unwrap()),
+            range: bytes
+                .map(|(start, end)| SourceRange::new(RangeUnit::Bytes, start, end).unwrap()),
+            at: None,
+        }],
+    }
+}
+
+fn put_claimed(
+    harness: &Harness,
+    path_value: &str,
+    body: &str,
+    derivation: DerivationClaim,
+    operation: Option<&str>,
+) -> SubmitResult {
+    let mut claimed = envelope(path_value, body, None);
+    claimed.payload = Payload::Text {
+        body: body.to_owned(),
+        derivation: Some(derivation),
+    };
+    harness.committer.submit(
+        &tenant(TENANT),
+        operation.map(op),
+        &Batch {
+            envelopes: vec![claimed],
+        },
+    )
+}
+
+/// Two versions of a source: version 1 is ten bytes, version 2 three.
+fn source_with_two_versions(harness: &Harness) -> engram_contract::ItemId {
+    let first = put(harness, "notes/source.md", "first body", None);
+    put(harness, "notes/source.md", "two", None);
+    receipt(&first).item_id.clone()
+}
+
+// Property guarded: P-1 through the file backend's supply. A citation of a
+// past version is grounded in that version's value, read from the log
+// inside the writer lock: the range fits version 1 and not version 2, so
+// answering from the current value, or deadlocking on the log, turns it red.
+#[test]
+fn a_claim_citing_a_past_version_is_grounded_in_the_log() {
+    let harness = harness();
+    let source = source_with_two_versions(&harness);
+
+    let past = put_claimed(
+        &harness,
+        "notes/d.md",
+        "derived",
+        claim(&source, 1, Some((0, 9))),
+        None,
+    );
+    assert!(matches!(past, SubmitResult::Applied { .. }), "{past:?}");
+
+    let current = put_claimed(
+        &harness,
+        "notes/e.md",
+        "derived",
+        claim(&source, 2, Some((0, 9))),
+        None,
+    );
+    match current {
+        SubmitResult::Rejected { violations } => {
+            assert_eq!(violations[0].code, ErrorCode::RangeInvalid);
+        }
+        other => panic!("expected a refusal, got {other:?}"),
+    }
+}
+
+// Property guarded: P-2 and P-6 across a restart. The provenance and the
+// index of citers come back from snapshot and log alike.
+#[test]
+fn provenance_and_its_index_survive_a_restart() {
+    let harness = harness();
+    let source = source_with_two_versions(&harness);
+    let derived = put_claimed(
+        &harness,
+        "notes/d.md",
+        "derived",
+        claim(&source, 1, None),
+        None,
+    );
+    let derived_id = receipt(&derived).item_id.clone();
+    let before = serde_json::to_value(&*harness.state.read().unwrap()).unwrap();
+
+    let (_, restarted) = reopen(&harness);
+    let after = restarted.read().unwrap();
+    assert_eq!(serde_json::to_value(&*after).unwrap(), before);
+    assert_eq!(after.items[&derived_id].derivations.len(), 1);
+    assert!(after.derived_by[&source].contains(&derived_id));
+
+    // Without the snapshot, the log alone folds to the same state.
+    std::fs::remove_file(harness.dir.path().join(TENANT).join("state.json")).unwrap();
+    let (_, refolded) = reopen(&harness);
+    assert_eq!(
+        serde_json::to_value(&*refolded.read().unwrap()).unwrap(),
+        before
+    );
+}
+
+// Property guarded: P-12 with provenance. The claim is part of the request:
+// the same request replays, a changed citation conflicts, and neither
+// appends a record. A fingerprint without the claim turns the second red.
+#[test]
+fn a_claimed_write_replays_and_a_changed_citation_conflicts() {
+    let harness = harness();
+    let source = source_with_two_versions(&harness);
+    let first = put_claimed(
+        &harness,
+        "notes/d.md",
+        "derived",
+        claim(&source, 1, None),
+        Some("op-d"),
+    );
+    let original = receipt(&first).clone();
+
+    let again = put_claimed(
+        &harness,
+        "notes/d.md",
+        "derived",
+        claim(&source, 1, None),
+        Some("op-d"),
+    );
+    match again {
+        SubmitResult::Replayed { receipt } => assert_eq!(receipt.position.0, original.position.0),
+        other => panic!("expected replayed, got {other:?}"),
+    }
+    let changed = put_claimed(
+        &harness,
+        "notes/d.md",
+        "derived",
+        claim(&source, 2, None),
+        Some("op-d"),
+    );
+    assert!(
+        matches!(changed, SubmitResult::Conflict { .. }),
+        "{changed:?}"
+    );
+    assert_eq!(
+        harness.state.read().unwrap().watermark.0,
+        original.position.0
+    );
+}
+
+// Property guarded: table one's last row, on the file backend. A damaged
+// record is caught before the kernel is asked, by the tail repair every
+// write runs, so the caller sees `maintenance` and nothing lands. (The
+// supply's own refusal of a record that fails its checksum is in
+// `engram-data`'s lineage tests, where the log does not pre-check.)
+#[test]
+fn a_damaged_log_refuses_a_claimed_write_as_maintenance() {
+    let harness = harness();
+    let source = source_with_two_versions(&harness);
+    let log_path = harness.dir.path().join(TENANT).join("log.jsonl");
+    let damaged =
+        std::fs::read_to_string(&log_path)
+            .unwrap()
+            .replacen("\"first body\"", "\"first bodx\"", 2);
+    std::fs::write(&log_path, damaged).unwrap();
+    let log_before = std::fs::read(&log_path).unwrap();
+
+    let refused = put_claimed(
+        &harness,
+        "notes/d.md",
+        "derived",
+        claim(&source, 1, None),
+        None,
+    );
+    let code = match refused {
+        SubmitResult::Rejected { violations } => violations[0].code,
+        SubmitResult::NotServable { code, .. } => code,
+        other => panic!("expected a maintenance refusal, got {other:?}"),
+    };
+    assert_eq!(code, ErrorCode::Maintenance);
+    assert_eq!(
+        std::fs::read(&log_path).unwrap(),
+        log_before,
+        "nothing lands"
+    );
 }

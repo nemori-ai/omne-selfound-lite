@@ -1,7 +1,7 @@
 {
   "tools": [
     {
-      "description": "Create or replace the text at a path. Omit based_on to overwrite blindly; supply the version you last read to make a stale base a version_conflict. Paths are shared with media: a path already holding media is refused with path_occupied. Bodies are measured in UTF-8 bytes and a body over the configured limit is refused with body_too_large, never truncated. A supplied operation_id makes a retried call return its original receipt.",
+      "description": "Create or replace the text at a path. Omit based_on to overwrite blindly; supply the version you last read to make a stale base a version_conflict. Paths are shared with media: a path already holding media is refused with path_occupied. Bodies are measured in UTF-8 bytes and a body over the configured limit is refused with body_too_large, never truncated. A supplied operation_id makes a retried call return its original receipt. Supply derived_from when the body was produced from stored items, such as a transcript, an OCR result, a summary or a conclusion. Take each source's item_id and version from a read or a search reply; narrow it with range (bytes for text; bytes, ms or pages for media) and say which part of the body it supports with at. processor is your own statement of who or what did the work: the server records it and does not verify it. A source that does not exist at that version is refused with source_not_found and a bad range with range_invalid; nothing is written. Writing without derived_from over a derived item clears its provenance; the earlier version keeps its own.",
       "input_schema": {
         "additionalProperties": false,
         "description": "Replace or create the text at a path. Omitting based_on overwrites blindly; supplying it makes a stale base a version conflict.",
@@ -13,6 +13,101 @@
           },
           "body": {
             "type": "string"
+          },
+          "derived_from": {
+            "additionalProperties": false,
+            "description": "Where the text in this call came from. kind names the processing (for example transcript, ocr, summary); processor names who or what did it and is the caller's own statement, which the server records and does not verify. Every source must exist at the named version or the write is refused.",
+            "properties": {
+              "kind": {
+                "maxLength": 128,
+                "minLength": 1,
+                "type": "string"
+              },
+              "processor": {
+                "maxLength": 128,
+                "minLength": 1,
+                "type": "string"
+              },
+              "sources": {
+                "items": {
+                  "additionalProperties": false,
+                  "description": "One source a write says its text came from: an item at one exact version, optionally narrowed to a range of that version. at names the part of the text in this call that the source supports, as a byte-closed range relative to that text; absent, the source supports all of it.",
+                  "properties": {
+                    "at": {
+                      "additionalProperties": false,
+                      "description": "A byte-closed interval in a text body: both ends are inclusive and lie on character boundaries. The same convention serves text reads and media range reads.",
+                      "properties": {
+                        "end": {
+                          "minimum": 0,
+                          "type": "integer"
+                        },
+                        "start": {
+                          "minimum": 0,
+                          "type": "integer"
+                        }
+                      },
+                      "required": [
+                        "start",
+                        "end"
+                      ],
+                      "type": "object"
+                    },
+                    "item_id": {
+                      "description": "Opaque identifier the server mints for an item.",
+                      "maxLength": 64,
+                      "minLength": 1,
+                      "type": "string"
+                    },
+                    "range": {
+                      "additionalProperties": false,
+                      "description": "The part of a source a citation points at: a closed interval, both ends inclusive, counted in the named unit. Text is addressed in bytes only; media may be addressed in bytes, milliseconds or pages.",
+                      "properties": {
+                        "end": {
+                          "minimum": 0,
+                          "type": "integer"
+                        },
+                        "start": {
+                          "minimum": 0,
+                          "type": "integer"
+                        },
+                        "unit": {
+                          "enum": [
+                            "bytes",
+                            "ms",
+                            "pages"
+                          ],
+                          "type": "string"
+                        }
+                      },
+                      "required": [
+                        "unit",
+                        "start",
+                        "end"
+                      ],
+                      "type": "object"
+                    },
+                    "version": {
+                      "description": "Per-item version. A new item starts at 1 and each accepted mutation increments it.",
+                      "minimum": 1,
+                      "type": "integer"
+                    }
+                  },
+                  "required": [
+                    "item_id",
+                    "version"
+                  ],
+                  "type": "object"
+                },
+                "minItems": 1,
+                "type": "array"
+              }
+            },
+            "required": [
+              "kind",
+              "processor",
+              "sources"
+            ],
+            "type": "object"
           },
           "operation_id": {
             "description": "Caller-supplied identifier that makes a retried write return its original receipt.",
@@ -36,13 +131,108 @@
       "name": "text_write"
     },
     {
-      "description": "Append to the text at a path. The stored body becomes the current body followed by the addition, computed by the server. The path must already hold text; a missing path or a media path is refused. A resulting body over the configured limit is refused with body_too_large, never truncated. A supplied operation_id makes a retried call return its original receipt.",
+      "description": "Append to the text at a path. The stored body becomes the current body followed by the addition, computed by the server. The path must already hold text; a missing path or a media path is refused. A resulting body over the configured limit is refused with body_too_large, never truncated. A supplied operation_id makes a retried call return its original receipt. Supply derived_from when the addition was produced from stored items: it covers the addition only, at is relative to the addition, and the provenance already on the item stays. The fields are those of text_write.",
       "input_schema": {
         "additionalProperties": false,
         "description": "Append to the text at a path. The new body is computed in the decision, never by the caller.",
         "properties": {
           "addition": {
             "type": "string"
+          },
+          "derived_from": {
+            "additionalProperties": false,
+            "description": "Where the text in this call came from. kind names the processing (for example transcript, ocr, summary); processor names who or what did it and is the caller's own statement, which the server records and does not verify. Every source must exist at the named version or the write is refused.",
+            "properties": {
+              "kind": {
+                "maxLength": 128,
+                "minLength": 1,
+                "type": "string"
+              },
+              "processor": {
+                "maxLength": 128,
+                "minLength": 1,
+                "type": "string"
+              },
+              "sources": {
+                "items": {
+                  "additionalProperties": false,
+                  "description": "One source a write says its text came from: an item at one exact version, optionally narrowed to a range of that version. at names the part of the text in this call that the source supports, as a byte-closed range relative to that text; absent, the source supports all of it.",
+                  "properties": {
+                    "at": {
+                      "additionalProperties": false,
+                      "description": "A byte-closed interval in a text body: both ends are inclusive and lie on character boundaries. The same convention serves text reads and media range reads.",
+                      "properties": {
+                        "end": {
+                          "minimum": 0,
+                          "type": "integer"
+                        },
+                        "start": {
+                          "minimum": 0,
+                          "type": "integer"
+                        }
+                      },
+                      "required": [
+                        "start",
+                        "end"
+                      ],
+                      "type": "object"
+                    },
+                    "item_id": {
+                      "description": "Opaque identifier the server mints for an item.",
+                      "maxLength": 64,
+                      "minLength": 1,
+                      "type": "string"
+                    },
+                    "range": {
+                      "additionalProperties": false,
+                      "description": "The part of a source a citation points at: a closed interval, both ends inclusive, counted in the named unit. Text is addressed in bytes only; media may be addressed in bytes, milliseconds or pages.",
+                      "properties": {
+                        "end": {
+                          "minimum": 0,
+                          "type": "integer"
+                        },
+                        "start": {
+                          "minimum": 0,
+                          "type": "integer"
+                        },
+                        "unit": {
+                          "enum": [
+                            "bytes",
+                            "ms",
+                            "pages"
+                          ],
+                          "type": "string"
+                        }
+                      },
+                      "required": [
+                        "unit",
+                        "start",
+                        "end"
+                      ],
+                      "type": "object"
+                    },
+                    "version": {
+                      "description": "Per-item version. A new item starts at 1 and each accepted mutation increments it.",
+                      "minimum": 1,
+                      "type": "integer"
+                    }
+                  },
+                  "required": [
+                    "item_id",
+                    "version"
+                  ],
+                  "type": "object"
+                },
+                "minItems": 1,
+                "type": "array"
+              }
+            },
+            "required": [
+              "kind",
+              "processor",
+              "sources"
+            ],
+            "type": "object"
           },
           "operation_id": {
             "description": "Caller-supplied identifier that makes a retried write return its original receipt.",
@@ -66,7 +256,7 @@
       "name": "text_append"
     },
     {
-      "description": "Read the text at a path. Supply start and end as a byte-closed range, both ends inclusive and on character boundaries, to read only that slice; the reply then carries the range and the body size. A bad range is refused with range_invalid. Supply at_least with a position from an earlier receipt to demand a view that has incorporated it; when the materialized view is behind, the call returns not_caught_up with the current watermark and the requested position. A path holding media returns wrong_kind. Instead of path you may address the item by item_id, optionally with version, to read any version the item ever had, even after it was overwritten, moved or deleted; the reply then also carries latest_version and deleted. version requires item_id; supplying both path and item_id, or neither, is refused with invalid_request. An address that lands on a deletion returns deleted with the tombstone version and the last path.",
+      "description": "Read the text at a path. Supply start and end as a byte-closed range, both ends inclusive and on character boundaries, to read only that slice; the reply then carries the range and the body size. A bad range is refused with range_invalid. Supply at_least with a position from an earlier receipt to demand a view that has incorporated it; when the materialized view is behind, the call returns not_caught_up with the current watermark and the requested position. A path holding media returns wrong_kind. Instead of path you may address the item by item_id, optionally with version, to read any version the item ever had, even after it was overwritten, moved or deleted; the reply then also carries latest_version and deleted. version requires item_id; supplying both path and item_id, or neither, is refused with invalid_request. An address that lands on a deletion returns deleted with the tombstone version and the last path. A served reply says origin (original or derived) and sources_total; item_lineage lists the sources.",
       "input_schema": {
         "additionalProperties": false,
         "description": "Read text by address: either path (the current item there) or item_id, optionally with version (any version the item ever had; version requires item_id). Supplying both path and item_id, or neither, is refused with invalid_request. Read the text at the address, optionally narrowing to a byte-closed range and optionally demanding at least a given log position. Both range ends are inclusive and must lie on character boundaries; start after end, an end at or past the body size, or an end inside a character is refused with range_invalid.",
@@ -107,7 +297,7 @@
       "name": "text_read"
     },
     {
-      "description": "List items under a path prefix in lexicographic order. The reply always carries total and partial; when partial is true, next is the cursor to pass for the following page. A limit above 200 is refused with limit_too_large rather than truncated.",
+      "description": "List items under a path prefix in lexicographic order. The reply always carries total and partial; when partial is true, next is the cursor to pass for the following page. A limit above 200 is refused with limit_too_large rather than truncated. Each row carries the item's kind and its origin (original or derived).",
       "input_schema": {
         "additionalProperties": false,
         "description": "List items under a path prefix in lexicographic order. An absent limit means 50; more than 200 is refused, never truncated.",
@@ -274,7 +464,7 @@
       "name": "media_read"
     },
     {
-      "description": "Find stored text by content. mode keyword applies the index's segmentation and normalization, so English words, CJK text, mixed scripts, full-width forms, case and diacritics all match, and mode literal matches bytes exactly and case-sensitively. match=all (the default) requires every term; match=any requires one. Each hit carries the item id, version, passage byte range, a snippet and its match ranges, so the range can be read back with text_read. The page is bounded: limit defaults to 10 and is refused above 50 with limit_too_large; the query is capped and refused with query_too_large; total is the match count before the page and next accompanies partial=true. coverage says how current the index is: ready, or stale after a projection failure, in which case matches may be missing. With no keyword backend installed, keyword mode returns unsupported and literal mode still serves.",
+      "description": "Find stored text by content. mode keyword applies the index's segmentation and normalization, so English words, CJK text, mixed scripts, full-width forms, case and diacritics all match, and mode literal matches bytes exactly and case-sensitively. match=all (the default) requires every term; match=any requires one. Each hit carries the item id, version, passage byte range, a snippet and its match ranges, so the range can be read back with text_read. The page is bounded: limit defaults to 10 and is refused above 50 with limit_too_large; the query is capped and refused with query_too_large; total is the match count before the page and next accompanies partial=true. coverage says how current the index is: ready, or stale after a projection failure, in which case matches may be missing. With no keyword backend installed, keyword mode returns unsupported and literal mode still serves. origin=original or origin=derived keeps only passages of original or of derived text, and total then counts that kind only. A hit in derived text carries derived_from: up to five citations that cover the matched passage, each with the source's item_id, version, range and state, and their total, so a hit in a transcript leads back to the recording.",
       "input_schema": {
         "additionalProperties": false,
         "description": "Find stored text by content. mode keyword applies the index's segmentation and normalization; mode literal matches bytes exactly and case-sensitively. Results are bounded: a limit above the ceiling is refused with limit_too_large, and a query beyond the length ceiling is refused with query_too_large.",
@@ -303,6 +493,14 @@
             "enum": [
               "keyword",
               "literal"
+            ],
+            "type": "string"
+          },
+          "origin": {
+            "description": "Where a value came from. derived: a text version that carries at least one provenance record. original: everything else; media is always original.",
+            "enum": [
+              "original",
+              "derived"
             ],
             "type": "string"
           },
@@ -429,6 +627,57 @@
         "type": "object"
       },
       "name": "item_history"
+    },
+    {
+      "description": "List where an item came from, or what was derived from it. direction=sources lists the citations of the addressed version: each row has the kind of processing, the processor, the source's item_id and version, the cited range and the part of the body it supports. direction=derived lists the current items that cite the addressed item, at any version or only at the given one, one row per provenance record. Every citation has a state. current: the source has not changed since the cited version, or was only moved. stale: the source's content was written again; latest_version says how far it has moved. source_deleted: the source was deleted. A deleted source is not a lost one: the cited version is still readable by item_id and version. Address the item by path or by item_id, optionally with version; direction=derived also answers for a deleted item. The page is bounded: limit defaults to 50 and is refused above 200 with limit_too_large; total counts every row and next accompanies partial=true.",
+      "input_schema": {
+        "additionalProperties": false,
+        "description": "List where an item came from (direction sources) or what was derived from it (direction derived). Address the item by path (the current item there) or by item_id, optionally with version; supplying both path and item_id, or neither, or version without item_id, is refused with invalid_request. An absent limit means 50; more than 200 is refused with limit_too_large, never truncated.",
+        "properties": {
+          "at_least": {
+            "description": "Log position. 0 is the empty log; every accepted write appends one record.",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "cursor": {
+            "type": "string"
+          },
+          "direction": {
+            "description": "Which way a lineage listing looks from an item. sources: what the item was derived from. derived: what was derived from the item.",
+            "enum": [
+              "sources",
+              "derived"
+            ],
+            "type": "string"
+          },
+          "item_id": {
+            "description": "Opaque identifier the server mints for an item.",
+            "maxLength": 64,
+            "minLength": 1,
+            "type": "string"
+          },
+          "limit": {
+            "minimum": 1,
+            "type": "integer"
+          },
+          "path": {
+            "description": "Item path. Text and media share one path space; one path holds at most one current item.",
+            "maxLength": 1024,
+            "minLength": 1,
+            "type": "string"
+          },
+          "version": {
+            "description": "Per-item version. A new item starts at 1 and each accepted mutation increments it.",
+            "minimum": 1,
+            "type": "integer"
+          }
+        },
+        "required": [
+          "direction"
+        ],
+        "type": "object"
+      },
+      "name": "item_lineage"
     }
   ]
 }

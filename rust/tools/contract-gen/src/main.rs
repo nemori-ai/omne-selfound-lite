@@ -16,12 +16,13 @@ use serde_json::{Map, Value, json};
 use typify::{TypeSpace, TypeSpaceSettings};
 
 /// Definition files merged into one contract namespace, in this order.
-const DEFINITION_FILES: [&str; 5] = [
+const DEFINITION_FILES: [&str; 6] = [
     "common.schema.json",
     "text.schema.json",
     "media.schema.json",
     "items.schema.json",
     "search.schema.json",
+    "lineage.schema.json",
 ];
 
 const TOOLS_FILE: &str = "tools.schema.json";
@@ -195,16 +196,22 @@ fn inline_tool_schemas(contract_dir: &Path) -> Result<Value, String> {
             .get("input_schema")
             .ok_or_else(|| format!("{TOOLS_FILE}: a tool has no input_schema"))?
             .clone();
-        let schema = inline_value(&schema, contract_dir, &mut Vec::new())?;
+        let schema = inline_value(&schema, contract_dir, TOOLS_FILE, &mut Vec::new())?;
         copy.insert("input_schema".to_owned(), schema);
         inlined.push(Value::Object(copy));
     }
     Ok(json!({ "tools": Value::Array(inlined) }))
 }
 
+/// Replace every `$ref` under `value` with the schema it points at.
+///
+/// `home` is the file `value` was read from: a reference with no file part
+/// points into it, so a definition can name its neighbours the way JSON
+/// Schema lets it.
 fn inline_value(
     value: &Value,
     contract_dir: &Path,
+    home: &str,
     stack: &mut Vec<String>,
 ) -> Result<Value, String> {
     match value {
@@ -213,7 +220,8 @@ fn inline_value(
                 let (file, pointer) = reference
                     .split_once('#')
                     .ok_or_else(|| format!("input schema $ref `{reference}` has no pointer"))?;
-                let key = reference.to_owned();
+                let file = if file.is_empty() { home } else { file };
+                let key = format!("{file}#{pointer}");
                 if stack.iter().any(|seen| seen == &key) {
                     return Err(format!("input schema $ref cycle at `{reference}`"));
                 }
@@ -226,7 +234,7 @@ fn inline_value(
                 let target = resolve_pointer(&document, pointer)
                     .ok_or_else(|| format!("input schema $ref `{reference}` does not resolve"))?;
                 stack.push(key);
-                let resolved = inline_value(target, contract_dir, stack)?;
+                let resolved = inline_value(target, contract_dir, file, stack)?;
                 stack.pop();
                 let mut merged = resolved
                     .as_object()
@@ -241,13 +249,13 @@ fn inline_value(
             }
             let mut rewritten = Map::new();
             for (key, child) in map {
-                rewritten.insert(key.clone(), inline_value(child, contract_dir, stack)?);
+                rewritten.insert(key.clone(), inline_value(child, contract_dir, home, stack)?);
             }
             Ok(Value::Object(rewritten))
         }
         Value::Array(items) => items
             .iter()
-            .map(|item| inline_value(item, contract_dir, stack))
+            .map(|item| inline_value(item, contract_dir, home, stack))
             .collect::<Result<Vec<_>, _>>()
             .map(Value::Array),
         other => Ok(other.clone()),

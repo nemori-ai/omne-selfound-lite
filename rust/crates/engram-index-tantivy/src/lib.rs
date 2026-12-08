@@ -9,7 +9,7 @@ use std::collections::HashMap;
 use std::path::PathBuf;
 use std::sync::Mutex;
 
-use engram_contract::{ItemId, Position, TenantId, Version};
+use engram_contract::{ItemId, Origin, Position, TenantId, Version};
 use engram_data::offset;
 use engram_data::{
     Candidate, CandidatePage, IndexError, IndexMark, IndexOp, KeywordIndex, KeywordQuery,
@@ -20,7 +20,7 @@ use tantivy::schema::{
     FAST, IndexRecordOption, STORED, STRING, Schema, TextFieldIndexing, TextOptions, Value,
 };
 use tantivy::tokenizer::{TextAnalyzer, Token, TokenStream, Tokenizer};
-use tantivy::{Index, IndexReader, IndexWriter, TantivyDocument, Term, doc};
+use tantivy::{Index, IndexReader, IndexWriter, ReloadPolicy, TantivyDocument, Term, doc};
 
 pub mod analysis;
 
@@ -105,8 +105,14 @@ impl TenantHandle {
         let writer = index
             .writer_with_num_threads(1, WRITER_BUDGET_BYTES)
             .map_err(|error| IndexError::Io(error.to_string()))?;
+        // Every commit here reloads the reader itself, so no watcher thread
+        // is started. A watcher outlives a dropped handle and keeps touching
+        // the directory, which made removing it during a reset fail now and
+        // then ("Directory not empty").
         let reader = index
-            .reader()
+            .reader_builder()
+            .reload_policy(ReloadPolicy::Manual)
+            .try_into()
             .map_err(|error| IndexError::Io(error.to_string()))?;
         Ok(Self {
             index,
@@ -123,6 +129,7 @@ fn schema() -> Schema {
     builder.add_u64_field("version", STORED | FAST);
     builder.add_u64_field("start", STORED);
     builder.add_u64_field("end", STORED);
+    builder.add_text_field("origin", STRING);
     builder.add_text_field(
         "terms",
         TextOptions::default().set_indexing_options(
@@ -234,6 +241,7 @@ impl KeywordIndex for TantivyIndex {
             let start = schema.get_field("start").map_err(io)?;
             let end = schema.get_field("end").map_err(io)?;
             let terms = schema.get_field("terms").map_err(io)?;
+            let origin = schema.get_field("origin").map_err(io)?;
             for op in ops {
                 let IndexOp::ReplaceItem { item_id, passages } = op;
                 writer.delete_term(Term::from_field_text(item, item_id));
@@ -246,6 +254,7 @@ impl KeywordIndex for TantivyIndex {
                             start => passage.start,
                             end => passage.end,
                             terms => passage.text.clone(),
+                            origin => origin_term(passage.origin),
                         ))
                         .map_err(io)?;
                 }
@@ -258,8 +267,33 @@ impl KeywordIndex for TantivyIndex {
         })
     }
 
+    /// Leave an empty index under this fingerprint and the current field
+    /// table. An index already built under the current table is emptied in
+    /// place; one built under another table (an older program's) is made
+    /// again from nothing.
     fn reset(&self, tenant: &TenantId, fingerprint: &str) -> Result<(), IndexError> {
-        self.with_tenant(tenant, |handle| {
+        let key = tenant.to_string();
+        let directory = self.root.join(&key).join("index").join("keyword");
+        let mut tenants = self
+            .tenants
+            .lock()
+            .map_err(|_| IndexError::Corrupt("the tenant map lock is poisoned".to_owned()))?;
+        let handle = match tenants.remove(&key) {
+            Some(handle) => handle,
+            None => TenantHandle::open(&directory)?,
+        };
+        let handle = if handle.index.schema() == schema() {
+            handle
+        } else {
+            // The reader started no watcher, so once the handle is dropped
+            // nothing writes into the directory any more.
+            drop(handle);
+            // The handle was opened from this directory, so it is there.
+            std::fs::remove_dir_all(&directory)
+                .map_err(|error| IndexError::Io(error.to_string()))?;
+            TenantHandle::open(&directory)?
+        };
+        {
             let mut writer = handle
                 .writer
                 .lock()
@@ -272,9 +306,10 @@ impl KeywordIndex for TantivyIndex {
             let mut prepared = writer.prepare_commit().map_err(io)?;
             prepared.set_payload(&payload(&mark));
             prepared.commit().map_err(io)?;
-            handle.reader.reload().map_err(io)?;
-            Ok(())
-        })
+        }
+        handle.reader.reload().map_err(io)?;
+        tenants.insert(key, handle);
+        Ok(())
     }
 
     fn search(&self, tenant: &TenantId, query: &KeywordQuery) -> Result<CandidatePage, IndexError> {
@@ -309,6 +344,18 @@ impl KeywordIndex for TantivyIndex {
                         RegexQuery::from_pattern(&pattern, path)
                             .map_err(|error| IndexError::Io(error.to_string()))?,
                     ),
+                ));
+            }
+            // The origin is a clause of the same query, so the count is of
+            // the filtered matches.
+            if let Some(wanted) = query.origin {
+                let origin = schema.get_field("origin").map_err(io)?;
+                clauses.push((
+                    Occur::Must,
+                    Box::new(TermQuery::new(
+                        Term::from_field_text(origin, origin_term(wanted)),
+                        IndexRecordOption::Basic,
+                    )),
                 ));
             }
             let boolean = BooleanQuery::new(clauses);
@@ -371,6 +418,14 @@ impl KeywordIndex for TantivyIndex {
         found.sort_unstable();
         found.dedup();
         found
+    }
+}
+
+/// How an origin is spelled in the index.
+fn origin_term(origin: Origin) -> &'static str {
+    match origin {
+        Origin::Original => "original",
+        Origin::Derived => "derived",
     }
 }
 

@@ -1,0 +1,386 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://omne-selfound.local/contracts/engram/v1/lineage.schema.json",
+  "$defs": {
+    "SourceRange": {
+      "description": "The part of a source a citation points at: a closed interval, both ends inclusive, counted in the named unit. Text is addressed in bytes only; media may be addressed in bytes, milliseconds or pages.",
+      "type": "object",
+      "properties": {
+        "unit": {
+          "type": "string",
+          "enum": [
+            "bytes",
+            "ms",
+            "pages"
+          ]
+        },
+        "start": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "end": {
+          "type": "integer",
+          "minimum": 0
+        }
+      },
+      "required": [
+        "unit",
+        "start",
+        "end"
+      ],
+      "additionalProperties": false
+    },
+    "CitationClaim": {
+      "description": "One source a write says its text came from: an item at one exact version, optionally narrowed to a range of that version. at names the part of the text in this call that the source supports, as a byte-closed range relative to that text; absent, the source supports all of it.",
+      "type": "object",
+      "properties": {
+        "item_id": {
+          "$ref": "common.schema.json#/$defs/ItemId"
+        },
+        "version": {
+          "$ref": "common.schema.json#/$defs/Version"
+        },
+        "range": {
+          "$ref": "#/$defs/SourceRange"
+        },
+        "at": {
+          "$ref": "search.schema.json#/$defs/ByteRange"
+        }
+      },
+      "required": [
+        "item_id",
+        "version"
+      ],
+      "additionalProperties": false
+    },
+    "DerivedFrom": {
+      "description": "Where the text in this call came from. kind names the processing (for example transcript, ocr, summary); processor names who or what did it and is the caller's own statement, which the server records and does not verify. Every source must exist at the named version or the write is refused.",
+      "type": "object",
+      "properties": {
+        "kind": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128
+        },
+        "processor": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128
+        },
+        "sources": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/CitationClaim"
+          },
+          "minItems": 1
+        }
+      },
+      "required": [
+        "kind",
+        "processor",
+        "sources"
+      ],
+      "additionalProperties": false
+    },
+    "CitationState": {
+      "description": "What happened to a cited source after the cited version. current: nothing, or it was only moved. stale: its content was written again. source_deleted: it was deleted; the cited version is still readable by item id and version.",
+      "type": "string",
+      "enum": [
+        "current",
+        "stale",
+        "source_deleted"
+      ]
+    },
+    "SourceEntry": {
+      "description": "One citation of an item, as a row of the sources direction. kind, processor and span belong to the provenance record the citation sits in; span is the part of the item's body that record covers. item_id, version and range name the cited source; at is the part of the body this citation supports. source_path is where the source is now and is absent once it is deleted; latest_version is the source's newest version.",
+      "type": "object",
+      "properties": {
+        "kind": {
+          "type": "string"
+        },
+        "processor": {
+          "type": "string"
+        },
+        "span": {
+          "$ref": "search.schema.json#/$defs/ByteRange"
+        },
+        "item_id": {
+          "$ref": "common.schema.json#/$defs/ItemId"
+        },
+        "version": {
+          "$ref": "common.schema.json#/$defs/Version"
+        },
+        "range": {
+          "$ref": "#/$defs/SourceRange"
+        },
+        "at": {
+          "$ref": "search.schema.json#/$defs/ByteRange"
+        },
+        "state": {
+          "$ref": "#/$defs/CitationState"
+        },
+        "source_kind": {
+          "type": "string",
+          "enum": [
+            "text",
+            "media"
+          ]
+        },
+        "source_path": {
+          "$ref": "common.schema.json#/$defs/Path"
+        },
+        "latest_version": {
+          "$ref": "common.schema.json#/$defs/Version"
+        }
+      },
+      "required": [
+        "kind",
+        "processor",
+        "item_id",
+        "version",
+        "state",
+        "source_kind",
+        "latest_version"
+      ],
+      "additionalProperties": false
+    },
+    "Cite": {
+      "description": "One citation pointing at the item a derived listing was asked about: the cited version and, when the citation named one, the range.",
+      "type": "object",
+      "properties": {
+        "version": {
+          "$ref": "common.schema.json#/$defs/Version"
+        },
+        "range": {
+          "$ref": "#/$defs/SourceRange"
+        }
+      },
+      "required": [
+        "version"
+      ],
+      "additionalProperties": false
+    },
+    "DerivedEntry": {
+      "description": "One provenance record of a current item that cites the item asked about, as a row of the derived direction. item_id, path and version are the citing item as it is now. cites holds at most five of the record's citations of the item asked about and cites_total counts them all. state is the worst state among them.",
+      "type": "object",
+      "properties": {
+        "item_id": {
+          "$ref": "common.schema.json#/$defs/ItemId"
+        },
+        "path": {
+          "$ref": "common.schema.json#/$defs/Path"
+        },
+        "version": {
+          "$ref": "common.schema.json#/$defs/Version"
+        },
+        "kind": {
+          "type": "string"
+        },
+        "processor": {
+          "type": "string"
+        },
+        "cites": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/Cite"
+          },
+          "maxItems": 5
+        },
+        "cites_total": {
+          "type": "integer",
+          "minimum": 1
+        },
+        "state": {
+          "$ref": "#/$defs/CitationState"
+        }
+      },
+      "required": [
+        "item_id",
+        "path",
+        "version",
+        "kind",
+        "processor",
+        "cites",
+        "cites_total",
+        "state"
+      ],
+      "additionalProperties": false
+    },
+    "LineageDirection": {
+      "description": "Which way a lineage listing looks from an item. sources: what the item was derived from. derived: what was derived from the item.",
+      "type": "string",
+      "enum": [
+        "sources",
+        "derived"
+      ]
+    },
+    "ItemLineageRequest": {
+      "description": "List where an item came from (direction sources) or what was derived from it (direction derived). Address the item by path (the current item there) or by item_id, optionally with version; supplying both path and item_id, or neither, or version without item_id, is refused with invalid_request. An absent limit means 50; more than 200 is refused with limit_too_large, never truncated.",
+      "type": "object",
+      "properties": {
+        "path": {
+          "$ref": "common.schema.json#/$defs/Path"
+        },
+        "item_id": {
+          "$ref": "common.schema.json#/$defs/ItemId"
+        },
+        "version": {
+          "$ref": "common.schema.json#/$defs/Version"
+        },
+        "direction": {
+          "$ref": "#/$defs/LineageDirection"
+        },
+        "cursor": {
+          "type": "string"
+        },
+        "limit": {
+          "type": "integer",
+          "minimum": 1
+        },
+        "at_least": {
+          "$ref": "common.schema.json#/$defs/Position"
+        }
+      },
+      "required": [
+        "direction"
+      ],
+      "additionalProperties": false
+    },
+    "ItemLineageResult": {
+      "description": "A bounded list of lineage rows. item_id and version name the item the rows belong to; origin says whether that version is derived. The list named after the direction is always present and may be empty; the other list is absent. total and partial are always present; next appears exactly when partial is true.",
+      "oneOf": [
+        {
+          "type": "object",
+          "properties": {
+            "outcome": {
+              "const": "served"
+            },
+            "item_id": {
+              "$ref": "common.schema.json#/$defs/ItemId"
+            },
+            "version": {
+              "$ref": "common.schema.json#/$defs/Version"
+            },
+            "origin": {
+              "$ref": "common.schema.json#/$defs/Origin"
+            },
+            "direction": {
+              "$ref": "#/$defs/LineageDirection"
+            },
+            "sources": {
+              "type": [
+                "array",
+                "null"
+              ],
+              "items": {
+                "$ref": "#/$defs/SourceEntry"
+              }
+            },
+            "derived": {
+              "type": [
+                "array",
+                "null"
+              ],
+              "items": {
+                "$ref": "#/$defs/DerivedEntry"
+              }
+            },
+            "total": {
+              "type": "integer",
+              "minimum": 0
+            },
+            "partial": {
+              "type": "boolean"
+            },
+            "next": {
+              "type": "string"
+            },
+            "position": {
+              "$ref": "common.schema.json#/$defs/Position"
+            }
+          },
+          "required": [
+            "outcome",
+            "item_id",
+            "version",
+            "origin",
+            "direction",
+            "total",
+            "partial",
+            "position"
+          ],
+          "additionalProperties": false
+        },
+        {
+          "type": "object",
+          "properties": {
+            "outcome": {
+              "const": "not_caught_up"
+            },
+            "watermark": {
+              "$ref": "common.schema.json#/$defs/Position"
+            },
+            "requested": {
+              "$ref": "common.schema.json#/$defs/Position"
+            }
+          },
+          "required": [
+            "outcome",
+            "watermark",
+            "requested"
+          ],
+          "additionalProperties": false
+        },
+        {
+          "type": "object",
+          "properties": {
+            "outcome": {
+              "const": "not_found"
+            },
+            "path": {
+              "$ref": "common.schema.json#/$defs/Path"
+            },
+            "item_id": {
+              "$ref": "common.schema.json#/$defs/ItemId"
+            },
+            "version": {
+              "$ref": "common.schema.json#/$defs/Version"
+            }
+          },
+          "required": [
+            "outcome"
+          ],
+          "additionalProperties": false
+        },
+        {
+          "type": "object",
+          "properties": {
+            "outcome": {
+              "const": "deleted"
+            },
+            "item_id": {
+              "$ref": "common.schema.json#/$defs/ItemId"
+            },
+            "version": {
+              "$ref": "common.schema.json#/$defs/Version"
+            },
+            "path": {
+              "$ref": "common.schema.json#/$defs/Path"
+            },
+            "position": {
+              "$ref": "common.schema.json#/$defs/Position"
+            }
+          },
+          "required": [
+            "outcome",
+            "item_id",
+            "version",
+            "path",
+            "position"
+          ],
+          "additionalProperties": false
+        }
+      ]
+    }
+  }
+}

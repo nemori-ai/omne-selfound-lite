@@ -59,6 +59,7 @@ fn state(body: &str) -> CurrentState {
             version,
             body: Some(body.to_owned()),
             media: None,
+            derivations: Vec::new(),
         },
     );
     state

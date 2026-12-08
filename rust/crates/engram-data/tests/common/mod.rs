@@ -2,9 +2,11 @@
 //! and the read face are judged against.
 //!
 //! The model is two tables: item to the list of its versions, and path to
-//! the item currently there. It knows nothing about logs, snapshots or
-//! locks, so agreeing with it step by step is evidence about the
-//! implementation and not about a shared mistake.
+//! the item currently there. A text version carries the provenance records
+//! it was written with; who cites whom and what state a citation is in are
+//! computed from those two tables on demand (see [`lineage`]). The model
+//! knows nothing about logs, snapshots or locks, so agreeing with it step by
+//! step is evidence about the implementation and not about a shared mistake.
 //!
 //! No randomness crate is involved: a fixed linear congruential generator
 //! makes every failure reproducible from its seed.
@@ -14,9 +16,12 @@
     reason = "each test binary uses a different part of this shared module, so an expectation would fail in some"
 )]
 
+pub(crate) mod lineage;
 pub(crate) mod mem;
 
 use std::collections::BTreeMap;
+
+use lineage::{Claim, Provenance};
 
 /// The paths a sequence plays on. Four is enough for every collision the
 /// rules name: a move onto an occupied path, onto itself, and a rewrite of a
@@ -76,10 +81,12 @@ pub(crate) enum Op {
         path: usize,
         body: String,
         base: Base,
+        derived_from: Option<Claim>,
     },
     Append {
         path: usize,
         addition: String,
+        derived_from: Option<Claim>,
     },
     MediaWrite {
         path: usize,
@@ -104,6 +111,9 @@ pub(crate) enum Vocabulary {
     Writes,
     /// Everything, including move and delete.
     Full,
+    /// Everything, with provenance on some writes and appends, bodies that
+    /// hold a two-byte character and the occasional empty text.
+    Lineage,
 }
 
 pub(crate) fn generate(seed: u64, steps: usize, vocabulary: Vocabulary) -> Vec<Op> {
@@ -119,16 +129,22 @@ pub(crate) fn generate(seed: u64, steps: usize, vocabulary: Vocabulary) -> Vec<O
         let roll = match vocabulary {
             Vocabulary::Writes => rng.below(60),
             Vocabulary::Full => rng.below(100),
+            Vocabulary::Lineage => {
+                ops.push(lineage::op(&mut rng, seed, step, path, base));
+                continue;
+            }
         };
         let op = match roll {
             0..=29 => Op::Write {
                 path,
                 body: format!("body {seed}/{step}"),
                 base,
+                derived_from: None,
             },
             30..=44 => Op::Append {
                 path,
                 addition: format!(" +{step}"),
+                derived_from: None,
             },
             45..=59 => Op::MediaWrite {
                 path,
@@ -167,6 +183,12 @@ pub(crate) struct ModelVersion {
     pub change: Change,
     pub path: &'static str,
     pub value: Option<Value>,
+    /// The provenance records of a text value, oldest first; empty for
+    /// original text, for media and for a tombstone.
+    pub provenance: Vec<Provenance>,
+    /// How many versions had been committed when this one was, itself
+    /// included: its place in the one order every version shares.
+    pub position: u64,
 }
 
 /// What a write answers, in the vocabulary of the six outcomes. `item` is
@@ -188,6 +210,10 @@ pub(crate) enum Fault {
     DeleteLeavesNoTombstone,
     /// A move does not increment the version.
     MoveKeepsVersion,
+    /// A citation of a version the source does not have yet is accepted.
+    CitesFutureVersion,
+    /// A deleted item still counts as citing its sources.
+    DeleteKeepsCiting,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -196,6 +222,9 @@ pub(crate) struct Model {
     pub items: Vec<Vec<ModelVersion>>,
     /// Path to the item currently there.
     pub paths: BTreeMap<&'static str, usize>,
+    /// The most citations one item's provenance may hold.
+    sources_per_item: usize,
+    commits: u64,
     fault: Fault,
 }
 
@@ -207,9 +236,15 @@ impl Default for Model {
 
 impl Model {
     pub(crate) fn with_fault(fault: Fault) -> Self {
+        Self::with_limit(lineage::DEFAULT_SOURCES_PER_ITEM, fault)
+    }
+
+    pub(crate) fn with_limit(sources_per_item: usize, fault: Fault) -> Self {
         Self {
             items: Vec::new(),
             paths: BTreeMap::new(),
+            sources_per_item,
+            commits: 0,
             fault,
         }
     }
@@ -247,123 +282,181 @@ impl Model {
         !(base == Base::Stale && self.paths.contains_key(path))
     }
 
-    fn push(&mut self, item: usize, change: Change, path: &'static str, value: Option<Value>) {
+    fn push(
+        &mut self,
+        item: usize,
+        change: Change,
+        path: &'static str,
+        value: Option<(Value, Vec<Provenance>)>,
+    ) -> Outcome {
+        self.commits += 1;
+        let (value, provenance) = match value {
+            Some((value, provenance)) => (Some(value), provenance),
+            None => (None, Vec::new()),
+        };
         self.items[item].push(ModelVersion {
             change,
             path,
             value,
+            provenance,
+            position: self.commits,
         });
-    }
-
-    fn create(&mut self, path: &'static str, value: Value) -> Outcome {
-        let item = self.items.len();
-        self.items.push(Vec::new());
-        self.push(item, Change::Created, path, Some(value));
-        self.paths.insert(path, item);
-        Outcome::Applied { item, version: 1 }
-    }
-
-    fn overwrite(&mut self, item: usize, path: &'static str, value: Value) -> Outcome {
-        self.push(item, Change::Written, path, Some(value));
         Outcome::Applied {
             item,
             version: self.latest(item),
         }
     }
 
+    fn create(&mut self, path: &'static str, value: Value, provenance: Vec<Provenance>) -> Outcome {
+        let item = self.items.len();
+        self.items.push(Vec::new());
+        self.paths.insert(path, item);
+        self.push(item, Change::Created, path, Some((value, provenance)))
+    }
+
+    /// The provenance of the item's newest version.
+    fn provenance(&self, item: usize) -> &[Provenance] {
+        self.items[item]
+            .last()
+            .map_or(&[], |version| version.provenance.as_slice())
+    }
+
     pub(crate) fn apply(&mut self, op: &Op) -> Outcome {
         match op {
-            Op::Write { path, body, base } => {
-                let path = PATHS[*path];
-                match self.current_value(path) {
-                    None => self.create(path, Value::Text(body.clone())),
-                    Some((_, _, Value::Media(_))) => Outcome::Rejected("path_occupied"),
-                    Some((item, _, Value::Text(_))) => {
-                        if !self.base_holds(path, *base) {
-                            return Outcome::Rejected("version_conflict");
-                        }
-                        self.overwrite(item, path, Value::Text(body.clone()))
-                    }
-                }
-            }
-            Op::Append { path, addition } => {
-                let path = PATHS[*path];
-                match self.current_value(path) {
-                    None => Outcome::Rejected("not_found"),
-                    Some((_, _, Value::Media(_))) => Outcome::Rejected("wrong_kind"),
-                    Some((item, _, Value::Text(body))) => {
-                        let appended = format!("{body}{addition}");
-                        self.overwrite(item, path, Value::Text(appended))
-                    }
-                }
-            }
-            Op::MediaWrite { path, media, base } => {
-                let path = PATHS[*path];
-                match self.current_value(path) {
-                    None => self.create(path, Value::Media(*media)),
-                    Some((_, _, Value::Text(_))) => Outcome::Rejected("path_occupied"),
-                    Some((item, _, Value::Media(_))) => {
-                        if !self.base_holds(path, *base) {
-                            return Outcome::Rejected("version_conflict");
-                        }
-                        self.overwrite(item, path, Value::Media(*media))
-                    }
-                }
-            }
-            Op::Move { from, to, base } => {
-                let (from, to) = (PATHS[*from], PATHS[*to]);
-                // The order of refusals is fixed: source, base, target.
-                let Some((item, version, value)) = self.current_value(from) else {
-                    return Outcome::Rejected("not_found");
-                };
-                let value = value.clone();
-                if !self.base_holds(from, *base) {
+            Op::Write {
+                path,
+                body,
+                base,
+                derived_from,
+            } => self.write(PATHS[*path], body, *base, derived_from.as_ref()),
+            Op::Append {
+                path,
+                addition,
+                derived_from,
+            } => self.append(PATHS[*path], addition, derived_from.as_ref()),
+            Op::MediaWrite { path, media, base } => self.media_write(PATHS[*path], *media, *base),
+            Op::Move { from, to, base } => self.move_item(PATHS[*from], PATHS[*to], *base),
+            Op::Delete { path, base } => self.delete(PATHS[*path], *base),
+        }
+    }
+
+    /// A write replaces the provenance with the record it brings, or clears
+    /// it when it brings none.
+    fn write(
+        &mut self,
+        path: &'static str,
+        body: &str,
+        base: Base,
+        derived_from: Option<&Claim>,
+    ) -> Outcome {
+        let target = match self.current_value(path) {
+            None => None,
+            Some((_, _, Value::Media(_))) => return Outcome::Rejected("path_occupied"),
+            Some((item, _, Value::Text(_))) => {
+                if !self.base_holds(path, base) {
                     return Outcome::Rejected("version_conflict");
                 }
-                if from == to {
-                    return Outcome::Unchanged { item, version };
-                }
-                if self.paths.contains_key(to) {
-                    return Outcome::Rejected("path_occupied");
-                }
-                if self.fault != Fault::MoveKeepsOldPath {
-                    self.paths.remove(from);
-                }
-                self.paths.insert(to, item);
-                if self.fault == Fault::MoveKeepsVersion {
-                    let last = self.items[item]
-                        .last_mut()
-                        .expect("a current item has a version");
-                    last.path = to;
-                    return Outcome::Applied { item, version };
-                }
-                self.push(item, Change::Moved, to, Some(value));
-                Outcome::Applied {
-                    item,
-                    version: self.latest(item),
-                }
+                Some(item)
             }
-            Op::Delete { path, base } => {
-                let path = PATHS[*path];
-                let Some((item, version, _)) = self.current_value(path) else {
-                    return Outcome::Rejected("not_found");
-                };
-                if !self.base_holds(path, *base) {
-                    return Outcome::Rejected("version_conflict");
-                }
-                self.paths.remove(path);
-                if self.fault == Fault::DeleteLeavesNoTombstone {
-                    return Outcome::Applied {
-                        item,
-                        version: version + 1,
-                    };
-                }
-                self.push(item, Change::Deleted, path, None);
-                Outcome::Applied {
-                    item,
-                    version: self.latest(item),
-                }
+        };
+        let provenance = match derived_from {
+            None => Vec::new(),
+            Some(claim) => match self.admit(claim, body, 0, 0) {
+                Ok(record) => vec![record],
+                Err(code) => return Outcome::Rejected(code),
+            },
+        };
+        let value = Value::Text(body.to_owned());
+        match target {
+            None => self.create(path, value, provenance),
+            Some(item) => self.push(item, Change::Written, path, Some((value, provenance))),
+        }
+    }
+
+    /// An append keeps the records the item has and adds the one it brings,
+    /// which covers the addition only.
+    fn append(
+        &mut self,
+        path: &'static str,
+        addition: &str,
+        derived_from: Option<&Claim>,
+    ) -> Outcome {
+        let (item, body) = match self.current_value(path) {
+            None => return Outcome::Rejected("not_found"),
+            Some((_, _, Value::Media(_))) => return Outcome::Rejected("wrong_kind"),
+            Some((item, _, Value::Text(body))) => (item, body.clone()),
+        };
+        let mut provenance = self.provenance(item).to_vec();
+        if let Some(claim) = derived_from {
+            let held = provenance.iter().map(|record| record.citations.len()).sum();
+            match self.admit(claim, addition, wire(body.len()), held) {
+                Ok(record) => provenance.push(record),
+                Err(code) => return Outcome::Rejected(code),
             }
         }
+        let value = Value::Text(format!("{body}{addition}"));
+        self.push(item, Change::Written, path, Some((value, provenance)))
+    }
+
+    fn media_write(&mut self, path: &'static str, media: usize, base: Base) -> Outcome {
+        match self.current_value(path) {
+            None => self.create(path, Value::Media(media), Vec::new()),
+            Some((_, _, Value::Text(_))) => Outcome::Rejected("path_occupied"),
+            Some((item, _, Value::Media(_))) => {
+                if !self.base_holds(path, base) {
+                    return Outcome::Rejected("version_conflict");
+                }
+                let value = Value::Media(media);
+                self.push(item, Change::Written, path, Some((value, Vec::new())))
+            }
+        }
+    }
+
+    /// A move carries the value and its provenance to the new path.
+    fn move_item(&mut self, from: &'static str, to: &'static str, base: Base) -> Outcome {
+        // The order of refusals is fixed: source, base, target.
+        let Some((item, version, value)) = self.current_value(from) else {
+            return Outcome::Rejected("not_found");
+        };
+        let value = value.clone();
+        if !self.base_holds(from, base) {
+            return Outcome::Rejected("version_conflict");
+        }
+        if from == to {
+            return Outcome::Unchanged { item, version };
+        }
+        if self.paths.contains_key(to) {
+            return Outcome::Rejected("path_occupied");
+        }
+        if self.fault != Fault::MoveKeepsOldPath {
+            self.paths.remove(from);
+        }
+        self.paths.insert(to, item);
+        if self.fault == Fault::MoveKeepsVersion {
+            let last = self.items[item]
+                .last_mut()
+                .expect("a current item has a version");
+            last.path = to;
+            return Outcome::Applied { item, version };
+        }
+        let provenance = self.provenance(item).to_vec();
+        self.push(item, Change::Moved, to, Some((value, provenance)))
+    }
+
+    fn delete(&mut self, path: &'static str, base: Base) -> Outcome {
+        let Some((item, version, _)) = self.current_value(path) else {
+            return Outcome::Rejected("not_found");
+        };
+        if !self.base_holds(path, base) {
+            return Outcome::Rejected("version_conflict");
+        }
+        self.paths.remove(path);
+        if self.fault == Fault::DeleteLeavesNoTombstone {
+            return Outcome::Applied {
+                item,
+                version: version + 1,
+            };
+        }
+        self.push(item, Change::Deleted, path, None)
     }
 }

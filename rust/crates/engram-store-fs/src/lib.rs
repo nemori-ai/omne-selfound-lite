@@ -3,10 +3,19 @@
 //! Layout per tenant: `<root>/<tenant>/log.jsonl`, `log.lock`, `state.json`.
 //! Appends are one line plus `sync_all`; the tail is repaired under the
 //! writer lock; the snapshot is written to a temporary file and renamed.
+//!
+//! A record is a complete line: a trailing segment with no newline is a torn
+//! append that never committed, and no read counts it. Reading by position
+//! seeks through a table of where each line starts, kept per tenant and
+//! brought up to the file's length before each read; every record it returns
+//! is checked to sit at the position asked for, and anything the table cannot
+//! answer for certain is answered by scanning the file.
 
+use std::collections::HashMap;
 use std::fs::{self, File, OpenOptions};
-use std::io::{Read, Seek, Write};
+use std::io::{Read, Seek, SeekFrom, Write};
 use std::path::PathBuf;
+use std::sync::{Mutex, PoisonError};
 
 use engram_contract::{OperationId, Position, Receipt, TenantId};
 use engram_data::current::CurrentState;
@@ -18,11 +27,62 @@ use fs2::FileExt;
 #[derive(Debug)]
 pub struct FileLog {
     root: PathBuf,
+    /// Per tenant: where each complete line of its log starts.
+    lines: Mutex<HashMap<PathBuf, LineTable>>,
+}
+
+/// The byte offset of every complete line in a log file, and the offset just
+/// past the last one.
+#[derive(Debug, Default)]
+struct LineTable {
+    starts: Vec<u64>,
+    end: u64,
+}
+
+impl LineTable {
+    /// Bring the table up to a file of `len` bytes: scan only what follows the
+    /// last complete line, or everything again when the file is shorter.
+    /// Bytes appended after `len` was taken are scanned too; they are lines
+    /// all the same.
+    fn refresh(&mut self, file: &mut File, len: u64) -> std::io::Result<()> {
+        if len < self.end {
+            *self = Self::default();
+        }
+        if len == self.end {
+            return Ok(());
+        }
+        file.seek(SeekFrom::Start(self.end))?;
+        let mut added = Vec::new();
+        file.read_to_end(&mut added)?;
+        let mut start = self.end;
+        for (at, byte) in added.iter().enumerate() {
+            if *byte == b'\n' {
+                self.starts.push(start);
+                start = self.end + offset::wire(at) + 1;
+            }
+        }
+        self.end = start;
+        Ok(())
+    }
+
+    /// The bytes holding lines `first..first + limit`, when the table has
+    /// line `first`.
+    fn window(&self, first: usize, limit: usize) -> Option<(u64, u64)> {
+        let begin = *self.starts.get(first)?;
+        let stop = first
+            .checked_add(limit)
+            .and_then(|after| self.starts.get(after).copied())
+            .unwrap_or(self.end);
+        Some((begin, stop))
+    }
 }
 
 impl FileLog {
     pub fn new(root: impl Into<PathBuf>) -> Self {
-        Self { root: root.into() }
+        Self {
+            root: root.into(),
+            lines: Mutex::new(HashMap::new()),
+        }
     }
 
     fn tenant_dir(&self, tenant: &TenantId) -> Result<PathBuf, LogError> {
@@ -56,7 +116,9 @@ impl FileLog {
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
             Err(error) => return Err(LogError::Io(error.to_string())),
         };
-        let text = String::from_utf8_lossy(&bytes);
+        // Only complete lines are records: nothing after the last newline.
+        let complete = bytes.iter().rposition(|byte| *byte == b'\n').unwrap_or(0);
+        let text = String::from_utf8_lossy(&bytes[..complete]);
         let mut records = Vec::new();
         for line in text.split('\n') {
             if line.is_empty() {
@@ -68,6 +130,60 @@ impl FileLog {
             records.push(record);
         }
         Ok(records)
+    }
+
+    /// Records `from..` (at most `limit`) through the line table: `None` when
+    /// the table cannot answer for certain, because the window starts past
+    /// its last line or a line there is not the record at its position.
+    fn read_by_offset(
+        &self,
+        tenant: &TenantId,
+        from: u64,
+        limit: usize,
+    ) -> Result<Option<Vec<LogRecord>>, LogError> {
+        let path = self.log_path(tenant)?;
+        // A file that will not open is the scan's to report: absent is empty,
+        // anything else an error.
+        let Ok(mut file) = File::open(&path) else {
+            return Ok(None);
+        };
+        let len = file
+            .metadata()
+            .map_err(|error| LogError::Io(error.to_string()))?
+            .len();
+        let Ok(first) = usize::try_from(from.saturating_sub(1)) else {
+            return Ok(None);
+        };
+        let window = {
+            // A table left half-built by a panic is still checked line by
+            // line below, so a poisoned lock costs nothing but a rescan.
+            let mut tables = self.lines.lock().unwrap_or_else(PoisonError::into_inner);
+            let table = tables.entry(path).or_default();
+            table
+                .refresh(&mut file, len)
+                .map_err(|error| LogError::Io(error.to_string()))?;
+            table.window(first, limit)
+        };
+        let Some((begin, stop)) = window else {
+            return Ok(None);
+        };
+        file.seek(SeekFrom::Start(begin))
+            .map_err(|error| LogError::Io(error.to_string()))?;
+        let mut bytes = Vec::new();
+        file.take(stop - begin)
+            .read_to_end(&mut bytes)
+            .map_err(|error| LogError::Io(error.to_string()))?;
+        let mut records = Vec::new();
+        for (expected, line) in (from.max(1)..).zip(bytes.split(|byte| *byte == b'\n')) {
+            if line.is_empty() {
+                break;
+            }
+            match serde_json::from_slice::<LogRecord>(line) {
+                Ok(record) if record.position == expected => records.push(record),
+                _ => return Ok(None),
+            }
+        }
+        Ok(Some(records))
     }
 }
 
@@ -106,8 +222,16 @@ impl LogStore for FileLog {
         let mut file = OpenOptions::new()
             .create(true)
             .append(true)
+            .read(true)
             .open(&path)
             .map_err(|error| LogError::Io(error.to_string()))?;
+        // Reads skip a torn last line, so the head above does not see one;
+        // writing after it would fuse the two into one corrupt record.
+        if ends_torn(&mut file).map_err(|error| LogError::Io(error.to_string()))? {
+            return Err(LogError::Corrupt(
+                "the log ends in a torn line; repair the tail before appending".to_owned(),
+            ));
+        }
         let mut line =
             serde_json::to_string(record).map_err(|error| LogError::Io(error.to_string()))?;
         line.push('\n');
@@ -124,6 +248,12 @@ impl LogStore for FileLog {
         from: Position,
         limit: usize,
     ) -> Result<Vec<LogRecord>, LogError> {
+        if limit == 0 {
+            return Ok(Vec::new());
+        }
+        if let Some(records) = self.read_by_offset(tenant, from.0, limit)? {
+            return Ok(records);
+        }
         let mut out = Vec::new();
         for record in self.records(tenant)? {
             if record.position >= from.0 && out.len() < limit {
@@ -225,6 +355,17 @@ impl LogStore for FileLog {
             .map_err(|error| LogError::Io(error.to_string()))?;
         Ok(Box::new(FileLock { _file: file }))
     }
+}
+
+/// Whether a non-empty file's last byte is not a newline.
+fn ends_torn(file: &mut File) -> std::io::Result<bool> {
+    if file.metadata()?.len() == 0 {
+        return Ok(false);
+    }
+    file.seek(SeekFrom::End(-1))?;
+    let mut last = [0u8; 1];
+    file.read_exact(&mut last)?;
+    Ok(last[0] != b'\n')
 }
 
 fn offset_of_line(bytes: &[u8], line_index: usize) -> usize {

@@ -4,17 +4,19 @@
 
 ## 目录
 
-`engram/v1/` 装第一版契约，五份文件：
+`engram/v1/` 装第一版契约，七份文件：
 
 | 文件 | 装什么 |
 | --- | --- |
 | `common.schema.json` | 租户、路径、标识、版本、位置、摘要、操作标识、错误码、警告、违规、错误体、回执、提交结果 |
 | `text.schema.json` | 文本条目、写入、追加、读取请求与读取结果 |
 | `media.schema.json` | 原件条目、登记、元数据读取、区间读取请求与结果 |
-| `items.schema.json` | 列举行、列举请求与有界列举结果 |
+| `items.schema.json` | 列举行、列举请求与有界列举结果；移动、删除与版本列表的请求与结果 |
+| `search.schema.json` | 检索请求、命中（含命中上的出处）、覆盖与有界结果 |
+| `lineage.schema.json` | 派生声明与引用、源区间、引用状态、血缘读的请求、两个方向的行与结果 |
 | `tools.schema.json` | 全部 agent 工具的名字、描述与输入 Schema；输入用 `$ref` 指向上面的定义 |
 
-五份定义文件合并成一个命名空间；`tools.schema.json` 不参与类型生成，它的 `$ref` 在生成时被就地展开，交给 MCP 面的是自足的 JSON Schema。
+六份定义文件合并成一个命名空间；`tools.schema.json` 不参与类型生成，它的 `$ref` 在生成时被就地展开，交给 MCP 面的是自足的 JSON Schema。
 
 ## 生成
 

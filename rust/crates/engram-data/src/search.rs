@@ -5,17 +5,18 @@
 //! next slice and reuses the same page shape.
 
 use engram_contract::{
-    ByteRange, Coverage, CoverageReadiness, ErrorCode, Path, Position, SearchHit, SearchResult,
-    SearchResultMode, Snippet, TenantId,
+    ByteRange, Coverage, CoverageReadiness, ErrorCode, Origin, Path, Position, SearchHit,
+    SearchResult, SearchResultMode, Snippet, TenantId,
 };
 use serde::{Deserialize, Serialize};
 
 use crate::current::{CurrentState, ItemKind};
+use crate::lineage;
 use crate::offset;
 use crate::passage::passages;
 use crate::ports::{IndexError, KeywordQuery};
 use crate::project::{Projector, Readiness, readiness};
-use crate::read::ReadError;
+use crate::read::{ReadError, not_caught_up, not_reached};
 
 /// The default page size when the caller does not name one.
 pub const DEFAULT_LIMIT: u64 = 10;
@@ -36,6 +37,8 @@ type PassageMatches = (u64, u64, Vec<(u64, u64)>);
 pub struct LiteralQuery {
     pub text: String,
     pub prefix: Option<Path>,
+    /// Only texts of this origin.
+    pub origin: Option<Origin>,
     pub cursor: Option<String>,
     pub limit: u64,
 }
@@ -70,11 +73,9 @@ pub fn search_literal(
     query: &LiteralQuery,
     at_least: Option<&Position>,
 ) -> Result<SearchResult, ReadError> {
-    if let Some(requested) = at_least
-        && requested.0 > state.watermark.0
-    {
+    if let Some(requested) = not_caught_up(state, at_least) {
         return Ok(SearchResult::NotCaughtUp {
-            requested: requested.clone(),
+            requested,
             watermark: state.watermark.clone(),
         });
     }
@@ -119,6 +120,13 @@ pub fn search_literal(
         let Some(item) = state.items.get(&reference.item_id) else {
             continue;
         };
+        // The filter comes before counting, so `total` is of this origin.
+        if query
+            .origin
+            .is_some_and(|wanted| wanted != lineage::origin(&item.derivations))
+        {
+            continue;
+        }
         let body = item.body.as_deref().unwrap_or_default();
         collect_hits(path, reference, body, &query.text, &mut hits);
     }
@@ -132,6 +140,7 @@ pub fn search_literal(
     }
     let partial = offset::wire(hits.len()) > query.limit;
     hits.truncate(offset::bound(query.limit));
+    let hits = with_sources(state, hits)?;
     let next = partial
         .then(|| {
             hits.last()
@@ -205,8 +214,27 @@ fn collect_hits(
                 })
                 .collect(),
             score: None,
+            derived_from: None,
         });
     }
+}
+
+/// Hits as served: each on a derived text carries the citations that meet
+/// its range. Both search modes finish their page here.
+fn with_sources(state: &CurrentState, hits: Vec<SearchHit>) -> Result<Vec<SearchHit>, ReadError> {
+    hits.into_iter()
+        .map(|mut hit| {
+            let item = state.items.get(&hit.item_id).ok_or_else(|| {
+                ReadError::new(
+                    ErrorCode::Maintenance,
+                    "a hit names an item the current state does not hold",
+                )
+            })?;
+            hit.derived_from =
+                lineage::hit_sources(state, &item.derivations, hit.range.start, hit.range.end)?;
+            Ok(hit)
+        })
+        .collect()
 }
 
 /// A window of at most [`MAX_SNIPPET_BYTES`] around the first match, clamped
@@ -244,6 +272,8 @@ pub struct KeywordRequest {
     pub text: String,
     pub all_terms: bool,
     pub prefix: Option<Path>,
+    /// Only passages of this origin; the index filters and counts them.
+    pub origin: Option<Origin>,
     pub cursor: Option<String>,
     pub limit: u64,
 }
@@ -291,11 +321,9 @@ pub fn search_keyword(
         .mark(tenant)
         .map_err(|error| ReadError::new(ErrorCode::Degraded, format!("{error:?}")))?
         .map_or_else(|| Position::from(0u64), |mark| mark.watermark);
-    if let Some(requested) = at_least
-        && requested.0 > indexed_through.0
-    {
+    if let Some(requested) = not_reached(&indexed_through, at_least) {
         return Ok(SearchResult::NotCaughtUp {
-            requested: requested.clone(),
+            requested,
             watermark: indexed_through,
         });
     }
@@ -315,6 +343,7 @@ pub fn search_keyword(
                     text: query.text.clone(),
                     all_terms: query.all_terms,
                     prefix: query.prefix.clone(),
+                    origin: query.origin,
                     offset,
                     limit: want,
                 },
@@ -350,6 +379,7 @@ pub fn search_keyword(
             break;
         }
     }
+    let hits = with_sources(state, hits)?;
     let partial = offset < total;
     let next = partial.then(|| encode_offset(offset));
     Ok(SearchResult::Served {
@@ -444,5 +474,6 @@ fn review(
             })
             .collect(),
         score: Some(f64::from(candidate.score)),
+        derived_from: None,
     })
 }

@@ -28,6 +28,7 @@ fn model() -> ActiveModel {
         limits: Limits {
             text_body_bytes: 1024,
             media_bytes: 1024,
+            sources_per_item: 1024,
         },
         policy: Policy {
             text_history: History::Versioned,
@@ -79,6 +80,7 @@ fn write(at: &str, body: &str) -> Envelope {
         at,
         Payload::Text {
             body: body.to_owned(),
+            derivation: None,
         },
         None,
     )
@@ -90,6 +92,7 @@ fn text_item(id: &str, at: u64, body: &str) -> ItemView {
         version: version(at),
         value: ItemValue::Text {
             body: body.to_owned(),
+            derivations: Vec::new(),
         },
     }
 }
@@ -115,7 +118,9 @@ fn run(envelopes: Vec<Envelope>, world: &[(&str, ItemView)]) -> Run {
         match step {
             Step::Need(needs) => {
                 assert_eq!(needs.len(), 1, "one need at a time");
-                let Need::ItemByPath { path, .. } = &needs[0];
+                let Need::ItemByPath { path, .. } = &needs[0] else {
+                    panic!("these batches cite nothing, got {needs:?}");
+                };
                 let key = path.to_string();
                 step = session.step(Supplied::Item(world.get(key.as_str()).cloned()));
                 asked.push(key);
@@ -247,7 +252,8 @@ fn a_move_keeps_identity_and_value_and_bumps_the_version() {
                 assert_eq!(
                     node.value,
                     NodeValue::Text {
-                        body: "body".to_owned()
+                        body: "body".to_owned(),
+                        derivations: Vec::new(),
                     }
                 );
             }
@@ -379,6 +385,7 @@ fn a_move_frees_its_source_and_fills_its_target_within_the_batch() {
                     "b.md",
                     Payload::TextAppend {
                         addition: " more".to_owned(),
+                        derivation: None,
                     },
                     None,
                 ),
@@ -404,7 +411,8 @@ fn a_move_frees_its_source_and_fills_its_target_within_the_batch() {
             assert_eq!(
                 appended.value,
                 NodeValue::Text {
-                    body: "body more".to_owned()
+                    body: "body more".to_owned(),
+                    derivations: Vec::new(),
                 }
             );
         }
@@ -454,7 +462,9 @@ fn an_unanswered_need_refuses_its_envelope_and_the_session_goes_on() {
     let verdict = loop {
         match step {
             Step::Need(needs) => {
-                let Need::ItemByPath { path, .. } = &needs[0];
+                let Need::ItemByPath { path, .. } = &needs[0] else {
+                    panic!("these batches cite nothing, got {needs:?}");
+                };
                 let key = path.to_string();
                 step = if key == "a.md" {
                     session.step(Supplied::Missing)

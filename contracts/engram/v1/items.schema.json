@@ -3,7 +3,7 @@
   "$id": "https://omne-selfound.local/contracts/engram/v1/items.schema.json",
   "$defs": {
     "ItemSummary": {
-      "description": "One row of a list. It names the item's kind so a caller knows which read to use next.",
+      "description": "One row of a list. It names the item's kind so a caller knows which read to use next, and its origin so a caller can tell derived text from original material.",
       "type": "object",
       "properties": {
         "item_id": {
@@ -21,13 +21,17 @@
         },
         "version": {
           "$ref": "common.schema.json#/$defs/Version"
+        },
+        "origin": {
+          "$ref": "common.schema.json#/$defs/Origin"
         }
       },
       "required": [
         "item_id",
         "path",
         "kind",
-        "version"
+        "version",
+        "origin"
       ],
       "additionalProperties": false
     },

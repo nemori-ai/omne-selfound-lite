@@ -39,6 +39,7 @@ fn item(state: &mut CurrentState, name: &str, body: &str, version: u64) {
             version,
             body: Some(body.to_owned()),
             media: None,
+            derivations: Vec::new(),
         },
     );
 }
@@ -55,6 +56,7 @@ fn query(text: &str) -> LiteralQuery {
     LiteralQuery {
         text: text.to_owned(),
         prefix: None,
+        origin: None,
         cursor: None,
         limit: 10,
     }
@@ -116,6 +118,7 @@ fn a_page_is_bounded_and_the_cursor_continues_without_reordering() {
         &LiteralQuery {
             text: "alpha".to_owned(),
             prefix: None,
+            origin: None,
             cursor: None,
             limit: 2,
         },
@@ -142,6 +145,7 @@ fn a_page_is_bounded_and_the_cursor_continues_without_reordering() {
         &LiteralQuery {
             text: "alpha".to_owned(),
             prefix: None,
+            origin: None,
             cursor: Some(next),
             limit: 2,
         },
@@ -173,6 +177,7 @@ fn prefix_narrows_the_scan() {
         &LiteralQuery {
             text: "alpha".to_owned(),
             prefix: Some(path("b/")),
+            origin: None,
             cursor: None,
             limit: 10,
         },
@@ -199,6 +204,7 @@ fn an_empty_or_oversize_query_is_refused_by_name() {
         &LiteralQuery {
             text: "a".to_owned(),
             prefix: None,
+            origin: None,
             cursor: None,
             limit: 51,
         },
@@ -224,6 +230,7 @@ fn a_cursor_from_another_query_is_refused() {
         &LiteralQuery {
             text: "alpha".to_owned(),
             prefix: None,
+            origin: None,
             cursor: Some("not-a-cursor".to_owned()),
             limit: 2,
         },

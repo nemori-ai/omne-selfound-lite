@@ -44,9 +44,11 @@ pub enum MutationKind {
 pub enum Payload {
     Text {
         body: String,
+        derivation: Option<DerivationClaim>,
     },
     TextAppend {
         addition: String,
+        derivation: Option<DerivationClaim>,
     },
     Media {
         media_type: String,
@@ -58,6 +60,144 @@ pub enum Payload {
         to: Path,
     },
     Delete,
+}
+
+/// What a write says its text came from, as the request frames it. It is
+/// not what the item stores: a citation's `at` here is relative to this
+/// call's text, and the kernel turns the claim into a [`Derivation`].
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct DerivationClaim {
+    pub kind: String,
+    /// Who did the processing, as the writer says. Not verified.
+    pub processor: String,
+    pub sources: Vec<CitationClaim>,
+}
+
+/// One source a claim names: an item at one exact version, optionally a
+/// range of it, optionally the part of this call's text it supports.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct CitationClaim {
+    pub item_id: ItemId,
+    pub version: Version,
+    pub range: Option<SourceRange>,
+    /// Relative to the text of this call: the whole body of a write, the
+    /// addition of an append.
+    pub at: Option<ByteSpan>,
+}
+
+/// Provenance a text value stores: who derived which part of the body from
+/// which sources. Fixed once committed.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Derivation {
+    pub kind: String,
+    pub processor: String,
+    /// The part of the body this record covers; none when the text it came
+    /// with was empty.
+    pub span: Option<ByteSpan>,
+    pub citations: Vec<Citation>,
+}
+
+/// One stored citation. Its `at` is relative to the whole body.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Citation {
+    pub item_id: ItemId,
+    pub version: Version,
+    pub range: Option<SourceRange>,
+    pub at: Option<ByteSpan>,
+}
+
+/// A closed byte interval: both ends inclusive, `start <= end`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ByteSpan {
+    start: u64,
+    end: u64,
+}
+
+impl ByteSpan {
+    /// `None` when the interval is reversed.
+    pub fn new(start: u64, end: u64) -> Option<Self> {
+        (start <= end).then_some(Self { start, end })
+    }
+
+    pub fn start(self) -> u64 {
+        self.start
+    }
+
+    pub fn end(self) -> u64 {
+        self.end
+    }
+
+    /// The part of `body` this span names: `None` when it reaches past the
+    /// end or splits a character.
+    pub fn slice(self, body: &str) -> Option<&str> {
+        let start = usize::try_from(self.start).ok()?;
+        let end = usize::try_from(self.end).ok()?;
+        body.get(start..=end)
+    }
+
+    /// The whole of `text` placed at byte `offset` of a longer body; `None`
+    /// when `text` is empty.
+    pub fn covering(text: &str, offset: usize) -> Option<Self> {
+        let last = text.len().checked_sub(1)?;
+        Self::at(offset, offset.checked_add(last)?)
+    }
+
+    /// This span moved `offset` bytes later; `None` when that overflows.
+    pub fn shifted(self, offset: usize) -> Option<Self> {
+        let offset = u64::try_from(offset).ok()?;
+        Self::new(
+            self.start.checked_add(offset)?,
+            self.end.checked_add(offset)?,
+        )
+    }
+
+    fn at(start: usize, end: usize) -> Option<Self> {
+        Self::new(u64::try_from(start).ok()?, u64::try_from(end).ok()?)
+    }
+}
+
+/// A closed interval of a source in one unit, `start <= end`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct SourceRange {
+    unit: RangeUnit,
+    start: u64,
+    end: u64,
+}
+
+impl SourceRange {
+    /// `None` when the interval is reversed.
+    pub fn new(unit: RangeUnit, start: u64, end: u64) -> Option<Self> {
+        (start <= end).then_some(Self { unit, start, end })
+    }
+
+    pub fn unit(self) -> RangeUnit {
+        self.unit
+    }
+
+    pub fn start(self) -> u64 {
+        self.start
+    }
+
+    pub fn end(self) -> u64 {
+        self.end
+    }
+
+    /// The same interval as a byte span, whatever its unit.
+    pub fn span(self) -> ByteSpan {
+        ByteSpan {
+            start: self.start,
+            end: self.end,
+        }
+    }
+}
+
+/// How a source range is addressed. Text is addressed only in bytes; media
+/// in any unit, since the system does not decode it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum RangeUnit {
+    Bytes,
+    Ms,
+    Pages,
 }
 
 /// Who asked, how, and when. Recorded in the log; never part of the
@@ -73,7 +213,16 @@ pub struct Attribution {
 /// What the kernel needs from the host before it can decide.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Need {
-    ItemByPath { domain: DomainId, path: Path },
+    ItemByPath {
+        domain: DomainId,
+        path: Path,
+    },
+    /// The committed value of an item at one version. Answered from
+    /// committed state only, never from what the batch has done so far.
+    ItemVersion {
+        item_id: ItemId,
+        version: Version,
+    },
 }
 
 /// What the host answers for a need.
@@ -83,6 +232,9 @@ pub enum Supplied {
     /// The host could not produce the answer. The session refuses rather
     /// than guessing.
     Missing,
+    /// The store failed while reading the answer. The session refuses with
+    /// `maintenance`, naming the failure.
+    Unreadable(String),
 }
 
 /// The host's view of the current item at a path.
@@ -99,6 +251,7 @@ pub struct ItemView {
 pub enum ItemValue {
     Text {
         body: String,
+        derivations: Vec<Derivation>,
     },
     Media {
         media_type: String,
@@ -170,6 +323,8 @@ pub struct Node {
 pub enum NodeValue {
     Text {
         body: String,
+        /// In commit order; empty for a text that is not derived.
+        derivations: Vec<Derivation>,
     },
     Media {
         media_type: String,
@@ -184,6 +339,8 @@ pub enum NodeValue {
 pub struct Limits {
     pub text_body_bytes: u64,
     pub media_bytes: u64,
+    /// Citations one item may carry across all its provenance records.
+    pub sources_per_item: u64,
 }
 
 /// The only history policy this slice implements.

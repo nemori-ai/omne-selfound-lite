@@ -26,7 +26,7 @@ from collections.abc import Callable
 REPO = pathlib.Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(REPO / "tests" / "e2e"))
 
-from support import Daemon, Mcp, build_binary  # noqa: E402  # pyright: ignore[reportMissingImports]
+from support import TOOLS, Daemon, Mcp, build_binary  # noqa: E402  # pyright: ignore[reportMissingImports]
 
 FAILURES: list[str] = []
 NEW_TOOLS = {"item_move", "item_delete", "item_history"}
@@ -329,7 +329,7 @@ def item_criteria(daemon: Daemon, root: pathlib.Path) -> None:
         )
         description = tools.get("item_delete", {}).get("description", "")
         ok = (
-            len(tools) == 11
+            len(tools) == len(TOOLS)
             and set(tools) >= NEW_TOOLS
             and generated.returncode == 0
             and "logical delete" in description

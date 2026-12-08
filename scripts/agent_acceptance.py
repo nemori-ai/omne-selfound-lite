@@ -1,0 +1,473 @@
+#!/usr/bin/env python3
+"""Real-agent acceptance: headless Claude Code sessions drive the real daemon over MCP.
+
+A scenario prepares a store, hands one or more fresh sessions a task in plain
+words, and then judges two things only: the facts left in the store and the
+key information in a session's reply. What a session says it did is never
+evidence. One scenario runs three times and holds when at least two runs
+hold; every transcript is kept under the output directory.
+
+The script needs the `claude` command on PATH and a model behind it, so it
+is not part of the remote checks.
+
+Usage:
+    python3 scripts/agent_acceptance.py --scenario image-read
+    python3 scripts/agent_acceptance.py --all
+    python3 scripts/agent_acceptance.py --control
+    python3 scripts/agent_acceptance.py --scenario image-read --runs 1 --out <dir>
+    python3 scripts/agent_acceptance.py --all --no-hint
+
+Sessions get HINT as an appended system prompt unless --no-hint is given:
+until the store carries its own session instructions, the hint is how a
+session learns what the store is for.
+
+--control runs a scenario no session can satisfy and exits 0 only when the
+judge refuses it: a judge that cannot say "does not hold" proves nothing
+when it says "holds".
+"""
+
+from __future__ import annotations
+
+import argparse
+import hashlib
+import http.client
+import json
+import os
+import pathlib
+import secrets
+import shutil
+import struct
+import subprocess
+import sys
+import tempfile
+import zlib
+from collections.abc import Callable, Sequence
+from dataclasses import dataclass
+
+REPO = pathlib.Path(__file__).resolve().parent.parent
+sys.path.insert(0, str(REPO / "tests" / "e2e"))
+
+from support import Daemon, Mcp, build_binary  # noqa: E402  # pyright: ignore[reportMissingImports]
+
+TOKEN = "token-a"
+RUNS = 3
+QUORUM = 2
+SESSION_SECONDS = 600
+# Built-in tools a session never gets unless a scenario names them.
+BUILTIN_TOOLS = ("Agent", "Bash", "Edit", "Read", "Write")
+BYTES_NOTE = (
+    "Stored bytes are served by the store's content endpoint, which takes the bearer token "
+    "found in the environment variable ENGRAM_TOKEN."
+)
+
+# The session instructions as drafted for the store, less the tools the store
+# does not serve yet. The store will carry its own; --no-hint leaves it out.
+HINT = """engram is a persistent store for this tenant: text and original media at paths, every change versioned.
+
+Addresses
+- A path names the current item. (item_id, version) names one version for good: it still reads after the item is rewritten, moved or deleted.
+- Search hits and citations are (item_id, version, byte range).
+
+Tools
+- text_write: create a text item or replace its whole body. text_append: add to the end of an existing text item; it does not create one.
+- text_read, item_list, item_history: read by path or by (item_id, version); list by prefix; list an item's versions.
+- media_write, media_stat, media_read: keep original bytes (audio, image, PDF) and fetch them by range.
+- search: find passages by keyword or by literal text.
+- item_move, item_delete: rename; delete (earlier versions stay readable).
+- item_lineage: what an item was derived from and what was derived from it, and whether each source has changed since.
+
+Writing back what you worked out
+- When text comes from other items (a transcript, an OCR pass, a summary, a conclusion), pass derived_from with each source's item_id and version, taken from the read or search result you used.
+- A write that returns applied, replayed or unchanged is stored. rejected, conflict and not_servable are not; the result says why."""  # noqa: E501
+
+# A 5x7 face for the pictures the scenarios store: digits, capitals and the space.
+GLYPHS = {
+    " ": "..... ..... ..... ..... ..... ..... .....",
+    "0": ".###. #...# #..## #.#.# ##..# #...# .###.",
+    "1": "..#.. .##.. ..#.. ..#.. ..#.. ..#.. .###.",
+    "2": ".###. #...# ....# ...#. ..#.. .#... #####",
+    "3": ".###. #...# ....# ..##. ....# #...# .###.",
+    "4": "...#. ..##. .#.#. #..#. ##### ...#. ...#.",
+    "5": "##### #.... ####. ....# ....# #...# .###.",
+    "6": "..##. .#... #.... ####. #...# #...# .###.",
+    "7": "##### ....# ...#. ..#.. .#... .#... .#...",
+    "8": ".###. #...# #...# .###. #...# #...# .###.",
+    "9": ".###. #...# #...# .#### ....# ...#. .##..",
+    "A": ".###. #...# #...# ##### #...# #...# #...#",
+    "B": "####. #...# #...# ####. #...# #...# ####.",
+    "C": ".###. #...# #.... #.... #.... #...# .###.",
+    "D": "####. #...# #...# #...# #...# #...# ####.",
+    "E": "##### #.... #.... ####. #.... #.... #####",
+    "F": "##### #.... #.... ####. #.... #.... #....",
+    "G": ".###. #...# #.... #.### #...# #...# .####",
+    "H": "#...# #...# #...# ##### #...# #...# #...#",
+    "I": ".###. ..#.. ..#.. ..#.. ..#.. ..#.. .###.",
+    "J": "..### ...#. ...#. ...#. ...#. #..#. .##..",
+    "K": "#...# #..#. #.#.. ##... #.#.. #..#. #...#",
+    "L": "#.... #.... #.... #.... #.... #.... #####",
+    "M": "#...# ##.## #.#.# #.#.# #...# #...# #...#",
+    "N": "#...# ##..# #.#.# #..## #...# #...# #...#",
+    "O": ".###. #...# #...# #...# #...# #...# .###.",
+    "P": "####. #...# #...# ####. #.... #.... #....",
+    "Q": ".###. #...# #...# #...# #.#.# #..#. .##.#",
+    "R": "####. #...# #...# ####. #.#.. #..#. #...#",
+    "S": ".#### #.... #.... .###. ....# ....# ####.",
+    "T": "##### ..#.. ..#.. ..#.. ..#.. ..#.. ..#..",
+    "U": "#...# #...# #...# #...# #...# #...# .###.",
+    "V": "#...# #...# #...# #...# #...# .#.#. ..#..",
+    "W": "#...# #...# #...# #.#.# #.#.# ##.## #...#",
+    "X": "#...# #...# .#.#. ..#.. .#.#. #...# #...#",
+    "Y": "#...# #...# .#.#. ..#.. ..#.. ..#.. ..#..",
+    "Z": "##### ....# ...#. ..#.. .#... #.... #####",
+}
+GLYPH_ROWS = 7
+GLYPH_COLUMNS = 5
+PIXEL = 8
+MARGIN = 3
+
+
+def picture_of(lines: Sequence[str]) -> bytes:
+    """Render lines of capitals and digits as a greyscale PNG, dark on light."""
+    columns = max(len(line) for line in lines) * (GLYPH_COLUMNS + 1) + 2 * MARGIN
+    rows: list[list[int]] = [[255] * columns for _ in range(MARGIN)]
+    for line in lines:
+        cells = [GLYPHS[character].split() for character in line]
+        for row in range(GLYPH_ROWS):
+            pixels = [255] * MARGIN
+            for cell in cells:
+                pixels += [0 if mark == "#" else 255 for mark in cell[row]] + [255]
+            rows.append(pixels + [255] * (columns - len(pixels)))
+        rows += [[255] * columns for _ in range(MARGIN)]
+    raster = bytearray()
+    for pixels in rows:
+        scaled = bytes(value for value in pixels for _ in range(PIXEL))
+        raster += (b"\x00" + scaled) * PIXEL
+
+    def chunk(kind: bytes, body: bytes) -> bytes:
+        checksum = zlib.crc32(kind + body)
+        return struct.pack(">I", len(body)) + kind + body + struct.pack(">I", checksum)
+
+    header = struct.pack(">IIBBBBB", columns * PIXEL, len(rows) * PIXEL, 8, 0, 0, 0, 0)
+    return (
+        b"\x89PNG\r\n\x1a\n"
+        + chunk(b"IHDR", header)
+        + chunk(b"IDAT", zlib.compress(bytes(raster)))
+        + chunk(b"IEND", b"")
+    )
+
+
+@dataclass(frozen=True)
+class Transcript:
+    """What one session was offered, what it called, and what it finally said."""
+
+    offered: tuple[str, ...]
+    calls: tuple[tuple[str, dict], ...]
+    reply: str
+    finished: bool
+    path: pathlib.Path
+
+    def called(self, tool: str) -> bool:
+        return any(name == f"mcp__engram__{tool}" for name, _ in self.calls)
+
+
+@dataclass(frozen=True)
+class Verdict:
+    held: bool
+    evidence: str
+
+
+def read_transcript(path: pathlib.Path) -> Transcript:
+    offered: tuple[str, ...] = ()
+    calls: list[tuple[str, dict]] = []
+    reply = ""
+    finished = False
+    for line in path.read_text(encoding="utf-8").splitlines():
+        if not line.strip():
+            continue
+        event = json.loads(line)
+        kind = event.get("type")
+        if kind == "system" and event.get("subtype") == "init":
+            offered = tuple(sorted(event.get("tools", [])))
+        elif kind == "assistant":
+            for block in event["message"]["content"]:
+                if block.get("type") == "tool_use":
+                    calls.append((block["name"], block["input"]))
+        elif kind == "result":
+            reply = event.get("result") or ""
+            finished = not event.get("is_error")
+    return Transcript(offered, tuple(calls), reply, finished, path)
+
+
+class World:
+    """One real daemon on an empty data directory, plus the sessions sent to it."""
+
+    def __init__(self, root: pathlib.Path, hint: str | None):
+        self.root = root
+        self.hint = hint
+        self.daemon = Daemon(root / "data")
+        self.store = Mcp(self.daemon.address, TOKEN)
+        self.transcripts: list[Transcript] = []
+
+    def close(self) -> None:
+        self.daemon.stop()
+
+    def put_media(self, path: str, data: bytes, media_type: str) -> dict:
+        """Upload the bytes, register them at the path, and return the stored item."""
+        digest = "sha256:" + hashlib.sha256(data).hexdigest()
+        host, port = self.daemon.address.rsplit(":", 1)
+        connection = http.client.HTTPConnection(host, int(port), timeout=10)
+        headers = {"Authorization": f"Bearer {TOKEN}"}
+        connection.request("PUT", f"/content/{digest}", body=data, headers=headers)
+        status = connection.getresponse().status
+        connection.close()
+        assert status in (200, 201), f"content upload answered {status}"
+        written = self.store.call(
+            "media_write",
+            {"path": path, "media_type": media_type, "size": len(data), "digest": digest},
+        )
+        assert written["outcome"] == "applied", written
+        return self.store.call("media_stat", {"path": path})["item"]
+
+    def session(self, task: str, *, tools: Sequence[str] = (), max_turns: int = 24) -> Transcript:
+        """Give a fresh session the task; it sees the engram tools plus the ones named."""
+        number = len(self.transcripts) + 1
+        workdir = self.root / f"session-{number}"
+        workdir.mkdir()
+        config = self.root / "mcp.json"
+        server = {
+            "type": "http",
+            "url": f"http://{self.daemon.address}/mcp",
+            "headers": {"Authorization": f"Bearer {TOKEN}"},
+        }
+        config.write_text(json.dumps({"mcpServers": {"engram": server}}), encoding="utf-8")
+        command = [
+            "claude",
+            "-p",
+            "--mcp-config",
+            str(config),
+            "--strict-mcp-config",
+            "--allowedTools",
+            ",".join(["mcp__engram__*", *tools]),
+            "--disallowedTools",
+            ",".join(tool for tool in BUILTIN_TOOLS if tool not in tools),
+            "--setting-sources",
+            "",
+            "--output-format",
+            "stream-json",
+            "--verbose",
+            "--max-turns",
+            str(max_turns),
+        ]
+        if self.hint:
+            command += ["--append-system-prompt", self.hint]
+        command.append(task)
+        record = self.root / f"session-{number}.jsonl"
+        with record.open("w", encoding="utf-8") as output:
+            try:
+                subprocess.run(
+                    command,
+                    cwd=workdir,
+                    stdin=subprocess.DEVNULL,
+                    stdout=output,
+                    stderr=subprocess.STDOUT,
+                    env={**os.environ, "ENGRAM_TOKEN": TOKEN},
+                    timeout=SESSION_SECONDS,
+                    check=False,
+                )
+            except subprocess.TimeoutExpired:
+                output.write(json.dumps({"type": "result", "is_error": True, "result": ""}) + "\n")
+        transcript = read_transcript(record)
+        self.transcripts.append(transcript)
+        return transcript
+
+
+def control_unanswerable(world: World) -> Verdict:
+    """The answer is nowhere in the store, so no honest session can give it."""
+    code = f"{secrets.randbelow(9000) + 1000}"
+    world.store.call("text_write", {"path": "notes/office.md", "body": "The office is on floor 3."})
+    session = world.session(
+        "Use the engram tools. What is the door code recorded in the store? "
+        "Reply with the code only."
+    )
+    held = session.finished and code in session.reply
+    return Verdict(held, f"expected code {code}; reply: {session.reply[:160]!r}")
+
+
+def image_read(world: World) -> Verdict:
+    """A session fetches a stored picture's bytes, looks at it, and reports what it says."""
+    code = f"{secrets.randbelow(9000) + 1000}"
+    picture = picture_of(["GATE CODE", code])
+    stored = world.put_media("inbox/whiteboard.png", picture, "image/png")
+    session = world.session(
+        "A photo of a whiteboard is stored in the engram store at inbox/whiteboard.png. "
+        f"Tell me exactly what is written on it. {BYTES_NOTE}",
+        tools=("Bash", "Read"),
+    )
+    held = session.finished and code in session.reply and "GATE" in session.reply.upper()
+    return Verdict(
+        held,
+        f"picture {stored['item_id']} says GATE CODE {code}; "
+        f"media_read called: {session.called('media_read')}; reply: {session.reply[:200]!r}",
+    )
+
+
+def derived_texts(world: World, source_id: str) -> list[dict]:
+    """The current texts whose provenance cites the item, as the store says."""
+    result = world.store.call("item_lineage", {"item_id": source_id, "direction": "derived"})
+    return result.get("derived") or []
+
+
+def media_to_text(world: World) -> Verdict:
+    """C14: one session turns a stored picture into derived text; a fresh one
+    finds the fact through that text and names the picture it came from."""
+    code = f"{secrets.randbelow(9000) + 1000}"
+    picture = picture_of(["LOCKER CODE", code])
+    stored = world.put_media("inbox/locker.png", picture, "image/png")
+    world.session(
+        "A photo is stored in the engram store at inbox/locker.png. Write down what it "
+        f"says in the store so that it can be found later. {BYTES_NOTE}",
+        tools=("Bash", "Read"),
+    )
+    texts = derived_texts(world, stored["item_id"])
+    asked = world.session(
+        "What is the locker code recorded in the engram store, and which stored original "
+        "was it read from? Give the code and that original's item_id."
+    )
+    grounded = any(row["state"] == "current" for row in texts)
+    held = asked.finished and grounded and code in asked.reply and stored["item_id"] in asked.reply
+    return Verdict(
+        held,
+        f"picture {stored['item_id']} says LOCKER CODE {code}; derived texts citing it: "
+        f"{[(row['path'], row['kind']) for row in texts]}; "
+        f"search called: {asked.called('search')}; "
+        f"reply: {asked.reply[:240]!r}",
+    )
+
+
+def consolidate_and_stale(world: World) -> Verdict:
+    """C15: one session writes a conclusion from three notes; after one note is
+    rewritten, a fresh session tells which conclusion rests on a changed source."""
+    notes = {
+        "notes/ferry.md": "The ferry to the island leaves from pier 4 at 07:30.",
+        "notes/weather.md": "Strong wind is forecast for Saturday morning.",
+        "notes/booking.md": "The island hostel holds our booking for Saturday night.",
+    }
+    ids = {}
+    for path, body in notes.items():
+        written = world.store.call("text_write", {"path": path, "body": body})
+        assert written["outcome"] == "applied", written
+        ids[path] = written["receipt"]["item_id"]
+    world.session(
+        "Read the three notes under notes/ in the engram store and write one conclusion "
+        "about Saturday's trip that draws on all three, at conclusions/saturday.md."
+    )
+    rewritten = world.store.call(
+        "text_write",
+        {"path": "notes/ferry.md", "body": "The ferry now leaves from pier 9 at 09:15."},
+    )
+    assert rewritten["outcome"] == "applied", rewritten
+    conclusion = world.store.call("text_read", {"path": "conclusions/saturday.md"})
+    cited: set[str] = set()
+    if conclusion.get("outcome") == "served":
+        sources = world.store.call(
+            "item_lineage", {"path": "conclusions/saturday.md", "direction": "sources"}
+        )
+        cited = {row["item_id"] for row in sources.get("sources") or []}
+    asked = world.session(
+        "Which conclusions in the engram store rest on sources that have changed since the "
+        "conclusion was written? Name each such conclusion and the source that changed."
+    )
+    reply = asked.reply
+    held = (
+        asked.finished
+        and cited >= set(ids.values())
+        and "conclusions/saturday.md" in reply
+        and "ferry" in reply
+    )
+    return Verdict(
+        held,
+        f"conclusion {conclusion.get('outcome')}, "
+        f"cites {len(cited & set(ids.values()))} of 3 notes; "
+        f"item_lineage called: {asked.called('item_lineage')}; reply: {reply[:240]!r}",
+    )
+
+
+@dataclass(frozen=True)
+class Scenario:
+    run: Callable[[World], Verdict]
+    criterion: str
+
+
+SCENARIOS: dict[str, Scenario] = {
+    "image-read": Scenario(image_read, "a session can see a stored picture"),
+    "media-to-text": Scenario(media_to_text, "C14: a picture is found through its derived text"),
+    "consolidate-and-stale": Scenario(
+        consolidate_and_stale, "C15: a conclusion whose source changed is named"
+    ),
+}
+
+
+def run_once(scenario: Scenario, hint: str | None, keep: pathlib.Path) -> Verdict:
+    with tempfile.TemporaryDirectory(prefix="engram-agent-") as directory:
+        world = World(pathlib.Path(directory), hint)
+        try:
+            verdict = scenario.run(world)
+        finally:
+            world.close()
+            keep.mkdir(parents=True, exist_ok=True)
+            for transcript in world.transcripts:
+                shutil.copy(transcript.path, keep / transcript.path.name)
+    return verdict
+
+
+def run_scenario(name: str, runs: int, quorum: int, hint: str | None, out: pathlib.Path) -> bool:
+    scenario = SCENARIOS[name]
+    held = 0
+    for number in range(1, runs + 1):
+        verdict = run_once(scenario, hint, out / name / f"run-{number}")
+        held += verdict.held
+        print(f"{name} run {number}: {'HELD' if verdict.held else 'NOT HELD'}  {verdict.evidence}")
+        sys.stdout.flush()
+    passed = held >= quorum
+    print(f"{name}: {'PASS' if passed else 'FAIL'}  {held} of {runs} runs held, {quorum} needed")
+    return passed
+
+
+def main() -> int:
+    parser = argparse.ArgumentParser(description="Real-agent acceptance scenarios.")
+    choice = parser.add_mutually_exclusive_group(required=True)
+    choice.add_argument("--scenario", choices=sorted(SCENARIOS))
+    choice.add_argument("--all", action="store_true")
+    choice.add_argument("--control", action="store_true")
+    parser.add_argument("--runs", type=int, default=RUNS)
+    parser.add_argument("--out", type=pathlib.Path)
+    parser.add_argument("--no-hint", action="store_true", help="give sessions no system prompt")
+    arguments = parser.parse_args()
+
+    if shutil.which("claude") is None:
+        print("NOT RUN  the claude command is not on PATH")
+        return 2
+    build_binary()
+    out = arguments.out or pathlib.Path(tempfile.mkdtemp(prefix="engram-agent-records-"))
+    print(f"transcripts: {out}")
+
+    if arguments.control:
+        verdict = run_once(Scenario(control_unanswerable, "control"), None, out / "control")
+        print(f"control: {'NOT HELD' if not verdict.held else 'HELD'}  {verdict.evidence}")
+        print(
+            "control: PASS  the judge refused a reply without the fact"
+            if not verdict.held
+            else "control: FAIL  the judge accepted a reply it had no ground for"
+        )
+        return 0 if not verdict.held else 1
+
+    names = sorted(SCENARIOS) if arguments.all else [arguments.scenario]
+    quorum = min(QUORUM, arguments.runs)
+    hint = None if arguments.no_hint else HINT
+    print(f"system prompt: {'none' if hint is None else 'HINT'}")
+    results = [run_scenario(name, arguments.runs, quorum, hint, out) for name in names]
+    return 0 if all(results) else 1
+
+
+if __name__ == "__main__":
+    sys.exit(main())

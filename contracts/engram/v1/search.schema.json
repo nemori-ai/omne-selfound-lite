@@ -35,9 +35,36 @@
           "type": "array",
           "items": { "$ref": "#/$defs/ByteRange" }
         },
-        "score": { "type": "number" }
+        "score": { "type": "number" },
+        "derived_from": { "$ref": "#/$defs/HitSources" }
       },
       "required": ["item_id", "path", "version", "range", "snippet", "match_ranges"],
+      "additionalProperties": false
+    },
+    "HitSource": {
+      "description": "One citation that covers a matched passage: the cited item, the exact version, the range when the citation named one, and what has happened to the source since.",
+      "type": "object",
+      "properties": {
+        "item_id": { "$ref": "common.schema.json#/$defs/ItemId" },
+        "version": { "$ref": "common.schema.json#/$defs/Version" },
+        "range": { "$ref": "lineage.schema.json#/$defs/SourceRange" },
+        "state": { "$ref": "lineage.schema.json#/$defs/CitationState" }
+      },
+      "required": ["item_id", "version", "state"],
+      "additionalProperties": false
+    },
+    "HitSources": {
+      "description": "The citations that cover a matched passage of derived text. sources holds at most five and total counts them all; both are zero when the passage itself has no source.",
+      "type": "object",
+      "properties": {
+        "total": { "type": "integer", "minimum": 0 },
+        "sources": {
+          "type": "array",
+          "items": { "$ref": "#/$defs/HitSource" },
+          "maxItems": 5
+        }
+      },
+      "required": ["total", "sources"],
       "additionalProperties": false
     },
     "Coverage": {
@@ -68,6 +95,7 @@
           "enum": ["all", "any"]
         },
         "prefix": { "$ref": "common.schema.json#/$defs/Path" },
+        "origin": { "$ref": "common.schema.json#/$defs/Origin" },
         "limit": { "type": "integer", "minimum": 1 },
         "cursor": { "type": "string" },
         "at_least": { "$ref": "common.schema.json#/$defs/Position" }

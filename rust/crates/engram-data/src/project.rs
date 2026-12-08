@@ -12,6 +12,7 @@ use std::sync::atomic::{AtomicU32, Ordering};
 use engram_contract::{Position, TenantId, Warning, WarningCode};
 
 use crate::current::CurrentState;
+use crate::lineage;
 use crate::offset;
 use crate::passage::passages;
 use crate::ports::{IndexError, IndexMark, IndexOp, KeywordIndex, LogStore, PassageDoc};
@@ -19,7 +20,7 @@ use crate::record::{RecordedEffect, RecordedValue};
 
 /// The prefix of the fingerprint the projector writes; the analysis id comes
 /// from the backend.
-const PASSAGE_RULE: &str = "passages-v1";
+const PASSAGE_RULE: &str = "passages-v2";
 /// How many log records one index commit covers.
 pub const PROJECT_BATCH: usize = 256;
 
@@ -157,9 +158,10 @@ fn collect_ops(record: &crate::record::LogRecord, ops: &mut Vec<IndexOp>) {
                 continue;
             }
         };
-        let RecordedValue::Text { body } = value else {
+        let RecordedValue::Text { body, derivations } = value else {
             continue;
         };
+        let origin = lineage::origin(derivations);
         let passages = passages(body)
             .into_iter()
             .map(|passage| PassageDoc {
@@ -170,6 +172,7 @@ fn collect_ops(record: &crate::record::LogRecord, ops: &mut Vec<IndexOp>) {
                 text: offset::closed_slice(body, passage.start, passage.end)
                     .expect("a passage lies inside the body it was cut from")
                     .to_owned(),
+                origin,
             })
             .collect();
         ops.push(IndexOp::ReplaceItem {

@@ -10,17 +10,21 @@ use std::sync::{Arc, RwLock};
 
 use engram_boundary::{BoundaryError, Principal, Tokens, Verb, authorize};
 use engram_contract::{
-    ErrorCode, ItemDeleteRequest, ItemHistoryRequest, ItemId, ItemListRequest, ItemListResult,
-    ItemMoveRequest, MediaPutRequest, MediaRangeRequest, MediaStatRequest, SearchRequest,
-    SearchRequestMatch, SearchRequestMode, TOOL_SCHEMAS, TextAppendRequest, TextPutRequest,
-    TextReadRequest, TextReadResult,
+    DerivedFrom, ErrorCode, ItemDeleteRequest, ItemHistoryRequest, ItemId, ItemLineageRequest,
+    ItemListRequest, ItemMoveRequest, MediaPutRequest, MediaRangeRequest, MediaStatRequest,
+    SearchRequest, SearchRequestMatch, SearchRequestMode, TOOL_SCHEMAS, TextAppendRequest,
+    TextPutRequest, TextReadRequest,
 };
+use engram_data::lineage::item_lineage;
 use engram_data::{
-    Address, Committer, CurrentState, KeywordRequest, LiteralQuery, LogStore, Projector, Source,
-    list_items, list_versions, read_media_range, read_text_range, search_keyword, search_literal,
-    stat_media,
+    Address, Committer, CurrentState, KeywordRequest, LiteralQuery, LogStore, Projector, ReadError,
+    Source, list_items, list_versions, read_media_range, read_text_range, search_keyword,
+    search_literal, stat_media,
 };
-use engram_kernel::{Attribution, Batch, Envelope, MutationKind, Payload};
+use engram_kernel::{
+    Attribution, Batch, ByteSpan, DerivationClaim, Envelope, MutationKind, Payload, RangeUnit,
+    SourceRange,
+};
 use http::request::Parts;
 use rmcp::model::{
     CallToolRequestParams, CallToolResponse, CallToolResult, ContentBlock, ErrorData,
@@ -77,8 +81,8 @@ impl Runtime {
     }
 }
 
-/// The eleven agent tools the contract declares.
-const EXPOSED_TOOLS: [&str; 11] = [
+/// The twelve agent tools the contract declares.
+const EXPOSED_TOOLS: [&str; 12] = [
     "text_write",
     "text_append",
     "text_read",
@@ -90,6 +94,7 @@ const EXPOSED_TOOLS: [&str; 11] = [
     "item_move",
     "item_delete",
     "item_history",
+    "item_lineage",
 ];
 
 #[derive(Debug)]
@@ -151,9 +156,8 @@ impl EngramMcp {
             "text_write" | "text_append" | "media_write" | "item_move" | "item_delete" => {
                 Verb::Write
             }
-            "text_read" | "item_list" | "media_stat" | "media_read" | "search" | "item_history" => {
-                Verb::Read
-            }
+            "text_read" | "item_list" | "media_stat" | "media_read" | "search" | "item_history"
+            | "item_lineage" => Verb::Read,
             other => return Err(unknown_tool(other)),
         };
         authorize(principal, verb)?;
@@ -184,30 +188,26 @@ impl EngramMcp {
         match tool {
             "text_read" => {
                 let request: TextReadRequest = parse(arguments)?;
-                let result: TextReadResult = read_text_range(
+                answered(read_text_range(
                     &source,
                     &address(request.path, request.item_id, request.version)?,
                     request.start,
                     request.end,
                     request.at_least.as_ref(),
-                )
-                .map_err(|error| BoundaryError::Named(error.code, error.message))?;
-                Ok(to_value(&result))
+                ))
             }
             "search" => search(runtime, tenant, &parse(arguments)?),
             "media_stat" => {
                 let request: MediaStatRequest = parse(arguments)?;
-                let result = stat_media(
+                answered(stat_media(
                     &source,
                     &address(request.path, request.item_id, request.version)?,
                     request.at_least.as_ref(),
-                )
-                .map_err(|error| BoundaryError::Named(error.code, error.message))?;
-                Ok(to_value(&result))
+                ))
             }
             "media_read" => {
                 let request: MediaRangeRequest = parse(arguments)?;
-                let result = read_media_range(
+                answered(read_media_range(
                     &source,
                     &address(request.path, request.item_id, request.version)?,
                     request.start,
@@ -215,16 +215,12 @@ impl EngramMcp {
                     request.at_least.as_ref(),
                     &self.runtime.content_base,
                     self.runtime.range_limit,
-                )
-                .map_err(|error| BoundaryError::Named(error.code, error.message))?;
-                Ok(to_value(&result))
+                ))
             }
             "item_list" => {
                 let request: ItemListRequest = parse(arguments)?;
-                let state = runtime.state.read().map_err(|_| {
-                    BoundaryError::InvalidRequest("the current state lock is poisoned".to_owned())
-                })?;
-                let result: ItemListResult = list_items(
+                let state = current(runtime)?;
+                answered(list_items(
                     &state,
                     request
                         .prefix
@@ -238,32 +234,103 @@ impl EngramMcp {
                     request.cursor.as_ref(),
                     request.limit.map(std::num::NonZero::get),
                     request.at_least.as_ref(),
-                )
-                .map_err(|error| BoundaryError::Named(error.code, error.message))?;
-                Ok(to_value(&result))
+                ))
             }
             "item_history" => {
                 let request: ItemHistoryRequest = parse(arguments)?;
-                let state = runtime.state.read().map_err(|_| {
-                    BoundaryError::InvalidRequest("the current state lock is poisoned".to_owned())
-                })?;
-                let result = list_versions(
+                let state = current(runtime)?;
+                answered(list_versions(
                     &state,
                     &address(request.path, request.item_id, None)?,
                     request.cursor.as_ref(),
                     request.limit.map(std::num::NonZero::get),
                     request.at_least.as_ref(),
-                )
-                .map_err(|error| BoundaryError::Named(error.code, error.message))?;
-                Ok(to_value(&result))
+                ))
+            }
+            "item_lineage" => {
+                let request: ItemLineageRequest = parse(arguments)?;
+                answered(item_lineage(
+                    &source,
+                    &address(request.path, request.item_id, request.version)?,
+                    request.direction,
+                    request.cursor.as_deref(),
+                    request.limit.map(std::num::NonZero::get),
+                    request.at_least.as_ref(),
+                ))
             }
             other => Err(unknown_tool(other)),
         }
     }
 }
 
+/// A read face answer on the wire: the served shape, or the face's named
+/// refusal carrying the read face's code.
+fn answered<T: serde::Serialize>(result: Result<T, ReadError>) -> Result<Value, BoundaryError> {
+    result
+        .map(|served| to_value(&served))
+        .map_err(|error| BoundaryError::Named(error.code, error.message))
+}
+
+/// The tenant's committed state, read-locked.
+fn current(
+    runtime: &TenantRuntime,
+) -> Result<std::sync::RwLockReadGuard<'_, CurrentState>, BoundaryError> {
+    runtime
+        .state
+        .read()
+        .map_err(|_| BoundaryError::InvalidRequest("the current state lock is poisoned".to_owned()))
+}
+
 fn unknown_tool(tool: &str) -> BoundaryError {
     BoundaryError::InvalidRequest(format!("unknown tool `{tool}`"))
+}
+
+/// A request's `derived_from` as the kernel takes it. What the schema cannot
+/// rule out is refused here, before the kernel: a claim with no sources and a
+/// range whose start lies after its end.
+fn claim_of(derived_from: Option<DerivedFrom>) -> Result<Option<DerivationClaim>, BoundaryError> {
+    let Some(claim) = derived_from else {
+        return Ok(None);
+    };
+    if claim.sources.is_empty() {
+        return Err(BoundaryError::InvalidRequest(
+            "`derived_from.sources` must name at least one source".to_owned(),
+        ));
+    }
+    let sources = claim
+        .sources
+        .into_iter()
+        .map(|source| {
+            Ok(engram_kernel::CitationClaim {
+                item_id: source.item_id,
+                version: source.version,
+                range: source.range.as_ref().map(source_range).transpose()?,
+                at: source.at.as_ref().map(byte_span).transpose()?,
+            })
+        })
+        .collect::<Result<Vec<_>, BoundaryError>>()?;
+    Ok(Some(DerivationClaim {
+        kind: String::from(claim.kind),
+        processor: String::from(claim.processor),
+        sources,
+    }))
+}
+
+fn source_range(range: &engram_contract::SourceRange) -> Result<SourceRange, BoundaryError> {
+    let unit = match range.unit {
+        engram_contract::SourceRangeUnit::Bytes => RangeUnit::Bytes,
+        engram_contract::SourceRangeUnit::Ms => RangeUnit::Ms,
+        engram_contract::SourceRangeUnit::Pages => RangeUnit::Pages,
+    };
+    SourceRange::new(unit, range.start, range.end).ok_or_else(|| reversed("range"))
+}
+
+fn byte_span(at: &engram_contract::ByteRange) -> Result<ByteSpan, BoundaryError> {
+    ByteSpan::new(at.start, at.end).ok_or_else(|| reversed("at"))
+}
+
+fn reversed(field: &str) -> BoundaryError {
+    BoundaryError::InvalidRequest(format!("`{field}` starts after it ends"))
 }
 
 /// The write one write tool's arguments ask for.
@@ -274,7 +341,10 @@ fn write_of(tool: &str, arguments: Value) -> Result<Write, BoundaryError> {
             Ok(Write {
                 kind: MutationKind::TextPut,
                 path: request.path,
-                payload: Payload::Text { body: request.body },
+                payload: Payload::Text {
+                    body: request.body,
+                    derivation: claim_of(request.derived_from)?,
+                },
                 based_on: request.based_on,
                 operation_id: request.operation_id,
             })
@@ -286,6 +356,7 @@ fn write_of(tool: &str, arguments: Value) -> Result<Write, BoundaryError> {
                 path: request.path,
                 payload: Payload::TextAppend {
                     addition: request.addition,
+                    derivation: claim_of(request.derived_from)?,
                 },
                 based_on: None,
                 operation_id: request.operation_id,
@@ -343,15 +414,14 @@ fn search(
         ));
     }
     let limit = request.limit.map_or(10, std::num::NonZero::get);
-    let state = runtime.state.read().map_err(|_| {
-        BoundaryError::InvalidRequest("the current state lock is poisoned".to_owned())
-    })?;
+    let state = current(runtime)?;
     let result = match mode {
         SearchRequestMode::Literal => search_literal(
             &state,
             &LiteralQuery {
                 text: request.query.to_string(),
                 prefix: request.prefix.clone(),
+                origin: request.origin,
                 cursor: request.cursor.clone(),
                 limit,
             },
@@ -372,15 +442,15 @@ fn search(
                     text: request.query.to_string(),
                     all_terms: request.match_ != Some(SearchRequestMatch::Any),
                     prefix: request.prefix.clone(),
+                    origin: request.origin,
                     cursor: request.cursor.clone(),
                     limit,
                 },
                 request.at_least.as_ref(),
             )
         }
-    }
-    .map_err(|error| BoundaryError::Named(error.code, error.message))?;
-    Ok(to_value(&result))
+    };
+    answered(result)
 }
 
 /// Parse the address of a read. A path names the current item there; an
@@ -511,4 +581,87 @@ impl ServerHandler for EngramMcp {
 fn tool_error(error: &BoundaryError) -> CallToolResponse {
     let body = to_value(&error.to_error());
     CallToolResult::error(vec![ContentBlock::text(body.to_string())]).into()
+}
+
+#[cfg(test)]
+mod tests {
+    //! The face's part of admitting a claim: what the schema cannot rule out
+    //! is refused here as `invalid_request`, before the kernel sees it.
+
+    use super::*;
+
+    fn parsed(claim: Value) -> Result<Option<DerivationClaim>, BoundaryError> {
+        let derived_from: DerivedFrom = serde_json::from_value(claim).unwrap();
+        claim_of(Some(derived_from))
+    }
+
+    fn source(extra: &Value) -> Value {
+        let mut source = json!({"item_id": "item-1", "version": 2});
+        source
+            .as_object_mut()
+            .unwrap()
+            .extend(extra.as_object().unwrap().clone());
+        source
+    }
+
+    fn refused(result: Result<Option<DerivationClaim>, BoundaryError>) -> String {
+        match result {
+            Err(BoundaryError::InvalidRequest(message)) => message,
+            other => panic!("expected invalid_request, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn no_claim_is_no_derivation() {
+        assert!(claim_of(None).unwrap().is_none());
+    }
+
+    #[test]
+    fn a_claim_with_no_sources_is_refused() {
+        let message = refused(parsed(
+            json!({"kind": "ocr", "processor": "me", "sources": []}),
+        ));
+        assert!(message.contains("at least one source"), "{message}");
+    }
+
+    #[test]
+    fn a_reversed_range_or_at_is_refused() {
+        for (extra, field) in [
+            (
+                json!({"range": {"unit": "ms", "start": 9, "end": 3}}),
+                "`range`",
+            ),
+            (json!({"at": {"start": 4, "end": 1}}), "`at`"),
+        ] {
+            let claim = json!({"kind": "ocr", "processor": "me", "sources": [source(&extra)]});
+            let message = refused(parsed(claim));
+            assert!(message.contains(field), "{message}");
+        }
+    }
+
+    #[test]
+    fn a_claim_maps_onto_the_kernel_claim_unit_for_unit() {
+        let sources: Vec<Value> = ["bytes", "ms", "pages"]
+            .iter()
+            .map(|unit| source(&json!({"range": {"unit": unit, "start": 1, "end": 2}, "at": {"start": 0, "end": 0}})))
+            .collect();
+        let claim =
+            parsed(json!({"kind": "transcript", "processor": "whisper", "sources": sources}))
+                .unwrap()
+                .unwrap();
+        assert_eq!(
+            (claim.kind.as_str(), claim.processor.as_str()),
+            ("transcript", "whisper")
+        );
+        let units: Vec<RangeUnit> = claim
+            .sources
+            .iter()
+            .map(|source| source.range.unwrap().unit())
+            .collect();
+        assert_eq!(units, [RangeUnit::Bytes, RangeUnit::Ms, RangeUnit::Pages]);
+        assert!(claim.sources.iter().all(|source| {
+            source.version.get() == 2
+                && source.at.is_some_and(|at| (at.start(), at.end()) == (0, 0))
+        }));
+    }
 }
