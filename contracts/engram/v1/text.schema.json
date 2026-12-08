@@ -21,7 +21,8 @@
         "path": { "$ref": "common.schema.json#/$defs/Path" },
         "body": { "type": "string" },
         "based_on": { "$ref": "common.schema.json#/$defs/Version" },
-        "operation_id": { "$ref": "common.schema.json#/$defs/OperationId" }
+        "operation_id": { "$ref": "common.schema.json#/$defs/OperationId" },
+        "derived_from": { "$ref": "lineage.schema.json#/$defs/DerivedFrom" }
       },
       "required": ["path", "body"],
       "additionalProperties": false
@@ -32,7 +33,8 @@
       "properties": {
         "path": { "$ref": "common.schema.json#/$defs/Path" },
         "addition": { "type": "string" },
-        "operation_id": { "$ref": "common.schema.json#/$defs/OperationId" }
+        "operation_id": { "$ref": "common.schema.json#/$defs/OperationId" },
+        "derived_from": { "$ref": "lineage.schema.json#/$defs/DerivedFrom" }
       },
       "required": ["path", "addition"],
       "additionalProperties": false
@@ -62,9 +64,11 @@
             "size": { "type": "integer", "minimum": 0 },
             "latest_version": { "$ref": "common.schema.json#/$defs/Version" },
             "deleted": { "type": "boolean" },
+            "origin": { "$ref": "common.schema.json#/$defs/Origin" },
+            "sources_total": { "type": "integer", "minimum": 0 },
             "position": { "$ref": "common.schema.json#/$defs/Position" }
           },
-          "required": ["outcome", "item", "position"],
+          "required": ["outcome", "item", "origin", "sources_total", "position"],
           "additionalProperties": false
         },
         {

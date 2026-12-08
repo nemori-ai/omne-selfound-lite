@@ -4,28 +4,28 @@
   "tools": [
     {
       "name": "text_write",
-      "description": "Create or replace the text at a path. Omit based_on to overwrite blindly; supply the version you last read to make a stale base a version_conflict. Paths are shared with media: a path already holding media is refused with path_occupied. Bodies are measured in UTF-8 bytes and a body over the configured limit is refused with body_too_large, never truncated. A supplied operation_id makes a retried call return its original receipt.",
+      "description": "Create or replace the text at a path. Omit based_on to overwrite blindly; supply the version you last read to make a stale base a version_conflict. Paths are shared with media: a path already holding media is refused with path_occupied. Bodies are measured in UTF-8 bytes and a body over the configured limit is refused with body_too_large, never truncated. A supplied operation_id makes a retried call return its original receipt. Supply derived_from when the body was produced from stored items, such as a transcript, an OCR result, a summary or a conclusion. Take each source's item_id and version from a read or a search reply; narrow it with range (bytes for text; bytes, ms or pages for media) and say which part of the body it supports with at. processor is your own statement of who or what did the work: the server records it and does not verify it. A source that does not exist at that version is refused with source_not_found and a bad range with range_invalid; nothing is written. Writing without derived_from over a derived item clears its provenance; the earlier version keeps its own.",
       "input_schema": {
         "$ref": "text.schema.json#/$defs/TextPutRequest"
       }
     },
     {
       "name": "text_append",
-      "description": "Append to the text at a path. The stored body becomes the current body followed by the addition, computed by the server. The path must already hold text; a missing path or a media path is refused. A resulting body over the configured limit is refused with body_too_large, never truncated. A supplied operation_id makes a retried call return its original receipt.",
+      "description": "Append to the text at a path. The stored body becomes the current body followed by the addition, computed by the server. The path must already hold text; a missing path or a media path is refused. A resulting body over the configured limit is refused with body_too_large, never truncated. A supplied operation_id makes a retried call return its original receipt. Supply derived_from when the addition was produced from stored items: it covers the addition only, at is relative to the addition, and the provenance already on the item stays. The fields are those of text_write.",
       "input_schema": {
         "$ref": "text.schema.json#/$defs/TextAppendRequest"
       }
     },
     {
       "name": "text_read",
-      "description": "Read the text at a path. Supply start and end as a byte-closed range, both ends inclusive and on character boundaries, to read only that slice; the reply then carries the range and the body size. A bad range is refused with range_invalid. Supply at_least with a position from an earlier receipt to demand a view that has incorporated it; when the materialized view is behind, the call returns not_caught_up with the current watermark and the requested position. A path holding media returns wrong_kind. Instead of path you may address the item by item_id, optionally with version, to read any version the item ever had, even after it was overwritten, moved or deleted; the reply then also carries latest_version and deleted. version requires item_id; supplying both path and item_id, or neither, is refused with invalid_request. An address that lands on a deletion returns deleted with the tombstone version and the last path.",
+      "description": "Read the text at a path. Supply start and end as a byte-closed range, both ends inclusive and on character boundaries, to read only that slice; the reply then carries the range and the body size. A bad range is refused with range_invalid. Supply at_least with a position from an earlier receipt to demand a view that has incorporated it; when the materialized view is behind, the call returns not_caught_up with the current watermark and the requested position. A path holding media returns wrong_kind. Instead of path you may address the item by item_id, optionally with version, to read any version the item ever had, even after it was overwritten, moved or deleted; the reply then also carries latest_version and deleted. version requires item_id; supplying both path and item_id, or neither, is refused with invalid_request. An address that lands on a deletion returns deleted with the tombstone version and the last path. A served reply says origin (original or derived) and sources_total; item_lineage lists the sources.",
       "input_schema": {
         "$ref": "text.schema.json#/$defs/TextReadRequest"
       }
     },
     {
       "name": "item_list",
-      "description": "List items under a path prefix in lexicographic order. The reply always carries total and partial; when partial is true, next is the cursor to pass for the following page. A limit above 200 is refused with limit_too_large rather than truncated.",
+      "description": "List items under a path prefix in lexicographic order. The reply always carries total and partial; when partial is true, next is the cursor to pass for the following page. A limit above 200 is refused with limit_too_large rather than truncated. Each row carries the item's kind and its origin (original or derived).",
       "input_schema": {
         "$ref": "items.schema.json#/$defs/ItemListRequest"
       }
@@ -53,7 +53,7 @@
     },
     {
       "name": "search",
-      "description": "Find stored text by content. mode keyword applies the index's segmentation and normalization, so English words, CJK text, mixed scripts, full-width forms, case and diacritics all match, and mode literal matches bytes exactly and case-sensitively. match=all (the default) requires every term; match=any requires one. Each hit carries the item id, version, passage byte range, a snippet and its match ranges, so the range can be read back with text_read. The page is bounded: limit defaults to 10 and is refused above 50 with limit_too_large; the query is capped and refused with query_too_large; total is the match count before the page and next accompanies partial=true. coverage says how current the index is: ready, or stale after a projection failure, in which case matches may be missing. With no keyword backend installed, keyword mode returns unsupported and literal mode still serves.",
+      "description": "Find stored text by content. mode keyword applies the index's segmentation and normalization, so English words, CJK text, mixed scripts, full-width forms, case and diacritics all match, and mode literal matches bytes exactly and case-sensitively. match=all (the default) requires every term; match=any requires one. Each hit carries the item id, version, passage byte range, a snippet and its match ranges, so the range can be read back with text_read. The page is bounded: limit defaults to 10 and is refused above 50 with limit_too_large; the query is capped and refused with query_too_large; total is the match count before the page and next accompanies partial=true. coverage says how current the index is: ready, or stale after a projection failure, in which case matches may be missing. With no keyword backend installed, keyword mode returns unsupported and literal mode still serves. origin=original or origin=derived keeps only passages of original or of derived text, and total then counts that kind only. A hit in derived text carries derived_from: up to five citations that cover the matched passage, each with the source's item_id, version, range and state, and their total, so a hit in a transcript leads back to the recording.",
       "input_schema": {
         "$ref": "search.schema.json#/$defs/SearchRequest"
       }
@@ -77,6 +77,13 @@
       "description": "List the versions of one item, newest first. Address it by path (the current item there) or by item_id (which also reaches deleted items). Each entry carries the version, the log position it was committed at, the change (created, written, moved or deleted), the path the item had at that version, who initiated it, the intent and the time. The reply carries latest_version and deleted, always total and partial, and next (a version number to pass as cursor) when partial is true. A limit above 200 is refused with limit_too_large rather than truncated. Pass an entry's version with item_id to text_read, media_stat or media_read to read that version.",
       "input_schema": {
         "$ref": "items.schema.json#/$defs/ItemHistoryRequest"
+      }
+    },
+    {
+      "name": "item_lineage",
+      "description": "List where an item came from, or what was derived from it. direction=sources lists the citations of the addressed version: each row has the kind of processing, the processor, the source's item_id and version, the cited range and the part of the body it supports. direction=derived lists the current items that cite the addressed item, at any version or only at the given one, one row per provenance record. Every citation has a state. current: the source has not changed since the cited version, or was only moved. stale: the source's content was written again; latest_version says how far it has moved. source_deleted: the source was deleted. A deleted source is not a lost one: the cited version is still readable by item_id and version. Address the item by path or by item_id, optionally with version; direction=derived also answers for a deleted item. The page is bounded: limit defaults to 50 and is refused above 200 with limit_too_large; total counts every row and next accompanies partial=true.",
+      "input_schema": {
+        "$ref": "lineage.schema.json#/$defs/ItemLineageRequest"
       }
     }
   ]

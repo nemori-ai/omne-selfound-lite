@@ -262,6 +262,12 @@ impl EngramMcp {
     }
 }
 
+/// The contract already names this field and the server does not act on it
+/// yet. Accepting it and doing nothing would be a silent success.
+fn not_served_yet(field: &str) -> BoundaryError {
+    BoundaryError::InvalidRequest(format!("`{field}` is not served yet"))
+}
+
 fn unknown_tool(tool: &str) -> BoundaryError {
     BoundaryError::InvalidRequest(format!("unknown tool `{tool}`"))
 }
@@ -271,6 +277,9 @@ fn write_of(tool: &str, arguments: Value) -> Result<Write, BoundaryError> {
     match tool {
         "text_write" => {
             let request: TextPutRequest = parse(arguments)?;
+            if request.derived_from.is_some() {
+                return Err(not_served_yet("derived_from"));
+            }
             Ok(Write {
                 kind: MutationKind::TextPut,
                 path: request.path,
@@ -281,6 +290,9 @@ fn write_of(tool: &str, arguments: Value) -> Result<Write, BoundaryError> {
         }
         "text_append" => {
             let request: TextAppendRequest = parse(arguments)?;
+            if request.derived_from.is_some() {
+                return Err(not_served_yet("derived_from"));
+            }
             Ok(Write {
                 kind: MutationKind::TextAppend,
                 path: request.path,
@@ -336,6 +348,9 @@ fn search(
     tenant: &engram_contract::TenantId,
     request: &SearchRequest,
 ) -> Result<Value, BoundaryError> {
+    if request.origin.is_some() {
+        return Err(not_served_yet("origin"));
+    }
     let mode = request.mode.unwrap_or(SearchRequestMode::Keyword);
     if mode == SearchRequestMode::Literal && request.match_.is_some() {
         return Err(BoundaryError::InvalidRequest(

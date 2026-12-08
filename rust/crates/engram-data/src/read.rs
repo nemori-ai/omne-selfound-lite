@@ -11,8 +11,8 @@ use std::sync::RwLock;
 
 use engram_contract::{
     ErrorCode, ItemHistoryResult, ItemHistoryResultKind, ItemId, ItemListResult, ItemSummary,
-    ItemSummaryKind, Path, Position, TenantId, TextItem, TextReadResult, TextReadResultActual,
-    Version, VersionEntry, VersionEntryChange,
+    ItemSummaryKind, Origin, Path, Position, TenantId, TextItem, TextReadResult,
+    TextReadResultActual, Version, VersionEntry, VersionEntryChange,
 };
 
 use crate::current::{Change, CurrentState, ItemKind, StoredItem, VersionRow};
@@ -359,6 +359,9 @@ pub fn read_text_range(
         size: Some(size),
         deleted,
         latest_version,
+        // No write records provenance yet, so every value is original.
+        origin: Origin::Original,
+        sources_total: 0,
         position: target.position,
     })
 }
@@ -419,6 +422,7 @@ pub fn list_items(
             },
             path: path.clone(),
             version: reference.version.clone(),
+            origin: Origin::Original,
         });
         next = Some(path.clone());
     }

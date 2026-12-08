@@ -115,10 +115,10 @@ fn two_envelopes_in_one_record_keep_their_own_attribution() {
 
 fn drive(rig: &Rig, model: &Model, op: &Op) -> SubmitResult {
     match op {
-        Op::Write { path, body, base } => {
-            rig.write(PATHS[*path], body, model.resolve_base(PATHS[*path], *base))
-        }
-        Op::Append { path, addition } => rig.append(PATHS[*path], addition),
+        Op::Write {
+            path, body, base, ..
+        } => rig.write(PATHS[*path], body, model.resolve_base(PATHS[*path], *base)),
+        Op::Append { path, addition, .. } => rig.append(PATHS[*path], addition),
         Op::MediaWrite { path, media, base } => rig.media_write(
             PATHS[*path],
             *media,

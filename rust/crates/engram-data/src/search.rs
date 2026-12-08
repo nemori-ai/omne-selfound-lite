@@ -205,6 +205,7 @@ fn collect_hits(
                 })
                 .collect(),
             score: None,
+            derived_from: None,
         });
     }
 }
@@ -444,5 +445,6 @@ fn review(
             })
             .collect(),
         score: Some(f64::from(candidate.score)),
+        derived_from: None,
     })
 }

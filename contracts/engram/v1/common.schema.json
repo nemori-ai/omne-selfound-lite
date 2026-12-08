@@ -65,8 +65,15 @@
         "unsupported",
         "extraction_undeclared",
         "maintenance",
-        "internal"
+        "internal",
+        "source_not_found",
+        "too_many_sources"
       ]
+    },
+    "Origin": {
+      "description": "Where a value came from. derived: a text version that carries at least one provenance record. original: everything else; media is always original.",
+      "type": "string",
+      "enum": ["original", "derived"]
     },
     "Warning": {
       "description": "A non-fatal note attached to a receipt, such as a snapshot that could not be written or an index that fell behind. Known codes include snapshot_failed and index_behind.",

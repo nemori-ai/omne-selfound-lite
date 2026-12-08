@@ -8,14 +8,14 @@
 )]
 
 use engram_contract::{
-    ErrorCode, ItemDeleteRequest, ItemHistoryRequest, ItemHistoryResult, ItemListRequest,
-    ItemListResult, ItemMoveRequest, MediaPutRequest, MediaRangeRequest, MediaRangeResult,
-    MediaStatRequest, MediaStatResult, SearchRequest, SearchResult, SubmitResult, TOOL_SCHEMAS,
-    TextAppendRequest, TextPutRequest, TextReadRequest, TextReadResult,
+    ErrorCode, ItemDeleteRequest, ItemHistoryRequest, ItemHistoryResult, ItemLineageRequest,
+    ItemListRequest, ItemListResult, ItemMoveRequest, MediaPutRequest, MediaRangeRequest,
+    MediaRangeResult, MediaStatRequest, MediaStatResult, SearchRequest, SearchResult, SubmitResult,
+    TOOL_SCHEMAS, TextAppendRequest, TextPutRequest, TextReadRequest, TextReadResult,
 };
 use serde_json::{Value, json};
 
-const ERROR_CODES: [&str; 20] = [
+const ERROR_CODES: [&str; 22] = [
     "invalid_request",
     "no_grant",
     "not_found",
@@ -36,6 +36,8 @@ const ERROR_CODES: [&str; 20] = [
     "extraction_undeclared",
     "maintenance",
     "internal",
+    "source_not_found",
+    "too_many_sources",
 ];
 
 const DIGEST: &str = "sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
@@ -88,13 +90,13 @@ fn submit_result_round_trips_its_variants() {
 #[test]
 fn text_read_result_has_five_named_outcomes() {
     let cases = [
-        json!({"outcome": "served", "item": {"item_id": "i1", "path": "a", "version": 2, "body": "hi"}, "range": {"start": 0, "end": 1}, "size": 2, "position": 5}),
-        json!({"outcome": "served", "item": {"item_id": "i1", "path": "a", "version": 2, "body": "hi"}, "position": 5}),
+        json!({"outcome": "served", "item": {"item_id": "i1", "path": "a", "version": 2, "body": "hi"}, "range": {"start": 0, "end": 1}, "size": 2, "origin": "original", "sources_total": 0, "position": 5}),
+        json!({"outcome": "served", "item": {"item_id": "i1", "path": "a", "version": 2, "body": "hi"}, "origin": "original", "sources_total": 0, "position": 5}),
         json!({"outcome": "not_caught_up", "watermark": 4, "requested": 5}),
         json!({"outcome": "not_found", "path": "a"}),
         json!({"outcome": "wrong_kind", "actual": "media"}),
         // Addressed by item id: the reply says how far the item has moved on.
-        json!({"outcome": "served", "item": {"item_id": "i1", "path": "old/a", "version": 1, "body": "hi"}, "latest_version": 3, "deleted": true, "position": 5}),
+        json!({"outcome": "served", "item": {"item_id": "i1", "path": "old/a", "version": 1, "body": "hi"}, "latest_version": 3, "deleted": true, "origin": "derived", "sources_total": 2, "position": 5}),
         json!({"outcome": "not_found", "item_id": "i1", "version": 9}),
         json!({"outcome": "deleted", "item_id": "i1", "version": 3, "path": "a", "position": 5}),
     ];
@@ -113,6 +115,8 @@ fn unknown_fields_and_zero_versions_are_refused() {
     let extra = json!({
         "outcome": "served",
         "item": {"item_id": "i1", "path": "a", "version": 1, "body": "hi", "extra": true},
+        "origin": "original",
+        "sources_total": 0,
         "position": 1
     });
     assert!(serde_json::from_value::<TextReadResult>(extra).is_err());
@@ -172,7 +176,7 @@ fn tool_entries() -> Vec<(String, Value)> {
 }
 
 #[test]
-fn eleven_tools_carry_fully_inlined_schemas() {
+fn twelve_tools_carry_fully_inlined_schemas() {
     let tools = tool_entries();
     let names: Vec<&str> = tools.iter().map(|(name, _)| name.as_str()).collect();
     assert_eq!(
@@ -188,7 +192,8 @@ fn eleven_tools_carry_fully_inlined_schemas() {
             "search",
             "item_move",
             "item_delete",
-            "item_history"
+            "item_history",
+            "item_lineage"
         ]
     );
     for (name, schema) in &tools {
@@ -235,6 +240,10 @@ fn tool_schemas_agree_with_their_request_types() {
         (
             "item_history",
             json!({"item_id": "i1", "cursor": 3, "limit": 2}),
+        ),
+        (
+            "item_lineage",
+            json!({"item_id": "i1", "version": 2, "direction": "derived"}),
         ),
     ];
     for (name, sample) in samples {
@@ -284,6 +293,9 @@ fn tool_schemas_agree_with_their_request_types() {
             }
             "item_history" => {
                 serde_json::from_value::<ItemHistoryRequest>(sample).unwrap();
+            }
+            "item_lineage" => {
+                serde_json::from_value::<ItemLineageRequest>(sample).unwrap();
             }
             other => panic!("unexpected tool {other}"),
         }
