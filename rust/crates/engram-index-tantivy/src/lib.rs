@@ -9,7 +9,7 @@ use std::collections::HashMap;
 use std::path::PathBuf;
 use std::sync::Mutex;
 
-use engram_contract::{ItemId, Position, TenantId, Version};
+use engram_contract::{ItemId, Origin, Position, TenantId, Version};
 use engram_data::offset;
 use engram_data::{
     Candidate, CandidatePage, IndexError, IndexMark, IndexOp, KeywordIndex, KeywordQuery,
@@ -123,6 +123,7 @@ fn schema() -> Schema {
     builder.add_u64_field("version", STORED | FAST);
     builder.add_u64_field("start", STORED);
     builder.add_u64_field("end", STORED);
+    builder.add_text_field("origin", STRING);
     builder.add_text_field(
         "terms",
         TextOptions::default().set_indexing_options(
@@ -234,6 +235,7 @@ impl KeywordIndex for TantivyIndex {
             let start = schema.get_field("start").map_err(io)?;
             let end = schema.get_field("end").map_err(io)?;
             let terms = schema.get_field("terms").map_err(io)?;
+            let origin = schema.get_field("origin").map_err(io)?;
             for op in ops {
                 let IndexOp::ReplaceItem { item_id, passages } = op;
                 writer.delete_term(Term::from_field_text(item, item_id));
@@ -246,6 +248,7 @@ impl KeywordIndex for TantivyIndex {
                             start => passage.start,
                             end => passage.end,
                             terms => passage.text.clone(),
+                            origin => origin_term(passage.origin),
                         ))
                         .map_err(io)?;
                 }
@@ -258,13 +261,29 @@ impl KeywordIndex for TantivyIndex {
         })
     }
 
+    /// The directory is made again from nothing, so the empty index has this
+    /// backend's current field table, whatever table the old one was built
+    /// under.
     fn reset(&self, tenant: &TenantId, fingerprint: &str) -> Result<(), IndexError> {
-        self.with_tenant(tenant, |handle| {
+        let key = tenant.to_string();
+        let directory = self.root.join(&key).join("index").join("keyword");
+        let mut tenants = self
+            .tenants
+            .lock()
+            .map_err(|_| IndexError::Corrupt("the tenant map lock is poisoned".to_owned()))?;
+        // The open handle holds the directory's writer lock; it goes first.
+        tenants.remove(&key);
+        match std::fs::remove_dir_all(&directory) {
+            Ok(()) => {}
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+            Err(error) => return Err(IndexError::Io(error.to_string())),
+        }
+        let handle = TenantHandle::open(&directory)?;
+        {
             let mut writer = handle
                 .writer
                 .lock()
                 .map_err(|_| IndexError::Corrupt("the writer lock is poisoned".to_owned()))?;
-            writer.delete_all_documents().map_err(io)?;
             let mark = IndexMark {
                 watermark: Position::from(0u64),
                 fingerprint: fingerprint.to_owned(),
@@ -272,9 +291,10 @@ impl KeywordIndex for TantivyIndex {
             let mut prepared = writer.prepare_commit().map_err(io)?;
             prepared.set_payload(&payload(&mark));
             prepared.commit().map_err(io)?;
-            handle.reader.reload().map_err(io)?;
-            Ok(())
-        })
+        }
+        handle.reader.reload().map_err(io)?;
+        tenants.insert(key, handle);
+        Ok(())
     }
 
     fn search(&self, tenant: &TenantId, query: &KeywordQuery) -> Result<CandidatePage, IndexError> {
@@ -309,6 +329,18 @@ impl KeywordIndex for TantivyIndex {
                         RegexQuery::from_pattern(&pattern, path)
                             .map_err(|error| IndexError::Io(error.to_string()))?,
                     ),
+                ));
+            }
+            // The origin is a clause of the same query, so the count is of
+            // the filtered matches.
+            if let Some(wanted) = query.origin {
+                let origin = schema.get_field("origin").map_err(io)?;
+                clauses.push((
+                    Occur::Must,
+                    Box::new(TermQuery::new(
+                        Term::from_field_text(origin, origin_term(wanted)),
+                        IndexRecordOption::Basic,
+                    )),
                 ));
             }
             let boolean = BooleanQuery::new(clauses);
@@ -371,6 +403,14 @@ impl KeywordIndex for TantivyIndex {
         found.sort_unstable();
         found.dedup();
         found
+    }
+}
+
+/// How an origin is spelled in the index.
+fn origin_term(origin: Origin) -> &'static str {
+    match origin {
+        Origin::Original => "original",
+        Origin::Derived => "derived",
     }
 }
 

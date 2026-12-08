@@ -33,6 +33,7 @@ fn passage(path: &str, text: &str, start: u64, end: u64) -> PassageDoc {
         start,
         end,
         text: text.to_owned(),
+        origin: engram_contract::Origin::Original,
     }
 }
 
@@ -53,6 +54,7 @@ fn query(text: &str) -> KeywordQuery {
         text: text.to_owned(),
         all_terms: true,
         prefix: None,
+        origin: None,
         offset: 0,
         limit: 10,
     }

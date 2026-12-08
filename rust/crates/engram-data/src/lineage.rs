@@ -10,9 +10,9 @@ use std::cmp::Ordering;
 use std::num::NonZeroU64;
 
 use engram_contract::{
-    ByteRange, CitationState, Cite, DerivedEntry, ErrorCode, ItemId, ItemLineageResult,
-    LineageDirection, Origin, Position, SourceEntry, SourceEntrySourceKind, SourceRange,
-    SourceRangeUnit, Version,
+    ByteRange, CitationState, Cite, DerivedEntry, ErrorCode, HitSource, HitSources, ItemId,
+    ItemLineageResult, LineageDirection, Origin, Position, SourceEntry, SourceEntrySourceKind,
+    SourceRange, SourceRangeUnit, Version,
 };
 
 use crate::current::{Change, CurrentState, ItemKind, VersionRow};
@@ -25,6 +25,8 @@ use crate::record::{
 
 /// The most citations a `derived` row shows; `cites_total` counts them all.
 pub const CITES_PER_ROW: usize = 5;
+/// The most citations a search hit carries; `total` counts them all.
+pub const SOURCES_PER_HIT: usize = 5;
 
 /// What happened to a source after the cited version: nothing or only moves
 /// is current, a write is stale, a delete at the end is source deleted.
@@ -322,8 +324,7 @@ fn source_entry(
         .history
         .get(&citation.item_id)
         .ok_or_else(|| unreachable_citation(citation))?;
-    let cited_state = citation_state(&citation.version, &history.rows)
-        .ok_or_else(|| unreachable_citation(citation))?;
+    let cited_state = state_of(state, citation)?;
     let latest = history
         .rows
         .last()
@@ -349,6 +350,60 @@ fn source_entry(
     })
 }
 
+/// The state of a stored citation, from its source's version list.
+pub(crate) fn state_of(
+    state: &CurrentState,
+    citation: &RecordedCitation,
+) -> Result<CitationState, ReadError> {
+    let rows = state
+        .history
+        .get(&citation.item_id)
+        .map_or(&[][..], |history| history.rows.as_slice());
+    citation_state(&citation.version, rows).ok_or_else(|| unreachable_citation(citation))
+}
+
+/// The citations of a text's provenance that govern any byte of the closed
+/// range `[start, end]`, at most [`SOURCES_PER_HIT`] with their total. A
+/// citation governs its `at`, or without one the span of its record. `None`
+/// for a text that is not derived.
+pub(crate) fn hit_sources(
+    state: &CurrentState,
+    derivations: &[RecordedDerivation],
+    start: u64,
+    end: u64,
+) -> Result<Option<HitSources>, ReadError> {
+    if derivations.is_empty() {
+        return Ok(None);
+    }
+    let meeting: Vec<&RecordedCitation> = derivations
+        .iter()
+        .flat_map(|record| {
+            record.citations.iter().filter(move |citation| {
+                citation
+                    .at
+                    .or(record.span)
+                    .is_some_and(|governed| governed.start <= end && start <= governed.end)
+            })
+        })
+        .collect();
+    let sources = meeting
+        .iter()
+        .take(SOURCES_PER_HIT)
+        .map(|citation| {
+            Ok(HitSource {
+                item_id: citation.item_id.clone(),
+                version: citation.version.clone(),
+                range: citation.range.map(source_range),
+                state: state_of(state, citation)?,
+            })
+        })
+        .collect::<Result<Vec<_>, ReadError>>()?;
+    Ok(Some(HitSources {
+        total: offset::wire(meeting.len()),
+        sources,
+    }))
+}
+
 /// Admission grounds every citation in a committed version and history only
 /// grows, so a citation without a state means the state is damaged.
 fn unreachable_citation(citation: &RecordedCitation) -> ReadError {
@@ -371,10 +426,6 @@ fn derived_rows(
     let Some(citers) = state.derived_by.get(&located.item_id) else {
         return Ok(Vec::new());
     };
-    let rows_of_source = state
-        .history
-        .get(&located.item_id)
-        .map_or(&[][..], |history| history.rows.as_slice());
     let mut rows = Vec::new();
     for citer in citers {
         let item = state.items.get(citer).ok_or_else(|| {
@@ -402,10 +453,9 @@ fn derived_rows(
             };
             let mut worst = CitationState::Current;
             for citation in &matching {
-                let state = citation_state(&citation.version, rows_of_source)
-                    .ok_or_else(|| unreachable_citation(citation))?;
-                if severity(state).cmp(&severity(worst)) == Ordering::Greater {
-                    worst = state;
+                let cited = state_of(state, citation)?;
+                if severity(cited).cmp(&severity(worst)) == Ordering::Greater {
+                    worst = cited;
                 }
             }
             rows.push((
@@ -496,7 +546,7 @@ fn byte_range(span: RecordedSpan) -> ByteRange {
     }
 }
 
-fn source_range(range: RecordedRange) -> SourceRange {
+pub(crate) fn source_range(range: RecordedRange) -> SourceRange {
     SourceRange {
         unit: match range.unit {
             RecordedUnit::Bytes => SourceRangeUnit::Bytes,

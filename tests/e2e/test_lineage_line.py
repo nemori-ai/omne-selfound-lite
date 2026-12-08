@@ -522,3 +522,102 @@ def test_the_face_has_twelve_tools_and_says_what_provenance_means(client):
     lineage_text = tools["item_lineage"]["description"]
     for state in ("current:", "stale:", "source_deleted:"):
         assert state in lineage_text
+
+
+# --- C8, C9, C10 (index part): search by origin, hits that point back ---------
+
+
+def search(client, query: str, **extra) -> dict:
+    result = client.call("search", {"query": query, **extra})
+    assert result["outcome"] == "served", result
+    return result
+
+
+@pytest.mark.parametrize("mode", ["keyword", "literal"])
+def test_a_hit_in_a_transcript_carries_the_citation_of_its_own_paragraph(daemon, client, mode):
+    """C8: the hit keeps the transcript's address and carries only the second citation."""
+    audio = register(daemon, client, "media/talk.wav", b"RIFF....WAVEfmt " + bytes(64))
+    body = "Opening remarks.\n\nThe lighthouse keeper spoke.\n\nClosing words."
+    second = body.index("The lighthouse")
+    second_end = body.index("\n\nClosing") - 1
+    third = body.index("Closing")
+    paragraphs = [(0, second - 3), (second, second_end), (third, len(body) - 1)]
+    milliseconds = [(0, 4999), (5000, 9999), (10000, 14999)]
+    sources = [
+        cite(
+            audio,
+            range={"unit": "ms", "start": ms[0], "end": ms[1]},
+            at={"start": p[0], "end": p[1]},
+        )
+        for p, ms in zip(paragraphs, milliseconds, strict=True)
+    ]
+    transcript = applied(write(client, "notes/talk.md", body, claim(*sources, kind="transcript")))
+    applied(write(client, "notes/plain.md", "a lighthouse in plain words"))
+
+    hits = search(client, "lighthouse", mode=mode)["hits"]
+    on_transcript = [hit for hit in hits if hit["item_id"] == transcript["item_id"]]
+    assert len(on_transcript) == 1, hits
+    hit = on_transcript[0]
+    assert (hit["version"], hit["path"]) == (transcript["version"], "notes/talk.md")
+    assert hit["range"]["start"] <= second <= hit["range"]["end"]
+    assert hit["derived_from"] == {
+        "total": 1,
+        "sources": [
+            {
+                "item_id": audio["item_id"],
+                "version": 1,
+                "range": {"unit": "ms", "start": 5000, "end": 9999},
+                "state": "current",
+            }
+        ],
+    }
+    plain = [hit for hit in hits if hit["path"] == "notes/plain.md"]
+    assert plain and "derived_from" not in plain[0]
+
+
+@pytest.mark.parametrize("mode", ["keyword", "literal"])
+def test_search_filters_by_origin_and_counts_the_same_filter(client, mode):
+    """C9: totals per origin add up in both modes; a plain overwrite moves a text to original."""
+    source = applied(write(client, "notes/source.md", "source"))
+    for n in range(3):
+        applied(write(client, f"notes/o{n}.md", f"harbor note {n}"))
+    for n in range(2):
+        applied(write(client, f"notes/d{n}.md", f"harbor summary {n}", claim(cite(source))))
+
+    def totals() -> list[int]:
+        return [
+            search(client, "harbor", mode=mode, **({"origin": origin} if origin else {}))["total"]
+            for origin in (None, "original", "derived")
+        ]
+
+    assert totals() == [5, 3, 2]
+    derived = search(client, "harbor", mode=mode, origin="derived")["hits"]
+    assert sorted(hit["path"] for hit in derived) == ["notes/d0.md", "notes/d1.md"]
+    assert all("derived_from" in hit for hit in derived)
+    first_page = search(client, "harbor", mode=mode, origin="original", limit=1)
+    assert (len(first_page["hits"]), first_page["total"]) == (1, 3)
+
+    applied(write(client, "notes/d0.md", "harbor summary, rewritten plainly"))
+    assert totals() == [5, 4, 1]
+
+
+def test_the_third_runs_index_is_rebuilt_under_the_new_passage_rule(tmp_path):
+    """C10 (index part): the third run's directory starts, its index is rebuilt, search works."""
+    data = tmp_path / "data"
+    shutil.copytree(THIRD_RUN / "data", data)
+    meta = data / "tenant-a" / "index" / "keyword" / "meta.json"
+    assert "passages-v1" in json.loads(meta.read_text())["payload"]
+    log_before = (data / "tenant-a" / "log.jsonl").read_bytes()
+    server = start(data)
+    try:
+        client = Mcp(server.address)
+        result = search(client, "harbor")
+        assert result["coverage"]["readiness"] == "ready"
+        assert result["total"] >= 1
+        assert all(hit.get("derived_from") is None for hit in result["hits"])
+        listed = client.call("item_list", {"prefix": ""})["items"]
+        assert listed and {item["origin"] for item in listed} == {"original"}
+    finally:
+        server.stop()
+    assert "passages-v2" in json.loads(meta.read_text())["payload"]
+    assert (data / "tenant-a" / "log.jsonl").read_bytes() == log_before

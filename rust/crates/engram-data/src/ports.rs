@@ -124,6 +124,9 @@ pub struct PassageDoc {
     pub start: u64,
     pub end: u64,
     pub text: String,
+    /// The origin of the item the passage was cut from: derived when its
+    /// value carries provenance.
+    pub origin: engram_contract::Origin,
 }
 
 /// One change to a tenant's keyword index. An empty passage list only drops.
@@ -149,6 +152,8 @@ pub struct KeywordQuery {
     pub text: String,
     pub all_terms: bool,
     pub prefix: Option<engram_contract::Path>,
+    /// Only passages of this origin, counted the same way.
+    pub origin: Option<engram_contract::Origin>,
     pub offset: u64,
     pub limit: u64,
 }
