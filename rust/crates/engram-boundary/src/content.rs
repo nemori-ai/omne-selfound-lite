@@ -26,6 +26,16 @@ pub struct ContentState {
     pub max_bytes: u64,
 }
 
+// The store is a trait object with no Debug of its own.
+impl std::fmt::Debug for ContentState {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("ContentState")
+            .field("tokens", &self.tokens)
+            .field("max_bytes", &self.max_bytes)
+            .finish_non_exhaustive()
+    }
+}
+
 pub fn content_router(state: ContentState) -> Router {
     Router::new()
         .route("/content/{digest}", put(put_content).get(get_content))

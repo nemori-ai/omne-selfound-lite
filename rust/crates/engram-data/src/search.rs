@@ -31,6 +31,7 @@ pub const MAX_MATCH_RANGES: usize = 8;
 type PassageMatches = (u64, u64, Vec<(u64, u64)>);
 
 /// A literal request, after the wire shape has been parsed.
+#[derive(Debug)]
 pub struct LiteralQuery {
     pub text: String,
     pub prefix: Option<Path>,
@@ -240,6 +241,7 @@ fn snippet(
 }
 
 /// A keyword request, after the wire shape has been parsed.
+#[derive(Debug)]
 pub struct KeywordRequest {
     pub text: String,
     pub all_terms: bool,

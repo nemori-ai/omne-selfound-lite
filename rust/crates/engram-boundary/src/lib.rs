@@ -59,9 +59,19 @@ impl BoundaryError {
     }
 }
 
-#[derive(Clone, Debug, Default)]
+#[derive(Clone, Default)]
 pub struct Tokens {
     grants: BTreeMap<String, Grant>,
+}
+
+// The keys are bearer tokens, so the rendering says how many there are and
+// nothing else.
+impl std::fmt::Debug for Tokens {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Tokens")
+            .field("grants", &self.grants.len())
+            .finish()
+    }
 }
 
 #[derive(Deserialize)]

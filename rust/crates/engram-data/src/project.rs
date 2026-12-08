@@ -28,6 +28,16 @@ pub struct Projector {
     failures: AtomicU32,
 }
 
+// The index is a trait object with no Debug of its own.
+impl std::fmt::Debug for Projector {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Projector")
+            .field("fingerprint", &self.fingerprint)
+            .field("failures", &self.failures)
+            .finish_non_exhaustive()
+    }
+}
+
 impl Projector {
     pub fn new(index: Arc<dyn KeywordIndex>) -> Self {
         let fingerprint = format!("{PASSAGE_RULE}:{}", index.analysis());

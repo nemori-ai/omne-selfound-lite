@@ -38,6 +38,15 @@ struct TenantHandle {
     reader: IndexReader,
 }
 
+// The per-tenant handles hold tantivy writers and readers, which have no Debug.
+impl std::fmt::Debug for TantivyIndex {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("TantivyIndex")
+            .field("root", &self.root)
+            .finish_non_exhaustive()
+    }
+}
+
 impl TantivyIndex {
     pub fn new(root: impl Into<PathBuf>) -> Self {
         Self {

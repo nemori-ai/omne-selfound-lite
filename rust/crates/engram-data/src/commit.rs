@@ -49,6 +49,13 @@ pub struct Committer {
     projector: Option<Arc<Projector>>,
 }
 
+// The ports are trait objects with no Debug of their own.
+impl std::fmt::Debug for Committer {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Committer").finish_non_exhaustive()
+    }
+}
+
 impl Committer {
     pub fn new(
         log: Arc<dyn LogStore>,

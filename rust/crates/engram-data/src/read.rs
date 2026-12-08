@@ -48,6 +48,15 @@ pub struct Source<'a> {
     pub log: &'a dyn LogStore,
 }
 
+// The log is a trait object with no Debug of its own.
+impl std::fmt::Debug for Source<'_> {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Source")
+            .field("tenant", self.tenant)
+            .finish_non_exhaustive()
+    }
+}
+
 fn not_caught_up(state: &CurrentState, at_least: Option<&Position>) -> Option<Position> {
     let requested = at_least?;
     (requested.0 > state.watermark.0).then(|| requested.clone())

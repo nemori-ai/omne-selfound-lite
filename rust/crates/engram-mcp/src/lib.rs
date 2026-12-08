@@ -38,7 +38,18 @@ pub struct TenantRuntime {
     pub projector: Option<Arc<Projector>>,
 }
 
+// The log is a trait object with no Debug of its own.
+impl std::fmt::Debug for TenantRuntime {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("TenantRuntime")
+            .field("committer", &self.committer)
+            .field("projector", &self.projector)
+            .finish_non_exhaustive()
+    }
+}
+
 /// The tenants this daemon serves, keyed by tenant id.
+#[derive(Debug)]
 pub struct Runtime {
     tenants: BTreeMap<String, Arc<TenantRuntime>>,
     /// The loopback base URL the content endpoint is reachable at.
@@ -81,6 +92,7 @@ const EXPOSED_TOOLS: [&str; 11] = [
     "item_history",
 ];
 
+#[derive(Debug)]
 pub struct EngramMcp {
     runtime: Arc<Runtime>,
     tokens: Tokens,

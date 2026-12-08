@@ -14,6 +14,7 @@ use engram_data::ports::{Fingerprint, LogError, LogStore, StateError, StateStore
 use engram_data::record::LogRecord;
 use fs2::FileExt;
 
+#[derive(Debug)]
 pub struct FileLog {
     root: PathBuf,
 }
@@ -240,6 +241,7 @@ fn offset_of_line(bytes: &[u8], line_index: usize) -> usize {
     offset
 }
 
+#[derive(Debug)]
 pub struct FileState {
     root: PathBuf,
 }
@@ -308,6 +310,7 @@ impl StateStore for FileState {
     }
 }
 
+#[derive(Debug)]
 pub struct FileContent {
     root: PathBuf,
 }

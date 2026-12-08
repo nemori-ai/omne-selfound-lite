@@ -32,6 +32,7 @@ pub fn start(model: &ActiveModel, batch: &Batch) -> Session {
     }
 }
 
+#[derive(Debug)]
 pub struct Session {
     model: ActiveModel,
     envelopes: Vec<Envelope>,
