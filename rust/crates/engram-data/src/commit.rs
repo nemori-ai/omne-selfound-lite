@@ -380,6 +380,7 @@ fn supply(state: &CurrentState, need: &Need) -> Supplied {
                 value: match item.kind {
                     crate::current::ItemKind::Text => ItemValue::Text {
                         body: item.body.clone().unwrap_or_default(),
+                        derivations: Vec::new(),
                     },
                     crate::current::ItemKind::Media => match media_value(item) {
                         Some(value) => value,
@@ -388,6 +389,9 @@ fn supply(state: &CurrentState, need: &Need) -> Supplied {
                 },
             })),
         },
+        // No committed version is supplied yet, so a write that cites one is
+        // refused rather than committed without its provenance.
+        Need::ItemVersion { .. } => Supplied::Missing,
     }
 }
 
@@ -419,7 +423,10 @@ fn recorded_effect(effect: &AtomicOp) -> RecordedEffect {
             path: node.path.clone(),
             version: node.version.clone(),
             value: match &node.value {
-                NodeValue::Text { body } => RecordedValue::Text { body: body.clone() },
+                NodeValue::Text {
+                    body,
+                    derivations: _,
+                } => RecordedValue::Text { body: body.clone() },
                 NodeValue::Media {
                     media_type,
                     size,

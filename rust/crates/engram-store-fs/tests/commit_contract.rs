@@ -39,6 +39,7 @@ fn model(text_bytes: u64) -> ActiveModel {
         limits: Limits {
             text_body_bytes: text_bytes,
             media_bytes: 1024,
+            sources_per_item: 1024,
         },
         policy: Policy {
             text_history: History::Versioned,
@@ -111,6 +112,7 @@ fn envelope(path_value: &str, body: &str, based_on: Option<u64>) -> Envelope {
         path: path(path_value),
         payload: Payload::Text {
             body: body.to_owned(),
+            derivation: None,
         },
         based_on: based_on
             .map(|value| engram_contract::Version::from(std::num::NonZeroU64::new(value).unwrap())),
@@ -152,6 +154,7 @@ fn append(harness: &Harness, path_value: &str, addition: &str) -> SubmitResult {
     base.kind = MutationKind::TextAppend;
     base.payload = Payload::TextAppend {
         addition: addition.to_owned(),
+        derivation: None,
     };
     harness.committer.submit(
         &tenant(TENANT),

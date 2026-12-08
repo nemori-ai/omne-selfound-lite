@@ -225,6 +225,7 @@ pub(crate) fn model() -> ActiveModel {
         limits: Limits {
             text_body_bytes: 1 << 20,
             media_bytes: 1 << 20,
+            sources_per_item: 1024,
         },
         policy: Policy {
             text_history: History::Versioned,
@@ -312,6 +313,7 @@ impl Rig {
             at,
             Payload::Text {
                 body: body.to_owned(),
+                derivation: None,
             },
             based_on,
             "tool:text_write",
@@ -324,6 +326,7 @@ impl Rig {
             at,
             Payload::TextAppend {
                 addition: addition.to_owned(),
+                derivation: None,
             },
             None,
             "tool:text_append",

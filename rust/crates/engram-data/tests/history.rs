@@ -90,6 +90,7 @@ fn two_envelopes_in_one_record_keep_their_own_attribution() {
         path: path(at),
         payload: Payload::Text {
             body: format!("by {who}"),
+            derivation: None,
         },
         based_on: None,
         attribution: attribution(who, &format!("intent of {who}")),
@@ -337,6 +338,7 @@ fn one_record_can_carry_two_versions_of_one_item() {
         "notes/a.md",
         Payload::Text {
             body: "one".to_owned(),
+            derivation: None,
         },
         None,
         "tool:text_write",
@@ -346,6 +348,7 @@ fn one_record_can_carry_two_versions_of_one_item() {
         "notes/a.md",
         Payload::TextAppend {
             addition: " two".to_owned(),
+            derivation: None,
         },
         None,
         "tool:text_append",

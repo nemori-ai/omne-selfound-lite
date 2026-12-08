@@ -123,8 +123,14 @@ pub fn canonical_batch(envelopes: &[Envelope]) -> Vec<CanonicalEnvelope> {
             item_id: envelope.item_id.clone(),
             path: envelope.path.clone(),
             payload: match &envelope.payload {
-                Payload::Text { body } => CanonicalPayload::Text { body: body.clone() },
-                Payload::TextAppend { addition } => CanonicalPayload::TextAppend {
+                Payload::Text {
+                    body,
+                    derivation: _,
+                } => CanonicalPayload::Text { body: body.clone() },
+                Payload::TextAppend {
+                    addition,
+                    derivation: _,
+                } => CanonicalPayload::TextAppend {
                     addition: addition.clone(),
                 },
                 Payload::Media {

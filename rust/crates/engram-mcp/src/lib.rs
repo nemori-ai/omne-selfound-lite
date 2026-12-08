@@ -283,7 +283,10 @@ fn write_of(tool: &str, arguments: Value) -> Result<Write, BoundaryError> {
             Ok(Write {
                 kind: MutationKind::TextPut,
                 path: request.path,
-                payload: Payload::Text { body: request.body },
+                payload: Payload::Text {
+                    body: request.body,
+                    derivation: None,
+                },
                 based_on: request.based_on,
                 operation_id: request.operation_id,
             })
@@ -298,6 +301,7 @@ fn write_of(tool: &str, arguments: Value) -> Result<Write, BoundaryError> {
                 path: request.path,
                 payload: Payload::TextAppend {
                     addition: request.addition,
+                    derivation: None,
                 },
                 based_on: None,
                 operation_id: request.operation_id,

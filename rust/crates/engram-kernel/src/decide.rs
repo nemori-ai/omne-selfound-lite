@@ -7,6 +7,11 @@
 //! The session keeps one view per path: the host's answer first, then what
 //! this batch's own effects left there. A path a delete or a move vacated is
 //! known to be empty, so a later envelope in the batch sees it free.
+//!
+//! Citations are another matter. A text written with a derivation claim is
+//! checked against the committed value of each cited version, and the
+//! session keeps those answers in a table of their own that the batch's
+//! effects never touch: a version this batch produced is not citable.
 
 use std::collections::BTreeMap;
 use std::num::NonZeroU64;
@@ -14,8 +19,9 @@ use std::num::NonZeroU64;
 use engram_contract::{ErrorCode, ItemId, Path, Version};
 
 use crate::{
-    ActiveModel, AtomicOp, Batch, Envelope, ItemValue, ItemView, MutationKind, Need, Node,
-    NodeValue, Payload, Settled, Step, Supplied, Verdict, Violation,
+    ActiveModel, AtomicOp, Batch, ByteSpan, Citation, CitationClaim, Derivation, DerivationClaim,
+    Envelope, ItemValue, ItemView, MutationKind, Need, Node, NodeValue, Payload, RangeUnit,
+    Settled, SourceRange, Step, Supplied, Verdict, Violation,
 };
 
 /// Open a decision session over a batch.
@@ -26,6 +32,7 @@ pub fn start(model: &ActiveModel, batch: &Batch) -> Session {
         index: 0,
         awaiting: None,
         views: BTreeMap::new(),
+        cited: BTreeMap::new(),
         effects: Vec::new(),
         settled: Vec::new(),
         violations: Vec::new(),
@@ -38,10 +45,13 @@ pub struct Session {
     envelopes: Vec<Envelope>,
     /// Next envelope that still needs a decision.
     index: usize,
-    /// The path whose view the host has been asked for, if any.
-    awaiting: Option<Path>,
+    /// What the host has been asked for, if anything.
+    awaiting: Option<Wanted>,
     /// What each known path holds now; `None` is an empty path.
     views: BTreeMap<Path, Option<ItemView>>,
+    /// The committed value of each cited (item, version); `None` is no
+    /// value. Written only from the host's answers.
+    cited: BTreeMap<(ItemId, u64), Option<ItemView>>,
     effects: Vec<AtomicOp>,
     settled: Vec<Settled>,
     violations: Vec<Violation>,
@@ -60,26 +70,61 @@ enum Settles {
     Unchanged { item_id: ItemId, version: Version },
 }
 
-/// Deciding an envelope either settles, is refused, or first needs the view
-/// of one more path.
-type Attempt = Result<Result<Settles, Violation>, Path>;
+/// What the session waits on the host for.
+#[derive(Clone, Debug)]
+enum Wanted {
+    Path(Path),
+    Version(ItemId, Version),
+}
+
+impl Wanted {
+    fn need(&self, domain: &str) -> Need {
+        match self {
+            Self::Path(path) => Need::ItemByPath {
+                domain: domain.to_owned(),
+                path: path.clone(),
+            },
+            Self::Version(item_id, version) => Need::ItemVersion {
+                item_id: item_id.clone(),
+                version: version.clone(),
+            },
+        }
+    }
+}
+
+/// Deciding an envelope either settles, is refused, or first needs one
+/// more answer from the host.
+type Attempt = Result<Result<Settles, Violation>, Wanted>;
 
 impl Session {
     /// Advance the session. Returns one more need, or the final verdict.
     pub fn step(&mut self, supplied: Supplied) -> Step {
-        if let Some(path) = self.awaiting.take() {
-            match supplied {
-                Supplied::Item(view) => {
+        if let Some(wanted) = self.awaiting.take() {
+            let refusal = match (supplied, wanted) {
+                (Supplied::Item(view), Wanted::Path(path)) => {
                     self.views.insert(path, view);
+                    None
                 }
-                Supplied::Missing => {
-                    self.violations.push(Violation {
-                        code: ErrorCode::Internal,
-                        path: self.envelopes[self.index].path.clone(),
-                        message: "the host could not supply the current item".to_owned(),
-                    });
-                    self.index += 1;
+                (Supplied::Item(view), Wanted::Version(item_id, version)) => {
+                    self.cited.insert((item_id, version.get()), view);
+                    None
                 }
+                (Supplied::Missing, _) => Some((
+                    ErrorCode::Internal,
+                    "the host could not supply the current item".to_owned(),
+                )),
+                (Supplied::Unreadable(reason), _) => Some((
+                    ErrorCode::Maintenance,
+                    format!("the store could not read what this write depends on: {reason}"),
+                )),
+            };
+            if let Some((code, message)) = refusal {
+                self.violations.push(Violation {
+                    code,
+                    path: self.envelopes[self.index].path.clone(),
+                    message,
+                });
+                self.index += 1;
             }
         }
         self.advance()
@@ -88,12 +133,10 @@ impl Session {
     fn advance(&mut self) -> Step {
         while self.index < self.envelopes.len() {
             match self.attempt(&self.envelopes[self.index]) {
-                Err(path) => {
-                    self.awaiting = Some(path.clone());
-                    return Step::Need(vec![Need::ItemByPath {
-                        domain: self.model.domain.clone(),
-                        path,
-                    }]);
+                Err(wanted) => {
+                    let need = wanted.need(&self.model.domain);
+                    self.awaiting = Some(wanted);
+                    return Step::Need(vec![need]);
                 }
                 Ok(Ok(settles)) => self.settle(settles),
                 Ok(Err(violation)) => self.violations.push(violation),
@@ -114,11 +157,55 @@ impl Session {
     }
 
     /// The view of a path, or the path itself when the host must be asked.
-    fn known(&self, path: &Path) -> Result<Option<&ItemView>, Path> {
+    fn known(&self, path: &Path) -> Result<Option<&ItemView>, Wanted> {
         match self.views.get(path) {
             Some(view) => Ok(view.as_ref()),
-            None => Err(path.clone()),
+            None => Err(Wanted::Path(path.clone())),
         }
+    }
+
+    /// The committed value at a cited version, or the version itself when
+    /// the host must be asked.
+    fn committed(&self, item_id: &ItemId, version: &Version) -> Result<Option<&ItemView>, Wanted> {
+        match self.cited.get(&(item_id.clone(), version.get())) {
+            Some(view) => Ok(view.as_ref()),
+            None => Err(Wanted::Version(item_id.clone(), version.clone())),
+        }
+    }
+
+    /// Check each citation of a claim against committed state, in request
+    /// order: first that the version has a value, then that its range lies
+    /// in it. The first failure is the answer.
+    fn ground(
+        &self,
+        envelope: &Envelope,
+        claim: &DerivationClaim,
+    ) -> Result<Result<(), Violation>, Wanted> {
+        for source in &claim.sources {
+            let Some(view) = self.committed(&source.item_id, &source.version)? else {
+                return Ok(Err(violation(
+                    envelope,
+                    ErrorCode::SourceNotFound,
+                    format!(
+                        "item {} has no value at version {}",
+                        String::from(source.item_id.clone()),
+                        source.version.get()
+                    ),
+                )));
+            };
+            if !within_source(source.range, &view.value) {
+                return Ok(Err(violation(
+                    envelope,
+                    ErrorCode::RangeInvalid,
+                    format!(
+                        "the range does not lie in item {} at version {}",
+                        String::from(source.item_id.clone()),
+                        source.version.get()
+                    ),
+                )));
+            }
+        }
+        Ok(Ok(()))
     }
 
     fn attempt(&self, envelope: &Envelope) -> Attempt {
@@ -176,10 +263,21 @@ impl Session {
                     vacates: Some(envelope.path.clone()),
                 })
             }
-            _ => decide_one(&self.model, envelope, current.cloned()).map(|node| Settles::Put {
-                node,
-                vacates: None,
-            }),
+            _ => {
+                let node = match decide_one(&self.model, envelope, current.cloned()) {
+                    Ok(node) => node,
+                    Err(refused) => return Ok(Err(refused)),
+                };
+                if let Some(claim) = claim_of(&envelope.payload)
+                    && let Err(refused) = self.ground(envelope, claim)?
+                {
+                    return Ok(Err(refused));
+                }
+                Ok(Settles::Put {
+                    node,
+                    vacates: None,
+                })
+            }
         })
     }
 
@@ -226,9 +324,114 @@ impl Session {
     }
 }
 
+fn claim_of(payload: &Payload) -> Option<&DerivationClaim> {
+    match payload {
+        Payload::Text { derivation, .. } | Payload::TextAppend { derivation, .. } => {
+            derivation.as_ref()
+        }
+        Payload::Media { .. } | Payload::Move { .. } | Payload::Delete => None,
+    }
+}
+
+/// Whether a citation's range lies in the cited value. Text is addressed
+/// only in bytes, on character boundaries; media in any unit, and only a
+/// byte range is checked against its size, since media is not decoded.
+fn within_source(range: Option<SourceRange>, value: &ItemValue) -> bool {
+    let Some(range) = range else {
+        return true;
+    };
+    match (value, range.unit()) {
+        (ItemValue::Text { body, .. }, RangeUnit::Bytes) => range.span().slice(body).is_some(),
+        (ItemValue::Text { .. }, RangeUnit::Ms | RangeUnit::Pages) => false,
+        (ItemValue::Media { size, .. }, RangeUnit::Bytes) => range.end() < *size,
+        (ItemValue::Media { .. }, RangeUnit::Ms | RangeUnit::Pages) => true,
+    }
+}
+
+/// The provenance a text value leaves after this call. `kept` is what the
+/// value keeps of the old provenance: nothing for a write, all of it for an
+/// append. A claim adds one record over `text`, the text of this call, which
+/// sits at byte `offset` of the new body. The count and each `at` are judged
+/// here, in that order; the citations themselves are grounded later, against
+/// committed state.
+fn provenance(
+    model: &ActiveModel,
+    envelope: &Envelope,
+    mut kept: Vec<Derivation>,
+    claim: Option<&DerivationClaim>,
+    text: &str,
+    offset: usize,
+) -> Result<Vec<Derivation>, Violation> {
+    let Some(claim) = claim else {
+        return Ok(kept);
+    };
+    let total = kept
+        .iter()
+        .map(|derivation| derivation.citations.len())
+        .sum::<usize>()
+        .saturating_add(claim.sources.len());
+    let limit = model.limits.sources_per_item;
+    if u64::try_from(total).map_or(true, |total| total > limit) {
+        return Err(violation(
+            envelope,
+            ErrorCode::TooManySources,
+            format!("the item would cite {total} sources; the limit is {limit}"),
+        ));
+    }
+    let citations = claim
+        .sources
+        .iter()
+        .map(|source| cited(envelope, source, text, offset))
+        .collect::<Result<Vec<_>, _>>()?;
+    kept.push(Derivation {
+        kind: claim.kind.clone(),
+        processor: claim.processor.clone(),
+        span: ByteSpan::covering(text, offset),
+        citations,
+    });
+    Ok(kept)
+}
+
+/// A citation as stored: its `at` checked against this call's text and
+/// moved to the position that text takes in the whole body.
+fn cited(
+    envelope: &Envelope,
+    source: &CitationClaim,
+    text: &str,
+    offset: usize,
+) -> Result<Citation, Violation> {
+    let at = match source.at {
+        None => None,
+        Some(at) => match at.slice(text).and_then(|_| at.shifted(offset)) {
+            Some(placed) => Some(placed),
+            None => {
+                return Err(violation(
+                    envelope,
+                    ErrorCode::RangeInvalid,
+                    format!(
+                        "at {}..={} does not lie on this call's {}-byte text",
+                        at.start(),
+                        at.end(),
+                        text.len()
+                    ),
+                ));
+            }
+        },
+    };
+    Ok(Citation {
+        item_id: source.item_id.clone(),
+        version: source.version.clone(),
+        range: source.range,
+        at,
+    })
+}
+
 fn node_value(value: &ItemValue) -> NodeValue {
     match value {
-        ItemValue::Text { body } => NodeValue::Text { body: body.clone() },
+        ItemValue::Text { body, derivations } => NodeValue::Text {
+            body: body.clone(),
+            derivations: derivations.clone(),
+        },
         ItemValue::Media {
             media_type,
             size,
@@ -245,7 +448,10 @@ fn node_value(value: &ItemValue) -> NodeValue {
 
 fn item_value(value: &NodeValue) -> ItemValue {
     match value {
-        NodeValue::Text { body } => ItemValue::Text { body: body.clone() },
+        NodeValue::Text { body, derivations } => ItemValue::Text {
+            body: body.clone(),
+            derivations: derivations.clone(),
+        },
         NodeValue::Media {
             media_type,
             size,
@@ -298,56 +504,17 @@ pub fn decide_one(
     current: Option<ItemView>,
 ) -> Result<Node, Violation> {
     match (&envelope.kind, &envelope.payload, current) {
-        (MutationKind::TextPut, Payload::Text { body }, None) => {
-            within_limit(model, envelope, body, "body is")?;
-            Ok(Node {
-                item_id: envelope.item_id.clone(),
-                path: envelope.path.clone(),
-                value: NodeValue::Text { body: body.clone() },
-                version: Version::from(NonZeroU64::MIN),
-            })
+        (MutationKind::TextPut, Payload::Text { body, derivation }, current) => {
+            put_text(model, envelope, body, derivation.as_ref(), current)
         }
-        (MutationKind::TextPut, Payload::Text { body }, Some(view)) => match view.value {
-            ItemValue::Media { .. } => Err(violation(
-                envelope,
-                ErrorCode::PathOccupied,
-                "the path holds media",
-            )),
-            ItemValue::Text { .. } => {
-                check_base(envelope, &view.version)?;
-                within_limit(model, envelope, body, "body is")?;
-                Ok(Node {
-                    item_id: view.item_id.clone(),
-                    path: envelope.path.clone(),
-                    value: NodeValue::Text { body: body.clone() },
-                    version: bump(&view.version),
-                })
-            }
-        },
-        (MutationKind::TextAppend, Payload::TextAppend { addition: _ }, None) => Err(violation(
-            envelope,
-            ErrorCode::NotFound,
-            "the path does not exist",
-        )),
-        (MutationKind::TextAppend, Payload::TextAppend { addition }, Some(view)) => {
-            match view.value {
-                ItemValue::Media { .. } => Err(violation(
-                    envelope,
-                    ErrorCode::WrongKind,
-                    "the path holds media, not text",
-                )),
-                ItemValue::Text { body } => {
-                    let appended = format!("{body}{addition}");
-                    within_limit(model, envelope, &appended, "the appended body would be")?;
-                    Ok(Node {
-                        item_id: view.item_id.clone(),
-                        path: envelope.path.clone(),
-                        value: NodeValue::Text { body: appended },
-                        version: bump(&view.version),
-                    })
-                }
-            }
-        }
+        (
+            MutationKind::TextAppend,
+            Payload::TextAppend {
+                addition,
+                derivation,
+            },
+            current,
+        ) => append_text(model, envelope, addition, derivation.as_ref(), current),
         (
             MutationKind::MediaPut,
             Payload::Media {
@@ -385,6 +552,82 @@ pub fn decide_one(
             ))
         }
     }
+}
+
+/// Write a whole text on the envelope's path: a first version where the path
+/// is free, the next version over text, a refusal over media. The value is
+/// replaced, provenance included.
+fn put_text(
+    model: &ActiveModel,
+    envelope: &Envelope,
+    body: &str,
+    claim: Option<&DerivationClaim>,
+    current: Option<ItemView>,
+) -> Result<Node, Violation> {
+    let (item_id, version) = match current {
+        None => (envelope.item_id.clone(), Version::from(NonZeroU64::MIN)),
+        Some(view) => match view.value {
+            ItemValue::Media { .. } => {
+                return Err(violation(
+                    envelope,
+                    ErrorCode::PathOccupied,
+                    "the path holds media",
+                ));
+            }
+            ItemValue::Text { .. } => {
+                check_base(envelope, &view.version)?;
+                (view.item_id, bump(&view.version))
+            }
+        },
+    };
+    within_limit(model, envelope, body, "body is")?;
+    let derivations = provenance(model, envelope, Vec::new(), claim, body, 0)?;
+    Ok(Node {
+        item_id,
+        path: envelope.path.clone(),
+        value: NodeValue::Text {
+            body: body.to_owned(),
+            derivations,
+        },
+        version,
+    })
+}
+
+/// Add text to the end of the text on the envelope's path. The provenance it
+/// found stays; a claim adds a record over the addition.
+fn append_text(
+    model: &ActiveModel,
+    envelope: &Envelope,
+    addition: &str,
+    claim: Option<&DerivationClaim>,
+    current: Option<ItemView>,
+) -> Result<Node, Violation> {
+    let Some(view) = current else {
+        return Err(violation(
+            envelope,
+            ErrorCode::NotFound,
+            "the path does not exist",
+        ));
+    };
+    let ItemValue::Text { body, derivations } = view.value else {
+        return Err(violation(
+            envelope,
+            ErrorCode::WrongKind,
+            "the path holds media, not text",
+        ));
+    };
+    let appended = format!("{body}{addition}");
+    within_limit(model, envelope, &appended, "the appended body would be")?;
+    let derivations = provenance(model, envelope, derivations, claim, addition, body.len())?;
+    Ok(Node {
+        item_id: view.item_id,
+        path: envelope.path.clone(),
+        value: NodeValue::Text {
+            body: appended,
+            derivations,
+        },
+        version: bump(&view.version),
+    })
 }
 
 /// Place a media value on the envelope's path: a first version where the path
@@ -451,6 +694,7 @@ mod tests {
             limits: Limits {
                 text_body_bytes: text_bytes,
                 media_bytes: 1024,
+                sources_per_item: 1024,
             },
             policy: Policy {
                 text_history: History::Versioned,
@@ -492,6 +736,7 @@ mod tests {
             MutationKind::TextPut,
             Payload::Text {
                 body: body.to_owned(),
+                derivation: None,
             },
             based_on,
         )
@@ -502,6 +747,7 @@ mod tests {
             MutationKind::TextAppend,
             Payload::TextAppend {
                 addition: addition.to_owned(),
+                derivation: None,
             },
             None,
         )
@@ -544,6 +790,7 @@ mod tests {
     fn text(body: &str) -> ItemValue {
         ItemValue::Text {
             body: body.to_owned(),
+            derivations: Vec::new(),
         }
     }
 
@@ -593,7 +840,8 @@ mod tests {
         assert_eq!(
             node.value,
             NodeValue::Text {
-                body: "hello".to_owned()
+                body: "hello".to_owned(),
+                derivations: Vec::new(),
             }
         );
         assert!(warnings.is_empty());
@@ -634,7 +882,8 @@ mod tests {
         assert_eq!(
             node.value,
             NodeValue::Text {
-                body: "new".to_owned()
+                body: "new".to_owned(),
+                derivations: Vec::new(),
             }
         );
     }
@@ -671,7 +920,8 @@ mod tests {
         assert_eq!(
             node.value,
             NodeValue::Text {
-                body: "hello world".to_owned()
+                body: "hello world".to_owned(),
+                derivations: Vec::new(),
             }
         );
         assert_eq!(node.version.get(), 2);
@@ -776,7 +1026,8 @@ mod tests {
         assert_eq!(
             put_node(&effects[1..]).value,
             NodeValue::Text {
-                body: "ab".to_owned()
+                body: "ab".to_owned(),
+                derivations: Vec::new(),
             }
         );
     }
