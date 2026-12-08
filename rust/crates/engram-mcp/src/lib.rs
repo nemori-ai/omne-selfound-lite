@@ -83,6 +83,11 @@ impl Runtime {
     }
 }
 
+/// What every session is told when it connects: what the store is, how it
+/// is addressed and what each tool is for. A constant, so it carries nothing
+/// that was stored and is the same for every tenant.
+pub const INSTRUCTIONS: &str = include_str!("../../../../contracts/engram/v1/instructions.md");
+
 /// The thirteen agent tools the contract declares.
 const EXPOSED_TOOLS: [&str; 13] = [
     "text_write",
@@ -611,6 +616,7 @@ fn to_value<T: serde::Serialize>(value: &T) -> Value {
 impl ServerHandler for EngramMcp {
     fn get_info(&self) -> ServerConfig {
         ServerConfig::new(ServerCapabilities::builder().enable_tools().build())
+            .with_instructions(INSTRUCTIONS)
     }
 
     fn list_tools(
@@ -729,5 +735,51 @@ mod tests {
             source.version.get() == 2
                 && source.at.is_some_and(|at| (at.start(), at.end()) == (0, 0))
         }));
+    }
+
+    // --- the session instructions (F-3) -----------------------------------
+
+    /// True when `name` stands in the text as a word of its own, not as a
+    /// piece of a longer identifier or word.
+    fn names(text: &str, name: &str) -> bool {
+        text.split(|c: char| !(c.is_ascii_alphanumeric() || c == '_'))
+            .any(|word| word == name)
+    }
+
+    fn face(tokens: &str) -> EngramMcp {
+        let runtime = Runtime::new(BTreeMap::new(), "http://127.0.0.1:1".to_owned(), 1);
+        EngramMcp::new(Arc::new(runtime), Tokens::from_json(tokens).unwrap())
+    }
+
+    #[test]
+    fn the_instructions_name_every_tool_on_the_face() {
+        let missing: Vec<_> = EXPOSED_TOOLS
+            .iter()
+            .filter(|tool| !names(INSTRUCTIONS, tool))
+            .collect();
+        assert!(
+            missing.is_empty(),
+            "not named in the instructions: {missing:?}"
+        );
+    }
+
+    #[test]
+    fn the_instructions_fit_in_two_kib() {
+        assert!(INSTRUCTIONS.len() <= 2048, "{} bytes", INSTRUCTIONS.len());
+        assert_ne!(INSTRUCTIONS.trim(), "");
+    }
+
+    #[test]
+    fn every_session_gets_the_same_instructions() {
+        let one = face(r#"{"tokens":{"a":{"tenant":"t1","subject":"x","verbs":["read"]}}}"#);
+        let two = face(r#"{"tokens":{"b":{"tenant":"t2","subject":"y","verbs":["write"]}}}"#);
+        let first = one.get_info().instructions;
+        assert_eq!(first.as_deref(), Some(INSTRUCTIONS));
+        assert_eq!(two.get_info().instructions, first);
+        assert_eq!(
+            one.get_info().instructions,
+            first,
+            "asking again changes nothing"
+        );
     }
 }

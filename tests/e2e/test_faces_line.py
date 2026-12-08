@@ -8,9 +8,10 @@ daemon then does, never against its own wording.
 from __future__ import annotations
 
 import json
+import re
 
 import pytest
-from support import Daemon, Mcp, build_binary
+from support import TOOLS, Daemon, Mcp, build_binary
 
 ACCESS_PATHS = [
     "by_path",
@@ -45,6 +46,36 @@ def described(client: Mcp, **arguments) -> dict:
 
 def path_status(description: dict) -> dict[str, dict]:
     return {path["name"]: path for path in description["access_paths"]}
+
+
+def names(text: str, name: str) -> bool:
+    return re.search(rf"(?<![A-Za-z0-9_]){re.escape(name)}(?![A-Za-z0-9_])", text) is not None
+
+
+# --- C20: the session instructions -------------------------------------------
+
+
+def test_every_session_is_told_what_the_store_is_and_names_every_tool(daemon):
+    """C20: instructions come with initialize, fit in 2 KiB and name each listed tool."""
+    client = Mcp(daemon.address)
+    instructions = client.server.get("instructions")
+    assert isinstance(instructions, str) and instructions.strip()
+    assert len(instructions.encode()) <= 2048
+    listed = [tool["name"] for tool in client.tools()]
+    assert listed == TOOLS
+    assert [tool for tool in listed if not names(instructions, tool)] == []
+
+
+def test_the_instructions_carry_nothing_that_was_stored(daemon):
+    """C20: byte-identical before and after writes, and for two tenants."""
+    before = Mcp(daemon.address).server["instructions"]
+    writer = Mcp(daemon.address)
+    for n in range(3):
+        writer.call("text_write", {"path": f"notes/{n}.md", "body": f"secret fact {n}"})
+    after = Mcp(daemon.address).server["instructions"]
+    other_tenant = Mcp(daemon.address, token="token-b").server["instructions"]
+    assert before == after == other_tenant
+    assert "secret fact" not in after and "notes/" not in after
 
 
 # --- C21: describe -------------------------------------------------------------
