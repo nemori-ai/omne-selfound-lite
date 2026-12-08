@@ -9,18 +9,21 @@
 //! version saying where in the log that version was committed. The values of
 //! past versions are not kept here; they stay in the log, at those positions.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 use engram_contract::{ItemId, OperationId, Path, Position, Receipt, Version};
 use serde::{Deserialize, Serialize};
 
 use crate::offset;
 use crate::ports::{LoadError, LogStore, StateError, StateStore};
-use crate::record::{AttributionRecord, LogRecord, RecordedEffect, RecordedValue};
+use crate::record::{
+    AttributionRecord, LogRecord, RecordedDerivation, RecordedEffect, RecordedValue,
+};
 
-/// The snapshot format. 2 added the version list; a snapshot of any other
+/// The snapshot format. 2 added the version list, 3 the provenance of each
+/// current text and the index of who cites whom; a snapshot of any other
 /// format is discarded and folded again from the log.
-pub const STATE_FORMAT: u32 = 2;
+pub const STATE_FORMAT: u32 = 3;
 const CATCH_UP_PAGE: usize = 256;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -45,6 +48,10 @@ pub struct StoredItem {
     pub version: Version,
     pub body: Option<String>,
     pub media: Option<StoredMedia>,
+    /// The provenance of the current text, in commit order; empty for a text
+    /// that is not derived and for media.
+    #[serde(default)]
+    pub derivations: Vec<RecordedDerivation>,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -102,6 +109,11 @@ pub struct CurrentState {
     /// The version list of every item that ever existed.
     pub history: BTreeMap<ItemId, ItemHistory>,
     pub receipts: BTreeMap<OperationId, StoredReceipt>,
+    /// Source item to the current items whose provenance cites it, at any
+    /// version. A fold of the log: it is the inverse of the current items'
+    /// provenance, and a source with no citer has no key.
+    #[serde(default)]
+    pub derived_by: BTreeMap<ItemId, BTreeSet<ItemId>>,
 }
 
 impl Default for CurrentState {
@@ -113,6 +125,7 @@ impl Default for CurrentState {
             items: BTreeMap::new(),
             history: BTreeMap::new(),
             receipts: BTreeMap::new(),
+            derived_by: BTreeMap::new(),
         }
     }
 }
@@ -201,7 +214,10 @@ impl CurrentState {
                     path,
                     version,
                 } => {
-                    self.items.remove(item_id);
+                    // A deleted item cites nothing; what cites it stays.
+                    if let Some(gone) = self.items.remove(item_id) {
+                        self.recite(item_id, &gone.derivations, &[]);
+                    }
                     self.free_path(path, item_id);
                     if let Some(history) = self.history.get_mut(item_id) {
                         history.rows.push(version_row(
@@ -237,7 +253,12 @@ impl CurrentState {
         version: &Version,
         value: &RecordedValue,
     ) -> (ItemKind, Change) {
-        let (kind, body, media) = stored_value(value);
+        let (kind, body, media, derivations) = stored_value(value);
+        let before = self
+            .items
+            .get(item_id)
+            .map_or_else(Vec::new, |item| item.derivations.clone());
+        self.recite(item_id, &before, &derivations);
         let change = match self.items.get(item_id).map(|item| item.path.clone()) {
             Some(old) if &old != path => {
                 self.free_path(&old, item_id);
@@ -255,6 +276,7 @@ impl CurrentState {
                 version: version.clone(),
                 body,
                 media,
+                derivations,
             },
         );
         self.items_by_path.insert(
@@ -266,6 +288,31 @@ impl CurrentState {
             },
         );
         (kind, change)
+    }
+
+    /// Move `item` in the index of citers from the sources `before` cites to
+    /// the sources `after` cites: first out of every old one, then into every
+    /// new one, so an item that keeps citing a source stays under it.
+    fn recite(
+        &mut self,
+        item: &ItemId,
+        before: &[RecordedDerivation],
+        after: &[RecordedDerivation],
+    ) {
+        for source in cited_sources(before) {
+            if let Some(citers) = self.derived_by.get_mut(&source) {
+                citers.remove(item);
+                if citers.is_empty() {
+                    self.derived_by.remove(&source);
+                }
+            }
+        }
+        for source in cited_sources(after) {
+            self.derived_by
+                .entry(source)
+                .or_default()
+                .insert(item.clone());
+        }
     }
 
     /// Free a path, but only if it still names this item.
@@ -286,10 +333,32 @@ impl CurrentState {
     }
 }
 
+/// Every item a set of provenance records cites.
+fn cited_sources(derivations: &[RecordedDerivation]) -> BTreeSet<ItemId> {
+    derivations
+        .iter()
+        .flat_map(|derivation| &derivation.citations)
+        .map(|citation| citation.item_id.clone())
+        .collect()
+}
+
+/// A stored value: kind, text body, media metadata, provenance.
+type Stored = (
+    ItemKind,
+    Option<String>,
+    Option<StoredMedia>,
+    Vec<RecordedDerivation>,
+);
+
 /// A recorded value as the current state keeps it.
-fn stored_value(value: &RecordedValue) -> (ItemKind, Option<String>, Option<StoredMedia>) {
+fn stored_value(value: &RecordedValue) -> Stored {
     match value {
-        RecordedValue::Text { body } => (ItemKind::Text, Some(body.clone()), None),
+        RecordedValue::Text { body, derivations } => (
+            ItemKind::Text,
+            Some(body.clone()),
+            None,
+            derivations.clone(),
+        ),
         RecordedValue::Media {
             media_type,
             size,
@@ -304,6 +373,7 @@ fn stored_value(value: &RecordedValue) -> (ItemKind, Option<String>, Option<Stor
                 digest: digest.clone(),
                 title: title.clone(),
             }),
+            Vec::new(),
         ),
     }
 }

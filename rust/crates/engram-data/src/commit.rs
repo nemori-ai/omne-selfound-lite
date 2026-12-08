@@ -10,19 +10,21 @@ use std::collections::HashMap;
 use std::sync::{Arc, RwLock};
 
 use engram_contract::{
-    OperationId, Position, Receipt, SubmitResult, TenantId, Violation as WireViolation, Warning,
-    WarningCode,
+    ItemId, OperationId, Path, Position, Receipt, SubmitResult, TenantId, Version,
+    Violation as WireViolation, Warning, WarningCode,
 };
 use engram_kernel::{
     ActiveModel, AtomicOp, Batch, ItemValue, ItemView, Need, NodeValue, Step, Supplied, Verdict,
     start,
 };
 
-use crate::current::CurrentState;
+use crate::current::{Change, CurrentState};
 use crate::ports::{ContentError, ContentStore, LogStore, StateStore};
 use crate::project::Projector;
+use crate::read::{current_value, past_value};
 use crate::record::{
-    AttributionRecord, LogRecord, RecordedEffect, RecordedValue, canonical_batch, fingerprint,
+    AttributionRecord, LogRecord, RecordedDerivation, RecordedEffect, RecordedValue,
+    canonical_batch, fingerprint,
 };
 
 /// Mints the item ids the kernel refuses to invent.
@@ -141,7 +143,7 @@ impl Committer {
                 message: "the current state lock is poisoned".to_owned(),
             };
         };
-        let verdict = decide(&self.model, batch, &state);
+        let verdict = self.decide(tenant, batch, &state);
         drop(state);
 
         let (effects, settled, violations) = match verdict {
@@ -204,6 +206,33 @@ impl Committer {
 
         let _ = &guard;
         SubmitResult::Applied { receipt }
+    }
+
+    /// The kernel's verdict on a batch, every need answered from committed
+    /// state: the current state, and the log for older versions.
+    fn decide(&self, tenant: &TenantId, batch: &Batch, state: &CurrentState) -> Verdict {
+        let committed = Committed {
+            state,
+            log: self.log.as_ref(),
+            tenant,
+        };
+        let mut session = start(&self.model, batch);
+        let mut reply = session.step(Supplied::Missing);
+        loop {
+            match reply {
+                Step::Need(needs) => {
+                    let supplied = match needs.first() {
+                        Some(Need::ItemByPath { path, .. }) => committed.at_path(path),
+                        Some(Need::ItemVersion { item_id, version }) => {
+                            committed.at_version(item_id, version)
+                        }
+                        None => Supplied::Missing,
+                    };
+                    reply = session.step(supplied);
+                }
+                Step::Done(verdict) => return verdict,
+            }
+        }
     }
 
     /// What an operation id that is already on the books answers: the recorded
@@ -353,57 +382,91 @@ fn io_violation(envelope: &engram_kernel::Envelope, error: &ContentError) -> Wir
     }
 }
 
-fn decide(model: &ActiveModel, batch: &Batch, state: &CurrentState) -> Verdict {
-    let mut session = start(model, batch);
-    let mut reply = session.step(Supplied::Missing);
-    loop {
-        match reply {
-            Step::Need(needs) => {
-                let supplied = match needs.first() {
-                    Some(need) => supply(state, need),
-                    None => Supplied::Missing,
-                };
-                reply = session.step(supplied);
-            }
-            Step::Done(verdict) => return verdict,
+/// What the kernel asks about, answered from committed state: the current
+/// state for paths and current versions, the log for older versions.
+struct Committed<'a> {
+    state: &'a CurrentState,
+    log: &'a dyn LogStore,
+    tenant: &'a TenantId,
+}
+
+impl Committed<'_> {
+    /// The current item at a path.
+    fn at_path(&self, path: &Path) -> Supplied {
+        let Some((reference, item)) = self.state.item_at(path) else {
+            return Supplied::Item(None);
+        };
+        match current_value(item).ok().as_ref().and_then(kernel_value) {
+            Some(value) => Supplied::Item(Some(ItemView {
+                item_id: reference.item_id.clone(),
+                version: reference.version.clone(),
+                value,
+            })),
+            None => Supplied::Missing,
+        }
+    }
+
+    /// The committed value of an item at one version. No such item, no such
+    /// version and a tombstone are all "no value". The current version comes
+    /// from the current state; an older one from the log at the position its
+    /// row names, and a log that cannot produce it is a store failure.
+    fn at_version(&self, item_id: &ItemId, version: &Version) -> Supplied {
+        let row = self.state.history.get(item_id).and_then(|history| {
+            history
+                .rows
+                .iter()
+                .find(|row| row.version.get() == version.get())
+        });
+        let Some(row) = row else {
+            return Supplied::Item(None);
+        };
+        if row.change == Change::Deleted {
+            return Supplied::Item(None);
+        }
+        let value = match self.state.items.get(item_id) {
+            Some(item) if item.version.get() == version.get() => current_value(item),
+            _ => past_value(self.log, self.tenant, item_id, row),
+        };
+        match value {
+            Ok(value) => match kernel_value(&value) {
+                Some(value) => Supplied::Item(Some(ItemView {
+                    item_id: item_id.clone(),
+                    version: version.clone(),
+                    value,
+                })),
+                None => Supplied::Unreadable(format!(
+                    "version {} of item {} does not read back as a value",
+                    version.get(),
+                    String::from(item_id.clone())
+                )),
+            },
+            Err(error) => Supplied::Unreadable(error.message),
         }
     }
 }
 
-fn supply(state: &CurrentState, need: &Need) -> Supplied {
-    match need {
-        Need::ItemByPath { path, .. } => match state.item_at(path) {
-            None => Supplied::Item(None),
-            Some((reference, item)) => Supplied::Item(Some(ItemView {
-                item_id: reference.item_id.clone(),
-                version: reference.version.clone(),
-                value: match item.kind {
-                    crate::current::ItemKind::Text => ItemValue::Text {
-                        body: item.body.clone().unwrap_or_default(),
-                        derivations: Vec::new(),
-                    },
-                    crate::current::ItemKind::Media => match media_value(item) {
-                        Some(value) => value,
-                        None => return Supplied::Missing,
-                    },
-                },
-            })),
+/// A recorded value as the kernel sees it. A value that does not read back,
+/// a digest or an interval that does not parse, is not guessed at.
+fn kernel_value(value: &RecordedValue) -> Option<ItemValue> {
+    Some(match value {
+        RecordedValue::Text { body, derivations } => ItemValue::Text {
+            body: body.clone(),
+            derivations: derivations
+                .iter()
+                .map(RecordedDerivation::to_kernel)
+                .collect::<Option<Vec<_>>>()?,
         },
-        // No committed version is supplied yet, so a write that cites one is
-        // refused rather than committed without its provenance.
-        Need::ItemVersion { .. } => Supplied::Missing,
-    }
-}
-
-/// A stored media item as the kernel sees it, metadata included. A stored
-/// item that cannot be read back as media is not guessed at.
-fn media_value(item: &crate::current::StoredItem) -> Option<ItemValue> {
-    let media = item.media.as_ref()?;
-    Some(ItemValue::Media {
-        media_type: media.media_type.clone(),
-        size: media.size,
-        digest: engram_contract::Digest::try_from(media.digest.clone()).ok()?,
-        title: media.title.clone(),
+        RecordedValue::Media {
+            media_type,
+            size,
+            digest,
+            title,
+        } => ItemValue::Media {
+            media_type: media_type.clone(),
+            size: *size,
+            digest: engram_contract::Digest::try_from(digest.clone()).ok()?,
+            title: title.clone(),
+        },
     })
 }
 
@@ -423,10 +486,10 @@ fn recorded_effect(effect: &AtomicOp) -> RecordedEffect {
             path: node.path.clone(),
             version: node.version.clone(),
             value: match &node.value {
-                NodeValue::Text {
-                    body,
-                    derivations: _,
-                } => RecordedValue::Text { body: body.clone() },
+                NodeValue::Text { body, derivations } => RecordedValue::Text {
+                    body: body.clone(),
+                    derivations: derivations.iter().map(RecordedDerivation::from).collect(),
+                },
                 NodeValue::Media {
                     media_type,
                     size,

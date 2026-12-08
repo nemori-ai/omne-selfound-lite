@@ -118,10 +118,11 @@ enum Admitted {
     Found(Box<Target>),
 }
 
-fn current_value(item: &StoredItem) -> Result<RecordedValue, ReadError> {
+pub(crate) fn current_value(item: &StoredItem) -> Result<RecordedValue, ReadError> {
     match item.kind {
         ItemKind::Text => Ok(RecordedValue::Text {
             body: item.body.clone().unwrap_or_default(),
+            derivations: item.derivations.clone(),
         }),
         ItemKind::Media => {
             let media = item
@@ -320,7 +321,7 @@ pub fn read_text_range(
             actual: TextReadResultActual::Media,
         });
     }
-    let RecordedValue::Text { body } = value_of(source, &target)? else {
+    let RecordedValue::Text { body, .. } = value_of(source, &target)? else {
         return Err(maintenance("a text version holds no text"));
     };
     let size = offset::wire(body.len());

@@ -20,7 +20,8 @@ use std::num::NonZeroU64;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, RwLock};
 
-use super::wire;
+use super::lineage::{Claim, Unit};
+use super::{Model, Op, PATHS, wire};
 use engram_contract::{
     Digest, ItemId, OperationId, Path, Position, Receipt, SubmitResult, TenantId, Version,
 };
@@ -31,7 +32,8 @@ use engram_data::ports::{
 use engram_data::record::LogRecord;
 use engram_data::{Committer, IdSource, load};
 use engram_kernel::{
-    ActiveModel, Attribution, Batch, Envelope, History, Limits, MutationKind, Payload, Policy,
+    ActiveModel, Attribution, Batch, ByteSpan, CitationClaim, DerivationClaim, Envelope, History,
+    Limits, MutationKind, Payload, Policy, RangeUnit, SourceRange,
 };
 
 pub(crate) fn tenant() -> TenantId {
@@ -220,12 +222,16 @@ impl IdSource for SeqIds {
 }
 
 pub(crate) fn model() -> ActiveModel {
+    model_with_limit(1024)
+}
+
+pub(crate) fn model_with_limit(sources_per_item: u64) -> ActiveModel {
     ActiveModel {
         domain: "default".to_owned(),
         limits: Limits {
             text_body_bytes: 1 << 20,
             media_bytes: 1 << 20,
-            sources_per_item: 1024,
+            sources_per_item,
         },
         policy: Policy {
             text_history: History::Versioned,
@@ -259,6 +265,11 @@ impl Default for Rig {
 
 impl Rig {
     pub(crate) fn new() -> Self {
+        Self::with_limit(1024)
+    }
+
+    /// A rig whose items may carry at most `sources_per_item` citations.
+    pub(crate) fn with_limit(sources_per_item: u64) -> Self {
         let log = Arc::new(MemLog::default());
         let states = Arc::new(MemStates::default());
         let current = load(&tenant(), log.as_ref(), states.as_ref()).unwrap();
@@ -267,7 +278,7 @@ impl Rig {
             Arc::<MemLog>::clone(&log),
             Arc::<MemStates>::clone(&states),
             Arc::new(MemContent::with_fixtures(super::MEDIA_COUNT)),
-            model(),
+            model_with_limit(sources_per_item),
             Arc::clone(&state),
             Arc::new(SeqIds::default()),
         );
@@ -308,12 +319,22 @@ impl Rig {
     }
 
     pub(crate) fn write(&self, at: &str, body: &str, based_on: Option<u64>) -> SubmitResult {
+        self.write_claimed(at, body, based_on, None)
+    }
+
+    pub(crate) fn write_claimed(
+        &self,
+        at: &str,
+        body: &str,
+        based_on: Option<u64>,
+        derivation: Option<DerivationClaim>,
+    ) -> SubmitResult {
         self.submit(self.envelope(
             MutationKind::TextPut,
             at,
             Payload::Text {
                 body: body.to_owned(),
-                derivation: None,
+                derivation,
             },
             based_on,
             "tool:text_write",
@@ -321,16 +342,63 @@ impl Rig {
     }
 
     pub(crate) fn append(&self, at: &str, addition: &str) -> SubmitResult {
+        self.append_claimed(at, addition, None)
+    }
+
+    pub(crate) fn append_claimed(
+        &self,
+        at: &str,
+        addition: &str,
+        derivation: Option<DerivationClaim>,
+    ) -> SubmitResult {
         self.submit(self.envelope(
             MutationKind::TextAppend,
             at,
             Payload::TextAppend {
                 addition: addition.to_owned(),
-                derivation: None,
+                derivation,
             },
             None,
             "tool:text_append",
         ))
+    }
+
+    /// Send one generated operation as a caller would. Bases and claims are
+    /// resolved against the model before it applies the operation; `ids`
+    /// maps model item numbers to the ids the committer minted.
+    pub(crate) fn drive(&self, model: &Model, ids: &[String], op: &Op) -> SubmitResult {
+        let claimed = |claim: &Option<Claim>| claim.as_ref().map(|c| derivation(model, ids, c));
+        match op {
+            Op::Write {
+                path,
+                body,
+                base,
+                derived_from,
+            } => self.write_claimed(
+                PATHS[*path],
+                body,
+                model.resolve_base(PATHS[*path], *base),
+                claimed(derived_from),
+            ),
+            Op::Append {
+                path,
+                addition,
+                derived_from,
+            } => self.append_claimed(PATHS[*path], addition, claimed(derived_from)),
+            Op::MediaWrite { path, media, base } => self.media_write(
+                PATHS[*path],
+                *media,
+                model.resolve_base(PATHS[*path], *base),
+            ),
+            Op::Move { from, to, base } => self.move_item(
+                PATHS[*from],
+                PATHS[*to],
+                model.resolve_base(PATHS[*from], *base),
+            ),
+            Op::Delete { path, base } => {
+                self.delete(PATHS[*path], model.resolve_base(PATHS[*path], *base))
+            }
+        }
     }
 
     pub(crate) fn media_write(
@@ -380,6 +448,38 @@ impl Rig {
 
     pub(crate) fn snapshot(&self) -> CurrentState {
         self.state.read().unwrap().clone()
+    }
+}
+
+/// A generated claim as the kernel takes it. A citation of an item the model
+/// has not handed out names an id nobody minted.
+fn derivation(model: &Model, ids: &[String], claim: &Claim) -> DerivationClaim {
+    let resolved = model.resolve(claim);
+    DerivationClaim {
+        kind: resolved.kind,
+        processor: resolved.processor,
+        sources: resolved
+            .sources
+            .iter()
+            .map(|citation| CitationClaim {
+                item_id: item_id(
+                    ids.get(citation.item)
+                        .map_or("never-minted", String::as_str),
+                ),
+                version: version(citation.version),
+                range: citation.range.map(|span| {
+                    let unit = match span.unit {
+                        Unit::Bytes => RangeUnit::Bytes,
+                        Unit::Ms => RangeUnit::Ms,
+                        Unit::Pages => RangeUnit::Pages,
+                    };
+                    SourceRange::new(unit, span.start, span.end).unwrap()
+                }),
+                at: citation
+                    .at
+                    .map(|(start, end)| ByteSpan::new(start, end).unwrap()),
+            })
+            .collect(),
     }
 }
 

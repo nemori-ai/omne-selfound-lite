@@ -157,7 +157,7 @@ fn collect_ops(record: &crate::record::LogRecord, ops: &mut Vec<IndexOp>) {
                 continue;
             }
         };
-        let RecordedValue::Text { body } = value else {
+        let RecordedValue::Text { body, .. } = value else {
             continue;
         };
         let passages = passages(body)

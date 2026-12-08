@@ -14,9 +14,7 @@ mod common;
 use std::sync::atomic::Ordering;
 
 use common::mem::{Rig, Stored, applied, attribution, item_id, path, tenant, version};
-use common::{
-    Change as ModelChange, Model, Op, Outcome, PATHS, SEEDS, STEPS, Vocabulary, generate, wire,
-};
+use common::{Change as ModelChange, Model, Outcome, SEEDS, STEPS, Vocabulary, generate, wire};
 use engram_contract::{Position, SubmitResult};
 use engram_data::current::{Change, CurrentState, STATE_FORMAT, VersionRow};
 use engram_data::ports::LoadError;
@@ -114,28 +112,6 @@ fn two_envelopes_in_one_record_keep_their_own_attribution() {
     }
 }
 
-fn drive(rig: &Rig, model: &Model, op: &Op) -> SubmitResult {
-    match op {
-        Op::Write {
-            path, body, base, ..
-        } => rig.write(PATHS[*path], body, model.resolve_base(PATHS[*path], *base)),
-        Op::Append { path, addition, .. } => rig.append(PATHS[*path], addition),
-        Op::MediaWrite { path, media, base } => rig.media_write(
-            PATHS[*path],
-            *media,
-            model.resolve_base(PATHS[*path], *base),
-        ),
-        Op::Move { from, to, base } => rig.move_item(
-            PATHS[*from],
-            PATHS[*to],
-            model.resolve_base(PATHS[*from], *base),
-        ),
-        Op::Delete { path, base } => {
-            rig.delete(PATHS[*path], model.resolve_base(PATHS[*path], *base))
-        }
-    }
-}
-
 /// After any sequence, every item's rows are numbered 1 to n, agree with the
 /// reference model on change and path, and the path table points at exactly
 /// the live items. Letting a write skip its row, or reuse a version, turns
@@ -148,7 +124,7 @@ fn any_sequence_leaves_contiguous_rows_that_match_the_model() {
         // Model item number to the item id the committer minted for it.
         let mut ids: Vec<String> = Vec::new();
         for (step, op) in generate(seed, STEPS, Vocabulary::Full).iter().enumerate() {
-            let result = drive(&rig, &model, op);
+            let result = rig.drive(&model, &ids, op);
             let expected = model.apply(op);
             let context = format!("seed {seed} step {step} {op:?}");
             match (&result, &expected) {
@@ -222,7 +198,7 @@ fn refolding_the_log_reproduces_the_running_state() {
         let rig = Rig::new();
         let mut model = Model::default();
         for op in &generate(seed, STEPS, Vocabulary::Full) {
-            drive(&rig, &model, op);
+            rig.drive(&model, &[], op);
             model.apply(op);
         }
         assert_eq!(
@@ -428,6 +404,7 @@ fn moved(id: &str, to: &str, at: u64, body: &str) -> engram_data::RecordedEffect
         version: version(at),
         value: engram_data::RecordedValue::Text {
             body: body.to_owned(),
+            derivations: Vec::new(),
         },
     }
 }

@@ -39,6 +39,7 @@ fn item(state: &mut CurrentState, name: &str, body: &str, version: u64) {
             version,
             body: Some(body.to_owned()),
             media: None,
+            derivations: Vec::new(),
         },
     );
 }

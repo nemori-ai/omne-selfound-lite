@@ -257,6 +257,7 @@ fn a_text_record_becomes_passages_at_the_new_watermark() {
             version: Version::from(std::num::NonZeroU64::new(1).unwrap()),
             value: engram_data::record::RecordedValue::Text {
                 body: "one\n\ntwo".to_owned(),
+                derivations: Vec::new(),
             },
         });
     assert_eq!(engram_data::passages("one\n\ntwo").len(), 2);
