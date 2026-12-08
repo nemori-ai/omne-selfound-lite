@@ -20,7 +20,7 @@ use tantivy::schema::{
     FAST, IndexRecordOption, STORED, STRING, Schema, TextFieldIndexing, TextOptions, Value,
 };
 use tantivy::tokenizer::{TextAnalyzer, Token, TokenStream, Tokenizer};
-use tantivy::{Index, IndexReader, IndexWriter, TantivyDocument, Term, doc};
+use tantivy::{Index, IndexReader, IndexWriter, ReloadPolicy, TantivyDocument, Term, doc};
 
 pub mod analysis;
 
@@ -105,8 +105,14 @@ impl TenantHandle {
         let writer = index
             .writer_with_num_threads(1, WRITER_BUDGET_BYTES)
             .map_err(|error| IndexError::Io(error.to_string()))?;
+        // Every commit here reloads the reader itself, so no watcher thread
+        // is started. A watcher outlives a dropped handle and keeps touching
+        // the directory, which made removing it during a reset fail now and
+        // then ("Directory not empty").
         let reader = index
-            .reader()
+            .reader_builder()
+            .reload_policy(ReloadPolicy::Manual)
+            .try_into()
             .map_err(|error| IndexError::Io(error.to_string()))?;
         Ok(Self {
             index,
@@ -261,9 +267,10 @@ impl KeywordIndex for TantivyIndex {
         })
     }
 
-    /// The directory is made again from nothing, so the empty index has this
-    /// backend's current field table, whatever table the old one was built
-    /// under.
+    /// Leave an empty index under this fingerprint and the current field
+    /// table. An index already built under the current table is emptied in
+    /// place; one built under another table (an older program's) is made
+    /// again from nothing.
     fn reset(&self, tenant: &TenantId, fingerprint: &str) -> Result<(), IndexError> {
         let key = tenant.to_string();
         let directory = self.root.join(&key).join("index").join("keyword");
@@ -271,19 +278,27 @@ impl KeywordIndex for TantivyIndex {
             .tenants
             .lock()
             .map_err(|_| IndexError::Corrupt("the tenant map lock is poisoned".to_owned()))?;
-        // The open handle holds the directory's writer lock; it goes first.
-        tenants.remove(&key);
-        match std::fs::remove_dir_all(&directory) {
-            Ok(()) => {}
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
-            Err(error) => return Err(IndexError::Io(error.to_string())),
-        }
-        let handle = TenantHandle::open(&directory)?;
+        let handle = match tenants.remove(&key) {
+            Some(handle) => handle,
+            None => TenantHandle::open(&directory)?,
+        };
+        let handle = if handle.index.schema() == schema() {
+            handle
+        } else {
+            // The reader started no watcher, so once the handle is dropped
+            // nothing writes into the directory any more.
+            drop(handle);
+            // The handle was opened from this directory, so it is there.
+            std::fs::remove_dir_all(&directory)
+                .map_err(|error| IndexError::Io(error.to_string()))?;
+            TenantHandle::open(&directory)?
+        };
         {
             let mut writer = handle
                 .writer
                 .lock()
                 .map_err(|_| IndexError::Corrupt("the writer lock is poisoned".to_owned()))?;
+            writer.delete_all_documents().map_err(io)?;
             let mark = IndexMark {
                 watermark: Position::from(0u64),
                 fingerprint: fingerprint.to_owned(),

@@ -90,6 +90,20 @@ fn mixed(directory: &FsPath) -> TantivyIndex {
     index
 }
 
+/// A tenant directory holding the keyword index the third run's program
+/// built, under the previous field table.
+fn previous_table_index(directory: &FsPath) -> TantivyIndex {
+    let old = FsPath::new(env!("CARGO_MANIFEST_DIR"))
+        .join("../../../tests/e2e/fixtures/third-slice-data/data/tenant-a/index/keyword");
+    let target = directory.join("tenant-a/index/keyword");
+    std::fs::create_dir_all(&target).unwrap();
+    for entry in std::fs::read_dir(&old).unwrap() {
+        let entry = entry.unwrap();
+        std::fs::copy(entry.path(), target.join(entry.file_name())).unwrap();
+    }
+    TantivyIndex::new(directory)
+}
+
 #[test]
 fn each_origin_returns_only_itself_and_the_totals_add_up() {
     let directory = tempfile::tempdir().unwrap();
@@ -131,16 +145,7 @@ fn a_replaced_item_moves_to_the_origin_of_its_new_passages() {
 #[test]
 fn an_index_built_under_the_previous_field_table_is_rebuilt_by_reset() {
     let directory = tempfile::tempdir().unwrap();
-    let old = FsPath::new(env!("CARGO_MANIFEST_DIR"))
-        .join("../../../tests/e2e/fixtures/third-slice-data/data/tenant-a/index/keyword");
-    let target = directory.path().join("tenant-a/index/keyword");
-    std::fs::create_dir_all(&target).unwrap();
-    for entry in std::fs::read_dir(&old).unwrap() {
-        let entry = entry.unwrap();
-        std::fs::copy(entry.path(), target.join(entry.file_name())).unwrap();
-    }
-
-    let index = TantivyIndex::new(directory.path());
+    let index = previous_table_index(directory.path());
     let found = index.mark(&tenant()).unwrap().unwrap();
     assert!(
         found.fingerprint.starts_with("passages-v1"),
@@ -172,16 +177,61 @@ fn a_reset_before_any_other_use_starts_an_empty_index() {
     );
 }
 
-/// A directory that cannot be removed is an error, never an old directory
-/// quietly reopened under the new fingerprint.
+/// An index of the previous field table whose directory cannot be removed
+/// is an error, never the old directory quietly reopened under the new
+/// fingerprint.
 #[test]
 fn a_reset_that_cannot_remove_the_old_directory_is_an_error() {
     use std::os::unix::fs::PermissionsExt;
     let directory = tempfile::tempdir().unwrap();
-    let index = mixed(directory.path());
+    let index = previous_table_index(directory.path());
     let parent = directory.path().join("tenant-a/index");
     std::fs::set_permissions(&parent, std::fs::Permissions::from_mode(0o555)).unwrap();
     let outcome = index.reset(&tenant(), "passages-v2:test");
     std::fs::set_permissions(&parent, std::fs::Permissions::from_mode(0o755)).unwrap();
     assert!(outcome.is_err(), "{outcome:?}");
+}
+
+/// The upgrade path, repeated: an index under the previous field table is
+/// opened, then made again. Removing a directory that a dropped handle's
+/// threads still write into fails now and then; this catches it.
+#[test]
+fn rebuilding_an_index_of_the_previous_field_table_succeeds_every_time() {
+    let mut failures = Vec::new();
+    for attempt in 0..100 {
+        let directory = tempfile::tempdir().unwrap();
+        let index = previous_table_index(directory.path());
+        assert!(index.mark(&tenant()).unwrap().is_some());
+        if let Err(error) = index.reset(&tenant(), "passages-v2:test") {
+            failures.push((attempt, format!("{error:?}")));
+        }
+    }
+    assert!(
+        failures.is_empty(),
+        "{} of 100 rebuilds failed: {:?}",
+        failures.len(),
+        &failures[..failures.len().min(3)]
+    );
+}
+
+/// Startup asks for the mark (which opens the directory) and then resets it
+/// when there is no usable mark. That sequence must succeed every time: a
+/// failed reset leaves the process serving an empty index.
+#[test]
+fn opening_then_resetting_a_fresh_directory_succeeds_every_time() {
+    let mut failures = Vec::new();
+    for attempt in 0..200 {
+        let directory = tempfile::tempdir().unwrap();
+        let index = TantivyIndex::new(directory.path());
+        assert!(index.mark(&tenant()).unwrap().is_none());
+        if let Err(error) = index.reset(&tenant(), "passages-v2:test") {
+            failures.push((attempt, format!("{error:?}")));
+        }
+    }
+    assert!(
+        failures.is_empty(),
+        "{} of 200 resets failed: {:?}",
+        failures.len(),
+        &failures[..failures.len().min(3)]
+    );
 }
