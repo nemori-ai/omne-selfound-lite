@@ -287,35 +287,15 @@ fn claim_of(derived_from: Option<DerivedFrom>) -> Result<Option<DerivationClaim>
             "`derived_from.sources` must name at least one source".to_owned(),
         ));
     }
-    let reversed =
-        |field: &str| BoundaryError::InvalidRequest(format!("`{field}` starts after it ends"));
     let sources = claim
         .sources
         .into_iter()
         .map(|source| {
-            let range = match source.range {
-                None => None,
-                Some(range) => {
-                    let unit = match range.unit {
-                        engram_contract::SourceRangeUnit::Bytes => RangeUnit::Bytes,
-                        engram_contract::SourceRangeUnit::Ms => RangeUnit::Ms,
-                        engram_contract::SourceRangeUnit::Pages => RangeUnit::Pages,
-                    };
-                    Some(
-                        SourceRange::new(unit, range.start, range.end)
-                            .ok_or_else(|| reversed("range"))?,
-                    )
-                }
-            };
-            let at = match source.at {
-                None => None,
-                Some(at) => Some(ByteSpan::new(at.start, at.end).ok_or_else(|| reversed("at"))?),
-            };
             Ok(engram_kernel::CitationClaim {
                 item_id: source.item_id,
                 version: source.version,
-                range,
-                at,
+                range: source.range.as_ref().map(source_range).transpose()?,
+                at: source.at.as_ref().map(byte_span).transpose()?,
             })
         })
         .collect::<Result<Vec<_>, BoundaryError>>()?;
@@ -324,6 +304,23 @@ fn claim_of(derived_from: Option<DerivedFrom>) -> Result<Option<DerivationClaim>
         processor: String::from(claim.processor),
         sources,
     }))
+}
+
+fn source_range(range: &engram_contract::SourceRange) -> Result<SourceRange, BoundaryError> {
+    let unit = match range.unit {
+        engram_contract::SourceRangeUnit::Bytes => RangeUnit::Bytes,
+        engram_contract::SourceRangeUnit::Ms => RangeUnit::Ms,
+        engram_contract::SourceRangeUnit::Pages => RangeUnit::Pages,
+    };
+    SourceRange::new(unit, range.start, range.end).ok_or_else(|| reversed("range"))
+}
+
+fn byte_span(at: &engram_contract::ByteRange) -> Result<ByteSpan, BoundaryError> {
+    ByteSpan::new(at.start, at.end).ok_or_else(|| reversed("at"))
+}
+
+fn reversed(field: &str) -> BoundaryError {
+    BoundaryError::InvalidRequest(format!("`{field}` starts after it ends"))
 }
 
 /// The write one write tool's arguments ask for.
