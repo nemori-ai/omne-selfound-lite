@@ -11,15 +11,15 @@ use std::sync::{Arc, RwLock};
 use engram_boundary::{BoundaryError, Principal, Tokens, Verb, authorize};
 use engram_contract::{
     DerivedFrom, ErrorCode, ItemDeleteRequest, ItemHistoryRequest, ItemId, ItemLineageRequest,
-    ItemListRequest, ItemListResult, ItemMoveRequest, MediaPutRequest, MediaRangeRequest,
-    MediaStatRequest, SearchRequest, SearchRequestMatch, SearchRequestMode, TOOL_SCHEMAS,
-    TextAppendRequest, TextPutRequest, TextReadRequest, TextReadResult,
+    ItemListRequest, ItemMoveRequest, MediaPutRequest, MediaRangeRequest, MediaStatRequest,
+    SearchRequest, SearchRequestMatch, SearchRequestMode, TOOL_SCHEMAS, TextAppendRequest,
+    TextPutRequest, TextReadRequest,
 };
 use engram_data::lineage::item_lineage;
 use engram_data::{
-    Address, Committer, CurrentState, KeywordRequest, LiteralQuery, LogStore, Projector, Source,
-    list_items, list_versions, read_media_range, read_text_range, search_keyword, search_literal,
-    stat_media,
+    Address, Committer, CurrentState, KeywordRequest, LiteralQuery, LogStore, Projector, ReadError,
+    Source, list_items, list_versions, read_media_range, read_text_range, search_keyword,
+    search_literal, stat_media,
 };
 use engram_kernel::{
     Attribution, Batch, ByteSpan, DerivationClaim, Envelope, MutationKind, Payload, RangeUnit,
@@ -188,30 +188,26 @@ impl EngramMcp {
         match tool {
             "text_read" => {
                 let request: TextReadRequest = parse(arguments)?;
-                let result: TextReadResult = read_text_range(
+                answered(read_text_range(
                     &source,
                     &address(request.path, request.item_id, request.version)?,
                     request.start,
                     request.end,
                     request.at_least.as_ref(),
-                )
-                .map_err(|error| BoundaryError::Named(error.code, error.message))?;
-                Ok(to_value(&result))
+                ))
             }
             "search" => search(runtime, tenant, &parse(arguments)?),
             "media_stat" => {
                 let request: MediaStatRequest = parse(arguments)?;
-                let result = stat_media(
+                answered(stat_media(
                     &source,
                     &address(request.path, request.item_id, request.version)?,
                     request.at_least.as_ref(),
-                )
-                .map_err(|error| BoundaryError::Named(error.code, error.message))?;
-                Ok(to_value(&result))
+                ))
             }
             "media_read" => {
                 let request: MediaRangeRequest = parse(arguments)?;
-                let result = read_media_range(
+                answered(read_media_range(
                     &source,
                     &address(request.path, request.item_id, request.version)?,
                     request.start,
@@ -219,16 +215,12 @@ impl EngramMcp {
                     request.at_least.as_ref(),
                     &self.runtime.content_base,
                     self.runtime.range_limit,
-                )
-                .map_err(|error| BoundaryError::Named(error.code, error.message))?;
-                Ok(to_value(&result))
+                ))
             }
             "item_list" => {
                 let request: ItemListRequest = parse(arguments)?;
-                let state = runtime.state.read().map_err(|_| {
-                    BoundaryError::InvalidRequest("the current state lock is poisoned".to_owned())
-                })?;
-                let result: ItemListResult = list_items(
+                let state = current(runtime)?;
+                answered(list_items(
                     &state,
                     request
                         .prefix
@@ -242,41 +234,51 @@ impl EngramMcp {
                     request.cursor.as_ref(),
                     request.limit.map(std::num::NonZero::get),
                     request.at_least.as_ref(),
-                )
-                .map_err(|error| BoundaryError::Named(error.code, error.message))?;
-                Ok(to_value(&result))
+                ))
             }
             "item_history" => {
                 let request: ItemHistoryRequest = parse(arguments)?;
-                let state = runtime.state.read().map_err(|_| {
-                    BoundaryError::InvalidRequest("the current state lock is poisoned".to_owned())
-                })?;
-                let result = list_versions(
+                let state = current(runtime)?;
+                answered(list_versions(
                     &state,
                     &address(request.path, request.item_id, None)?,
                     request.cursor.as_ref(),
                     request.limit.map(std::num::NonZero::get),
                     request.at_least.as_ref(),
-                )
-                .map_err(|error| BoundaryError::Named(error.code, error.message))?;
-                Ok(to_value(&result))
+                ))
             }
             "item_lineage" => {
                 let request: ItemLineageRequest = parse(arguments)?;
-                let result = item_lineage(
+                answered(item_lineage(
                     &source,
                     &address(request.path, request.item_id, request.version)?,
                     request.direction,
                     request.cursor.as_deref(),
                     request.limit.map(std::num::NonZero::get),
                     request.at_least.as_ref(),
-                )
-                .map_err(|error| BoundaryError::Named(error.code, error.message))?;
-                Ok(to_value(&result))
+                ))
             }
             other => Err(unknown_tool(other)),
         }
     }
+}
+
+/// A read face answer on the wire: the served shape, or the face's named
+/// refusal carrying the read face's code.
+fn answered<T: serde::Serialize>(result: Result<T, ReadError>) -> Result<Value, BoundaryError> {
+    result
+        .map(|served| to_value(&served))
+        .map_err(|error| BoundaryError::Named(error.code, error.message))
+}
+
+/// The tenant's committed state, read-locked.
+fn current(
+    runtime: &TenantRuntime,
+) -> Result<std::sync::RwLockReadGuard<'_, CurrentState>, BoundaryError> {
+    runtime
+        .state
+        .read()
+        .map_err(|_| BoundaryError::InvalidRequest("the current state lock is poisoned".to_owned()))
 }
 
 fn unknown_tool(tool: &str) -> BoundaryError {
@@ -412,9 +414,7 @@ fn search(
         ));
     }
     let limit = request.limit.map_or(10, std::num::NonZero::get);
-    let state = runtime.state.read().map_err(|_| {
-        BoundaryError::InvalidRequest("the current state lock is poisoned".to_owned())
-    })?;
+    let state = current(runtime)?;
     let result = match mode {
         SearchRequestMode::Literal => search_literal(
             &state,
@@ -449,9 +449,8 @@ fn search(
                 request.at_least.as_ref(),
             )
         }
-    }
-    .map_err(|error| BoundaryError::Named(error.code, error.message))?;
-    Ok(to_value(&result))
+    };
+    answered(result)
 }
 
 /// Parse the address of a read. A path names the current item there; an
