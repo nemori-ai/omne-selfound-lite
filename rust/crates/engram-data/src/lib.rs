@@ -6,7 +6,7 @@
 pub mod commit;
 pub mod current;
 pub mod locate;
-mod offset;
+pub mod offset;
 pub mod passage;
 pub mod ports;
 pub mod project;

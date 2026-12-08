@@ -1,10 +1,11 @@
 //! Offsets live in two widths: `usize` in memory and `u64` on the wire.
 //!
 //! Every crossing goes through one of these functions, so a width that does
-//! not fit has one named outcome instead of a silent truncation.
+//! not fit has one named outcome instead of a silent truncation. The storage
+//! and index backends cross the same line and use the same two conversions.
 
 /// An in-memory length or offset as a wire offset.
-pub(crate) fn wire(offset: usize) -> u64 {
+pub fn wire(offset: usize) -> u64 {
     u64::try_from(offset).expect("usize is at most 64 bits wide on every supported target")
 }
 
@@ -15,7 +16,7 @@ pub(crate) fn index(offset: u64) -> Option<usize> {
 
 /// A wire count as an in-memory bound. A count this target cannot address
 /// bounds nothing, so it saturates.
-pub(crate) fn bound(count: u64) -> usize {
+pub fn bound(count: u64) -> usize {
     usize::try_from(count).unwrap_or(usize::MAX)
 }
 
