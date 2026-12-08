@@ -146,7 +146,7 @@ fn tenant() -> TenantId {
 #[test]
 fn a_failed_advance_is_a_warning_and_three_in_a_row_are_degraded() {
     let index = Arc::new(FakeIndex::default());
-    let projector = Projector::new(index.clone());
+    let projector = Projector::new(Arc::<FakeIndex>::clone(&index));
     let log = FakeLog {
         records: vec![record(1)],
     };
@@ -192,7 +192,7 @@ fn a_foreign_fingerprint_resets_before_advancing() {
         watermark: Position::from(1u64),
         fingerprint: "another-analysis".to_owned(),
     });
-    let projector = Projector::new(index.clone());
+    let projector = Projector::new(Arc::<FakeIndex>::clone(&index));
     let log = FakeLog {
         records: vec![record(1), record(2)],
     };
@@ -219,7 +219,7 @@ fn an_index_ahead_of_the_log_is_reset_rather_than_trusted() {
         watermark: Position::from(9u64),
         fingerprint: "passages-v1:fake".to_owned(),
     });
-    let projector = Projector::new(index.clone());
+    let projector = Projector::new(Arc::<FakeIndex>::clone(&index));
     let log = FakeLog {
         records: vec![record(1)],
     };
@@ -238,7 +238,7 @@ fn the_fingerprint_names_the_passage_rule_and_analysis() {
 #[test]
 fn reset_leaves_the_projector_fingerprint_at_zero() {
     let index = Arc::new(FakeIndex::default());
-    let projector = Projector::new(index.clone());
+    let projector = Projector::new(Arc::<FakeIndex>::clone(&index));
     projector.reset(&tenant()).unwrap();
     let mark = index.mark.lock().unwrap().clone().unwrap();
     assert_eq!(mark.watermark.0, 0);
@@ -248,7 +248,7 @@ fn reset_leaves_the_projector_fingerprint_at_zero() {
 #[test]
 fn a_text_record_becomes_passages_at_the_new_watermark() {
     let index = Arc::new(FakeIndex::default());
-    let projector = Projector::new(index.clone());
+    let projector = Projector::new(Arc::<FakeIndex>::clone(&index));
     let mut text = record(1);
     text.effects
         .push(engram_data::record::RecordedEffect::PutNode {
@@ -275,7 +275,7 @@ fn a_text_record_becomes_passages_at_the_new_watermark() {
 #[test]
 fn readiness_is_stale_exactly_when_the_mark_lags_or_a_strike_stands() {
     let index = Arc::new(FakeIndex::default());
-    let projector = Projector::new(index.clone());
+    let projector = Projector::new(Arc::<FakeIndex>::clone(&index));
     let state = CurrentState {
         watermark: Position::from(3u64),
         ..CurrentState::default()
@@ -324,7 +324,7 @@ fn readiness_is_stale_exactly_when_the_mark_lags_or_a_strike_stands() {
 
     // An empty state with no mark is only ready when no strike stands.
     let empty_index = Arc::new(FakeIndex::default());
-    let empty_projector = Projector::new(empty_index.clone());
+    let empty_projector = Projector::new(Arc::<FakeIndex>::clone(&empty_index));
     *empty_index.failing.lock().unwrap() = true;
     empty_projector.after_commit(
         &tenant(),

@@ -54,11 +54,11 @@ fn harness_with(text_bytes: u64) -> Harness {
     let current = load(&tenant(TENANT), log.as_ref(), states.as_ref()).unwrap();
     let state = Arc::new(RwLock::new(current));
     let committer = Committer::new(
-        log.clone(),
-        states.clone(),
+        Arc::<FileLog>::clone(&log),
+        Arc::<FileState>::clone(&states),
         Arc::new(FileContent::new(dir.path())),
         model(text_bytes),
-        state.clone(),
+        Arc::clone(&state),
         Arc::new(UuidIds),
     );
     Harness {
@@ -86,7 +86,7 @@ fn reopen(harness: &Harness) -> (Committer, Arc<RwLock<CurrentState>>) {
         states,
         Arc::new(FileContent::new(harness.dir.path())),
         model(1024),
-        state.clone(),
+        Arc::clone(&state),
         Arc::new(UuidIds),
     );
     (committer, state)
@@ -512,11 +512,11 @@ fn two_tenants_cannot_see_or_overwrite_each_other() {
         load(&other, harness.log.as_ref(), harness.states.as_ref()).unwrap(),
     ));
     let other_committer = Committer::new(
-        harness.log.clone(),
-        harness.states.clone(),
+        Arc::<FileLog>::clone(&harness.log),
+        Arc::<FileState>::clone(&harness.states),
         Arc::new(FileContent::new(harness.dir.path())),
         model(1024),
-        other_state.clone(),
+        Arc::clone(&other_state),
         Arc::new(UuidIds),
     );
     let result = other_committer.submit(
@@ -744,7 +744,7 @@ fn a_move_and_a_delete_land_and_survive_a_restart() {
         [engram_data::RecordedEffect::DeleteNode { .. }]
     ));
 
-    for state in [harness.state.clone(), reopen(&harness).1] {
+    for state in [Arc::clone(&harness.state), reopen(&harness).1] {
         let current = state.read().unwrap();
         assert!(current.item_at(&path("notes/a.md")).is_none());
         assert!(current.item_at(&path("notes/b.md")).is_none());

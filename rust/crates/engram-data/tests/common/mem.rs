@@ -262,11 +262,11 @@ impl Rig {
         let current = load(&tenant(), log.as_ref(), states.as_ref()).unwrap();
         let state = Arc::new(RwLock::new(current));
         let committer = Committer::new(
-            log.clone(),
-            states.clone(),
+            Arc::<MemLog>::clone(&log),
+            Arc::<MemStates>::clone(&states),
             Arc::new(MemContent::with_fixtures(super::MEDIA_COUNT)),
             model(),
-            state.clone(),
+            Arc::clone(&state),
             Arc::new(SeqIds::default()),
         );
         Self {

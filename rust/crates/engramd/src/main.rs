@@ -87,15 +87,15 @@ async fn run() -> Result<(), String> {
             .map_err(|error| format!("cannot load tenant {tenant_id}: {error:?}"))?;
         let state = Arc::new(RwLock::new(current));
         let mut committer = Committer::new(
-            log.clone(),
-            states.clone(),
-            content.clone(),
+            Arc::<FileLog>::clone(&log),
+            Arc::<FileState>::clone(&states),
+            Arc::<FileContent>::clone(&content),
             model.clone(),
-            state.clone(),
+            Arc::clone(&state),
             Arc::new(UuidIds),
         );
         if let Some(projector) = &projector {
-            committer.set_projector(projector.clone());
+            committer.set_projector(Arc::clone(projector));
             // Startup catch-up: serve only after the side-band has folded the
             // whole log. A failure leaves it stale rather than blocking.
             let _ = projector.project(&tenant, log.as_ref(), current_head(&state));
@@ -105,7 +105,7 @@ async fn run() -> Result<(), String> {
             Arc::new(TenantRuntime {
                 committer,
                 state,
-                log: log.clone(),
+                log: Arc::<FileLog>::clone(&log),
                 projector: projector.clone(),
             }),
         );
@@ -113,13 +113,13 @@ async fn run() -> Result<(), String> {
     let runtime = Arc::new(Runtime::new(tenants, content_base, range_bytes));
     let content_state = ContentState {
         tokens: tokens.clone(),
-        content: content.clone(),
+        content: Arc::<FileContent>::clone(&content),
         max_bytes: media_bytes,
     };
     let tokens = tokens.clone();
 
     let service: StreamableHttpService<EngramMcp, LocalSessionManager> = StreamableHttpService::new(
-        move || Ok(EngramMcp::new(runtime.clone(), tokens.clone())),
+        move || Ok(EngramMcp::new(Arc::clone(&runtime), tokens.clone())),
         Arc::new(LocalSessionManager::default()),
         StreamableHttpServerConfig::default(),
     );
