@@ -94,6 +94,7 @@ def test_describe_names_the_caller_and_lists_the_face_it_is_served_on(daemon):
         tool["name"] for tool in client.tools()
     ]
     assert all(tool["summary"] for tool in description["tools"])
+    assert "bare name" in description["tools_note"]
     assert [path["name"] for path in description["access_paths"]] == ACCESS_PATHS
     assert path_status(description)["semantic_search"]["status"] == "unsupported"
     assert description["service"]["contract"] == "engram/v1"

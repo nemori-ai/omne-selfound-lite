@@ -202,6 +202,10 @@
                 "$ref": "#/$defs/ToolSummary"
               }
             },
+            "tools_note": {
+              "description": "How to reach the listed tools when the host loads tools on demand. A constant: the same for every caller.",
+              "type": "string"
+            },
             "limits": {
               "$ref": "#/$defs/ServiceLimits"
             },
@@ -218,6 +222,7 @@
             "caller",
             "position",
             "tools",
+            "tools_note",
             "limits",
             "access_paths"
           ],

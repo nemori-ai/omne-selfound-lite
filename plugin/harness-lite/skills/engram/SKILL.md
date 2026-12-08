@@ -9,7 +9,7 @@ Addresses
 - Search hits and citations are (item_id, version, byte range).
 
 Tools
-Every tool below is served. A host may load tools on demand and show only some at first: if one named here is not available yet, search your tools for its bare name (for example, search for text_write) before concluding it is missing.
+Every tool below is served. A host may load tools on demand: a tool search that returns only some of them does not mean the rest are missing. Before you start, look up each tool you will use by its bare name (for example text_write, text_read and search); if one is still not loaded, search for it again by name.
 - describe: what is available now: tools, limits, how fresh each index is. Call it when unsure.
 - text_write: create a text item or replace its whole body. text_append: add to the end of an existing text item; it does not create one.
 - text_read, item_list, item_history: read by path or by (item_id, version); list by prefix; list an item's versions.

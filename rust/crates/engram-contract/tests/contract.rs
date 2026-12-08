@@ -483,6 +483,7 @@ fn describe_results_round_trip() {
         "caller": {"tenant": "t1", "subject": "agent", "verbs": ["read"]},
         "position": 4,
         "tools": [{"name": "describe", "summary": "Start here."}],
+        "tools_note": "Every tool listed here is served now.",
         "limits": {
             "text_body_bytes": 1, "media_bytes": 2, "range_bytes": 3,
             "sources_per_item": 4, "list_limit": 5, "search_limit": 6

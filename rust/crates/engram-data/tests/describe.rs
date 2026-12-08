@@ -24,7 +24,7 @@ use engram_contract::{
     ServiceInfo, ServiceLimits, TenantId, ToolSummary,
 };
 use engram_data::current::CurrentState;
-use engram_data::describe::{Wiring, describe};
+use engram_data::describe::{TOOLS_NOTE, Wiring, describe};
 use engram_data::ports::{
     CandidatePage, IndexError, IndexMark, IndexOp, KeywordIndex, KeywordQuery,
 };
@@ -224,6 +224,7 @@ fn the_caller_tools_limits_and_service_are_the_ones_handed_in() {
         caller: got_caller,
         position,
         tools: got_tools,
+        tools_note,
         limits: got_limits,
         ..
     } = ask(&store, None, Some(CONTENT), None).unwrap()
@@ -247,6 +248,7 @@ fn the_caller_tools_limits_and_service_are_the_ones_handed_in() {
         serde_json::to_value(limits()).unwrap()
     );
     assert_eq!(position.0, 2, "the position is the source's own watermark");
+    assert_eq!(tools_note, TOOLS_NOTE, "the note is a constant");
 }
 
 // --- table seven: the reads of committed state ----------------------------

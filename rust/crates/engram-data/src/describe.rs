@@ -15,6 +15,13 @@ use crate::current::CurrentState;
 use crate::project::{Projector, Readiness, readiness};
 use crate::read::{ReadError, Source, not_reached};
 
+/// What the description says about reaching its tools. A session whose host
+/// loads tools on demand can hold some of them only; this is said where it
+/// looks when one is missing.
+pub const TOOLS_NOTE: &str = "Every tool listed here is served now. If your host loads tools on \
+demand and one of them is not loaded in your session, look it up by its bare name with your tool \
+search; that search reaches every tool listed here.";
+
 /// The nine access paths, in the contract's order.
 const ACCESS_PATHS: [AccessPathName; 9] = [
     AccessPathName::ByPath,
@@ -70,6 +77,7 @@ pub fn describe(
         caller: caller.clone(),
         position,
         tools: tools.to_vec(),
+        tools_note: TOOLS_NOTE.to_owned(),
         limits: wiring.limits.clone(),
         access_paths,
     })
