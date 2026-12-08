@@ -17,6 +17,7 @@ use engram_contract::{
 
 use crate::current::{Change, CurrentState, ItemKind, StoredItem, VersionRow};
 use crate::locate::{Address, Located, locate};
+use crate::offset;
 use crate::ports::LogStore;
 use crate::record::{RecordedEffect, RecordedValue};
 
@@ -46,6 +47,15 @@ pub struct Source<'a> {
     pub tenant: &'a TenantId,
     pub state: &'a RwLock<CurrentState>,
     pub log: &'a dyn LogStore,
+}
+
+// The log is a trait object with no Debug of its own.
+impl std::fmt::Debug for Source<'_> {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Source")
+            .field("tenant", self.tenant)
+            .finish_non_exhaustive()
+    }
 }
 
 fn not_caught_up(state: &CurrentState, at_least: Option<&Position>) -> Option<Position> {
@@ -243,7 +253,7 @@ fn value_of(source: &Source<'_>, target: &Target) -> Result<RecordedValue, ReadE
     }
 }
 
-/// What a not_found reply echoes: the address as the caller spelled it.
+/// What a `not_found` reply echoes: the address as the caller spelled it.
 fn echo(address: &Address) -> (Option<Path>, Option<ItemId>, Option<Version>) {
     match address {
         Address::Path(path) => (Some(path.clone()), None, None),
@@ -313,19 +323,20 @@ pub fn read_text_range(
     let RecordedValue::Text { body } = value_of(source, &target)? else {
         return Err(maintenance("a text version holds no text"));
     };
-    let size = body.len() as u64;
+    let size = offset::wire(body.len());
     let (slice, range) = match (start, end) {
         (None, None) => (body, None),
         (Some(start), Some(end)) => {
             validate_range(start, end, size)?;
-            if !body.is_char_boundary(start as usize) || !body.is_char_boundary(end as usize + 1) {
+            // The bounds were checked above, so a miss here is a boundary.
+            let Some(slice) = offset::closed_slice(&body, start, end) else {
                 return Err(ReadError::new(
                     ErrorCode::RangeInvalid,
                     "the range does not fall on character boundaries",
                 ));
-            }
+            };
             (
-                body[start as usize..=end as usize].to_owned(),
+                slice.to_owned(),
                 Some(engram_contract::ByteRange { start, end }),
             )
         }
@@ -396,7 +407,7 @@ pub fn list_items(
         {
             continue;
         }
-        if items.len() as u64 == limit {
+        if offset::wire(items.len()) == limit {
             partial = true;
             continue;
         }
@@ -687,7 +698,11 @@ pub fn list_versions(
         .iter()
         .rev()
         .filter(|row| row.version.get() < before);
-    let entries: Vec<VersionEntry> = older.by_ref().take(limit as usize).map(entry).collect();
+    let entries: Vec<VersionEntry> = older
+        .by_ref()
+        .take(offset::bound(limit))
+        .map(entry)
+        .collect();
     let partial = older.next().is_some();
     let next = partial
         .then(|| entries.last().map(|entry| entry.version.clone()))
@@ -700,7 +715,7 @@ pub fn list_versions(
             ItemKind::Media => ItemHistoryResultKind::Media,
         },
         entries,
-        total: history.rows.len() as u64,
+        total: offset::wire(history.rows.len()),
         partial,
         next,
         latest_version: last.version.clone(),

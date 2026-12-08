@@ -3,6 +3,11 @@
 //! A range is byte-closed and both ends lie on character boundaries. These
 //! tests pin the four refusals and the slice a hit address relies on.
 
+#![expect(
+    clippy::unwrap_used,
+    reason = "in a test helper a failed unwrap is the failing assertion"
+)]
+
 mod common;
 
 use std::sync::RwLock;
@@ -76,7 +81,7 @@ fn a_range_returns_its_slice_and_the_full_size() {
     let range = range.expect("a range read carries its range");
     assert_eq!(range.start, 1);
     assert_eq!(range.end, 5);
-    assert_eq!(size, Some("héllo wörld".len() as u64));
+    assert_eq!(size, Some(common::wire("héllo wörld".len())));
 }
 
 #[test]

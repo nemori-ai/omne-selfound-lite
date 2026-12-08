@@ -8,17 +8,26 @@
 
 use engram_data::passage::{MAX_PASSAGE_BYTES, passages};
 
+/// A passage's closed byte range as indexes into the body.
+fn span(passage: &engram_data::Passage) -> (usize, usize) {
+    let index = |offset: u64| usize::try_from(offset).expect("an offset into a body fits in usize");
+    (index(passage.start), index(passage.end))
+}
+
 fn slices(body: &str) -> Vec<&str> {
     passages(body)
         .iter()
-        .map(|passage| &body[passage.start as usize..=passage.end as usize])
+        .map(|passage| {
+            let (start, end) = span(passage);
+            &body[start..=end]
+        })
         .collect()
 }
 
 #[test]
 fn empty_and_blank_bodies_have_no_passages() {
-    assert!(passages("").is_empty());
-    assert!(passages("\n\n  \n\t\n").is_empty());
+    assert_eq!(passages(""), Vec::<engram_data::Passage>::new());
+    assert_eq!(passages("\n\n  \n\t\n"), Vec::<engram_data::Passage>::new());
 }
 
 #[test]
@@ -34,8 +43,7 @@ fn passages_are_ordered_bounded_and_on_character_boundaries() {
     assert!(found.len() > 1);
     let mut previous_end = None;
     for passage in &found {
-        let start = passage.start as usize;
-        let end = passage.end as usize;
+        let (start, end) = span(passage);
         assert!(start <= end);
         assert!(end - start < MAX_PASSAGE_BYTES);
         assert!(body.is_char_boundary(start));

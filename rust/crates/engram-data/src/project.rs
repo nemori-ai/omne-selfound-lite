@@ -12,6 +12,7 @@ use std::sync::atomic::{AtomicU32, Ordering};
 use engram_contract::{Position, TenantId, Warning, WarningCode};
 
 use crate::current::CurrentState;
+use crate::offset;
 use crate::passage::passages;
 use crate::ports::{IndexError, IndexMark, IndexOp, KeywordIndex, LogStore, PassageDoc};
 use crate::record::{RecordedEffect, RecordedValue};
@@ -26,6 +27,16 @@ pub struct Projector {
     index: Arc<dyn KeywordIndex>,
     fingerprint: String,
     failures: AtomicU32,
+}
+
+// The index is a trait object with no Debug of its own.
+impl std::fmt::Debug for Projector {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Projector")
+            .field("fingerprint", &self.fingerprint)
+            .field("failures", &self.failures)
+            .finish_non_exhaustive()
+    }
 }
 
 impl Projector {
@@ -67,7 +78,7 @@ impl Projector {
         &self,
         tenant: &TenantId,
         log: &dyn LogStore,
-        head: Position,
+        head: &Position,
     ) -> Result<(), IndexError> {
         let mut mark = self.index.mark(tenant)?;
         let usable = mark
@@ -77,7 +88,7 @@ impl Projector {
             self.index.reset(tenant, &self.fingerprint)?;
             mark = None;
         }
-        let mut from = mark.map(|mark| mark.watermark.0).unwrap_or(0);
+        let mut from = mark.map_or(0, |mark| mark.watermark.0);
         while from < head.0 {
             let records = log
                 .read(tenant, Position::from(from), PROJECT_BATCH)
@@ -107,7 +118,7 @@ impl Projector {
         &self,
         tenant: &TenantId,
         log: &dyn LogStore,
-        head: Position,
+        head: &Position,
     ) -> Option<Warning> {
         match self.project(tenant, log, head) {
             Ok(()) => {
@@ -156,7 +167,9 @@ fn collect_ops(record: &crate::record::LogRecord, ops: &mut Vec<IndexOp>) {
                 version: version.clone(),
                 start: passage.start,
                 end: passage.end,
-                text: body[passage.start as usize..=passage.end as usize].to_owned(),
+                text: offset::closed_slice(body, passage.start, passage.end)
+                    .expect("a passage lies inside the body it was cut from")
+                    .to_owned(),
             })
             .collect();
         ops.push(IndexOp::ReplaceItem {

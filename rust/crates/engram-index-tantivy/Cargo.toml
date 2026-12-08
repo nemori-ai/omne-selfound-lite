@@ -17,3 +17,6 @@ unicode-normalization = "0.1.26"
 
 [dev-dependencies]
 tempfile.workspace = true
+
+[lints]
+workspace = true

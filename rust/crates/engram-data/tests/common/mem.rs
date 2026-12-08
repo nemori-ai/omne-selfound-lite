@@ -6,13 +6,21 @@
 //! The file backend's own contract tests and the end-to-end suite cover the
 //! real directories.
 
-#![allow(dead_code)]
+#![expect(
+    clippy::unwrap_used,
+    reason = "in a test helper a failed unwrap is the failing assertion"
+)]
+#![allow(
+    dead_code,
+    reason = "each test binary uses a different part of this shared module, so an expectation would fail in some"
+)]
 
 use std::collections::BTreeMap;
 use std::num::NonZeroU64;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, RwLock};
 
+use super::wire;
 use engram_contract::{
     Digest, ItemId, OperationId, Path, Position, Receipt, SubmitResult, TenantId, Version,
 };
@@ -26,19 +34,19 @@ use engram_kernel::{
     ActiveModel, Attribution, Batch, Envelope, History, Limits, MutationKind, Payload, Policy,
 };
 
-pub fn tenant() -> TenantId {
+pub(crate) fn tenant() -> TenantId {
     TenantId::try_from("tenant-a").unwrap()
 }
 
-pub fn path(value: &str) -> Path {
+pub(crate) fn path(value: &str) -> Path {
     Path::try_from(value).unwrap()
 }
 
-pub fn item_id(value: &str) -> ItemId {
+pub(crate) fn item_id(value: &str) -> ItemId {
     ItemId::try_from(value).unwrap()
 }
 
-pub fn version(value: u64) -> Version {
+pub(crate) fn version(value: u64) -> Version {
     Version::from(NonZeroU64::new(value).unwrap())
 }
 
@@ -46,13 +54,13 @@ struct NoLock;
 impl WriteLock for NoLock {}
 
 #[derive(Default)]
-pub struct MemLog {
+pub(crate) struct MemLog {
     pub records: Mutex<Vec<LogRecord>>,
 }
 
 impl LogStore for MemLog {
     fn head(&self, _tenant: &TenantId) -> Result<Position, LogError> {
-        Ok(Position::from(self.records.lock().unwrap().len() as u64))
+        Ok(Position::from(wire(self.records.lock().unwrap().len())))
     }
     fn append(
         &self,
@@ -109,7 +117,7 @@ impl LogStore for MemLog {
 
 /// What a snapshot store answers on load.
 #[derive(Default)]
-pub enum Stored {
+pub(crate) enum Stored {
     #[default]
     Nothing,
     Snapshot(Box<CurrentState>),
@@ -118,7 +126,7 @@ pub enum Stored {
 }
 
 #[derive(Default)]
-pub struct MemStates {
+pub(crate) struct MemStates {
     pub stored: Mutex<Stored>,
     pub saves: AtomicU64,
 }
@@ -142,21 +150,21 @@ impl StateStore for MemStates {
 
 /// Media fixtures: a digest and a size per index. The bytes themselves never
 /// reach these tests.
-pub fn media_digest(index: usize) -> Digest {
+pub(crate) fn media_digest(index: usize) -> Digest {
     Digest::try_from(format!("sha256:{:064x}", index + 1)).unwrap()
 }
 
-pub fn media_size(index: usize) -> u64 {
-    10 + index as u64
+pub(crate) fn media_size(index: usize) -> u64 {
+    10 + wire(index)
 }
 
 #[derive(Default)]
-pub struct MemContent {
+pub(crate) struct MemContent {
     sizes: Mutex<BTreeMap<String, u64>>,
 }
 
 impl MemContent {
-    pub fn with_fixtures(count: usize) -> Self {
+    pub(crate) fn with_fixtures(count: usize) -> Self {
         let content = Self::default();
         for index in 0..count {
             content
@@ -177,7 +185,7 @@ impl ContentStore for MemContent {
         self.sizes
             .lock()
             .unwrap()
-            .insert(digest.to_string(), bytes.len() as u64);
+            .insert(digest.to_string(), wire(bytes.len()));
         Ok(())
     }
     fn size(&self, _tenant: &TenantId, digest: &Digest) -> Result<Option<u64>, ContentError> {
@@ -203,7 +211,7 @@ impl ContentStore for MemContent {
 /// Item ids in minting order, so a failure message names the same ids on
 /// every run.
 #[derive(Default)]
-pub struct SeqIds(AtomicU64);
+pub(crate) struct SeqIds(AtomicU64);
 
 impl IdSource for SeqIds {
     fn item_id(&self) -> String {
@@ -211,7 +219,7 @@ impl IdSource for SeqIds {
     }
 }
 
-pub fn model() -> ActiveModel {
+pub(crate) fn model() -> ActiveModel {
     ActiveModel {
         domain: "default".to_owned(),
         limits: Limits {
@@ -225,7 +233,7 @@ pub fn model() -> ActiveModel {
     }
 }
 
-pub fn attribution(who: &str, intent: &str) -> Attribution {
+pub(crate) fn attribution(who: &str, intent: &str) -> Attribution {
     Attribution {
         initiated_by: who.to_owned(),
         intent: intent.to_owned(),
@@ -235,7 +243,7 @@ pub fn attribution(who: &str, intent: &str) -> Attribution {
 }
 
 /// The real commit path over in-memory ports.
-pub struct Rig {
+pub(crate) struct Rig {
     pub log: Arc<MemLog>,
     pub states: Arc<MemStates>,
     pub state: Arc<RwLock<CurrentState>>,
@@ -249,17 +257,17 @@ impl Default for Rig {
 }
 
 impl Rig {
-    pub fn new() -> Self {
+    pub(crate) fn new() -> Self {
         let log = Arc::new(MemLog::default());
         let states = Arc::new(MemStates::default());
         let current = load(&tenant(), log.as_ref(), states.as_ref()).unwrap();
         let state = Arc::new(RwLock::new(current));
         let committer = Committer::new(
-            log.clone(),
-            states.clone(),
+            Arc::<MemLog>::clone(&log),
+            Arc::<MemStates>::clone(&states),
             Arc::new(MemContent::with_fixtures(super::MEDIA_COUNT)),
             model(),
-            state.clone(),
+            Arc::clone(&state),
             Arc::new(SeqIds::default()),
         );
         Self {
@@ -270,7 +278,7 @@ impl Rig {
         }
     }
 
-    pub fn envelope(
+    pub(crate) fn envelope(
         &self,
         kind: MutationKind,
         at: &str,
@@ -288,7 +296,7 @@ impl Rig {
         }
     }
 
-    pub fn submit(&self, envelope: Envelope) -> SubmitResult {
+    pub(crate) fn submit(&self, envelope: Envelope) -> SubmitResult {
         self.committer.submit(
             &tenant(),
             None,
@@ -298,7 +306,7 @@ impl Rig {
         )
     }
 
-    pub fn write(&self, at: &str, body: &str, based_on: Option<u64>) -> SubmitResult {
+    pub(crate) fn write(&self, at: &str, body: &str, based_on: Option<u64>) -> SubmitResult {
         self.submit(self.envelope(
             MutationKind::TextPut,
             at,
@@ -310,7 +318,7 @@ impl Rig {
         ))
     }
 
-    pub fn append(&self, at: &str, addition: &str) -> SubmitResult {
+    pub(crate) fn append(&self, at: &str, addition: &str) -> SubmitResult {
         self.submit(self.envelope(
             MutationKind::TextAppend,
             at,
@@ -322,7 +330,12 @@ impl Rig {
         ))
     }
 
-    pub fn media_write(&self, at: &str, media: usize, based_on: Option<u64>) -> SubmitResult {
+    pub(crate) fn media_write(
+        &self,
+        at: &str,
+        media: usize,
+        based_on: Option<u64>,
+    ) -> SubmitResult {
         self.submit(self.envelope(
             MutationKind::MediaPut,
             at,
@@ -337,7 +350,7 @@ impl Rig {
         ))
     }
 
-    pub fn move_item(&self, from: &str, to: &str, based_on: Option<u64>) -> SubmitResult {
+    pub(crate) fn move_item(&self, from: &str, to: &str, based_on: Option<u64>) -> SubmitResult {
         self.submit(self.envelope(
             MutationKind::ItemMove,
             from,
@@ -347,7 +360,7 @@ impl Rig {
         ))
     }
 
-    pub fn delete(&self, at: &str, based_on: Option<u64>) -> SubmitResult {
+    pub(crate) fn delete(&self, at: &str, based_on: Option<u64>) -> SubmitResult {
         self.submit(self.envelope(
             MutationKind::ItemDelete,
             at,
@@ -358,17 +371,17 @@ impl Rig {
     }
 
     /// The state a restarted process would fold from this log alone.
-    pub fn refold(&self) -> CurrentState {
+    pub(crate) fn refold(&self) -> CurrentState {
         load(&tenant(), self.log.as_ref(), &MemStates::default()).unwrap()
     }
 
-    pub fn snapshot(&self) -> CurrentState {
+    pub(crate) fn snapshot(&self) -> CurrentState {
         self.state.read().unwrap().clone()
     }
 }
 
 /// The receipt of a write that must have been applied.
-pub fn applied(result: SubmitResult) -> Receipt {
+pub(crate) fn applied(result: SubmitResult) -> Receipt {
     match result {
         SubmitResult::Applied { receipt } => receipt,
         other => panic!("expected applied, got {other:?}"),

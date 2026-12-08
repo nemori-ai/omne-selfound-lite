@@ -49,6 +49,13 @@ pub struct Committer {
     projector: Option<Arc<Projector>>,
 }
 
+// The ports are trait objects with no Debug of their own.
+impl std::fmt::Debug for Committer {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Committer").finish_non_exhaustive()
+    }
+}
+
 impl Committer {
     pub fn new(
         log: Arc<dyn LogStore>,
@@ -116,28 +123,10 @@ impl Committer {
             }
         };
 
-        if let Some(operation) = &operation {
-            match self.log.receipt(tenant, operation) {
-                Ok(Some((recorded, receipt))) => {
-                    if recorded == request {
-                        return SubmitResult::Replayed { receipt };
-                    }
-                    let mut details = HashMap::new();
-                    details.insert("operation_id".to_owned(), operation.to_string());
-                    return SubmitResult::Conflict {
-                        code: engram_contract::ErrorCode::InvalidRequest,
-                        message: "the operation id already names another request".to_owned(),
-                        details,
-                    };
-                }
-                Ok(None) => {}
-                Err(error) => {
-                    return SubmitResult::NotServable {
-                        code: engram_contract::ErrorCode::Maintenance,
-                        message: format!("cannot read receipts: {error:?}"),
-                    };
-                }
-            }
+        if let Some(operation) = &operation
+            && let Some(answered) = self.answered_before(tenant, operation, &request)
+        {
+            return answered;
         }
 
         if let Some(violation) = self.verify_content(tenant, batch) {
@@ -146,14 +135,11 @@ impl Committer {
             };
         }
 
-        let state = match self.state.read() {
-            Ok(state) => state,
-            Err(_) => {
-                return SubmitResult::NotServable {
-                    code: engram_contract::ErrorCode::Internal,
-                    message: "the current state lock is poisoned".to_owned(),
-                };
-            }
+        let Ok(state) = self.state.read() else {
+            return SubmitResult::NotServable {
+                code: engram_contract::ErrorCode::Internal,
+                message: "the current state lock is poisoned".to_owned(),
+            };
         };
         let verdict = decide(&self.model, batch, &state);
         drop(state);
@@ -166,14 +152,7 @@ impl Committer {
         };
         if !violations.is_empty() {
             return SubmitResult::Rejected {
-                violations: violations
-                    .into_iter()
-                    .map(|violation| WireViolation {
-                        code: violation.code,
-                        message: violation.message,
-                        path: Some(violation.path),
-                    })
-                    .collect(),
+                violations: violations.into_iter().map(on_the_wire).collect(),
             };
         }
 
@@ -196,32 +175,13 @@ impl Committer {
         let position = Position::from(head.0 + 1);
         let mut receipt = Receipt {
             position: position.clone(),
-            operation_id: operation.clone(),
+            operation_id: operation,
             item_id: first.item_id,
             version: first.version,
             warnings: Vec::new(),
         };
 
-        let mut record = LogRecord {
-            position: position.0,
-            operation_id: operation.clone(),
-            fingerprint: request,
-            batch: canonical_batch(&batch.envelopes),
-            attribution: batch
-                .envelopes
-                .iter()
-                .map(|envelope| AttributionRecord {
-                    initiated_by: envelope.attribution.initiated_by.clone(),
-                    intent: envelope.attribution.intent.clone(),
-                    occurred_at: envelope.attribution.occurred_at.clone(),
-                    parent_tx: envelope.attribution.parent_tx.clone(),
-                })
-                .collect(),
-            effects: effects.iter().map(recorded_effect).collect(),
-            receipt: receipt.clone(),
-            checksum: String::new(),
-        };
-        record.checksum = record.computed_checksum();
+        let record = sealed_record(request, batch, &effects, &receipt);
 
         if let Err(error) = self.log.append(tenant, head, &record) {
             return SubmitResult::NotServable {
@@ -231,34 +191,68 @@ impl Committer {
         }
 
         {
-            let mut state = match self.state.write() {
-                Ok(state) => state,
-                Err(_) => {
-                    return SubmitResult::NotServable {
-                        code: engram_contract::ErrorCode::Internal,
-                        message: "the current state lock is poisoned".to_owned(),
-                    };
-                }
+            let Ok(mut state) = self.state.write() else {
+                return SubmitResult::NotServable {
+                    code: engram_contract::ErrorCode::Internal,
+                    message: "the current state lock is poisoned".to_owned(),
+                };
             };
             state.apply(&record);
         }
 
+        receipt.warnings = self.derive_after_commit(tenant, &position);
+
+        let _ = &guard;
+        SubmitResult::Applied { receipt }
+    }
+
+    /// What an operation id that is already on the books answers: the recorded
+    /// receipt for the same request, a conflict for another. `None` when the
+    /// id is new.
+    fn answered_before(
+        &self,
+        tenant: &TenantId,
+        operation: &OperationId,
+        request: &str,
+    ) -> Option<SubmitResult> {
+        match self.log.receipt(tenant, operation) {
+            Ok(Some((recorded, receipt))) => {
+                if recorded == request {
+                    return Some(SubmitResult::Replayed { receipt });
+                }
+                let mut details = HashMap::new();
+                details.insert("operation_id".to_owned(), operation.to_string());
+                Some(SubmitResult::Conflict {
+                    code: engram_contract::ErrorCode::InvalidRequest,
+                    message: "the operation id already names another request".to_owned(),
+                    details,
+                })
+            }
+            Ok(None) => None,
+            Err(error) => Some(SubmitResult::NotServable {
+                code: engram_contract::ErrorCode::Maintenance,
+                message: format!("cannot read receipts: {error:?}"),
+            }),
+        }
+    }
+
+    /// Bring the derived stores up to a record that is already durable: save
+    /// the snapshot and advance the index. A failure is a warning on the
+    /// receipt, never a failed write.
+    fn derive_after_commit(&self, tenant: &TenantId, position: &Position) -> Vec<Warning> {
+        let mut warnings = Vec::new();
         if let Err(error) = self.states.save(tenant, &self.snapshot()) {
-            receipt.warnings.push(Warning {
+            warnings.push(Warning {
                 code: WarningCode::try_from("snapshot_stale").expect("the code is non-empty"),
                 message: format!("the current state was not saved: {error:?}"),
             });
         }
-
         if let Some(projector) = &self.projector
-            && let Some(warning) =
-                projector.after_commit(tenant, self.log.as_ref(), position.clone())
+            && let Some(warning) = projector.after_commit(tenant, self.log.as_ref(), position)
         {
-            receipt.warnings.push(warning);
+            warnings.push(warning);
         }
-
-        let _ = &guard;
-        SubmitResult::Applied { receipt }
+        warnings
     }
 
     /// Media bytes must already be stored and must match their digest before
@@ -287,7 +281,7 @@ impl Committer {
                     ));
                 }
                 Ok(Some(_)) => {}
-                Err(error) => return Some(io_violation(envelope, error)),
+                Err(error) => return Some(io_violation(envelope, &error)),
             }
             match self.content.verify(tenant, digest) {
                 Ok(()) => {}
@@ -297,7 +291,7 @@ impl Committer {
                         &detail,
                     ));
                 }
-                Err(error) => return Some(io_violation(envelope, error)),
+                Err(error) => return Some(io_violation(envelope, &error)),
             }
         }
         None
@@ -311,7 +305,47 @@ impl Committer {
     }
 }
 
-fn io_violation(envelope: &engram_kernel::Envelope, error: ContentError) -> WireViolation {
+/// The log record of an accepted batch, with its checksum filled in. The
+/// receipt inside it is the one issued before any warning could be known.
+fn sealed_record(
+    request: String,
+    batch: &Batch,
+    effects: &[AtomicOp],
+    receipt: &Receipt,
+) -> LogRecord {
+    let mut record = LogRecord {
+        position: receipt.position.0,
+        operation_id: receipt.operation_id.clone(),
+        fingerprint: request,
+        batch: canonical_batch(&batch.envelopes),
+        attribution: batch
+            .envelopes
+            .iter()
+            .map(|envelope| AttributionRecord {
+                initiated_by: envelope.attribution.initiated_by.clone(),
+                intent: envelope.attribution.intent.clone(),
+                occurred_at: envelope.attribution.occurred_at.clone(),
+                parent_tx: envelope.attribution.parent_tx.clone(),
+            })
+            .collect(),
+        effects: effects.iter().map(recorded_effect).collect(),
+        receipt: receipt.clone(),
+        checksum: String::new(),
+    };
+    record.checksum = record.computed_checksum();
+    record
+}
+
+/// A kernel violation in the shape a caller receives.
+fn on_the_wire(violation: engram_kernel::Violation) -> WireViolation {
+    WireViolation {
+        code: violation.code,
+        message: violation.message,
+        path: Some(violation.path),
+    }
+}
+
+fn io_violation(envelope: &engram_kernel::Envelope, error: &ContentError) -> WireViolation {
     WireViolation {
         code: engram_contract::ErrorCode::Maintenance,
         message: format!("the content store failed: {error:?}"),

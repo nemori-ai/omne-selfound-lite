@@ -32,6 +32,7 @@ pub fn start(model: &ActiveModel, batch: &Batch) -> Session {
     }
 }
 
+#[derive(Debug)]
 pub struct Session {
     model: ActiveModel,
     envelopes: Vec<Envelope>,
@@ -279,7 +280,8 @@ fn within_limit(
     what: &str,
 ) -> Result<(), Violation> {
     let limit = model.limits.text_body_bytes;
-    if body.len() as u64 > limit {
+    let within = u64::try_from(body.len()).is_ok_and(|size| size <= limit);
+    if !within {
         return Err(violation(
             envelope,
             ErrorCode::BodyTooLarge,
@@ -372,30 +374,7 @@ pub fn decide_one(
                 digest: digest.clone(),
                 title: title.clone(),
             };
-            match current {
-                None => Ok(Node {
-                    item_id: envelope.item_id.clone(),
-                    path: envelope.path.clone(),
-                    value,
-                    version: Version::from(NonZeroU64::MIN),
-                }),
-                Some(view) => match view.value {
-                    ItemValue::Text { .. } => Err(violation(
-                        envelope,
-                        ErrorCode::PathOccupied,
-                        "the path holds text",
-                    )),
-                    ItemValue::Media { .. } => {
-                        check_base(envelope, &view.version)?;
-                        Ok(Node {
-                            item_id: view.item_id.clone(),
-                            path: envelope.path.clone(),
-                            value,
-                            version: bump(&view.version),
-                        })
-                    }
-                },
-            }
+            put_media(envelope, value, current)
         }
         _ => {
             let item_id = String::from(envelope.item_id.clone());
@@ -405,6 +384,39 @@ pub fn decide_one(
                 format!("payload does not match mutation kind for item {item_id}"),
             ))
         }
+    }
+}
+
+/// Place a media value on the envelope's path: a first version where the path
+/// is free, the next version over media, a refusal over text.
+fn put_media(
+    envelope: &Envelope,
+    value: NodeValue,
+    current: Option<ItemView>,
+) -> Result<Node, Violation> {
+    match current {
+        None => Ok(Node {
+            item_id: envelope.item_id.clone(),
+            path: envelope.path.clone(),
+            value,
+            version: Version::from(NonZeroU64::MIN),
+        }),
+        Some(view) => match view.value {
+            ItemValue::Text { .. } => Err(violation(
+                envelope,
+                ErrorCode::PathOccupied,
+                "the path holds text",
+            )),
+            ItemValue::Media { .. } => {
+                check_base(envelope, &view.version)?;
+                Ok(Node {
+                    item_id: view.item_id.clone(),
+                    path: envelope.path.clone(),
+                    value,
+                    version: bump(&view.version),
+                })
+            }
+        },
     }
 }
 
@@ -541,7 +553,7 @@ mod tests {
         let mut session = start(model, batch);
         match session.step(Supplied::Missing) {
             Step::Need(_) => session.step(supplied),
-            other => other,
+            other @ Step::Done(_) => other,
         }
     }
 
@@ -598,14 +610,14 @@ mod tests {
                 }
                 other => panic!("expected one need, got {other:?}"),
             },
-            other => panic!("expected a need, got {other:?}"),
+            other @ Step::Done(_) => panic!("expected a need, got {other:?}"),
         }
     }
 
     #[test]
     fn empty_batch_accepts_with_no_effects() {
         let (effects, warnings) = accept(finish(&model(1024), &case(vec![]), Supplied::Missing));
-        assert!(effects.is_empty());
+        assert_eq!(effects, Vec::<AtomicOp>::new());
         assert!(warnings.is_empty());
     }
 

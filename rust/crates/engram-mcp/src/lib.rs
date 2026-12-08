@@ -38,7 +38,18 @@ pub struct TenantRuntime {
     pub projector: Option<Arc<Projector>>,
 }
 
+// The log is a trait object with no Debug of its own.
+impl std::fmt::Debug for TenantRuntime {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("TenantRuntime")
+            .field("committer", &self.committer)
+            .field("projector", &self.projector)
+            .finish_non_exhaustive()
+    }
+}
+
 /// The tenants this daemon serves, keyed by tenant id.
+#[derive(Debug)]
 pub struct Runtime {
     tenants: BTreeMap<String, Arc<TenantRuntime>>,
     /// The loopback base URL the content endpoint is reachable at.
@@ -81,6 +92,7 @@ const EXPOSED_TOOLS: [&str; 11] = [
     "item_history",
 ];
 
+#[derive(Debug)]
 pub struct EngramMcp {
     runtime: Arc<Runtime>,
     tokens: Tokens,
@@ -142,56 +154,34 @@ impl EngramMcp {
             "text_read" | "item_list" | "media_stat" | "media_read" | "search" | "item_history" => {
                 Verb::Read
             }
-            other => {
-                return Err(BoundaryError::InvalidRequest(format!(
-                    "unknown tool `{other}`"
-                )));
-            }
+            other => return Err(unknown_tool(other)),
         };
         authorize(principal, verb)?;
         let tenant = principal.tenant.clone();
         let runtime = self.runtime.tenant(&tenant).ok_or(BoundaryError::NoGrant)?;
+        match verb {
+            Verb::Write => {
+                let write = write_of(tool, arguments)?;
+                commit_one(&runtime, &tenant, &principal.subject, tool, write)
+            }
+            Verb::Read => self.read(&runtime, &tenant, tool, arguments),
+        }
+    }
+
+    /// Answer one read tool from the tenant's committed state.
+    fn read(
+        &self,
+        runtime: &TenantRuntime,
+        tenant: &engram_contract::TenantId,
+        tool: &str,
+        arguments: Value,
+    ) -> Result<Value, BoundaryError> {
         let source = Source {
-            tenant: &tenant,
+            tenant,
             state: &runtime.state,
             log: runtime.log.as_ref(),
         };
-
         match tool {
-            "text_write" => {
-                let request: TextPutRequest = parse(arguments)?;
-                commit_one(
-                    &runtime,
-                    &tenant,
-                    &principal.subject,
-                    tool,
-                    Write {
-                        kind: MutationKind::TextPut,
-                        path: request.path,
-                        payload: Payload::Text { body: request.body },
-                        based_on: request.based_on,
-                        operation_id: request.operation_id,
-                    },
-                )
-            }
-            "text_append" => {
-                let request: TextAppendRequest = parse(arguments)?;
-                commit_one(
-                    &runtime,
-                    &tenant,
-                    &principal.subject,
-                    tool,
-                    Write {
-                        kind: MutationKind::TextAppend,
-                        path: request.path,
-                        payload: Payload::TextAppend {
-                            addition: request.addition,
-                        },
-                        based_on: None,
-                        operation_id: request.operation_id,
-                    },
-                )
-            }
             "text_read" => {
                 let request: TextReadRequest = parse(arguments)?;
                 let result: TextReadResult = read_text_range(
@@ -204,76 +194,7 @@ impl EngramMcp {
                 .map_err(|error| BoundaryError::Named(error.code, error.message))?;
                 Ok(to_value(&result))
             }
-            "search" => {
-                let request: SearchRequest = parse(arguments)?;
-                let mode = request.mode.unwrap_or(SearchRequestMode::Keyword);
-                if mode == SearchRequestMode::Literal && request.match_.is_some() {
-                    return Err(BoundaryError::InvalidRequest(
-                        "match applies to keyword mode only".to_owned(),
-                    ));
-                }
-                let limit = request.limit.map(|limit| limit.get()).unwrap_or(10);
-                let state = runtime.state.read().map_err(|_| {
-                    BoundaryError::InvalidRequest("the current state lock is poisoned".to_owned())
-                })?;
-                let result = match mode {
-                    SearchRequestMode::Literal => search_literal(
-                        &state,
-                        &LiteralQuery {
-                            text: request.query.to_string(),
-                            prefix: request.prefix.clone(),
-                            cursor: request.cursor.clone(),
-                            limit,
-                        },
-                        request.at_least.as_ref(),
-                    ),
-                    SearchRequestMode::Keyword => {
-                        let Some(projector) = &runtime.projector else {
-                            return Err(BoundaryError::Named(
-                                ErrorCode::Unsupported,
-                                "no keyword index provider is installed; literal mode is available"
-                                    .to_owned(),
-                            ));
-                        };
-                        search_keyword(
-                            &state,
-                            projector,
-                            &tenant,
-                            &KeywordRequest {
-                                text: request.query.to_string(),
-                                all_terms: request.match_ != Some(SearchRequestMatch::Any),
-                                prefix: request.prefix.clone(),
-                                cursor: request.cursor.clone(),
-                                limit,
-                            },
-                            request.at_least.as_ref(),
-                        )
-                    }
-                }
-                .map_err(|error| BoundaryError::Named(error.code, error.message))?;
-                Ok(to_value(&result))
-            }
-            "media_write" => {
-                let request: MediaPutRequest = parse(arguments)?;
-                commit_one(
-                    &runtime,
-                    &tenant,
-                    &principal.subject,
-                    tool,
-                    Write {
-                        kind: MutationKind::MediaPut,
-                        path: request.path,
-                        payload: Payload::Media {
-                            media_type: String::from(request.media_type),
-                            size: request.size,
-                            digest: request.digest,
-                            title: request.title,
-                        },
-                        based_on: request.based_on,
-                        operation_id: request.operation_id,
-                    },
-                )
-            }
+            "search" => search(runtime, tenant, &parse(arguments)?),
             "media_stat" => {
                 let request: MediaStatRequest = parse(arguments)?;
                 let result = stat_media(
@@ -308,51 +229,18 @@ impl EngramMcp {
                     request
                         .prefix
                         .as_ref()
-                        .map(|prefix| String::from(prefix.clone()))
-                        .unwrap_or_default()
+                        .map_or_default(|prefix| String::from(prefix.clone()))
                         .as_str(),
                     request.kind.map(|kind| match kind {
                         engram_contract::ItemListRequestKind::Text => engram_data::ItemKind::Text,
                         engram_contract::ItemListRequestKind::Media => engram_data::ItemKind::Media,
                     }),
                     request.cursor.as_ref(),
-                    request.limit.map(|limit| limit.get()),
+                    request.limit.map(std::num::NonZero::get),
                     request.at_least.as_ref(),
                 )
                 .map_err(|error| BoundaryError::Named(error.code, error.message))?;
                 Ok(to_value(&result))
-            }
-            "item_move" => {
-                let request: ItemMoveRequest = parse(arguments)?;
-                commit_one(
-                    &runtime,
-                    &tenant,
-                    &principal.subject,
-                    tool,
-                    Write {
-                        kind: MutationKind::ItemMove,
-                        path: request.from,
-                        payload: Payload::Move { to: request.to },
-                        based_on: request.based_on,
-                        operation_id: request.operation_id,
-                    },
-                )
-            }
-            "item_delete" => {
-                let request: ItemDeleteRequest = parse(arguments)?;
-                commit_one(
-                    &runtime,
-                    &tenant,
-                    &principal.subject,
-                    tool,
-                    Write {
-                        kind: MutationKind::ItemDelete,
-                        path: request.path,
-                        payload: Payload::Delete,
-                        based_on: request.based_on,
-                        operation_id: request.operation_id,
-                    },
-                )
             }
             "item_history" => {
                 let request: ItemHistoryRequest = parse(arguments)?;
@@ -363,17 +251,136 @@ impl EngramMcp {
                     &state,
                     &address(request.path, request.item_id, None)?,
                     request.cursor.as_ref(),
-                    request.limit.map(|limit| limit.get()),
+                    request.limit.map(std::num::NonZero::get),
                     request.at_least.as_ref(),
                 )
                 .map_err(|error| BoundaryError::Named(error.code, error.message))?;
                 Ok(to_value(&result))
             }
-            _ => Err(BoundaryError::InvalidRequest(format!(
-                "unknown tool `{tool}`"
-            ))),
+            other => Err(unknown_tool(other)),
         }
     }
+}
+
+fn unknown_tool(tool: &str) -> BoundaryError {
+    BoundaryError::InvalidRequest(format!("unknown tool `{tool}`"))
+}
+
+/// The write one write tool's arguments ask for.
+fn write_of(tool: &str, arguments: Value) -> Result<Write, BoundaryError> {
+    match tool {
+        "text_write" => {
+            let request: TextPutRequest = parse(arguments)?;
+            Ok(Write {
+                kind: MutationKind::TextPut,
+                path: request.path,
+                payload: Payload::Text { body: request.body },
+                based_on: request.based_on,
+                operation_id: request.operation_id,
+            })
+        }
+        "text_append" => {
+            let request: TextAppendRequest = parse(arguments)?;
+            Ok(Write {
+                kind: MutationKind::TextAppend,
+                path: request.path,
+                payload: Payload::TextAppend {
+                    addition: request.addition,
+                },
+                based_on: None,
+                operation_id: request.operation_id,
+            })
+        }
+        "media_write" => {
+            let request: MediaPutRequest = parse(arguments)?;
+            Ok(Write {
+                kind: MutationKind::MediaPut,
+                path: request.path,
+                payload: Payload::Media {
+                    media_type: String::from(request.media_type),
+                    size: request.size,
+                    digest: request.digest,
+                    title: request.title,
+                },
+                based_on: request.based_on,
+                operation_id: request.operation_id,
+            })
+        }
+        "item_move" => {
+            let request: ItemMoveRequest = parse(arguments)?;
+            Ok(Write {
+                kind: MutationKind::ItemMove,
+                path: request.from,
+                payload: Payload::Move { to: request.to },
+                based_on: request.based_on,
+                operation_id: request.operation_id,
+            })
+        }
+        "item_delete" => {
+            let request: ItemDeleteRequest = parse(arguments)?;
+            Ok(Write {
+                kind: MutationKind::ItemDelete,
+                path: request.path,
+                payload: Payload::Delete,
+                based_on: request.based_on,
+                operation_id: request.operation_id,
+            })
+        }
+        other => Err(unknown_tool(other)),
+    }
+}
+
+/// Run one search in the mode the request names; keyword is the default.
+fn search(
+    runtime: &TenantRuntime,
+    tenant: &engram_contract::TenantId,
+    request: &SearchRequest,
+) -> Result<Value, BoundaryError> {
+    let mode = request.mode.unwrap_or(SearchRequestMode::Keyword);
+    if mode == SearchRequestMode::Literal && request.match_.is_some() {
+        return Err(BoundaryError::InvalidRequest(
+            "match applies to keyword mode only".to_owned(),
+        ));
+    }
+    let limit = request.limit.map_or(10, std::num::NonZero::get);
+    let state = runtime.state.read().map_err(|_| {
+        BoundaryError::InvalidRequest("the current state lock is poisoned".to_owned())
+    })?;
+    let result = match mode {
+        SearchRequestMode::Literal => search_literal(
+            &state,
+            &LiteralQuery {
+                text: request.query.to_string(),
+                prefix: request.prefix.clone(),
+                cursor: request.cursor.clone(),
+                limit,
+            },
+            request.at_least.as_ref(),
+        ),
+        SearchRequestMode::Keyword => {
+            let Some(projector) = &runtime.projector else {
+                return Err(BoundaryError::Named(
+                    ErrorCode::Unsupported,
+                    "no keyword index provider is installed; literal mode is available".to_owned(),
+                ));
+            };
+            search_keyword(
+                &state,
+                projector,
+                tenant,
+                &KeywordRequest {
+                    text: request.query.to_string(),
+                    all_terms: request.match_ != Some(SearchRequestMatch::Any),
+                    prefix: request.prefix.clone(),
+                    cursor: request.cursor.clone(),
+                    limit,
+                },
+                request.at_least.as_ref(),
+            )
+        }
+    }
+    .map_err(|error| BoundaryError::Named(error.code, error.message))?;
+    Ok(to_value(&result))
 }
 
 /// Parse the address of a read. A path names the current item there; an
@@ -447,8 +454,10 @@ fn commit_one(
 fn attribution(subject: &str, tool: &str) -> Attribution {
     let occurred_at = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
-        .map(|elapsed| format!("unix:{}", elapsed.as_secs()))
-        .unwrap_or_else(|_| "unix:0".to_owned());
+        .map_or_else(
+            |_| "unix:0".to_owned(),
+            |elapsed| format!("unix:{}", elapsed.as_secs()),
+        );
     Attribution {
         initiated_by: subject.to_owned(),
         intent: format!("tool:{tool}"),
@@ -468,33 +477,34 @@ impl ServerHandler for EngramMcp {
         ServerConfig::new(ServerCapabilities::builder().enable_tools().build())
     }
 
-    async fn list_tools(
+    fn list_tools(
         &self,
         _request: Option<PaginatedRequestParams>,
         _context: rmcp::service::RequestContext<RoleServer>,
-    ) -> Result<ListToolsResult, ErrorData> {
-        Ok(ListToolsResult {
+    ) -> impl Future<Output = Result<ListToolsResult, ErrorData>> {
+        std::future::ready(Ok(ListToolsResult {
             tools: Self::tool_schemas(),
             ..Default::default()
-        })
+        }))
     }
 
-    async fn call_tool(
+    // A refusal is a tool result the caller can read, so the protocol-level
+    // answer is always `Ok`.
+    fn call_tool(
         &self,
         request: CallToolRequestParams,
         context: rmcp::service::RequestContext<RoleServer>,
-    ) -> Result<CallToolResponse, ErrorData> {
-        let principal = match self.principal(&context) {
-            Ok(principal) => principal,
-            Err(error) => return Ok(tool_error(&error)),
-        };
+    ) -> impl Future<Output = Result<CallToolResponse, ErrorData>> {
         let arguments = Value::Object(request.arguments.unwrap_or_default());
-        match self.dispatch(&principal, &request.name, arguments) {
+        let outcome = self
+            .principal(&context)
+            .and_then(|principal| self.dispatch(&principal, &request.name, arguments));
+        std::future::ready(Ok(match outcome {
             Ok(result) => {
-                Ok(CallToolResult::success(vec![ContentBlock::text(result.to_string())]).into())
+                CallToolResult::success(vec![ContentBlock::text(result.to_string())]).into()
             }
-            Err(error) => Ok(tool_error(&error)),
-        }
+            Err(error) => tool_error(&error),
+        }))
     }
 }
 

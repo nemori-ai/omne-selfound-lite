@@ -11,6 +11,7 @@
 use engram_contract::{ItemId, Path, Version};
 
 use crate::current::{Change, CurrentState, ItemKind, StoredItem, VersionRow};
+use crate::offset;
 
 #[derive(Clone, Debug)]
 pub enum Address {
@@ -74,7 +75,7 @@ pub fn locate<'a>(state: &'a CurrentState, address: &Address) -> Located<'a> {
             }
             // Rows are numbered 1 to n, so a version past the last one has no
             // row and is absent.
-            match history.rows.get(wanted as usize - 1) {
+            match offset::index(wanted - 1).and_then(|row| history.rows.get(row)) {
                 Some(row) => Located::Past {
                     item_id,
                     row,

@@ -10,6 +10,7 @@ use std::path::PathBuf;
 use std::sync::Mutex;
 
 use engram_contract::{ItemId, Position, TenantId, Version};
+use engram_data::offset;
 use engram_data::{
     Candidate, CandidatePage, IndexError, IndexMark, IndexOp, KeywordIndex, KeywordQuery,
 };
@@ -36,6 +37,15 @@ struct TenantHandle {
     index: Index,
     writer: Mutex<IndexWriter>,
     reader: IndexReader,
+}
+
+// The per-tenant handles hold tantivy writers and readers, which have no Debug.
+impl std::fmt::Debug for TantivyIndex {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("TantivyIndex")
+            .field("root", &self.root)
+            .finish_non_exhaustive()
+    }
 }
 
 impl TantivyIndex {
@@ -163,20 +173,24 @@ impl Tokenizer for GramTokenizer {
     }
 }
 
+#[expect(
+    clippy::needless_pass_by_value,
+    reason = "`map_err` hands the error over by value, and this is what it calls"
+)]
 fn io(error: tantivy::TantivyError) -> IndexError {
     IndexError::Io(error.to_string())
 }
 
 fn mark_of(index: &Index) -> Result<Option<IndexMark>, IndexError> {
-    let metas = index.load_metas().map_err(io)?;
-    let Some(payload) = metas.payload else {
-        return Ok(None);
-    };
     #[derive(serde::Deserialize)]
     struct Payload {
         indexed_through: u64,
         fingerprint: String,
     }
+    let metas = index.load_metas().map_err(io)?;
+    let Some(payload) = metas.payload else {
+        return Ok(None);
+    };
     let parsed: Payload = serde_json::from_str(&payload)
         .map_err(|error| IndexError::Corrupt(format!("bad index payload: {error}")))?;
     Ok(Some(IndexMark {
@@ -298,8 +312,10 @@ impl KeywordIndex for TantivyIndex {
                 ));
             }
             let boolean = BooleanQuery::new(clauses);
-            let top = TopDocs::with_limit(query.limit.max(1) as usize)
-                .and_offset(query.offset as usize)
+            // A limit or offset this target cannot address saturates: the page is
+            // then as large as memory allows, or starts past every match.
+            let top = TopDocs::with_limit(offset::bound(query.limit.max(1)))
+                .and_offset(offset::bound(query.offset))
                 .order_by_score();
             let (total, docs) = searcher.search(&boolean, &(Count, top)).map_err(io)?;
             let mut candidates = Vec::with_capacity(docs.len());
@@ -340,7 +356,7 @@ impl KeywordIndex for TantivyIndex {
             }
             Ok(CandidatePage {
                 candidates,
-                total: total as u64,
+                total: offset::wire(total),
             })
         })
     }
@@ -350,7 +366,7 @@ impl KeywordIndex for TantivyIndex {
         let mut found: Vec<(u64, u64)> = analysis::grams(passage)
             .into_iter()
             .filter(|(term, _, _)| wanted.iter().any(|want| want == term))
-            .map(|(_, start, end)| (start as u64, end as u64 - 1))
+            .map(|(_, start, end)| (offset::wire(start), offset::wire(end) - 1))
             .collect();
         found.sort_unstable();
         found.dedup();

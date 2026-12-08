@@ -5,6 +5,11 @@
 //! page with its cursor. Dropping the case sensitivity, the grouping, the
 //! cursor comparison or a limit check turns one of them red.
 
+#![expect(
+    clippy::unwrap_used,
+    reason = "in a test helper a failed unwrap is the failing assertion"
+)]
+
 use engram_contract::{ErrorCode, ItemId, Path, Position, Version};
 use engram_data::current::{CurrentState, ItemKind, ItemRef, StoredItem};
 use engram_data::search::{LiteralQuery, search_literal};

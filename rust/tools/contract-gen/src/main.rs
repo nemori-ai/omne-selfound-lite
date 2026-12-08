@@ -34,8 +34,12 @@ struct Outputs {
 }
 
 fn main() -> ExitCode {
-    let check = std::env::args().skip(1).any(|arg| arg == "--check");
-    match run(check) {
+    let mode = if std::env::args().skip(1).any(|arg| arg == "--check") {
+        Mode::Check
+    } else {
+        Mode::Write
+    };
+    match run(mode) {
         Ok(()) => ExitCode::SUCCESS,
         Err(message) => {
             eprintln!("contract-gen: {message}");
@@ -44,7 +48,16 @@ fn main() -> ExitCode {
     }
 }
 
-fn run(check: bool) -> Result<(), String> {
+/// What to do with the rendered outputs.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Mode {
+    /// Write them over the committed files.
+    Write,
+    /// Compare them with the committed files and fail on a difference.
+    Check,
+}
+
+fn run(mode: Mode) -> Result<(), String> {
     let root = repository_root()?;
     let contract_dir = root.join("contracts/engram/v1");
     let crate_dir = root.join("rust/crates/engram-contract/src");
@@ -53,7 +66,7 @@ fn run(check: bool) -> Result<(), String> {
     let rust_path = crate_dir.join("generated.rs");
     let tools_path = crate_dir.join("tool_schemas.json");
 
-    if check {
+    if mode == Mode::Check {
         for (path, expected) in [(&rust_path, &outputs.rust), (&tools_path, &outputs.tools)] {
             let actual = std::fs::read_to_string(path)
                 .map_err(|error| format!("cannot read {}: {error}", path.display()))?;

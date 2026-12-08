@@ -4,6 +4,11 @@
 //! The index here is a fake on purpose: it is the one test double the slice
 //! allows, because a real backend cannot be made to fail on demand.
 
+#![expect(
+    clippy::unwrap_used,
+    reason = "in a test helper a failed unwrap is the failing assertion"
+)]
+
 use std::sync::{Arc, Mutex};
 
 use engram_contract::{ItemId, OperationId, Position, Receipt, TenantId, Version};
@@ -21,7 +26,7 @@ struct FakeIndex {
     applies: Mutex<u32>,
     resets: Mutex<u32>,
     failing: Mutex<bool>,
-    passages: Mutex<u32>,
+    passages: Mutex<usize>,
 }
 
 impl KeywordIndex for FakeIndex {
@@ -43,7 +48,7 @@ impl KeywordIndex for FakeIndex {
         let mut passages = self.passages.lock().unwrap();
         for op in ops {
             let IndexOp::ReplaceItem { passages: docs, .. } = op;
-            *passages += docs.len() as u32;
+            *passages += docs.len();
         }
         *self.mark.lock().unwrap() = Some(mark.clone());
         *self.applies.lock().unwrap() += 1;
@@ -81,7 +86,7 @@ struct FakeLog {
 
 impl LogStore for FakeLog {
     fn head(&self, _tenant: &TenantId) -> Result<Position, LogError> {
-        Ok(Position::from(self.records.len() as u64))
+        Ok(Position::from(u64::try_from(self.records.len()).unwrap()))
     }
     fn append(&self, _t: &TenantId, _e: Position, _r: &LogRecord) -> Result<Position, LogError> {
         unimplemented!("the projector never appends")
@@ -107,8 +112,8 @@ impl LogStore for FakeLog {
     ) -> Result<Option<(String, Receipt)>, LogError> {
         Ok(None)
     }
-    fn repair_tail(&self, _tenant: &TenantId) -> Result<Position, LogError> {
-        self.head(_tenant)
+    fn repair_tail(&self, tenant: &TenantId) -> Result<Position, LogError> {
+        self.head(tenant)
     }
     fn write_lock(&self, _tenant: &TenantId) -> Result<Box<dyn WriteLock>, LogError> {
         Ok(Box::new(NoLock))
@@ -141,7 +146,7 @@ fn tenant() -> TenantId {
 #[test]
 fn a_failed_advance_is_a_warning_and_three_in_a_row_are_degraded() {
     let index = Arc::new(FakeIndex::default());
-    let projector = Projector::new(index.clone());
+    let projector = Projector::new(Arc::<FakeIndex>::clone(&index));
     let log = FakeLog {
         records: vec![record(1)],
     };
@@ -149,7 +154,7 @@ fn a_failed_advance_is_a_warning_and_three_in_a_row_are_degraded() {
 
     *index.failing.lock().unwrap() = true;
     let warning = projector
-        .after_commit(&tenant(), &log, Position::from(1u64))
+        .after_commit(&tenant(), &log, &Position::from(1u64))
         .expect("a failure is a warning");
     assert_eq!(warning.code.to_string(), "index_behind");
     assert_eq!(projector.failures(), 1);
@@ -159,7 +164,7 @@ fn a_failed_advance_is_a_warning_and_three_in_a_row_are_degraded() {
     );
 
     for _ in 0..2 {
-        projector.after_commit(&tenant(), &log, Position::from(1u64));
+        projector.after_commit(&tenant(), &log, &Position::from(1u64));
     }
     assert_eq!(projector.failures(), 3);
     assert!(matches!(
@@ -170,7 +175,7 @@ fn a_failed_advance_is_a_warning_and_three_in_a_row_are_degraded() {
     *index.failing.lock().unwrap() = false;
     assert!(
         projector
-            .after_commit(&tenant(), &log, Position::from(1u64))
+            .after_commit(&tenant(), &log, &Position::from(1u64))
             .is_none()
     );
     assert_eq!(projector.failures(), 0);
@@ -187,12 +192,12 @@ fn a_foreign_fingerprint_resets_before_advancing() {
         watermark: Position::from(1u64),
         fingerprint: "another-analysis".to_owned(),
     });
-    let projector = Projector::new(index.clone());
+    let projector = Projector::new(Arc::<FakeIndex>::clone(&index));
     let log = FakeLog {
         records: vec![record(1), record(2)],
     };
     projector
-        .project(&tenant(), &log, Position::from(2u64))
+        .project(&tenant(), &log, &Position::from(2u64))
         .unwrap();
     assert_eq!(*index.resets.lock().unwrap(), 1);
     assert_eq!(
@@ -214,12 +219,12 @@ fn an_index_ahead_of_the_log_is_reset_rather_than_trusted() {
         watermark: Position::from(9u64),
         fingerprint: "passages-v1:fake".to_owned(),
     });
-    let projector = Projector::new(index.clone());
+    let projector = Projector::new(Arc::<FakeIndex>::clone(&index));
     let log = FakeLog {
         records: vec![record(1)],
     };
     projector
-        .project(&tenant(), &log, Position::from(1u64))
+        .project(&tenant(), &log, &Position::from(1u64))
         .unwrap();
     assert_eq!(*index.resets.lock().unwrap(), 1);
 }
@@ -233,7 +238,7 @@ fn the_fingerprint_names_the_passage_rule_and_analysis() {
 #[test]
 fn reset_leaves_the_projector_fingerprint_at_zero() {
     let index = Arc::new(FakeIndex::default());
-    let projector = Projector::new(index.clone());
+    let projector = Projector::new(Arc::<FakeIndex>::clone(&index));
     projector.reset(&tenant()).unwrap();
     let mark = index.mark.lock().unwrap().clone().unwrap();
     assert_eq!(mark.watermark.0, 0);
@@ -243,7 +248,7 @@ fn reset_leaves_the_projector_fingerprint_at_zero() {
 #[test]
 fn a_text_record_becomes_passages_at_the_new_watermark() {
     let index = Arc::new(FakeIndex::default());
-    let projector = Projector::new(index.clone());
+    let projector = Projector::new(Arc::<FakeIndex>::clone(&index));
     let mut text = record(1);
     text.effects
         .push(engram_data::record::RecordedEffect::PutNode {
@@ -260,7 +265,7 @@ fn a_text_record_becomes_passages_at_the_new_watermark() {
         records: vec![text],
     };
     projector
-        .project(&tenant(), &log, Position::from(1u64))
+        .project(&tenant(), &log, &Position::from(1u64))
         .unwrap();
     assert_eq!(*index.applies.lock().unwrap(), 1);
     assert_eq!(*index.passages.lock().unwrap(), 2);
@@ -270,7 +275,7 @@ fn a_text_record_becomes_passages_at_the_new_watermark() {
 #[test]
 fn readiness_is_stale_exactly_when_the_mark_lags_or_a_strike_stands() {
     let index = Arc::new(FakeIndex::default());
-    let projector = Projector::new(index.clone());
+    let projector = Projector::new(Arc::<FakeIndex>::clone(&index));
     let state = CurrentState {
         watermark: Position::from(3u64),
         ..CurrentState::default()
@@ -308,7 +313,7 @@ fn readiness_is_stale_exactly_when_the_mark_lags_or_a_strike_stands() {
         &FakeLog {
             records: vec![record(4)],
         },
-        Position::from(4u64),
+        &Position::from(4u64),
     );
     assert_eq!(projector.failures(), 1);
     assert_eq!(
@@ -319,14 +324,14 @@ fn readiness_is_stale_exactly_when_the_mark_lags_or_a_strike_stands() {
 
     // An empty state with no mark is only ready when no strike stands.
     let empty_index = Arc::new(FakeIndex::default());
-    let empty_projector = Projector::new(empty_index.clone());
+    let empty_projector = Projector::new(Arc::<FakeIndex>::clone(&empty_index));
     *empty_index.failing.lock().unwrap() = true;
     empty_projector.after_commit(
         &tenant(),
         &FakeLog {
             records: vec![record(1)],
         },
-        Position::from(1u64),
+        &Position::from(1u64),
     );
     assert_eq!(empty_projector.failures(), 1);
     assert_eq!(

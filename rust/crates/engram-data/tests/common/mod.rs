@@ -9,27 +9,35 @@
 //! No randomness crate is involved: a fixed linear congruential generator
 //! makes every failure reproducible from its seed.
 
-#![allow(dead_code)]
+#![allow(
+    dead_code,
+    reason = "each test binary uses a different part of this shared module, so an expectation would fail in some"
+)]
 
-pub mod mem;
+pub(crate) mod mem;
 
 use std::collections::BTreeMap;
 
 /// The paths a sequence plays on. Four is enough for every collision the
 /// rules name: a move onto an occupied path, onto itself, and a rewrite of a
 /// path that was deleted or moved away from.
-pub const PATHS: [&str; 4] = ["a.md", "b.md", "dir/c.md", "dir/d.md"];
+pub(crate) const PATHS: [&str; 4] = ["a.md", "b.md", "dir/c.md", "dir/d.md"];
 
 /// The media a sequence registers, as an index into the driver's fixtures.
-pub const MEDIA_COUNT: usize = 3;
+pub(crate) const MEDIA_COUNT: usize = 3;
 
-pub const STEPS: usize = 60;
-pub const SEEDS: u64 = 64;
+pub(crate) const STEPS: usize = 60;
+pub(crate) const SEEDS: u64 = 64;
 
-pub struct Lcg(u64);
+/// A count as the `u64` that versions, positions and sizes are measured in.
+pub(crate) fn wire(count: usize) -> u64 {
+    u64::try_from(count).expect("usize is at most 64 bits wide on every supported target")
+}
+
+pub(crate) struct Lcg(u64);
 
 impl Lcg {
-    pub fn new(seed: u64) -> Self {
+    pub(crate) fn new(seed: u64) -> Self {
         // Mix the seed so that neighbouring seeds do not start alike.
         Self(seed.wrapping_mul(0x9E37_79B9_7F4A_7C15) ^ 0xD1B5_4A32_D192_ED03)
     }
@@ -45,20 +53,25 @@ impl Lcg {
     fn below(&mut self, bound: u64) -> u64 {
         self.next() % bound
     }
+
+    /// An index into a collection of `count` elements.
+    fn index(&mut self, count: usize) -> usize {
+        usize::try_from(self.below(wire(count))).expect("a value below a usize fits in a usize")
+    }
 }
 
 /// How a request names the version it is based on. The generator does not
 /// know the state, so it says which kind of base to send and the driver
 /// resolves it against the model.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum Base {
+pub(crate) enum Base {
     None,
     Current,
     Stale,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub enum Op {
+pub(crate) enum Op {
     Write {
         path: usize,
         body: String,
@@ -86,18 +99,18 @@ pub enum Op {
 
 /// Which operations a sequence may contain.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum Vocabulary {
+pub(crate) enum Vocabulary {
     /// Writes, appends and media writes only.
     Writes,
     /// Everything, including move and delete.
     Full,
 }
 
-pub fn generate(seed: u64, steps: usize, vocabulary: Vocabulary) -> Vec<Op> {
+pub(crate) fn generate(seed: u64, steps: usize, vocabulary: Vocabulary) -> Vec<Op> {
     let mut rng = Lcg::new(seed);
     let mut ops = Vec::with_capacity(steps);
     for step in 0..steps {
-        let path = rng.below(PATHS.len() as u64) as usize;
+        let path = rng.index(PATHS.len());
         let base = match rng.below(20) {
             0..=11 => Base::None,
             12..=16 => Base::Current,
@@ -119,12 +132,12 @@ pub fn generate(seed: u64, steps: usize, vocabulary: Vocabulary) -> Vec<Op> {
             },
             45..=59 => Op::MediaWrite {
                 path,
-                media: rng.below(MEDIA_COUNT as u64) as usize,
+                media: rng.index(MEDIA_COUNT),
                 base,
             },
             60..=79 => Op::Move {
                 from: path,
-                to: rng.below(PATHS.len() as u64) as usize,
+                to: rng.index(PATHS.len()),
                 base,
             },
             _ => Op::Delete { path, base },
@@ -135,13 +148,13 @@ pub fn generate(seed: u64, steps: usize, vocabulary: Vocabulary) -> Vec<Op> {
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub enum Value {
+pub(crate) enum Value {
     Text(String),
     Media(usize),
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum Change {
+pub(crate) enum Change {
     Created,
     Written,
     Moved,
@@ -150,7 +163,7 @@ pub enum Change {
 
 /// One version of a model item. A tombstone has no value.
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub struct ModelVersion {
+pub(crate) struct ModelVersion {
     pub change: Change,
     pub path: &'static str,
     pub value: Option<Value>,
@@ -159,7 +172,7 @@ pub struct ModelVersion {
 /// What a write answers, in the vocabulary of the six outcomes. `item` is
 /// the model's own item number; the driver maps it to the minted item id.
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub enum Outcome {
+pub(crate) enum Outcome {
     Applied { item: usize, version: u64 },
     Unchanged { item: usize, version: u64 },
     Rejected(&'static str),
@@ -167,7 +180,7 @@ pub enum Outcome {
 
 /// A deliberate defect, used to show the comparison notices one.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum Fault {
+pub(crate) enum Fault {
     None,
     /// A move leaves the item reachable at its old path too.
     MoveKeepsOldPath,
@@ -178,7 +191,7 @@ pub enum Fault {
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub struct Model {
+pub(crate) struct Model {
     /// Item number to its versions, version 1 first.
     pub items: Vec<Vec<ModelVersion>>,
     /// Path to the item currently there.
@@ -193,7 +206,7 @@ impl Default for Model {
 }
 
 impl Model {
-    pub fn with_fault(fault: Fault) -> Self {
+    pub(crate) fn with_fault(fault: Fault) -> Self {
         Self {
             items: Vec::new(),
             paths: BTreeMap::new(),
@@ -201,17 +214,17 @@ impl Model {
         }
     }
 
-    pub fn latest(&self, item: usize) -> u64 {
-        self.items[item].len() as u64
+    pub(crate) fn latest(&self, item: usize) -> u64 {
+        wire(self.items[item].len())
     }
 
-    pub fn is_deleted(&self, item: usize) -> bool {
+    pub(crate) fn is_deleted(&self, item: usize) -> bool {
         self.items[item]
             .last()
             .is_some_and(|version| version.change == Change::Deleted)
     }
 
-    pub fn current_value(&self, path: &str) -> Option<(usize, u64, &Value)> {
+    pub(crate) fn current_value(&self, path: &str) -> Option<(usize, u64, &Value)> {
         let item = *self.paths.get(path)?;
         let version = self.items[item].last()?;
         Some((item, self.latest(item), version.value.as_ref()?))
@@ -219,7 +232,7 @@ impl Model {
 
     /// The version number a request should send for `base`, given what is
     /// at `path` now.
-    pub fn resolve_base(&self, path: &str, base: Base) -> Option<u64> {
+    pub(crate) fn resolve_base(&self, path: &str, base: Base) -> Option<u64> {
         let current = self.paths.get(path).map(|item| self.latest(*item));
         match (base, current) {
             (Base::None, _) => None,
@@ -258,7 +271,7 @@ impl Model {
         }
     }
 
-    pub fn apply(&mut self, op: &Op) -> Outcome {
+    pub(crate) fn apply(&mut self, op: &Op) -> Outcome {
         match op {
             Op::Write { path, body, base } => {
                 let path = PATHS[*path];

@@ -4,7 +4,20 @@
 //! below are rendered by `cargo run -p contract-gen` and committed. Do not edit
 //! `generated.rs` by hand.
 
-include!("generated.rs");
+#[expect(
+    clippy::allow_attributes,
+    reason = "an expectation would break each time the generator's output changed"
+)]
+#[allow(
+    clippy::all,
+    clippy::pedantic,
+    reason = "typify renders this module from the contract schemas; the lint table governs hand-written code"
+)]
+mod generated {
+    include!("generated.rs");
+}
+
+pub use generated::*;
 
 // `typify` renders `Version` without comparison derives even though its
 // payload supports them. The kernel compares versions when it checks request

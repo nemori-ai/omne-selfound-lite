@@ -2,6 +2,11 @@
 //!
 //! Each test names the check whose removal turns it red.
 
+#![expect(
+    clippy::unwrap_used,
+    reason = "in a test helper a failed unwrap is the failing assertion"
+)]
+
 use engram_contract::{
     ErrorCode, ItemDeleteRequest, ItemHistoryRequest, ItemHistoryResult, ItemListRequest,
     ItemListResult, ItemMoveRequest, MediaPutRequest, MediaRangeRequest, MediaRangeResult,
@@ -239,8 +244,7 @@ fn tool_schemas_agree_with_their_request_types() {
             .unwrap_or_else(|| panic!("{name} is missing"));
         let required: Vec<&str> = schema["required"]
             .as_array()
-            .map(|items| items.iter().map(|item| item.as_str().unwrap()).collect())
-            .unwrap_or_default();
+            .map_or_default(|items| items.iter().map(|item| item.as_str().unwrap()).collect());
         for field in &required {
             assert!(
                 sample.get(*field).is_some(),
@@ -401,7 +405,7 @@ fn history_round_trips_and_cannot_drop_its_bounds() {
         "outcome": "served",
         "item_id": "i1",
         "kind": "text",
-        "entries": [entry.clone()],
+        "entries": [entry],
         "total": 2,
         "partial": true,
         "next": 2,

@@ -10,10 +10,12 @@ use std::path::PathBuf;
 
 use engram_contract::{OperationId, Position, Receipt, TenantId};
 use engram_data::current::CurrentState;
+use engram_data::offset;
 use engram_data::ports::{Fingerprint, LogError, LogStore, StateError, StateStore, WriteLock};
 use engram_data::record::LogRecord;
 use fs2::FileExt;
 
+#[derive(Debug)]
 pub struct FileLog {
     root: PathBuf,
 }
@@ -77,7 +79,7 @@ impl WriteLock for FileLock {}
 
 impl LogStore for FileLog {
     fn head(&self, tenant: &TenantId) -> Result<Position, LogError> {
-        Ok(Position::from(self.records(tenant)?.len() as u64))
+        Ok(Position::from(offset::wire(self.records(tenant)?.len())))
     }
 
     fn append(
@@ -165,7 +167,7 @@ impl LogStore for FileLog {
                 .write(true)
                 .open(&path)
                 .map_err(|error| LogError::Io(error.to_string()))?;
-            file.set_len(valid_end as u64)
+            file.set_len(offset::wire(valid_end))
                 .map_err(|error| LogError::Io(error.to_string()))?;
             file.sync_all()
                 .map_err(|error| LogError::Io(error.to_string()))?;
@@ -200,7 +202,7 @@ impl LogStore for FileLog {
                 .write(true)
                 .open(&path)
                 .map_err(|error| LogError::Io(error.to_string()))?;
-            file.set_len(keep as u64)
+            file.set_len(offset::wire(keep))
                 .map_err(|error| LogError::Io(error.to_string()))?;
             file.sync_all()
                 .map_err(|error| LogError::Io(error.to_string()))?;
@@ -240,6 +242,7 @@ fn offset_of_line(bytes: &[u8], line_index: usize) -> usize {
     offset
 }
 
+#[derive(Debug)]
 pub struct FileState {
     root: PathBuf,
 }
@@ -308,6 +311,7 @@ impl StateStore for FileState {
     }
 }
 
+#[derive(Debug)]
 pub struct FileContent {
     root: PathBuf,
 }

@@ -4,6 +4,11 @@
 //! only test double the design allows (`Supplied`) lives inside the kernel
 //! and is not reachable from this layer.
 
+#![expect(
+    clippy::unwrap_used,
+    reason = "in a test helper a failed unwrap is the failing assertion"
+)]
+
 use std::path::Path as FsPath;
 use std::sync::{Arc, RwLock};
 
@@ -49,11 +54,11 @@ fn harness_with(text_bytes: u64) -> Harness {
     let current = load(&tenant(TENANT), log.as_ref(), states.as_ref()).unwrap();
     let state = Arc::new(RwLock::new(current));
     let committer = Committer::new(
-        log.clone(),
-        states.clone(),
+        Arc::<FileLog>::clone(&log),
+        Arc::<FileState>::clone(&states),
         Arc::new(FileContent::new(dir.path())),
         model(text_bytes),
-        state.clone(),
+        Arc::clone(&state),
         Arc::new(UuidIds),
     );
     Harness {
@@ -81,7 +86,7 @@ fn reopen(harness: &Harness) -> (Committer, Arc<RwLock<CurrentState>>) {
         states,
         Arc::new(FileContent::new(harness.dir.path())),
         model(1024),
-        state.clone(),
+        Arc::clone(&state),
         Arc::new(UuidIds),
     );
     (committer, state)
@@ -211,7 +216,7 @@ fn reading_a_missing_path_is_not_found() {
     let harness = harness();
     match read(&harness, "notes/none.md") {
         TextReadResult::NotFound { path, .. } => {
-            assert_eq!(path.unwrap().to_string(), "notes/none.md")
+            assert_eq!(path.unwrap().to_string(), "notes/none.md");
         }
         other => panic!("expected not_found, got {other:?}"),
     }
@@ -322,12 +327,14 @@ fn listing_pages_with_total_partial_and_next() {
             next,
             ..
         } => (items, total, partial, next),
-        other => panic!("expected served, got {other:?}"),
+        other @ engram_contract::ItemListResult::NotCaughtUp { .. } => {
+            panic!("expected served, got {other:?}")
+        }
     };
     assert_eq!(items.len(), 2);
     assert_eq!(total, 5);
     assert!(partial);
-    let cursor = next.clone().unwrap();
+    let cursor = next.unwrap();
     assert_eq!(cursor.to_string(), "notes/b.md");
 
     let second =
@@ -345,7 +352,9 @@ fn listing_pages_with_total_partial_and_next() {
             assert!(partial);
             assert_eq!(next.unwrap().to_string(), "notes/d.md");
         }
-        other => panic!("expected served, got {other:?}"),
+        other @ engram_contract::ItemListResult::NotCaughtUp { .. } => {
+            panic!("expected served, got {other:?}")
+        }
     }
 }
 
@@ -370,7 +379,9 @@ fn listing_filters_by_kind() {
             assert!(items.is_empty());
             assert_eq!(total, 0);
         }
-        other => panic!("expected served, got {other:?}"),
+        other @ engram_contract::ItemListResult::NotCaughtUp { .. } => {
+            panic!("expected served, got {other:?}")
+        }
     }
 }
 
@@ -431,7 +442,7 @@ fn corruption_before_the_tail_is_maintenance_not_a_guess() {
     value["checksum"] = serde_json::Value::String("0".repeat(64));
     let _ = first;
     lines[0] = serde_json::to_string(&value).unwrap();
-    std::fs::write(&log_path, lines.join("\n") + "\n").unwrap();
+    std::fs::write(&log_path, format!("{}\n", lines.join("\n"))).unwrap();
 
     let log = FileLog::new(harness.dir.path());
     let states = FileState::new(harness.dir.path());
@@ -507,11 +518,11 @@ fn two_tenants_cannot_see_or_overwrite_each_other() {
         load(&other, harness.log.as_ref(), harness.states.as_ref()).unwrap(),
     ));
     let other_committer = Committer::new(
-        harness.log.clone(),
-        harness.states.clone(),
+        Arc::<FileLog>::clone(&harness.log),
+        Arc::<FileState>::clone(&harness.states),
         Arc::new(FileContent::new(harness.dir.path())),
         model(1024),
-        other_state.clone(),
+        Arc::clone(&other_state),
         Arc::new(UuidIds),
     );
     let result = other_committer.submit(
@@ -739,7 +750,7 @@ fn a_move_and_a_delete_land_and_survive_a_restart() {
         [engram_data::RecordedEffect::DeleteNode { .. }]
     ));
 
-    for state in [harness.state.clone(), reopen(&harness).1] {
+    for state in [Arc::clone(&harness.state), reopen(&harness).1] {
         let current = state.read().unwrap();
         assert!(current.item_at(&path("notes/a.md")).is_none());
         assert!(current.item_at(&path("notes/b.md")).is_none());

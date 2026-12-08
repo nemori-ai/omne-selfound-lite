@@ -6,6 +6,8 @@
 //! boundary, or inside a single long line at the last character boundary
 //! under the bound.
 
+use crate::offset;
+
 /// The largest number of bytes one passage may span, inclusive.
 pub const MAX_PASSAGE_BYTES: usize = 2_048;
 
@@ -55,8 +57,8 @@ fn split_block(body: &str, mut start: usize, end: usize, found: &mut Vec<Passage
         let limit = (start + MAX_PASSAGE_BYTES).min(end);
         if limit == end {
             found.push(Passage {
-                start: start as u64,
-                end: (end - 1) as u64,
+                start: offset::wire(start),
+                end: offset::wire(end - 1),
             });
             return;
         }
@@ -75,8 +77,8 @@ fn split_block(body: &str, mut start: usize, end: usize, found: &mut Vec<Passage
             }
         }
         found.push(Passage {
-            start: start as u64,
-            end: (cut - 1) as u64,
+            start: offset::wire(start),
+            end: offset::wire(cut - 1),
         });
         start = cut;
         if start < end && body.as_bytes()[start] == b'\n' {
