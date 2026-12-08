@@ -1,0 +1,8 @@
+# Flag any function with a bool parameter, not only functions with four or more:
+# a bool argument is unreadable at the call site and cannot grow a third mode.
+max-fn-params-bools = 0
+
+# In tests a panic is the assertion.
+allow-unwrap-in-tests = true
+allow-expect-in-tests = true
+allow-print-in-tests = true
