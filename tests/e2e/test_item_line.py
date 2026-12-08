@@ -315,10 +315,11 @@ def test_the_version_list_survives_a_lost_or_outdated_snapshot(tmp_path):
     assert restart_and_observe() == before
     assert log.read_bytes() == log_bytes
 
-    # An older program's snapshot: format 1 and no version list.
+    # An older program's snapshot: the third run's format 2, then format 1
+    # with no version list.
     state = json.loads(snapshot.read_text())
-    assert state["format"] == 2
-    state["format"] = 1
+    assert state["format"] == 3
+    state["format"] = 2
     snapshot.write_text(json.dumps(state))
     assert restart_and_observe() == before
 
@@ -331,7 +332,7 @@ def test_the_version_list_survives_a_lost_or_outdated_snapshot(tmp_path):
     snapshot.write_text("{ not json")
     assert restart_and_observe() == before
     assert log.read_bytes() == log_bytes
-    assert json.loads(snapshot.read_text())["format"] == 2
+    assert json.loads(snapshot.read_text())["format"] == 3
 
 
 # --- tenants and verbs -------------------------------------------------------

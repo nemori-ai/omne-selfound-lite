@@ -10,17 +10,20 @@ use std::sync::{Arc, RwLock};
 
 use engram_boundary::{BoundaryError, Principal, Tokens, Verb, authorize};
 use engram_contract::{
-    ErrorCode, ItemDeleteRequest, ItemHistoryRequest, ItemId, ItemListRequest, ItemListResult,
-    ItemMoveRequest, MediaPutRequest, MediaRangeRequest, MediaStatRequest, SearchRequest,
-    SearchRequestMatch, SearchRequestMode, TOOL_SCHEMAS, TextAppendRequest, TextPutRequest,
-    TextReadRequest, TextReadResult,
+    DerivedFrom, ErrorCode, ItemDeleteRequest, ItemHistoryRequest, ItemId, ItemListRequest,
+    ItemListResult, ItemMoveRequest, MediaPutRequest, MediaRangeRequest, MediaStatRequest,
+    SearchRequest, SearchRequestMatch, SearchRequestMode, TOOL_SCHEMAS, TextAppendRequest,
+    TextPutRequest, TextReadRequest, TextReadResult,
 };
 use engram_data::{
     Address, Committer, CurrentState, KeywordRequest, LiteralQuery, LogStore, Projector, Source,
     list_items, list_versions, read_media_range, read_text_range, search_keyword, search_literal,
     stat_media,
 };
-use engram_kernel::{Attribution, Batch, Envelope, MutationKind, Payload};
+use engram_kernel::{
+    Attribution, Batch, ByteSpan, DerivationClaim, Envelope, MutationKind, Payload, RangeUnit,
+    SourceRange,
+};
 use http::request::Parts;
 use rmcp::model::{
     CallToolRequestParams, CallToolResponse, CallToolResult, ContentBlock, ErrorData,
@@ -272,20 +275,68 @@ fn unknown_tool(tool: &str) -> BoundaryError {
     BoundaryError::InvalidRequest(format!("unknown tool `{tool}`"))
 }
 
+/// A request's `derived_from` as the kernel takes it. What the schema cannot
+/// rule out is refused here, before the kernel: a claim with no sources and a
+/// range whose start lies after its end.
+fn claim_of(derived_from: Option<DerivedFrom>) -> Result<Option<DerivationClaim>, BoundaryError> {
+    let Some(claim) = derived_from else {
+        return Ok(None);
+    };
+    if claim.sources.is_empty() {
+        return Err(BoundaryError::InvalidRequest(
+            "`derived_from.sources` must name at least one source".to_owned(),
+        ));
+    }
+    let reversed =
+        |field: &str| BoundaryError::InvalidRequest(format!("`{field}` starts after it ends"));
+    let sources = claim
+        .sources
+        .into_iter()
+        .map(|source| {
+            let range = match source.range {
+                None => None,
+                Some(range) => {
+                    let unit = match range.unit {
+                        engram_contract::SourceRangeUnit::Bytes => RangeUnit::Bytes,
+                        engram_contract::SourceRangeUnit::Ms => RangeUnit::Ms,
+                        engram_contract::SourceRangeUnit::Pages => RangeUnit::Pages,
+                    };
+                    Some(
+                        SourceRange::new(unit, range.start, range.end)
+                            .ok_or_else(|| reversed("range"))?,
+                    )
+                }
+            };
+            let at = match source.at {
+                None => None,
+                Some(at) => Some(ByteSpan::new(at.start, at.end).ok_or_else(|| reversed("at"))?),
+            };
+            Ok(engram_kernel::CitationClaim {
+                item_id: source.item_id,
+                version: source.version,
+                range,
+                at,
+            })
+        })
+        .collect::<Result<Vec<_>, BoundaryError>>()?;
+    Ok(Some(DerivationClaim {
+        kind: String::from(claim.kind),
+        processor: String::from(claim.processor),
+        sources,
+    }))
+}
+
 /// The write one write tool's arguments ask for.
 fn write_of(tool: &str, arguments: Value) -> Result<Write, BoundaryError> {
     match tool {
         "text_write" => {
             let request: TextPutRequest = parse(arguments)?;
-            if request.derived_from.is_some() {
-                return Err(not_served_yet("derived_from"));
-            }
             Ok(Write {
                 kind: MutationKind::TextPut,
                 path: request.path,
                 payload: Payload::Text {
                     body: request.body,
-                    derivation: None,
+                    derivation: claim_of(request.derived_from)?,
                 },
                 based_on: request.based_on,
                 operation_id: request.operation_id,
@@ -293,15 +344,12 @@ fn write_of(tool: &str, arguments: Value) -> Result<Write, BoundaryError> {
         }
         "text_append" => {
             let request: TextAppendRequest = parse(arguments)?;
-            if request.derived_from.is_some() {
-                return Err(not_served_yet("derived_from"));
-            }
             Ok(Write {
                 kind: MutationKind::TextAppend,
                 path: request.path,
                 payload: Payload::TextAppend {
                     addition: request.addition,
-                    derivation: None,
+                    derivation: claim_of(request.derived_from)?,
                 },
                 based_on: None,
                 operation_id: request.operation_id,

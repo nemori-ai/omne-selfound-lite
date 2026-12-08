@@ -287,3 +287,27 @@ fn a_cited_past_version_whose_record_fails_its_checksum_is_refused_as_maintenanc
     }
     assert_eq!(rig.log.records.lock().unwrap().len(), 2, "nothing lands");
 }
+
+/// The current version of a source is answered from the current state, not
+/// from the log: citing it grounds even when its record could not be read
+/// back. Reading every cited version from the log turns this red.
+#[test]
+fn a_cited_current_version_is_answered_without_the_log() {
+    let rig = Rig::new();
+    let source = common::mem::applied(rig.write("a.md", "only version", None)).item_id;
+    rig.log.records.lock().unwrap()[0].checksum = "damaged".to_owned();
+
+    let claim = engram_kernel::DerivationClaim {
+        kind: "summary".to_owned(),
+        processor: "agent-a".to_owned(),
+        sources: vec![engram_kernel::CitationClaim {
+            item_id: source,
+            version: common::mem::version(1),
+            range: Some(
+                engram_kernel::SourceRange::new(engram_kernel::RangeUnit::Bytes, 0, 3).unwrap(),
+            ),
+            at: None,
+        }],
+    };
+    common::mem::applied(rig.write_claimed("d.md", "derived", None, Some(claim)));
+}
