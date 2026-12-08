@@ -31,6 +31,7 @@ TOOLS = [
     "item_move",
     "item_delete",
     "item_history",
+    "item_lineage",
 ]
 
 TOKENS = {

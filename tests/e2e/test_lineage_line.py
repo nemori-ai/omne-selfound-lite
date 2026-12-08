@@ -304,3 +304,221 @@ def test_the_third_runs_operation_ids_still_replay(tmp_path):
         server.stop()
     for tenant, before in logs.items():
         assert (data / tenant / "log.jsonl").read_bytes() == before
+
+
+# --- C2 (read part), C5 (read part), C6: provenance read back ----------------
+
+
+def lineage(client, direction: str, **address) -> dict:
+    result = client.call("item_lineage", {"direction": direction, **address})
+    assert result["outcome"] == "served", result
+    return result
+
+
+def sources_of(client, **address) -> list[dict]:
+    return lineage(client, "sources", **address)["sources"]
+
+
+def test_a_derived_text_reads_back_as_derived_with_both_sources_current(daemon, client):
+    """C2 (read part): origin, sources_total, and both citations with their states."""
+    note = applied(write(client, "notes/source.md", "the harbor at dawn"))
+    clip = register(daemon, client, "media/clip.wav", b"RIFF....WAVEfmt 0123456789")
+    applied(
+        write(
+            client,
+            "notes/derived.md",
+            "dawn at the harbor",
+            claim(
+                cite(note, range={"unit": "bytes", "start": 4, "end": 9}),
+                cite(clip, range={"unit": "ms", "start": 0, "end": 1500}),
+                kind="transcript",
+            ),
+        )
+    )
+    read = client.call("text_read", {"path": "notes/derived.md"})
+    assert (read["origin"], read["sources_total"]) == ("derived", 2)
+    rows = sources_of(client, path="notes/derived.md")
+    assert [
+        (r["kind"], r["processor"], r["item_id"], r["version"], r["range"], r["state"])
+        for r in rows
+    ] == [
+        (
+            "transcript",
+            "agent-a",
+            note["item_id"],
+            1,
+            {"unit": "bytes", "start": 4, "end": 9},
+            "current",
+        ),
+        (
+            "transcript",
+            "agent-a",
+            clip["item_id"],
+            1,
+            {"unit": "ms", "start": 0, "end": 1500},
+            "current",
+        ),
+    ]
+    assert [r["source_kind"] for r in rows] == ["text", "media"]
+
+
+def test_a_citation_turns_stale_stays_current_when_moved_and_shows_source_deleted(client):
+    """C6: three states; the derived version stays; the cited text still reads."""
+    rewritten = applied(write(client, "notes/rewritten.md", "first take"))
+    moved = applied(write(client, "notes/moved.md", "will move"))
+    deleted = applied(write(client, "notes/deleted.md", "will go"))
+    derived = applied(
+        write(client, "notes/d.md", "x", claim(cite(rewritten), cite(moved), cite(deleted)))
+    )
+
+    applied(write(client, "notes/rewritten.md", "second take"))
+    applied(client.call("item_move", {"from": "notes/moved.md", "to": "archive/moved.md"}))
+    applied(client.call("item_delete", {"path": "notes/deleted.md"}))
+
+    rows = sources_of(client, path="notes/d.md")
+    assert [(r["state"], r["latest_version"]) for r in rows] == [
+        ("stale", 2),
+        ("current", 2),
+        ("source_deleted", 2),
+    ]
+    assert rows[1]["source_path"] == "archive/moved.md"
+    assert "source_path" not in rows[2], "a deleted source has no path now"
+    old = client.call("text_read", {"item_id": deleted["item_id"], "version": 1})
+    assert old["item"]["body"] == "will go"
+    assert client.call("text_read", {"path": "notes/d.md"})["item"]["version"] == derived["version"]
+
+
+def test_appended_and_overwritten_provenance_reads_back_by_version(client):
+    """C5 (read part): two records after an append; a plain write clears; versions keep theirs."""
+    source = applied(write(client, "notes/source.md", "source text"))
+    first = applied(write(client, "notes/d.md", "abc", claim(cite(source))))
+    claimed = cite(source, at={"start": 1, "end": 2})
+    applied(
+        client.call(
+            "text_append",
+            {"path": "notes/d.md", "addition": "def", "derived_from": claim(claimed, kind="note")},
+        )
+    )
+    rows = sources_of(client, path="notes/d.md")
+    assert [(r["kind"], r.get("span"), r.get("at")) for r in rows] == [
+        ("summary", {"start": 0, "end": 2}, None),
+        ("note", {"start": 3, "end": 5}, {"start": 4, "end": 5}),
+    ]
+
+    applied(client.call("item_move", {"from": "notes/d.md", "to": "notes/e.md"}))
+    assert sources_of(client, path="notes/e.md") == rows, "a move keeps the provenance"
+
+    applied(write(client, "notes/e.md", "plain"))
+    now = lineage(client, "sources", path="notes/e.md")
+    assert (now["origin"], now["sources"], now["total"]) == ("original", [], 0)
+    read = client.call("text_read", {"path": "notes/e.md"})
+    assert (read["origin"], read["sources_total"]) == ("original", 0)
+    second = sources_of(client, item_id=first["item_id"], version=2)
+    assert second == rows, "the version before the overwrite keeps its records"
+
+
+# --- C7: who was derived from an item ---------------------------------------
+
+
+def test_derived_lists_current_citers_and_drops_those_that_stop_citing(client):
+    """C7: rows with kind, processor, cites and state; by version; drop-outs; a deleted source."""
+    source = applied(write(client, "notes/source.md", "one"))
+    applied(write(client, "notes/source.md", "two"))
+    a = applied(write(client, "notes/a.md", "x", claim(cite(source, 1), kind="summary")))
+    b = applied(write(client, "notes/b.md", "x", claim(cite(source, 2), kind="transcript")))
+    c = applied(write(client, "notes/c.md", "x", claim(cite(source, 2))))
+
+    rows = lineage(client, "derived", path="notes/source.md")["derived"]
+    by_id = {r["item_id"]: r for r in rows}
+    assert set(by_id) == {a["item_id"], b["item_id"], c["item_id"]}
+    assert (by_id[a["item_id"]]["kind"], by_id[a["item_id"]]["state"]) == ("summary", "stale")
+    assert by_id[b["item_id"]]["cites"] == [{"version": 2}]
+    assert by_id[b["item_id"]]["state"] == "current"
+    assert by_id[b["item_id"]]["processor"] == "agent-a"
+
+    only_one = lineage(client, "derived", item_id=source["item_id"], version=1)["derived"]
+    assert [r["item_id"] for r in only_one] == [a["item_id"]]
+
+    applied(write(client, "notes/b.md", "plain now"))
+    applied(client.call("item_delete", {"path": "notes/c.md"}))
+    left = lineage(client, "derived", item_id=source["item_id"])["derived"]
+    assert [r["item_id"] for r in left] == [a["item_id"]]
+
+    applied(client.call("item_delete", {"path": "notes/source.md"}))
+    gone = lineage(client, "derived", item_id=source["item_id"])
+    assert [(r["item_id"], r["state"]) for r in gone["derived"]] == [
+        (a["item_id"], "source_deleted")
+    ]
+
+
+def test_derived_pages_follow_next_without_repeats_or_gaps(client):
+    """C7: more rows than the limit; following next reads total rows, each once."""
+    source = applied(write(client, "notes/source.md", "one"))
+    for n in range(7):
+        applied(write(client, f"notes/d{n}.md", "x", claim(cite(source))))
+    seen, cursor, total = [], None, None
+    while True:
+        arguments = {"item_id": source["item_id"], "limit": 3}
+        if cursor:
+            arguments["cursor"] = cursor
+        page = lineage(client, "derived", **arguments)
+        assert len(page["derived"]) <= 3
+        assert page["partial"] == ("next" in page)
+        seen += [r["item_id"] for r in page["derived"]]
+        total = page["total"]
+        cursor = page.get("next")
+        if cursor is None:
+            break
+    assert len(seen) == total == 7
+    assert len(set(seen)) == 7
+    over = {"direction": "derived", "item_id": source["item_id"], "limit": 201}
+    assert refusal(client, "item_lineage", over) == "limit_too_large"
+
+
+# --- C12: tenants and attribution -----------------------------------------------
+
+
+def test_another_tenants_ids_read_as_unknown_and_processor_is_not_the_initiator(daemon, client):
+    """C12: A's ids are unknown to B; lineage needs only read; processor is not the initiator."""
+    a_note = applied(write(client, "notes/a.md", "tenant a"))
+    b = Mcp(daemon.address, token="token-b")
+    foreign = {"path": "notes/b.md", "body": "x", "derived_from": claim(cite(a_note))}
+    unknown = {
+        "path": "notes/b.md",
+        "body": "x",
+        "derived_from": claim({"item_id": "never-minted", "version": 1}),
+    }
+    foreign_reply = b.call("text_write", foreign)
+    unknown_reply = b.call("text_write", unknown)
+    assert foreign_reply["violations"][0]["code"] == unknown_reply["violations"][0]["code"]
+    assert foreign_reply["violations"][0]["code"] == "source_not_found"
+    shape = foreign_reply["violations"][0]["message"].replace(a_note["item_id"], "ID")
+    assert shape == unknown_reply["violations"][0]["message"].replace("never-minted", "ID")
+
+    other = b.call("item_lineage", {"direction": "sources", "item_id": a_note["item_id"]})
+    assert other["outcome"] == "not_found"
+
+    derived = applied(
+        write(client, "notes/d.md", "x", {**claim(cite(a_note)), "processor": "ocr-engine-9"})
+    )
+    reader = Mcp(daemon.address, token="token-a-read")
+    rows = reader.call("item_lineage", {"direction": "sources", "item_id": derived["item_id"]})
+    assert rows["outcome"] == "served"
+    assert rows["sources"][0]["processor"] == "ocr-engine-9"
+    history = client.call("item_history", {"item_id": derived["item_id"]})
+    assert {entry["initiated_by"] for entry in history["entries"]} == {"agent-a"}
+
+
+# --- C13: the tool face -----------------------------------------------------------
+
+
+def test_the_face_has_twelve_tools_and_says_what_provenance_means(client):
+    """C13: item_lineage is the twelfth tool; the descriptions carry the promises."""
+    tools = {tool["name"]: tool for tool in client.tools()}
+    assert len(tools) == 12 and "item_lineage" in tools
+    write_text = tools["text_write"]["description"]
+    assert "does not verify it" in write_text
+    assert "clears its provenance" in write_text
+    lineage_text = tools["item_lineage"]["description"]
+    for state in ("current:", "stale:", "source_deleted:"):
+        assert state in lineage_text

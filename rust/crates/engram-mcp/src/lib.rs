@@ -10,11 +10,12 @@ use std::sync::{Arc, RwLock};
 
 use engram_boundary::{BoundaryError, Principal, Tokens, Verb, authorize};
 use engram_contract::{
-    DerivedFrom, ErrorCode, ItemDeleteRequest, ItemHistoryRequest, ItemId, ItemListRequest,
-    ItemListResult, ItemMoveRequest, MediaPutRequest, MediaRangeRequest, MediaStatRequest,
-    SearchRequest, SearchRequestMatch, SearchRequestMode, TOOL_SCHEMAS, TextAppendRequest,
-    TextPutRequest, TextReadRequest, TextReadResult,
+    DerivedFrom, ErrorCode, ItemDeleteRequest, ItemHistoryRequest, ItemId, ItemLineageRequest,
+    ItemListRequest, ItemListResult, ItemMoveRequest, MediaPutRequest, MediaRangeRequest,
+    MediaStatRequest, SearchRequest, SearchRequestMatch, SearchRequestMode, TOOL_SCHEMAS,
+    TextAppendRequest, TextPutRequest, TextReadRequest, TextReadResult,
 };
+use engram_data::lineage::item_lineage;
 use engram_data::{
     Address, Committer, CurrentState, KeywordRequest, LiteralQuery, LogStore, Projector, Source,
     list_items, list_versions, read_media_range, read_text_range, search_keyword, search_literal,
@@ -80,8 +81,8 @@ impl Runtime {
     }
 }
 
-/// The eleven agent tools the contract declares.
-const EXPOSED_TOOLS: [&str; 11] = [
+/// The twelve agent tools the contract declares.
+const EXPOSED_TOOLS: [&str; 12] = [
     "text_write",
     "text_append",
     "text_read",
@@ -93,6 +94,7 @@ const EXPOSED_TOOLS: [&str; 11] = [
     "item_move",
     "item_delete",
     "item_history",
+    "item_lineage",
 ];
 
 #[derive(Debug)]
@@ -154,9 +156,8 @@ impl EngramMcp {
             "text_write" | "text_append" | "media_write" | "item_move" | "item_delete" => {
                 Verb::Write
             }
-            "text_read" | "item_list" | "media_stat" | "media_read" | "search" | "item_history" => {
-                Verb::Read
-            }
+            "text_read" | "item_list" | "media_stat" | "media_read" | "search" | "item_history"
+            | "item_lineage" => Verb::Read,
             other => return Err(unknown_tool(other)),
         };
         authorize(principal, verb)?;
@@ -254,6 +255,19 @@ impl EngramMcp {
                     &state,
                     &address(request.path, request.item_id, None)?,
                     request.cursor.as_ref(),
+                    request.limit.map(std::num::NonZero::get),
+                    request.at_least.as_ref(),
+                )
+                .map_err(|error| BoundaryError::Named(error.code, error.message))?;
+                Ok(to_value(&result))
+            }
+            "item_lineage" => {
+                let request: ItemLineageRequest = parse(arguments)?;
+                let result = item_lineage(
+                    &source,
+                    &address(request.path, request.item_id, request.version)?,
+                    request.direction,
+                    request.cursor.as_deref(),
                     request.limit.map(std::num::NonZero::get),
                     request.at_least.as_ref(),
                 )
