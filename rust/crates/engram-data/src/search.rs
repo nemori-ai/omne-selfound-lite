@@ -16,7 +16,7 @@ use crate::offset;
 use crate::passage::passages;
 use crate::ports::{IndexError, KeywordQuery};
 use crate::project::{Projector, Readiness, readiness};
-use crate::read::ReadError;
+use crate::read::{ReadError, not_caught_up, not_reached};
 
 /// The default page size when the caller does not name one.
 pub const DEFAULT_LIMIT: u64 = 10;
@@ -73,11 +73,9 @@ pub fn search_literal(
     query: &LiteralQuery,
     at_least: Option<&Position>,
 ) -> Result<SearchResult, ReadError> {
-    if let Some(requested) = at_least
-        && requested.0 > state.watermark.0
-    {
+    if let Some(requested) = not_caught_up(state, at_least) {
         return Ok(SearchResult::NotCaughtUp {
-            requested: requested.clone(),
+            requested,
             watermark: state.watermark.clone(),
         });
     }
@@ -323,11 +321,9 @@ pub fn search_keyword(
         .mark(tenant)
         .map_err(|error| ReadError::new(ErrorCode::Degraded, format!("{error:?}")))?
         .map_or_else(|| Position::from(0u64), |mark| mark.watermark);
-    if let Some(requested) = at_least
-        && requested.0 > indexed_through.0
-    {
+    if let Some(requested) = not_reached(&indexed_through, at_least) {
         return Ok(SearchResult::NotCaughtUp {
-            requested: requested.clone(),
+            requested,
             watermark: indexed_through,
         });
     }

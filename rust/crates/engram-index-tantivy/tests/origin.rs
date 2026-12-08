@@ -159,3 +159,29 @@ fn an_index_built_under_the_previous_field_table_is_rebuilt_by_reset() {
         .unwrap();
     assert_eq!(totals(&index, "harbor", 10), [1, 0, 1]);
 }
+
+#[test]
+fn a_reset_before_any_other_use_starts_an_empty_index() {
+    let directory = tempfile::tempdir().unwrap();
+    let index = TantivyIndex::new(directory.path());
+    index.reset(&tenant(), "passages-v2:test").unwrap();
+    let found = index.mark(&tenant()).unwrap().unwrap();
+    assert_eq!(
+        (found.watermark.0, found.fingerprint.as_str()),
+        (0, "passages-v2:test")
+    );
+}
+
+/// A directory that cannot be removed is an error, never an old directory
+/// quietly reopened under the new fingerprint.
+#[test]
+fn a_reset_that_cannot_remove_the_old_directory_is_an_error() {
+    use std::os::unix::fs::PermissionsExt;
+    let directory = tempfile::tempdir().unwrap();
+    let index = mixed(directory.path());
+    let parent = directory.path().join("tenant-a/index");
+    std::fs::set_permissions(&parent, std::fs::Permissions::from_mode(0o555)).unwrap();
+    let outcome = index.reset(&tenant(), "passages-v2:test");
+    std::fs::set_permissions(&parent, std::fs::Permissions::from_mode(0o755)).unwrap();
+    assert!(outcome.is_err(), "{outcome:?}");
+}

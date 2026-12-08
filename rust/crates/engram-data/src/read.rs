@@ -61,8 +61,14 @@ impl std::fmt::Debug for Source<'_> {
 
 /// The position a read asked for, when the state has not reached it yet.
 pub(crate) fn not_caught_up(state: &CurrentState, at_least: Option<&Position>) -> Option<Position> {
+    not_reached(&state.watermark, at_least)
+}
+
+/// The position a read asked for, when `watermark` has not reached it yet.
+/// Every read's position gate is this one comparison.
+pub(crate) fn not_reached(watermark: &Position, at_least: Option<&Position>) -> Option<Position> {
     let requested = at_least?;
-    (requested.0 > state.watermark.0).then(|| requested.clone())
+    (requested.0 > watermark.0).then(|| requested.clone())
 }
 
 fn maintenance(message: impl Into<String>) -> ReadError {
