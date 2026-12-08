@@ -222,8 +222,16 @@ impl LogStore for FileLog {
         let mut file = OpenOptions::new()
             .create(true)
             .append(true)
+            .read(true)
             .open(&path)
             .map_err(|error| LogError::Io(error.to_string()))?;
+        // Reads skip a torn last line, so the head above does not see one;
+        // writing after it would fuse the two into one corrupt record.
+        if ends_torn(&mut file).map_err(|error| LogError::Io(error.to_string()))? {
+            return Err(LogError::Corrupt(
+                "the log ends in a torn line; repair the tail before appending".to_owned(),
+            ));
+        }
         let mut line =
             serde_json::to_string(record).map_err(|error| LogError::Io(error.to_string()))?;
         line.push('\n');
@@ -347,6 +355,17 @@ impl LogStore for FileLog {
             .map_err(|error| LogError::Io(error.to_string()))?;
         Ok(Box::new(FileLock { _file: file }))
     }
+}
+
+/// Whether a non-empty file's last byte is not a newline.
+fn ends_torn(file: &mut File) -> std::io::Result<bool> {
+    if file.metadata()?.len() == 0 {
+        return Ok(false);
+    }
+    file.seek(SeekFrom::End(-1))?;
+    let mut last = [0u8; 1];
+    file.read_exact(&mut last)?;
+    Ok(last[0] != b'\n')
 }
 
 fn offset_of_line(bytes: &[u8], line_index: usize) -> usize {

@@ -583,3 +583,86 @@ fn tool_error(error: &BoundaryError) -> CallToolResponse {
     let body = to_value(&error.to_error());
     CallToolResult::error(vec![ContentBlock::text(body.to_string())]).into()
 }
+
+#[cfg(test)]
+mod tests {
+    //! The face's part of admitting a claim: what the schema cannot rule out
+    //! is refused here as `invalid_request`, before the kernel sees it.
+
+    use super::*;
+
+    fn parsed(claim: Value) -> Result<Option<DerivationClaim>, BoundaryError> {
+        let derived_from: DerivedFrom = serde_json::from_value(claim).unwrap();
+        claim_of(Some(derived_from))
+    }
+
+    fn source(extra: &Value) -> Value {
+        let mut source = json!({"item_id": "item-1", "version": 2});
+        source
+            .as_object_mut()
+            .unwrap()
+            .extend(extra.as_object().unwrap().clone());
+        source
+    }
+
+    fn refused(result: Result<Option<DerivationClaim>, BoundaryError>) -> String {
+        match result {
+            Err(BoundaryError::InvalidRequest(message)) => message,
+            other => panic!("expected invalid_request, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn no_claim_is_no_derivation() {
+        assert!(claim_of(None).unwrap().is_none());
+    }
+
+    #[test]
+    fn a_claim_with_no_sources_is_refused() {
+        let message = refused(parsed(
+            json!({"kind": "ocr", "processor": "me", "sources": []}),
+        ));
+        assert!(message.contains("at least one source"), "{message}");
+    }
+
+    #[test]
+    fn a_reversed_range_or_at_is_refused() {
+        for (extra, field) in [
+            (
+                json!({"range": {"unit": "ms", "start": 9, "end": 3}}),
+                "`range`",
+            ),
+            (json!({"at": {"start": 4, "end": 1}}), "`at`"),
+        ] {
+            let claim = json!({"kind": "ocr", "processor": "me", "sources": [source(&extra)]});
+            let message = refused(parsed(claim));
+            assert!(message.contains(field), "{message}");
+        }
+    }
+
+    #[test]
+    fn a_claim_maps_onto_the_kernel_claim_unit_for_unit() {
+        let sources: Vec<Value> = ["bytes", "ms", "pages"]
+            .iter()
+            .map(|unit| source(&json!({"range": {"unit": unit, "start": 1, "end": 2}, "at": {"start": 0, "end": 0}})))
+            .collect();
+        let claim =
+            parsed(json!({"kind": "transcript", "processor": "whisper", "sources": sources}))
+                .unwrap()
+                .unwrap();
+        assert_eq!(
+            (claim.kind.as_str(), claim.processor.as_str()),
+            ("transcript", "whisper")
+        );
+        let units: Vec<RangeUnit> = claim
+            .sources
+            .iter()
+            .map(|source| source.range.unwrap().unit())
+            .collect();
+        assert_eq!(units, [RangeUnit::Bytes, RangeUnit::Ms, RangeUnit::Pages]);
+        assert!(claim.sources.iter().all(|source| {
+            source.version.get() == 2
+                && source.at.is_some_and(|at| (at.start(), at.end()) == (0, 0))
+        }));
+    }
+}

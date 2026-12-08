@@ -251,3 +251,26 @@ fn a_record_reads_by_its_offset_past_a_damaged_earlier_line() {
         "the damaged line itself is not served"
     );
 }
+
+/// An append never lands behind a torn line: the two would fuse into one
+/// corrupt record. The writer repairs the tail first; an append that finds
+/// one anyway is refused. Letting the append through turns this red.
+#[test]
+fn an_append_behind_a_torn_line_is_refused() {
+    let dir = tempfile::tempdir().unwrap();
+    let log = FileLog::new(dir.path());
+    append(&log, 2);
+    let mut file = OpenOptions::new()
+        .append(true)
+        .open(log_file(dir.path()))
+        .unwrap();
+    std::io::Write::write_all(&mut file, b"{\"position\":3,\"oper").unwrap();
+    let before = std::fs::read(log_file(dir.path())).unwrap();
+    let head = log.head(&tenant()).unwrap();
+    assert!(log.append(&tenant(), head, &record(3, 0)).is_err());
+    assert_eq!(
+        std::fs::read(log_file(dir.path())).unwrap(),
+        before,
+        "nothing is written"
+    );
+}

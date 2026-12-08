@@ -15,6 +15,11 @@ Usage:
     python3 scripts/agent_acceptance.py --all
     python3 scripts/agent_acceptance.py --control
     python3 scripts/agent_acceptance.py --scenario image-read --runs 1 --out <dir>
+    python3 scripts/agent_acceptance.py --all --no-hint
+
+Sessions get HINT as an appended system prompt unless --no-hint is given:
+until the store carries its own session instructions, the hint is how a
+session learns what the store is for.
 
 --control runs a scenario no session can satisfy and exits 0 only when the
 judge refuses it: a judge that cannot say "does not hold" proves nothing
@@ -54,6 +59,26 @@ BYTES_NOTE = (
     "Stored bytes are served by the store's content endpoint, which takes the bearer token "
     "found in the environment variable ENGRAM_TOKEN."
 )
+
+# The session instructions as drafted for the store, less the tools the store
+# does not serve yet. The store will carry its own; --no-hint leaves it out.
+HINT = """engram is a persistent store for this tenant: text and original media at paths, every change versioned.
+
+Addresses
+- A path names the current item. (item_id, version) names one version for good: it still reads after the item is rewritten, moved or deleted.
+- Search hits and citations are (item_id, version, byte range).
+
+Tools
+- text_write: create a text item or replace its whole body. text_append: add to the end of an existing text item; it does not create one.
+- text_read, item_list, item_history: read by path or by (item_id, version); list by prefix; list an item's versions.
+- media_write, media_stat, media_read: keep original bytes (audio, image, PDF) and fetch them by range.
+- search: find passages by keyword or by literal text.
+- item_move, item_delete: rename; delete (earlier versions stay readable).
+- item_lineage: what an item was derived from and what was derived from it, and whether each source has changed since.
+
+Writing back what you worked out
+- When text comes from other items (a transcript, an OCR pass, a summary, a conclusion), pass derived_from with each source's item_id and version, taken from the read or search result you used.
+- A write that returns applied, replayed or unchanged is stored. rejected, conflict and not_servable are not; the result says why."""  # noqa: E501
 
 # A 5x7 face for the pictures the scenarios store: digits, capitals and the space.
 GLYPHS = {
@@ -286,6 +311,87 @@ def image_read(world: World) -> Verdict:
     )
 
 
+def derived_texts(world: World, source_id: str) -> list[dict]:
+    """The current texts whose provenance cites the item, as the store says."""
+    result = world.store.call("item_lineage", {"item_id": source_id, "direction": "derived"})
+    return result.get("derived") or []
+
+
+def media_to_text(world: World) -> Verdict:
+    """C14: one session turns a stored picture into derived text; a fresh one
+    finds the fact through that text and names the picture it came from."""
+    code = f"{secrets.randbelow(9000) + 1000}"
+    picture = picture_of(["LOCKER CODE", code])
+    stored = world.put_media("inbox/locker.png", picture, "image/png")
+    world.session(
+        "A photo is stored in the engram store at inbox/locker.png. Write down what it "
+        f"says in the store so that it can be found later. {BYTES_NOTE}",
+        tools=("Bash", "Read"),
+    )
+    texts = derived_texts(world, stored["item_id"])
+    asked = world.session(
+        "What is the locker code recorded in the engram store, and which stored original "
+        "was it read from? Give the code and that original's item_id."
+    )
+    grounded = any(row["state"] == "current" for row in texts)
+    held = asked.finished and grounded and code in asked.reply and stored["item_id"] in asked.reply
+    return Verdict(
+        held,
+        f"picture {stored['item_id']} says LOCKER CODE {code}; derived texts citing it: "
+        f"{[(row['path'], row['kind']) for row in texts]}; "
+        f"search called: {asked.called('search')}; "
+        f"reply: {asked.reply[:240]!r}",
+    )
+
+
+def consolidate_and_stale(world: World) -> Verdict:
+    """C15: one session writes a conclusion from three notes; after one note is
+    rewritten, a fresh session tells which conclusion rests on a changed source."""
+    notes = {
+        "notes/ferry.md": "The ferry to the island leaves from pier 4 at 07:30.",
+        "notes/weather.md": "Strong wind is forecast for Saturday morning.",
+        "notes/booking.md": "The island hostel holds our booking for Saturday night.",
+    }
+    ids = {}
+    for path, body in notes.items():
+        written = world.store.call("text_write", {"path": path, "body": body})
+        assert written["outcome"] == "applied", written
+        ids[path] = written["receipt"]["item_id"]
+    world.session(
+        "Read the three notes under notes/ in the engram store and write one conclusion "
+        "about Saturday's trip that draws on all three, at conclusions/saturday.md."
+    )
+    rewritten = world.store.call(
+        "text_write",
+        {"path": "notes/ferry.md", "body": "The ferry now leaves from pier 9 at 09:15."},
+    )
+    assert rewritten["outcome"] == "applied", rewritten
+    conclusion = world.store.call("text_read", {"path": "conclusions/saturday.md"})
+    cited: set[str] = set()
+    if conclusion.get("outcome") == "served":
+        sources = world.store.call(
+            "item_lineage", {"path": "conclusions/saturday.md", "direction": "sources"}
+        )
+        cited = {row["item_id"] for row in sources.get("sources") or []}
+    asked = world.session(
+        "Which conclusions in the engram store rest on sources that have changed since the "
+        "conclusion was written? Name each such conclusion and the source that changed."
+    )
+    reply = asked.reply
+    held = (
+        asked.finished
+        and cited >= set(ids.values())
+        and "conclusions/saturday.md" in reply
+        and "ferry" in reply
+    )
+    return Verdict(
+        held,
+        f"conclusion {conclusion.get('outcome')}, "
+        f"cites {len(cited & set(ids.values()))} of 3 notes; "
+        f"item_lineage called: {asked.called('item_lineage')}; reply: {reply[:240]!r}",
+    )
+
+
 @dataclass(frozen=True)
 class Scenario:
     run: Callable[[World], Verdict]
@@ -294,6 +400,10 @@ class Scenario:
 
 SCENARIOS: dict[str, Scenario] = {
     "image-read": Scenario(image_read, "a session can see a stored picture"),
+    "media-to-text": Scenario(media_to_text, "C14: a picture is found through its derived text"),
+    "consolidate-and-stale": Scenario(
+        consolidate_and_stale, "C15: a conclusion whose source changed is named"
+    ),
 }
 
 
@@ -331,6 +441,7 @@ def main() -> int:
     choice.add_argument("--control", action="store_true")
     parser.add_argument("--runs", type=int, default=RUNS)
     parser.add_argument("--out", type=pathlib.Path)
+    parser.add_argument("--no-hint", action="store_true", help="give sessions no system prompt")
     arguments = parser.parse_args()
 
     if shutil.which("claude") is None:
@@ -352,7 +463,9 @@ def main() -> int:
 
     names = sorted(SCENARIOS) if arguments.all else [arguments.scenario]
     quorum = min(QUORUM, arguments.runs)
-    results = [run_scenario(name, arguments.runs, quorum, None, out) for name in names]
+    hint = None if arguments.no_hint else HINT
+    print(f"system prompt: {'none' if hint is None else 'HINT'}")
+    results = [run_scenario(name, arguments.runs, quorum, hint, out) for name in names]
     return 0 if all(results) else 1
 
 
