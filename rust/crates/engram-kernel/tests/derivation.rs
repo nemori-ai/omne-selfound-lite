@@ -872,3 +872,25 @@ fn a_reversed_range_cannot_be_built() {
         (RangeUnit::Pages, 3, 7)
     );
 }
+
+/// C22: appending at a path that holds nothing is refused `not_found`, and
+/// the message names the tool that creates text. A real agent stopped here
+/// at definition time, reading "the path does not exist" as "this store
+/// cannot create text".
+#[test]
+fn appending_at_an_empty_path_is_refused_and_points_at_text_write() {
+    let violation = refused(
+        run(
+            4,
+            vec![append("notes/new.md", "hello", None)],
+            &World::default(),
+        )
+        .verdict,
+    );
+    assert_eq!(violation.code, ErrorCode::NotFound);
+    assert!(
+        violation.message.contains("text_write"),
+        "{}",
+        violation.message
+    );
+}

@@ -1,0 +1,457 @@
+//! The self-description, cell by cell of totalization table seven.
+//!
+//! Guards F-2 (what `describe` says is what happens: the keyword state is the
+//! answer `project::readiness` gives a keyword search, and the tool list is
+//! the one the face hands in) and F-7 (it speaks only of its own source).
+//! A keyword judgment written a second time inside `describe`, a tool list of
+//! its own, or a position read from anywhere but the source turns these red.
+//!
+//! The keyword index is a fake for the reason the projector tests give: a
+//! real backend cannot be made to fail on demand.
+
+#![expect(
+    clippy::unwrap_used,
+    reason = "in a test helper a failed unwrap is the failing assertion"
+)]
+
+mod common;
+
+use std::sync::{Arc, Mutex, RwLock};
+
+use common::mem::{MemLog, Rig, applied, tenant};
+use engram_contract::{
+    AccessPath, AccessPathName, AccessPathStatus, CallerInfo, CallerVerb, DescribeResult, Position,
+    ServiceInfo, ServiceLimits, TenantId, ToolSummary,
+};
+use engram_data::current::CurrentState;
+use engram_data::describe::{Wiring, describe};
+use engram_data::ports::{
+    CandidatePage, IndexError, IndexMark, IndexOp, KeywordIndex, KeywordQuery,
+};
+use engram_data::project::{Projector, Readiness, readiness};
+use engram_data::{ReadError, Source};
+
+const CONTENT: &str = "http://127.0.0.1:9";
+
+#[derive(Default)]
+struct FakeIndex {
+    mark: Mutex<Option<IndexMark>>,
+    failing: Mutex<bool>,
+}
+
+impl FakeIndex {
+    fn caught_up_to(&self, watermark: u64) {
+        *self.mark.lock().unwrap() = Some(IndexMark {
+            watermark: Position::from(watermark),
+            fingerprint: "passages-v2:fake".to_owned(),
+        });
+    }
+}
+
+impl KeywordIndex for FakeIndex {
+    fn analysis(&self) -> String {
+        "fake".to_owned()
+    }
+    fn mark(&self, _tenant: &TenantId) -> Result<Option<IndexMark>, IndexError> {
+        Ok(self.mark.lock().unwrap().clone())
+    }
+    fn apply(
+        &self,
+        _tenant: &TenantId,
+        _ops: &[IndexOp],
+        mark: &IndexMark,
+    ) -> Result<(), IndexError> {
+        if *self.failing.lock().unwrap() {
+            return Err(IndexError::Io("injected".to_owned()));
+        }
+        *self.mark.lock().unwrap() = Some(mark.clone());
+        Ok(())
+    }
+    fn reset(&self, _tenant: &TenantId, fingerprint: &str) -> Result<(), IndexError> {
+        *self.mark.lock().unwrap() = Some(IndexMark {
+            watermark: Position::from(0u64),
+            fingerprint: fingerprint.to_owned(),
+        });
+        Ok(())
+    }
+    fn search(
+        &self,
+        _tenant: &TenantId,
+        _query: &KeywordQuery,
+    ) -> Result<CandidatePage, IndexError> {
+        Ok(CandidatePage {
+            candidates: Vec::new(),
+            total: 0,
+        })
+    }
+    fn spans(&self, _query: &str, _passage: &str) -> Vec<(u64, u64)> {
+        Vec::new()
+    }
+}
+
+fn service() -> ServiceInfo {
+    ServiceInfo {
+        name: "engram".to_owned(),
+        version: "0.0.0-test".to_owned(),
+        contract: "engram/v1".to_owned(),
+    }
+}
+
+fn limits() -> ServiceLimits {
+    ServiceLimits {
+        text_body_bytes: 11,
+        media_bytes: 22,
+        range_bytes: 33,
+        sources_per_item: 44,
+        list_limit: 55,
+        search_limit: 66,
+    }
+}
+
+fn caller() -> CallerInfo {
+    CallerInfo {
+        tenant: tenant(),
+        subject: "agent-a".to_owned(),
+        verbs: vec![CallerVerb::Read],
+    }
+}
+
+fn tools() -> Vec<ToolSummary> {
+    ["text_write", "describe"]
+        .into_iter()
+        .map(|name| ToolSummary {
+            name: name.to_owned(),
+            summary: format!("what {name} does."),
+        })
+        .collect()
+}
+
+/// A store with `writes` committed texts.
+fn rig(writes: usize) -> Rig {
+    let rig = Rig::new();
+    for n in 0..writes {
+        applied(rig.write(&format!("notes/{n}.md"), "alpha beta", None));
+    }
+    rig
+}
+
+fn ask(
+    rig: &Rig,
+    keyword: Option<&Projector>,
+    content_base: Option<&str>,
+    at_least: Option<&Position>,
+) -> Result<DescribeResult, ReadError> {
+    let tenant = tenant();
+    let source = Source {
+        tenant: &tenant,
+        state: &rig.state,
+        log: rig.log.as_ref(),
+    };
+    let service = service();
+    let limits = limits();
+    let wiring = Wiring {
+        service: &service,
+        limits: &limits,
+        keyword,
+        content_base,
+    };
+    describe(&source, &caller(), &wiring, &tools(), at_least)
+}
+
+fn paths(result: DescribeResult) -> Vec<AccessPath> {
+    match result {
+        DescribeResult::Served { access_paths, .. } => access_paths,
+        other @ DescribeResult::NotCaughtUp { .. } => panic!("expected served, got {other:?}"),
+    }
+}
+
+fn path_of(result: DescribeResult, name: AccessPathName) -> AccessPath {
+    paths(result)
+        .into_iter()
+        .find(|path| path.name == name)
+        .unwrap()
+}
+
+fn keyword_of(rig: &Rig, projector: &Projector) -> AccessPath {
+    path_of(
+        ask(rig, Some(projector), Some(CONTENT), None).unwrap(),
+        AccessPathName::KeywordSearch,
+    )
+}
+
+/// Three failed advances in a row: the projector's degraded line.
+fn strike(projector: &Projector, index: &FakeIndex, log: &MemLog, times: usize) {
+    *index.failing.lock().unwrap() = true;
+    let head = Position::from(u64::try_from(log.records.lock().unwrap().len()).unwrap());
+    for _ in 0..times {
+        assert!(
+            projector.after_commit(&tenant(), log, &head).is_some(),
+            "a failed advance is a warning"
+        );
+    }
+    *index.failing.lock().unwrap() = false;
+}
+
+// --- the shape: nine paths, and what is handed in comes back unchanged ----
+
+#[test]
+fn the_nine_access_paths_come_in_the_contract_order() {
+    let names: Vec<_> = paths(ask(&rig(0), None, Some(CONTENT), None).unwrap())
+        .into_iter()
+        .map(|path| path.name)
+        .collect();
+    assert_eq!(
+        names,
+        [
+            AccessPathName::ByPath,
+            AccessPathName::ByVersion,
+            AccessPathName::History,
+            AccessPathName::ByPrefix,
+            AccessPathName::LiteralSearch,
+            AccessPathName::KeywordSearch,
+            AccessPathName::SemanticSearch,
+            AccessPathName::Lineage,
+            AccessPathName::MediaRange,
+        ]
+    );
+}
+
+#[test]
+fn the_caller_tools_limits_and_service_are_the_ones_handed_in() {
+    let store = rig(2);
+    let DescribeResult::Served {
+        service: got_service,
+        caller: got_caller,
+        position,
+        tools: got_tools,
+        limits: got_limits,
+        ..
+    } = ask(&store, None, Some(CONTENT), None).unwrap()
+    else {
+        panic!("expected served");
+    };
+    assert_eq!(
+        serde_json::to_value(got_service).unwrap(),
+        serde_json::to_value(service()).unwrap()
+    );
+    assert_eq!(
+        serde_json::to_value(got_caller).unwrap(),
+        serde_json::to_value(caller()).unwrap()
+    );
+    assert_eq!(
+        serde_json::to_value(got_tools).unwrap(),
+        serde_json::to_value(tools()).unwrap()
+    );
+    assert_eq!(
+        serde_json::to_value(got_limits).unwrap(),
+        serde_json::to_value(limits()).unwrap()
+    );
+    assert_eq!(position.0, 2, "the position is the source's own watermark");
+}
+
+// --- table seven: the reads of committed state ----------------------------
+
+#[test]
+fn the_reads_of_committed_state_are_ready_on_an_empty_and_a_written_store() {
+    let always = [
+        AccessPathName::ByPath,
+        AccessPathName::ByVersion,
+        AccessPathName::History,
+        AccessPathName::ByPrefix,
+        AccessPathName::LiteralSearch,
+        AccessPathName::Lineage,
+    ];
+    for writes in [0, 3] {
+        for path in paths(ask(&rig(writes), None, None, None).unwrap()) {
+            if always.contains(&path.name) {
+                assert_eq!(
+                    path.status,
+                    AccessPathStatus::Ready,
+                    "{:?} after {writes}",
+                    path.name
+                );
+                assert!(path.watermark.is_none() && path.head.is_none() && path.note.is_none());
+            }
+        }
+    }
+}
+
+#[test]
+fn media_range_is_ready_exactly_when_a_content_endpoint_is_served() {
+    let store = rig(1);
+    let served = path_of(
+        ask(&store, None, Some(CONTENT), None).unwrap(),
+        AccessPathName::MediaRange,
+    );
+    assert_eq!(served.status, AccessPathStatus::Ready);
+    let absent = path_of(
+        ask(&store, None, None, None).unwrap(),
+        AccessPathName::MediaRange,
+    );
+    assert_eq!(absent.status, AccessPathStatus::Unsupported);
+    assert!(absent.note.is_some(), "an unsupported path says why");
+}
+
+#[test]
+fn semantic_search_is_unsupported() {
+    let index = Arc::new(FakeIndex::default());
+    let projector = Projector::new(Arc::<FakeIndex>::clone(&index));
+    for keyword in [None, Some(&projector)] {
+        let path = path_of(
+            ask(&rig(1), keyword, Some(CONTENT), None).unwrap(),
+            AccessPathName::SemanticSearch,
+        );
+        assert_eq!(path.status, AccessPathStatus::Unsupported);
+        assert!(path.note.is_some());
+    }
+}
+
+// --- table seven: keyword search -------------------------------------------
+
+#[test]
+fn keyword_search_without_an_index_is_unsupported() {
+    let path = path_of(
+        ask(&rig(1), None, Some(CONTENT), None).unwrap(),
+        AccessPathName::KeywordSearch,
+    );
+    assert_eq!(path.status, AccessPathStatus::Unsupported);
+    assert!(
+        path.note.as_deref().unwrap().contains("literal"),
+        "it points at what works"
+    );
+}
+
+#[test]
+fn keyword_search_caught_up_to_the_head_is_ready() {
+    let store = rig(2);
+    let index = Arc::new(FakeIndex::default());
+    let projector = Projector::new(Arc::<FakeIndex>::clone(&index));
+    index.caught_up_to(2);
+    let path = keyword_of(&store, &projector);
+    assert_eq!(path.status, AccessPathStatus::Ready);
+    assert!(path.watermark.is_none() && path.head.is_none());
+}
+
+#[test]
+fn keyword_search_behind_the_head_is_stale_with_its_watermark_and_the_head() {
+    let store = rig(3);
+    let index = Arc::new(FakeIndex::default());
+    let projector = Projector::new(Arc::<FakeIndex>::clone(&index));
+    index.caught_up_to(1);
+    let path = keyword_of(&store, &projector);
+    assert_eq!(path.status, AccessPathStatus::Stale);
+    assert_eq!(path.watermark.map(|p| p.0), Some(1));
+    assert_eq!(path.head.map(|p| p.0), Some(3));
+
+    // An index with no mark yet has caught up to nothing.
+    let fresh = Projector::new(Arc::new(FakeIndex::default()));
+    let path = keyword_of(&store, &fresh);
+    assert_eq!(path.status, AccessPathStatus::Stale);
+    assert_eq!(path.watermark.map(|p| p.0), Some(0));
+}
+
+#[test]
+fn keyword_search_with_a_standing_strike_is_stale_below_the_line() {
+    let store = rig(1);
+    let index = Arc::new(FakeIndex::default());
+    let projector = Projector::new(Arc::<FakeIndex>::clone(&index));
+    // Two failed advances, then the index catches up by other means: the
+    // strikes still stand, so a search would be told stale.
+    strike(&projector, &index, &store.log, 2);
+    index.caught_up_to(1);
+    assert_eq!(
+        keyword_of(&store, &projector).status,
+        AccessPathStatus::Stale
+    );
+}
+
+#[test]
+fn keyword_search_past_the_failure_line_is_degraded() {
+    let store = rig(1);
+    let index = Arc::new(FakeIndex::default());
+    let projector = Projector::new(Arc::<FakeIndex>::clone(&index));
+    strike(&projector, &index, &store.log, 3);
+    let path = keyword_of(&store, &projector);
+    assert_eq!(path.status, AccessPathStatus::Degraded);
+    assert!(path.note.is_some(), "a degraded path says why");
+}
+
+#[test]
+fn the_keyword_status_is_the_answer_readiness_gives_a_search() {
+    let store = rig(2);
+    let index = Arc::new(FakeIndex::default());
+    let projector = Projector::new(Arc::<FakeIndex>::clone(&index));
+    let mut seen = Vec::new();
+    let mut check = |label: &str| {
+        let decided = readiness(&projector, &store.snapshot(), &tenant());
+        let expected = match decided {
+            Ok(Readiness::Ready) => AccessPathStatus::Ready,
+            Ok(Readiness::Stale) => AccessPathStatus::Stale,
+            Err(_) => AccessPathStatus::Degraded,
+        };
+        let said = keyword_of(&store, &projector).status;
+        assert_eq!(said, expected, "{label}");
+        seen.push(said);
+    };
+    check("no mark");
+    index.caught_up_to(2);
+    check("caught up");
+    index.caught_up_to(1);
+    check("behind");
+    strike(&projector, &index, &store.log, 3);
+    check("degraded");
+    seen.sort_by_key(ToString::to_string);
+    seen.dedup();
+    assert_eq!(
+        seen.len(),
+        3,
+        "every answer readiness can give was met: {seen:?}"
+    );
+}
+
+// --- the position gate and a broken state ----------------------------------
+
+#[test]
+fn a_view_not_reached_yet_is_not_caught_up() {
+    let store = rig(2);
+    match ask(&store, None, Some(CONTENT), Some(&Position::from(5u64))).unwrap() {
+        DescribeResult::NotCaughtUp {
+            requested,
+            watermark,
+        } => {
+            assert_eq!((requested.0, watermark.0), (5, 2));
+        }
+        other @ DescribeResult::Served { .. } => panic!("expected not_caught_up, got {other:?}"),
+    }
+    assert!(matches!(
+        ask(&store, None, Some(CONTENT), Some(&Position::from(2u64))).unwrap(),
+        DescribeResult::Served { .. }
+    ));
+}
+
+#[test]
+fn an_unreadable_state_fails_whole_as_maintenance() {
+    let state = Arc::new(RwLock::new(CurrentState::default()));
+    let poisoned = Arc::clone(&state);
+    let _ = std::thread::spawn(move || {
+        let _guard = poisoned.write().unwrap();
+        panic!("poison the lock");
+    })
+    .join();
+    let tenant = tenant();
+    let log = MemLog::default();
+    let source = Source {
+        tenant: &tenant,
+        state: &state,
+        log: &log,
+    };
+    let (service, limits) = (service(), limits());
+    let wiring = Wiring {
+        service: &service,
+        limits: &limits,
+        keyword: None,
+        content_base: Some(CONTENT),
+    };
+    let error = describe(&source, &caller(), &wiring, &tools(), None).unwrap_err();
+    assert_eq!(error.code.to_string(), "maintenance");
+}

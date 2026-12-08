@@ -11,7 +11,7 @@
     },
     {
       "name": "text_append",
-      "description": "Append to the text at a path. The stored body becomes the current body followed by the addition, computed by the server. The path must already hold text; a missing path or a media path is refused. A resulting body over the configured limit is refused with body_too_large, never truncated. A supplied operation_id makes a retried call return its original receipt. Supply derived_from when the addition was produced from stored items: it covers the addition only, at is relative to the addition, and the provenance already on the item stays. The fields are those of text_write.",
+      "description": "Add to the end of an existing text item; it does not create one, use text_write to create it. The stored body becomes the current body followed by the addition, computed by the server. The path must already hold text; a missing path or a media path is refused. A resulting body over the configured limit is refused with body_too_large, never truncated. A supplied operation_id makes a retried call return its original receipt. Supply derived_from when the addition was produced from stored items: it covers the addition only, at is relative to the addition, and the provenance already on the item stays. The fields are those of text_write.",
       "input_schema": {
         "$ref": "text.schema.json#/$defs/TextAppendRequest"
       }
@@ -84,6 +84,13 @@
       "description": "List where an item came from, or what was derived from it. direction=sources lists the citations of the addressed version: each row has the kind of processing, the processor, the source's item_id and version, the cited range and the part of the body it supports. direction=derived lists the current items that cite the addressed item, at any version or only at the given one, one row per provenance record. Every citation has a state. current: the source has not changed since the cited version, or was only moved. stale: the source's content was written again; latest_version says how far it has moved. source_deleted: the source was deleted. A deleted source is not a lost one: the cited version is still readable by item_id and version. Address the item by path or by item_id, optionally with version; direction=derived also answers for a deleted item. The page is bounded: limit defaults to 50 and is refused above 200 with limit_too_large; total counts every row and next accompanies partial=true.",
       "input_schema": {
         "$ref": "lineage.schema.json#/$defs/ItemLineageRequest"
+      }
+    },
+    {
+      "name": "describe",
+      "description": "Start here: what this store offers you now, with every tool on this face, the limits in force and whether each way of reading works. The reply names the service, you (tenant, subject and the verbs your token grants), the position it reflects, each tool with the first sentence of its description, the limits (text body, media and range bytes, citations per item, page sizes) and the nine access paths with a status each: ready answers and reflects every committed write; stale answers but may miss writes after its watermark; degraded refuses until repaired; unsupported has no provider installed and is refused with unsupported. If a tool listed here is not loaded in your session yet, search your tools for its bare name. It needs only the read verb and carries nothing that was stored.",
+      "input_schema": {
+        "$ref": "describe.schema.json#/$defs/DescribeRequest"
       }
     }
   ]

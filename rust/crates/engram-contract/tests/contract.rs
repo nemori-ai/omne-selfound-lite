@@ -8,10 +8,11 @@
 )]
 
 use engram_contract::{
-    ErrorCode, ItemDeleteRequest, ItemHistoryRequest, ItemHistoryResult, ItemLineageRequest,
-    ItemListRequest, ItemListResult, ItemMoveRequest, MediaPutRequest, MediaRangeRequest,
-    MediaRangeResult, MediaStatRequest, MediaStatResult, SearchRequest, SearchResult, SubmitResult,
-    TOOL_SCHEMAS, TextAppendRequest, TextPutRequest, TextReadRequest, TextReadResult,
+    DescribeRequest, DescribeResult, ErrorCode, ItemDeleteRequest, ItemHistoryRequest,
+    ItemHistoryResult, ItemLineageRequest, ItemListRequest, ItemListResult, ItemMoveRequest,
+    MediaPutRequest, MediaRangeRequest, MediaRangeResult, MediaStatRequest, MediaStatResult,
+    SearchRequest, SearchResult, SubmitResult, TOOL_SCHEMAS, TextAppendRequest, TextPutRequest,
+    TextReadRequest, TextReadResult,
 };
 use serde_json::{Value, json};
 
@@ -176,7 +177,7 @@ fn tool_entries() -> Vec<(String, Value)> {
 }
 
 #[test]
-fn twelve_tools_carry_fully_inlined_schemas() {
+fn thirteen_tools_carry_fully_inlined_schemas() {
     let tools = tool_entries();
     let names: Vec<&str> = tools.iter().map(|(name, _)| name.as_str()).collect();
     assert_eq!(
@@ -193,7 +194,8 @@ fn twelve_tools_carry_fully_inlined_schemas() {
             "item_move",
             "item_delete",
             "item_history",
-            "item_lineage"
+            "item_lineage",
+            "describe"
         ]
     );
     for (name, schema) in &tools {
@@ -245,6 +247,7 @@ fn tool_schemas_agree_with_their_request_types() {
             "item_lineage",
             json!({"item_id": "i1", "version": 2, "direction": "derived"}),
         ),
+        ("describe", json!({})),
     ];
     for (name, sample) in samples {
         let (_, schema) = tool_entries()
@@ -296,6 +299,9 @@ fn tool_schemas_agree_with_their_request_types() {
             }
             "item_lineage" => {
                 serde_json::from_value::<ItemLineageRequest>(sample).unwrap();
+            }
+            "describe" => {
+                serde_json::from_value::<DescribeRequest>(sample).unwrap();
             }
             other => panic!("unexpected tool {other}"),
         }
@@ -465,4 +471,36 @@ fn history_round_trips_and_cannot_drop_its_bounds() {
     let mut unknown_change = served;
     unknown_change["entries"][0]["change"] = json!("appended");
     assert!(serde_json::from_value::<ItemHistoryResult>(unknown_change).is_err());
+}
+
+/// A served description keeps every part, and an access path's optional
+/// fields appear only when set; an unknown status or path name is refused.
+#[test]
+fn describe_results_round_trip() {
+    let served = json!({
+        "outcome": "served",
+        "service": {"name": "engram", "version": "0.1.0", "contract": "engram/v1"},
+        "caller": {"tenant": "t1", "subject": "agent", "verbs": ["read"]},
+        "position": 4,
+        "tools": [{"name": "describe", "summary": "Start here."}],
+        "limits": {
+            "text_body_bytes": 1, "media_bytes": 2, "range_bytes": 3,
+            "sources_per_item": 4, "list_limit": 5, "search_limit": 6
+        },
+        "access_paths": [
+            {"name": "by_path", "status": "ready"},
+            {"name": "keyword_search", "status": "stale", "watermark": 2, "head": 4},
+            {"name": "semantic_search", "status": "unsupported", "note": "none installed"}
+        ]
+    });
+    let parsed: DescribeResult = serde_json::from_value(served.clone()).unwrap();
+    assert_eq!(serde_json::to_value(parsed).unwrap(), served);
+
+    let behind = json!({"outcome": "not_caught_up", "watermark": 3, "requested": 9});
+    let parsed: DescribeResult = serde_json::from_value(behind.clone()).unwrap();
+    assert_eq!(serde_json::to_value(parsed).unwrap(), behind);
+
+    let mut unknown = served;
+    unknown["access_paths"][0]["status"] = json!("half");
+    assert!(serde_json::from_value::<DescribeResult>(unknown).is_err());
 }

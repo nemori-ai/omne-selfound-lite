@@ -606,7 +606,7 @@ fn append_text(
         return Err(violation(
             envelope,
             ErrorCode::NotFound,
-            "the path does not exist",
+            "the path does not exist; text_append only adds to existing text, create it with text_write",
         ));
     };
     let ItemValue::Text { body, derivations } = view.value else {

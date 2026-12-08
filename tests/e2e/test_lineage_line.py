@@ -512,10 +512,11 @@ def test_another_tenants_ids_read_as_unknown_and_processor_is_not_the_initiator(
 # --- C13: the tool face -----------------------------------------------------------
 
 
-def test_the_face_has_twelve_tools_and_says_what_provenance_means(client):
-    """C13: item_lineage is the twelfth tool; the descriptions carry the promises."""
+def test_the_face_carries_item_lineage_and_says_what_provenance_means(client):
+    """C13: item_lineage is on the face (thirteen tools since describe); the
+    descriptions carry the promises."""
     tools = {tool["name"]: tool for tool in client.tools()}
-    assert len(tools) == 12 and "item_lineage" in tools
+    assert len(tools) == 13 and "item_lineage" in tools
     write_text = tools["text_write"]["description"]
     assert "does not verify it" in write_text
     assert "clears its provenance" in write_text

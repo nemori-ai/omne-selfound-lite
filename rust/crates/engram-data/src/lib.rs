@@ -5,6 +5,7 @@
 
 pub mod commit;
 pub mod current;
+pub mod describe;
 pub mod lineage;
 pub mod locate;
 pub mod offset;
