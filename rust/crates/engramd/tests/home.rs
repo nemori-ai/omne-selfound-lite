@@ -10,7 +10,9 @@
 )]
 
 use std::collections::BTreeMap;
+use std::ffi::OsString;
 use std::fs;
+use std::os::unix::ffi::OsStringExt;
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 
@@ -393,7 +395,7 @@ fn token_refuses_a_broken_file_and_leaves_it() {
 #[test]
 fn the_process_environment_is_read_as_it_is() {
     let path = std::env::var("PATH").unwrap();
-    assert_eq!(ProcessEnv.var("PATH"), Some(path));
+    assert_eq!(ProcessEnv.var("PATH"), Some(OsString::from(path)));
     let unset = format!("ENGRAM_TEST_UNSET_{}", UuidIds.item_id().replace('-', "_"));
     assert_eq!(ProcessEnv.var(&unset), None);
 }
@@ -431,4 +433,50 @@ fn an_unwritable_home_is_refused_naming_the_token_file() {
         "{error:?}"
     );
     assert!(!file.exists(), "nothing was placed");
+}
+
+// --- values that are not UTF-8 ---------------------------------------------
+
+/// An environment whose values are raw bytes, as a process environment's are.
+struct Raw(BTreeMap<&'static str, OsString>);
+
+impl Env for Raw {
+    fn var(&self, name: &str) -> Option<OsString> {
+        self.0.get(name).cloned()
+    }
+}
+
+#[test]
+fn a_home_that_is_not_utf8_is_used_byte_for_byte() {
+    let home = OsString::from_vec(b"/tmp/engram-\xff-home".to_vec());
+    let raw = Raw(BTreeMap::from([("ENGRAM_HOME", home.clone())]));
+    let startup = resolve(&raw).unwrap();
+    assert_eq!(startup.home, Some(PathBuf::from(&home)));
+    assert_eq!(startup.data_root, PathBuf::from(&home).join("data"));
+}
+
+#[test]
+fn a_token_table_that_is_not_utf8_is_refused_by_name() {
+    let raw = Raw(BTreeMap::from([
+        ("ENGRAM_HOME", OsString::from("/h")),
+        ("ENGRAM_TOKENS", OsString::from_vec(b"{\xff}".to_vec())),
+    ]));
+    let error = resolve(&raw).unwrap_err();
+    assert!(matches!(error, StartupError::BadTokens { .. }), "{error:?}");
+    assert!(error.to_string().contains("ENGRAM_TOKENS"), "{error}");
+}
+
+#[test]
+fn an_io_failure_keeps_its_cause() {
+    let scratch = Scratch::new();
+    let home = scratch.home();
+    fs::create_dir_all(&home).unwrap();
+    fs::set_permissions(&home, fs::Permissions::from_mode(0o500)).unwrap();
+    let error = load_tokens(&TokenSource::File(home.join("tokens.json"))).unwrap_err();
+    fs::set_permissions(&home, fs::Permissions::from_mode(0o700)).unwrap();
+    let cause = std::error::Error::source(&error).expect("an io failure names its cause");
+    assert!(
+        cause.downcast_ref::<std::io::Error>().is_some(),
+        "{cause:?}"
+    );
 }

@@ -7,6 +7,7 @@
 //! secret leaves its file only through [`owner_token`].
 
 use std::collections::BTreeMap;
+use std::ffi::OsString;
 use std::fmt;
 use std::fs::{self, DirBuilder, OpenOptions};
 use std::io::{self, Write};
@@ -23,9 +24,10 @@ const OWNER_SUBJECT: &str = "owner";
 const PRIVATE_DIR: u32 = 0o700;
 const PRIVATE_FILE: u32 = 0o600;
 
-/// Read-only access to configuration variables.
+/// Read-only access to configuration variables, as the raw values a process
+/// environment holds: a path need not be UTF-8.
 pub trait Env {
-    fn var(&self, name: &str) -> Option<String>;
+    fn var(&self, name: &str) -> Option<OsString>;
 }
 
 /// The process environment.
@@ -33,14 +35,14 @@ pub trait Env {
 pub struct ProcessEnv;
 
 impl Env for ProcessEnv {
-    fn var(&self, name: &str) -> Option<String> {
-        std::env::var_os(name).map(|value| value.to_string_lossy().into_owned())
+    fn var(&self, name: &str) -> Option<OsString> {
+        std::env::var_os(name)
     }
 }
 
 impl Env for BTreeMap<String, String> {
-    fn var(&self, name: &str) -> Option<String> {
-        self.get(name).cloned()
+    fn var(&self, name: &str) -> Option<OsString> {
+        self.get(name).map(OsString::from)
     }
 }
 
@@ -114,16 +116,35 @@ impl fmt::Display for StartupError {
     }
 }
 
-impl std::error::Error for StartupError {}
+impl std::error::Error for StartupError {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        match self {
+            Self::Io { error, .. } => Some(error),
+            Self::NoHome
+            | Self::BadTokens { .. }
+            | Self::TokensFromEnvironment
+            | Self::NotOneToken { .. } => None,
+        }
+    }
+}
 
 /// Resolve the data directory and the token source. Reads nothing but `env`.
 ///
 /// # Errors
 /// [`StartupError::NoHome`] when a home is needed and none of `ENGRAM_HOME`,
-/// `XDG_DATA_HOME` and `HOME` is set.
+/// `XDG_DATA_HOME` and `HOME` is set; [`StartupError::BadTokens`] when
+/// `ENGRAM_TOKENS` is not UTF-8.
 pub fn resolve(env: &dyn Env) -> Result<Startup, StartupError> {
     let data_root = env.var("ENGRAM_DATA_ROOT").map(PathBuf::from);
-    let inline = env.var("ENGRAM_TOKENS");
+    let inline = env
+        .var("ENGRAM_TOKENS")
+        .map(|table| {
+            table.into_string().map_err(|_| StartupError::BadTokens {
+                from: "ENGRAM_TOKENS".to_owned(),
+                reason: "it is not UTF-8".to_owned(),
+            })
+        })
+        .transpose()?;
     if let (Some(data_root), Some(table)) = (&data_root, &inline) {
         return Ok(Startup {
             data_root: data_root.clone(),
