@@ -631,6 +631,17 @@ fn a_limit_over_the_ceiling_and_a_foreign_cursor_are_refused() {
             Some("not a cursor"),
             engram_contract::ErrorCode::InvalidRequest,
         ),
+        (
+            None,
+            Some("d0/"),
+            engram_contract::ErrorCode::InvalidRequest,
+        ),
+        (
+            None,
+            Some("dx/item-1"),
+            engram_contract::ErrorCode::InvalidRequest,
+        ),
+        (None, Some("sx"), engram_contract::ErrorCode::InvalidRequest),
     ] {
         for direction in [LineageDirection::Sources, LineageDirection::Derived] {
             let error = item_lineage(
@@ -644,6 +655,32 @@ fn a_limit_over_the_ceiling_and_a_foreign_cursor_are_refused() {
             .unwrap_err();
             assert_eq!(error.code, code, "{limit:?} {cursor:?} {direction:?}");
         }
+    }
+}
+
+/// A cursor one direction handed out does not resume the other.
+#[test]
+fn a_cursor_from_the_other_direction_is_refused() {
+    let rig = Rig::new();
+    let (s, _) = derived_from_version_one(&rig);
+    for (cursor, direction) in [
+        ("s0", LineageDirection::Derived),
+        ("d0/item-1", LineageDirection::Sources),
+    ] {
+        let error = item_lineage(
+            &source(&rig),
+            &by_item(&s, None),
+            direction,
+            Some(cursor),
+            None,
+            None,
+        )
+        .unwrap_err();
+        assert_eq!(
+            error.code,
+            engram_contract::ErrorCode::InvalidRequest,
+            "{cursor}"
+        );
     }
 }
 
@@ -661,6 +698,22 @@ fn a_position_ahead_of_the_watermark_is_not_caught_up() {
     )
     .unwrap();
     assert!(matches!(result, ItemLineageResult::NotCaughtUp { .. }));
+
+    // A token equal to the watermark has been reached.
+    let reached = rig.state.read().unwrap().watermark.clone();
+    let result = item_lineage(
+        &source(&rig),
+        &by_item(&s, None),
+        LineageDirection::Derived,
+        None,
+        None,
+        Some(&reached),
+    )
+    .unwrap();
+    assert!(
+        matches!(result, ItemLineageResult::Served { .. }),
+        "{result:?}"
+    );
 }
 
 // ---- Read results carry where the text came from.

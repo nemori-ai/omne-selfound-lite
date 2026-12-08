@@ -59,7 +59,8 @@ impl std::fmt::Debug for Source<'_> {
     }
 }
 
-fn not_caught_up(state: &CurrentState, at_least: Option<&Position>) -> Option<Position> {
+/// The position a read asked for, when the state has not reached it yet.
+pub(crate) fn not_caught_up(state: &CurrentState, at_least: Option<&Position>) -> Option<Position> {
     let requested = at_least?;
     (requested.0 > state.watermark.0).then(|| requested.clone())
 }

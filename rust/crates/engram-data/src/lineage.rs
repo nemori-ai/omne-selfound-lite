@@ -18,7 +18,7 @@ use engram_contract::{
 use crate::current::{Change, CurrentState, ItemKind, VersionRow};
 use crate::locate::{Address, Located, locate};
 use crate::offset;
-use crate::read::{DEFAULT_LIMIT, MAX_LIMIT, ReadError, Source, past_value};
+use crate::read::{DEFAULT_LIMIT, MAX_LIMIT, ReadError, Source, not_caught_up, past_value};
 use crate::record::{
     RecordedCitation, RecordedDerivation, RecordedRange, RecordedSpan, RecordedUnit, RecordedValue,
 };
@@ -144,48 +144,21 @@ pub fn item_lineage(
             format!("the limit is {limit}; it must be between 1 and {MAX_LIMIT}"),
         ));
     }
-    let after = match cursor {
-        None => None,
-        Some(cursor) => Some(Place::decode(cursor, direction).ok_or_else(|| {
-            ReadError::new(
-                ErrorCode::InvalidRequest,
-                "the cursor does not resume this read",
-            )
-        })?),
+    let after = cursor
+        .map(|cursor| {
+            Place::decode(cursor, direction).ok_or_else(|| {
+                ReadError::new(
+                    ErrorCode::InvalidRequest,
+                    "the cursor does not resume this read",
+                )
+            })
+        })
+        .transpose()?;
+    let located = match find(source, address, direction, at_least)? {
+        Ok(located) => located,
+        Err(answer) => return Ok(answer),
     };
-
-    let located = {
-        let state = read_state(source)?;
-        if let Some(requested) = at_least.filter(|requested| requested.0 > state.watermark.0) {
-            return Ok(ItemLineageResult::NotCaughtUp {
-                requested: requested.clone(),
-                watermark: state.watermark.clone(),
-            });
-        }
-        match locate_for(&state, address) {
-            Found::Absent => return Ok(not_found(address)),
-            Found::Tombstone(tombstone) if direction == LineageDirection::Sources => {
-                return Ok(ItemLineageResult::Deleted {
-                    item_id: tombstone.item_id,
-                    version: tombstone.version,
-                    path: tombstone.path,
-                    position: state.watermark.clone(),
-                });
-            }
-            Found::Tombstone(tombstone) => tombstone.located,
-            Found::Version(located) => located,
-        }
-    };
-    // A past version's provenance is in the log; fetch it without holding
-    // the state lock. Committed provenance never changes.
-    let derivations = match &located.held {
-        Held::Now(derivations) => derivations.clone(),
-        Held::Nothing => Vec::new(),
-        Held::At(row) => match past_value(source.log, source.tenant, &located.item_id, row)? {
-            RecordedValue::Text { derivations, .. } => derivations,
-            RecordedValue::Media { .. } => Vec::new(),
-        },
-    };
+    let derivations = provenance_of(source, &located)?;
 
     let state = read_state(source)?;
     let rows = match direction {
@@ -201,6 +174,53 @@ pub fn item_lineage(
         direction,
         &state,
     ))
+}
+
+/// The version a lineage read is about, or the answer that ends the read
+/// there: not caught up, not found, or (for `sources`) deleted.
+fn find(
+    source: &Source<'_>,
+    address: &Address,
+    direction: LineageDirection,
+    at_least: Option<&Position>,
+) -> Result<Result<Target, ItemLineageResult>, ReadError> {
+    let state = read_state(source)?;
+    if let Some(requested) = not_caught_up(&state, at_least) {
+        return Ok(Err(ItemLineageResult::NotCaughtUp {
+            requested,
+            watermark: state.watermark.clone(),
+        }));
+    }
+    Ok(match locate_for(&state, address) {
+        Found::Absent => Err(not_found(address)),
+        Found::Tombstone(tombstone) if direction == LineageDirection::Sources => {
+            Err(ItemLineageResult::Deleted {
+                item_id: tombstone.item_id,
+                version: tombstone.version,
+                path: tombstone.path,
+                position: state.watermark.clone(),
+            })
+        }
+        Found::Tombstone(tombstone) => Ok(tombstone.located),
+        Found::Version(located) => Ok(located),
+    })
+}
+
+/// The provenance of the located version. A past version's is in the log
+/// and is fetched without holding the state lock: committed provenance never
+/// changes.
+fn provenance_of(
+    source: &Source<'_>,
+    located: &Target,
+) -> Result<Vec<RecordedDerivation>, ReadError> {
+    Ok(match &located.held {
+        Held::Now(derivations) => derivations.clone(),
+        Held::Nothing => Vec::new(),
+        Held::At(row) => match past_value(source.log, source.tenant, &located.item_id, row)? {
+            RecordedValue::Text { derivations, .. } => derivations,
+            RecordedValue::Media { .. } => Vec::new(),
+        },
+    })
 }
 
 fn read_state<'a>(
