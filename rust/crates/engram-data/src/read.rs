@@ -16,6 +16,7 @@ use engram_contract::{
 };
 
 use crate::current::{Change, CurrentState, ItemKind, StoredItem, VersionRow};
+use crate::lineage;
 use crate::locate::{Address, Located, locate};
 use crate::offset;
 use crate::ports::LogStore;
@@ -321,7 +322,7 @@ pub fn read_text_range(
             actual: TextReadResultActual::Media,
         });
     }
-    let RecordedValue::Text { body, .. } = value_of(source, &target)? else {
+    let RecordedValue::Text { body, derivations } = value_of(source, &target)? else {
         return Err(maintenance("a text version holds no text"));
     };
     let size = offset::wire(body.len());
@@ -361,8 +362,13 @@ pub fn read_text_range(
         deleted,
         latest_version,
         // No write records provenance yet, so every value is original.
-        origin: Origin::Original,
-        sources_total: 0,
+        origin: lineage::origin(&derivations),
+        sources_total: offset::wire(
+            derivations
+                .iter()
+                .map(|derivation| derivation.citations.len())
+                .sum(),
+        ),
         position: target.position,
     })
 }
@@ -423,7 +429,10 @@ pub fn list_items(
             },
             path: path.clone(),
             version: reference.version.clone(),
-            origin: Origin::Original,
+            origin: state
+                .items
+                .get(&reference.item_id)
+                .map_or(Origin::Original, |item| lineage::origin(&item.derivations)),
         });
         next = Some(path.clone());
     }
