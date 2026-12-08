@@ -32,6 +32,7 @@ TOOLS = [
     "item_delete",
     "item_history",
     "item_lineage",
+    "describe",
 ]
 
 TOKENS = {
@@ -147,6 +148,8 @@ class Mcp:
         )
         self.next_id += 1
         assert status == 200, body
+        # What the server said about itself: its info, capabilities and instructions.
+        self.server = self._message(body)["result"]
         self.session = headers.get("mcp-session-id")
         self._post({"jsonrpc": "2.0", "method": "notifications/initialized"})
 

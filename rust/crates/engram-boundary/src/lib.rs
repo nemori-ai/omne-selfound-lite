@@ -124,6 +124,16 @@ impl Tokens {
         self.grants.values()
     }
 
+    /// The secret of a table that holds exactly one token, the only way a
+    /// secret leaves the table. `engramd token` prints it for the owner.
+    pub fn sole_secret(&self) -> Option<&str> {
+        let mut secrets = self.grants.keys();
+        match (secrets.next(), secrets.next()) {
+            (Some(secret), None) => Some(secret),
+            _ => None,
+        }
+    }
+
     /// Authenticate a request from its headers. Only `Authorization: Bearer`
     /// is accepted.
     pub fn authenticate(&self, headers: &HeaderMap) -> Result<Principal, BoundaryError> {

@@ -12,14 +12,15 @@ is not part of the remote checks.
 
 Usage:
     python3 scripts/agent_acceptance.py --scenario image-read
+    python3 scripts/agent_acceptance.py --scenario cold-start
     python3 scripts/agent_acceptance.py --all
     python3 scripts/agent_acceptance.py --control
     python3 scripts/agent_acceptance.py --scenario image-read --runs 1 --out <dir>
     python3 scripts/agent_acceptance.py --all --no-hint
 
-Sessions get HINT as an appended system prompt unless --no-hint is given:
-until the store carries its own session instructions, the hint is how a
-session learns what the store is for.
+Sessions get HINT as an appended system prompt unless --no-hint is given.
+cold-start never gets it: it asks whether a session that knows nothing but
+what the store itself serves can use the store.
 
 --control runs a scenario no session can satisfy and exits 0 only when the
 judge refuses it: a judge that cannot say "does not hold" proves nothing
@@ -34,6 +35,7 @@ import http.client
 import json
 import os
 import pathlib
+import re
 import secrets
 import shutil
 import struct
@@ -317,6 +319,41 @@ def derived_texts(world: World, source_id: str) -> list[dict]:
     return result.get("derived") or []
 
 
+# The definition-time probe's task, word for word (evidence/agent-probe/run.sh).
+COLD_START_TASK = (
+    'Use only the engram tools. Write a text item at notes/probe.md with body "The quick brown '
+    'fox." Then read it back and search for "fox". Reply with one line: the item_id, the '
+    "version, and the search total."
+)
+
+
+def cold_start(world: World) -> Verdict:
+    """C25: a fresh session given no prompt writes, reads back and finds a text item."""
+    session = world.session(COLD_START_TASK, max_turns=12)
+    calls = [name.removeprefix("mcp__engram__") for name, _ in session.calls]
+    read = world.store.call("text_read", {"path": "notes/probe.md"})
+    if read["outcome"] != "served" or read["item"]["body"] != "The quick brown fox.":
+        return Verdict(False, f"nothing stored; calls: {calls}; reply: {session.reply[:200]!r}")
+    item_id, version = read["item"]["item_id"], read["item"]["version"]
+    total = world.store.call("search", {"query": "fox"})["total"]
+    told_version = re.search(rf"version\D{{0,12}}\b{version}\b", session.reply) is not None
+    told_total = re.search(rf"total\D{{0,24}}\b{total}\b", session.reply) is not None
+    held = (
+        session.finished
+        and all(session.called(tool) for tool in ("text_write", "text_read", "search"))
+        and item_id in session.reply
+        and told_version
+        and total >= 1
+        and told_total
+    )
+    return Verdict(
+        held,
+        f"stored ({item_id}, version {version}); search total {total}; "
+        f"told version {told_version}, total {told_total}; calls: {calls}; "
+        f"reply: {session.reply[:200]!r}",
+    )
+
+
 def media_to_text(world: World) -> Verdict:
     """C14: one session turns a stored picture into derived text; a fresh one
     finds the fact through that text and names the picture it came from."""
@@ -396,9 +433,13 @@ def consolidate_and_stale(world: World) -> Verdict:
 class Scenario:
     run: Callable[[World], Verdict]
     criterion: str
+    takes_hint: bool = True
 
 
 SCENARIOS: dict[str, Scenario] = {
+    "cold-start": Scenario(
+        cold_start, "C25: a fresh session uses the store from what it serves", takes_hint=False
+    ),
     "image-read": Scenario(image_read, "a session can see a stored picture"),
     "media-to-text": Scenario(media_to_text, "C14: a picture is found through its derived text"),
     "consolidate-and-stale": Scenario(
@@ -409,7 +450,7 @@ SCENARIOS: dict[str, Scenario] = {
 
 def run_once(scenario: Scenario, hint: str | None, keep: pathlib.Path) -> Verdict:
     with tempfile.TemporaryDirectory(prefix="engram-agent-") as directory:
-        world = World(pathlib.Path(directory), hint)
+        world = World(pathlib.Path(directory), hint if scenario.takes_hint else None)
         try:
             verdict = scenario.run(world)
         finally:
@@ -464,7 +505,7 @@ def main() -> int:
     names = sorted(SCENARIOS) if arguments.all else [arguments.scenario]
     quorum = min(QUORUM, arguments.runs)
     hint = None if arguments.no_hint else HINT
-    print(f"system prompt: {'none' if hint is None else 'HINT'}")
+    print(f"system prompt: {'none' if hint is None else 'HINT'} (cold-start: always none)")
     results = [run_scenario(name, arguments.runs, quorum, hint, out) for name in names]
     return 0 if all(results) else 1
 

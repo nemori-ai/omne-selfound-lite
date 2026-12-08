@@ -2,9 +2,12 @@
 //!
 //! One process, bound to loopback, serving the MCP face from configuration:
 //! a data root, a token table and body limits. Tenants come from the token
-//! table, never from a request.
+//! table, never from a request. With no configuration at all it keeps both
+//! under a home directory (see [`engramd::home`]); `engramd token` prints the
+//! generated token, and nothing else ever does.
 
 use std::collections::BTreeMap;
+use std::path::Path;
 use std::process::ExitCode;
 use std::sync::{Arc, RwLock};
 
@@ -14,6 +17,7 @@ use engram_index_tantivy::TantivyIndex;
 use engram_kernel::{ActiveModel, History, Limits, Policy};
 use engram_mcp::{EngramMcp, Runtime, TenantRuntime};
 use engram_store_fs::{FileContent, FileLog, FileState};
+use engramd::home::{self, ProcessEnv, Startup};
 use rmcp::transport::streamable_http_server::session::local::LocalSessionManager;
 use rmcp::transport::streamable_http_server::{StreamableHttpServerConfig, StreamableHttpService};
 use tokio::net::TcpListener;
@@ -36,30 +40,66 @@ async fn main() -> ExitCode {
 }
 
 async fn run() -> Result<(), String> {
-    if std::env::args().nth(1).as_deref() == Some("rebuild-index") {
-        return rebuild_index();
+    let startup = home::resolve(&ProcessEnv).map_err(|error| error.to_string())?;
+    match std::env::args().nth(1).as_deref() {
+        Some("token") => return print_token(&startup),
+        Some("rebuild-index") => return rebuild_index(&startup),
+        Some(other) => {
+            return Err(format!(
+                "unknown subcommand {other:?}; known: token, rebuild-index"
+            ));
+        }
+        None => {}
     }
-    let data_root = std::env::var("ENGRAM_DATA_ROOT")
-        .map_err(|_| "ENGRAM_DATA_ROOT must name the data directory".to_owned())?;
-    let bind = std::env::var("ENGRAM_BIND").unwrap_or_else(|_| DEFAULT_BIND.to_owned());
-    let tokens_json = std::env::var("ENGRAM_TOKENS")
-        .map_err(|_| "ENGRAM_TOKENS must carry the token table".to_owned())?;
-    let tokens = Tokens::from_json(&tokens_json)?;
-    let media_bytes = env_u64("ENGRAM_MEDIA_BYTES", DEFAULT_MEDIA_BYTES)?;
-    let range_bytes = env_u64("ENGRAM_RANGE_BYTES", DEFAULT_RANGE_BYTES)?;
-    let model = ActiveModel {
-        domain: "default".to_owned(),
-        limits: Limits {
-            text_body_bytes: env_u64("ENGRAM_TEXT_BODY_BYTES", DEFAULT_TEXT_BODY_BYTES)?,
-            media_bytes,
-            sources_per_item: env_u64("ENGRAM_SOURCES_PER_ITEM", DEFAULT_SOURCES_PER_ITEM)?,
-        },
-        policy: Policy {
-            text_history: History::Versioned,
-            media_bytes_immutable: true,
-        },
-    };
+    home::prepare(&startup).map_err(|error| error.to_string())?;
+    let tokens = home::load_tokens(&startup.tokens).map_err(|error| error.to_string())?;
+    let settings = Settings::from_env()?;
+    serve(&startup, &tokens, &settings).await
+}
 
+/// Write the generated owner token to standard output: the one place a
+/// secret is printed, so it can be piped into a host's settings.
+fn print_token(startup: &Startup) -> Result<(), String> {
+    let secret = home::owner_token(&startup.tokens).map_err(|error| error.to_string())?;
+    println!("{secret}");
+    Ok(())
+}
+
+/// What the environment sets beyond where data and tokens live.
+struct Settings {
+    bind: String,
+    model: ActiveModel,
+    media_bytes: u64,
+    range_bytes: u64,
+    keyword_index: bool,
+}
+
+impl Settings {
+    fn from_env() -> Result<Self, String> {
+        let media_bytes = env_u64("ENGRAM_MEDIA_BYTES", DEFAULT_MEDIA_BYTES)?;
+        Ok(Self {
+            bind: std::env::var("ENGRAM_BIND").unwrap_or_else(|_| DEFAULT_BIND.to_owned()),
+            model: ActiveModel {
+                domain: "default".to_owned(),
+                limits: Limits {
+                    text_body_bytes: env_u64("ENGRAM_TEXT_BODY_BYTES", DEFAULT_TEXT_BODY_BYTES)?,
+                    media_bytes,
+                    sources_per_item: env_u64("ENGRAM_SOURCES_PER_ITEM", DEFAULT_SOURCES_PER_ITEM)?,
+                },
+                policy: Policy {
+                    text_history: History::Versioned,
+                    media_bytes_immutable: true,
+                },
+            },
+            media_bytes,
+            range_bytes: env_u64("ENGRAM_RANGE_BYTES", DEFAULT_RANGE_BYTES)?,
+            keyword_index: env_switch("ENGRAM_KEYWORD_INDEX")?.unwrap_or(true),
+        })
+    }
+}
+
+async fn serve(startup: &Startup, tokens: &Tokens, settings: &Settings) -> Result<(), String> {
+    let bind = &settings.bind;
     // Bind first: `media_read` hands out absolute content URLs, so the
     // runtime must know the address it is actually reachable at.
     let listener = TcpListener::bind(&bind)
@@ -70,12 +110,49 @@ async fn run() -> Result<(), String> {
         .map_err(|error| format!("cannot read the bound address: {error}"))?;
     let content_base = format!("http://{address}");
 
-    let log = Arc::new(FileLog::new(&data_root));
-    let states = Arc::new(FileState::new(&data_root));
-    let content = Arc::new(FileContent::new(&data_root));
-    let keyword_on = env_switch("ENGRAM_KEYWORD_INDEX")?.unwrap_or(true);
-    let projector = keyword_on.then(|| {
-        let index: Arc<dyn KeywordIndex> = Arc::new(TantivyIndex::new(&data_root));
+    let data_root = &startup.data_root;
+    let content = Arc::new(FileContent::new(data_root));
+    let tenants = tenants(data_root, tokens, settings, &content)?;
+    let runtime = Arc::new(Runtime::new(tenants, content_base, settings.range_bytes));
+    let content_state = ContentState {
+        tokens: tokens.clone(),
+        content: Arc::<FileContent>::clone(&content),
+        max_bytes: settings.media_bytes,
+    };
+    let tokens = tokens.clone();
+
+    let service: StreamableHttpService<EngramMcp, LocalSessionManager> = StreamableHttpService::new(
+        move || Ok(EngramMcp::new(Arc::clone(&runtime), tokens.clone())),
+        Arc::new(LocalSessionManager::default()),
+        StreamableHttpServerConfig::default(),
+    );
+    let router = axum::Router::new()
+        .nest_service("/mcp", service)
+        .merge(content_router(content_state))
+        .layer(axum::extract::DefaultBodyLimit::max(
+            usize::try_from(settings.media_bytes).unwrap_or(usize::MAX),
+        ));
+    // Two lines, never a secret: where it listens, and where its
+    // configuration came from.
+    println!("LISTENING {address}");
+    println!("{}", startup.origin());
+    axum::serve(listener, router)
+        .await
+        .map_err(|error| format!("the server stopped: {error}"))
+}
+
+/// One runtime per tenant the token table names, each folded from its log
+/// and, with the keyword index on, caught up before serving.
+fn tenants(
+    data_root: &Path,
+    tokens: &Tokens,
+    settings: &Settings,
+    content: &Arc<FileContent>,
+) -> Result<BTreeMap<String, Arc<TenantRuntime>>, String> {
+    let log = Arc::new(FileLog::new(data_root));
+    let states = Arc::new(FileState::new(data_root));
+    let projector = settings.keyword_index.then(|| {
+        let index: Arc<dyn KeywordIndex> = Arc::new(TantivyIndex::new(data_root));
         Arc::new(Projector::new(index))
     });
     let mut tenants = BTreeMap::new();
@@ -91,8 +168,8 @@ async fn run() -> Result<(), String> {
         let mut committer = Committer::new(
             Arc::<FileLog>::clone(&log),
             Arc::<FileState>::clone(&states),
-            Arc::<FileContent>::clone(&content),
-            model.clone(),
+            Arc::<FileContent>::clone(content),
+            settings.model.clone(),
             Arc::clone(&state),
             Arc::new(UuidIds),
         );
@@ -112,29 +189,7 @@ async fn run() -> Result<(), String> {
             }),
         );
     }
-    let runtime = Arc::new(Runtime::new(tenants, content_base, range_bytes));
-    let content_state = ContentState {
-        tokens: tokens.clone(),
-        content: Arc::<FileContent>::clone(&content),
-        max_bytes: media_bytes,
-    };
-    let tokens = tokens.clone();
-
-    let service: StreamableHttpService<EngramMcp, LocalSessionManager> = StreamableHttpService::new(
-        move || Ok(EngramMcp::new(Arc::clone(&runtime), tokens.clone())),
-        Arc::new(LocalSessionManager::default()),
-        StreamableHttpServerConfig::default(),
-    );
-    let router = axum::Router::new()
-        .nest_service("/mcp", service)
-        .merge(content_router(content_state))
-        .layer(axum::extract::DefaultBodyLimit::max(
-            usize::try_from(media_bytes).unwrap_or(usize::MAX),
-        ));
-    println!("LISTENING {address}");
-    axum::serve(listener, router)
-        .await
-        .map_err(|error| format!("the server stopped: {error}"))
+    Ok(tenants)
 }
 
 fn current_head(state: &Arc<RwLock<engram_data::CurrentState>>) -> engram_contract::Position {
@@ -168,14 +223,11 @@ fn env_u64(name: &str, default: u64) -> Result<u64, String> {
 /// Reset every tenant's keyword index and fold the log again. A running
 /// daemon holds the index writer, so this fails by name rather than forcing
 /// a second writer into the same directory.
-fn rebuild_index() -> Result<(), String> {
-    let data_root = std::env::var("ENGRAM_DATA_ROOT")
-        .map_err(|_| "ENGRAM_DATA_ROOT must name the data directory".to_owned())?;
-    let tokens_json = std::env::var("ENGRAM_TOKENS")
-        .map_err(|_| "ENGRAM_TOKENS must carry the token table".to_owned())?;
-    let tokens = Tokens::from_json(&tokens_json)?;
-    let log = FileLog::new(&data_root);
-    let index: Arc<dyn KeywordIndex> = Arc::new(TantivyIndex::new(&data_root));
+fn rebuild_index(startup: &Startup) -> Result<(), String> {
+    let tokens = home::load_tokens(&startup.tokens).map_err(|error| error.to_string())?;
+    let data_root = &startup.data_root;
+    let log = FileLog::new(data_root);
+    let index: Arc<dyn KeywordIndex> = Arc::new(TantivyIndex::new(data_root));
     let projector = Projector::new(index);
     let mut seen = std::collections::BTreeSet::new();
     for grant in tokens.grants() {

@@ -5,8 +5,8 @@ Tiers:
 
   t0  design      documents, links, resident card, domain-page headings,
                   orphan pages, ubiquitous-language table
-  t1  static      commit attribution; formatter, linter and type checker per
-                  language present
+  t1  static      commit attribution; the harness plugin's members and text;
+                  formatter, linter and type checker per language present
   t2  negative    every check is made to fail on a deliberately broken copy
   t3  formal      Lean build, TLA+ and Alloy model checking, SHACL, SMT
   t4  unit        pytest tests/unit, including property tests
@@ -76,6 +76,7 @@ def steps() -> list[Step]:
         Step("t1", "python-format", ["uv", "run", "ruff", "format", "--check", "scripts", "tests"]),
         Step("t1", "python-lint", ["uv", "run", "ruff", "check", "scripts", "tests"]),
         Step("t1", "commit-attribution", [sys.executable, "scripts/check_commits.py"]),
+        Step("t1", "plugin", [sys.executable, "scripts/check_plugin.py"]),
         Step("t1", "python-types", ["uv", "run", "pyright"]),
         Step(
             "t1",

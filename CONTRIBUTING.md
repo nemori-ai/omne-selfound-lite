@@ -63,6 +63,28 @@ cargo mutants --manifest-path rust/Cargo.toml --file crates/<crate>/src/<file>.r
 
 读数的来源、覆盖范围与节拍见[保证](docs/architecture/assurance.md#结构读数与差分变异)。T2 的负对照会复制仓库并在副本上故意改坏一处；它要求每条检查都在坏输入上红过。T3 复跑形式化件。T4 起是 `tests/` 下的 pytest 层，目录不存在时报 SKIP。
 
+### 起服务与装进宿主
+
+`engramd` 不带配置就能起。数据与令牌表放在家目录：`ENGRAM_HOME`，没有时 `$XDG_DATA_HOME/engram`，再没有时 `~/.local/share/engram`。令牌在首次启动时生成，文件只有本人可读，只经 `token` 子命令写到标准输出：
+
+```bash
+cargo run --manifest-path rust/Cargo.toml -p engramd              # 第一行监听地址，第二行家目录
+cargo run --quiet --manifest-path rust/Cargo.toml -p engramd -- token
+```
+
+同时给 `ENGRAM_DATA_ROOT` 与 `ENGRAM_TOKENS` 时按显式配置起，不读也不建家目录。
+
+`plugin/harness-lite/` 是给 `omne-harness-lite` 的 plugin：一个接入点、一个技能、一段提示词，没有代码。在宿主的命令行里装上、填地址与密钥、连上：
+
+```bash
+omne asset create plugin:engram --dir plugin/harness-lite
+omne setting set --independent plugin:engram/mcp:engram target --value '"http://127.0.0.1:8787/mcp"'
+cargo run --quiet --manifest-path rust/Cargo.toml -p engramd -- token | omne setting set plugin:engram mcp-engram-credential
+omne mcp refresh engram
+```
+
+技能正文与提示词段是 `contracts/engram/v1/instructions.md` 的拷贝；改说明时同步两处，`scripts/check_plugin.py` 守着三处逐字节一致。
+
 ### 过程材料
 
 一程自己用的材料放在工作树的 `tmp/<任务>/`。这个目录被忽略，不提交。

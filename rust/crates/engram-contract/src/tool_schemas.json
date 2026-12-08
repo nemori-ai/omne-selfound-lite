@@ -131,7 +131,7 @@
       "name": "text_write"
     },
     {
-      "description": "Append to the text at a path. The stored body becomes the current body followed by the addition, computed by the server. The path must already hold text; a missing path or a media path is refused. A resulting body over the configured limit is refused with body_too_large, never truncated. A supplied operation_id makes a retried call return its original receipt. Supply derived_from when the addition was produced from stored items: it covers the addition only, at is relative to the addition, and the provenance already on the item stays. The fields are those of text_write.",
+      "description": "Add to the end of an existing text item; it does not create one, use text_write to create it. The stored body becomes the current body followed by the addition, computed by the server. The path must already hold text; a missing path or a media path is refused. A resulting body over the configured limit is refused with body_too_large, never truncated. A supplied operation_id makes a retried call return its original receipt. Supply derived_from when the addition was produced from stored items: it covers the addition only, at is relative to the addition, and the provenance already on the item stays. The fields are those of text_write.",
       "input_schema": {
         "additionalProperties": false,
         "description": "Append to the text at a path. The new body is computed in the decision, never by the caller.",
@@ -678,6 +678,22 @@
         "type": "object"
       },
       "name": "item_lineage"
+    },
+    {
+      "description": "Start here: what this store offers you now, with every tool on this face, the limits in force and whether each way of reading works. The reply names the service, you (tenant, subject and the verbs your token grants), the position it reflects, each tool with the first sentence of its description, the limits (text body, media and range bytes, citations per item, page sizes) and the nine access paths with a status each: ready answers and reflects every committed write; stale answers but may miss writes after its watermark; degraded refuses until repaired; unsupported has no provider installed and is refused with unsupported. If a tool listed here is not loaded in your session yet, search your tools for its bare name. It needs only the read verb and carries nothing that was stored.",
+      "input_schema": {
+        "additionalProperties": false,
+        "description": "Ask what the store offers this caller now. Nothing is required; at_least asks for a view no older than a position.",
+        "properties": {
+          "at_least": {
+            "description": "Log position. 0 is the empty log; every accepted write appends one record.",
+            "minimum": 0,
+            "type": "integer"
+          }
+        },
+        "type": "object"
+      },
+      "name": "describe"
     }
   ]
 }

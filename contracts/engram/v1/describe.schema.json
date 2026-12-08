@@ -1,0 +1,254 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://omne-selfound.local/contracts/engram/v1/describe.schema.json",
+  "$defs": {
+    "DescribeRequest": {
+      "description": "Ask what the store offers this caller now. Nothing is required; at_least asks for a view no older than a position.",
+      "type": "object",
+      "properties": {
+        "at_least": {
+          "$ref": "common.schema.json#/$defs/Position"
+        }
+      },
+      "additionalProperties": false
+    },
+    "ServiceInfo": {
+      "description": "Which service answers: its name, its build version and the contract it serves.",
+      "type": "object",
+      "properties": {
+        "name": {
+          "type": "string"
+        },
+        "version": {
+          "type": "string"
+        },
+        "contract": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "name",
+        "version",
+        "contract"
+      ],
+      "additionalProperties": false
+    },
+    "CallerVerb": {
+      "description": "A verb the caller's token grants.",
+      "type": "string",
+      "enum": [
+        "read",
+        "write"
+      ]
+    },
+    "CallerInfo": {
+      "description": "Who is asking, as the boundary resolved it from the request's credential.",
+      "type": "object",
+      "properties": {
+        "tenant": {
+          "$ref": "common.schema.json#/$defs/TenantId"
+        },
+        "subject": {
+          "type": "string"
+        },
+        "verbs": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/CallerVerb"
+          }
+        }
+      },
+      "required": [
+        "tenant",
+        "subject",
+        "verbs"
+      ],
+      "additionalProperties": false
+    },
+    "ToolSummary": {
+      "description": "One tool on the face: its name and the first sentence of its description.",
+      "type": "object",
+      "properties": {
+        "name": {
+          "type": "string"
+        },
+        "summary": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "name",
+        "summary"
+      ],
+      "additionalProperties": false
+    },
+    "ServiceLimits": {
+      "description": "The limits in force, as configured for this process. A request over a limit is refused by name, never truncated.",
+      "type": "object",
+      "properties": {
+        "text_body_bytes": {
+          "description": "The largest text body, in bytes.",
+          "type": "integer",
+          "minimum": 0
+        },
+        "media_bytes": {
+          "description": "The largest media object, in bytes.",
+          "type": "integer",
+          "minimum": 0
+        },
+        "range_bytes": {
+          "description": "The largest byte range one media_read may resolve.",
+          "type": "integer",
+          "minimum": 0
+        },
+        "sources_per_item": {
+          "description": "The most citations one text item may carry across its provenance records.",
+          "type": "integer",
+          "minimum": 0
+        },
+        "list_limit": {
+          "description": "The largest page item_list, item_history and item_lineage return.",
+          "type": "integer",
+          "minimum": 0
+        },
+        "search_limit": {
+          "description": "The largest page search returns.",
+          "type": "integer",
+          "minimum": 0
+        }
+      },
+      "required": [
+        "text_body_bytes",
+        "media_bytes",
+        "range_bytes",
+        "sources_per_item",
+        "list_limit",
+        "search_limit"
+      ],
+      "additionalProperties": false
+    },
+    "AccessPathName": {
+      "description": "The nine ways the store can be read. by_path: the current item at a path. by_version: one version by item_id and version. history: an item's versions. by_prefix: items under a path prefix. literal_search: exact text. keyword_search: ranked keywords. semantic_search: meaning. lineage: provenance in both directions. media_range: a byte range of stored media.",
+      "type": "string",
+      "enum": [
+        "by_path",
+        "by_version",
+        "history",
+        "by_prefix",
+        "literal_search",
+        "keyword_search",
+        "semantic_search",
+        "lineage",
+        "media_range"
+      ]
+    },
+    "AccessPathStatus": {
+      "description": "ready: answers now and reflects every committed write. stale: answers, but may miss writes after watermark. degraded: refuses until repaired. unsupported: no provider is installed; calls are refused with unsupported.",
+      "type": "string",
+      "enum": [
+        "ready",
+        "stale",
+        "degraded",
+        "unsupported"
+      ]
+    },
+    "AccessPath": {
+      "description": "One way of reading and whether it works now. watermark and head appear when the path is stale: the position it has caught up to and the log head. note says why a path is degraded or unsupported.",
+      "type": "object",
+      "properties": {
+        "name": {
+          "$ref": "#/$defs/AccessPathName"
+        },
+        "status": {
+          "$ref": "#/$defs/AccessPathStatus"
+        },
+        "watermark": {
+          "$ref": "common.schema.json#/$defs/Position"
+        },
+        "head": {
+          "$ref": "common.schema.json#/$defs/Position"
+        },
+        "note": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "name",
+        "status"
+      ],
+      "additionalProperties": false
+    },
+    "DescribeResult": {
+      "description": "What the store offers this caller now. served lists the service, the caller, the position the answer reflects, every tool on the face, the limits in force and the nine access paths with their status. It carries nothing that was stored. not_caught_up: the store has not reached at_least yet.",
+      "oneOf": [
+        {
+          "type": "object",
+          "properties": {
+            "outcome": {
+              "const": "served"
+            },
+            "service": {
+              "$ref": "#/$defs/ServiceInfo"
+            },
+            "caller": {
+              "$ref": "#/$defs/CallerInfo"
+            },
+            "position": {
+              "$ref": "common.schema.json#/$defs/Position"
+            },
+            "tools": {
+              "type": "array",
+              "items": {
+                "$ref": "#/$defs/ToolSummary"
+              }
+            },
+            "tools_note": {
+              "description": "How to reach the listed tools when the host loads tools on demand. A constant: the same for every caller.",
+              "type": "string"
+            },
+            "limits": {
+              "$ref": "#/$defs/ServiceLimits"
+            },
+            "access_paths": {
+              "type": "array",
+              "items": {
+                "$ref": "#/$defs/AccessPath"
+              }
+            }
+          },
+          "required": [
+            "outcome",
+            "service",
+            "caller",
+            "position",
+            "tools",
+            "tools_note",
+            "limits",
+            "access_paths"
+          ],
+          "additionalProperties": false
+        },
+        {
+          "type": "object",
+          "properties": {
+            "outcome": {
+              "const": "not_caught_up"
+            },
+            "watermark": {
+              "$ref": "common.schema.json#/$defs/Position"
+            },
+            "requested": {
+              "$ref": "common.schema.json#/$defs/Position"
+            }
+          },
+          "required": [
+            "outcome",
+            "watermark",
+            "requested"
+          ],
+          "additionalProperties": false
+        }
+      ]
+    }
+  }
+}

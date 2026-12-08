@@ -2,7 +2,21 @@
 
 本目录装语义内核、数据面、边界层、认知服务与产品壳的 Rust crate。一个 crate 在有了第一个真实类型或行为时才建，不为对称先建空包。
 
-现有的 crate：`crates/engram-contract`（[契约](../contracts/README.md)生成的线上类型）与 `tools/contract-gen`（生成器）。线上类型不手写：改 `contracts/engram/v1/*.schema.json`，跑 `cargo run -p contract-gen`，把生成物一起提交。
+现有的 crate，依赖从上往下：
+
+| crate | 管什么 |
+| --- | --- |
+| `crates/engram-contract` | [契约](../contracts/README.md)生成的线上类型 |
+| `crates/engram-kernel` | 纯的裁决内核：一批写入是否合规、产出哪些效果 |
+| `crates/engram-data` | 提交协调、现行状态、读面、血缘、检索与自述；存储端口的定义 |
+| `crates/engram-store-fs` | 日志、状态与内容三个端口的文件目录实现 |
+| `crates/engram-index-tantivy` | 关键词检索的旁路索引 |
+| `crates/engram-boundary` | 令牌、授权与内容端点 |
+| `crates/engram-mcp` | MCP 面：工具、会话说明与派发 |
+| `crates/engramd` | 守护进程：解析启动配置、装配、监听回环 |
+| `tools/contract-gen` | 从契约生成线上类型与内联的工具 Schema |
+
+线上类型不手写：改 `contracts/engram/v1/*.schema.json`，跑 `cargo run -p contract-gen`，把生成物一起提交。
 
 ## 工作区
 
