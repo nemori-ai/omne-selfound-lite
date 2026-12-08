@@ -277,7 +277,7 @@ pub fn search_keyword(
     query: &KeywordRequest,
     at_least: Option<&Position>,
 ) -> Result<SearchResult, ReadError> {
-    admit(query.text.is_empty(), &query.text, query.limit)?;
+    admit(&query.text, query.limit)?;
     let readiness = readiness(projector, state, tenant).map_err(|error| match error {
         IndexError::Corrupt(detail) => ReadError::new(ErrorCode::Degraded, detail),
         other => ReadError::new(
@@ -372,8 +372,8 @@ pub fn search_keyword(
 /// The most rounds one page may spend back-filling.
 pub const MAX_BACKFILL_ROUNDS: usize = 4;
 
-fn admit(empty: bool, text: &str, limit: u64) -> Result<(), ReadError> {
-    if empty {
+fn admit(text: &str, limit: u64) -> Result<(), ReadError> {
+    if text.is_empty() {
         return Err(ReadError::new(
             ErrorCode::InvalidRequest,
             "a search query must not be empty",

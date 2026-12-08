@@ -71,7 +71,7 @@ async fn run() -> Result<(), String> {
     let log = Arc::new(FileLog::new(&data_root));
     let states = Arc::new(FileState::new(&data_root));
     let content = Arc::new(FileContent::new(&data_root));
-    let keyword_on = env_flag("ENGRAM_KEYWORD_INDEX", true)?;
+    let keyword_on = env_switch("ENGRAM_KEYWORD_INDEX")?.unwrap_or(true);
     let projector = keyword_on.then(|| {
         let index: Arc<dyn KeywordIndex> = Arc::new(TantivyIndex::new(&data_root));
         Arc::new(Projector::new(index))
@@ -98,7 +98,7 @@ async fn run() -> Result<(), String> {
             committer.set_projector(Arc::clone(projector));
             // Startup catch-up: serve only after the side-band has folded the
             // whole log. A failure leaves it stale rather than blocking.
-            let _ = projector.project(&tenant, log.as_ref(), current_head(&state));
+            let _ = projector.project(&tenant, log.as_ref(), &current_head(&state));
         }
         tenants.insert(
             tenant_id,
@@ -142,14 +142,15 @@ fn current_head(state: &Arc<RwLock<engram_data::CurrentState>>) -> engram_contra
     }
 }
 
-fn env_flag(name: &str, default: bool) -> Result<bool, String> {
+/// An `on` or `off` variable; `None` when it is not set.
+fn env_switch(name: &str) -> Result<Option<bool>, String> {
     match std::env::var(name) {
         Ok(raw) => match raw.as_str() {
-            "on" => Ok(true),
-            "off" => Ok(false),
+            "on" => Ok(Some(true)),
+            "off" => Ok(Some(false)),
             other => Err(format!("{name} is {other:?}; it must be on or off")),
         },
-        Err(_) => Ok(default),
+        Err(_) => Ok(None),
     }
 }
 
@@ -180,7 +181,7 @@ fn rebuild_index() -> Result<(), String> {
         if !seen.insert(tenant.to_string()) {
             continue;
         }
-        let _lock = log
+        let lock = log
             .write_lock(&tenant)
             .map_err(|error| format!("cannot take the writer lock for {tenant:?}: {error:?}"))?;
         projector
@@ -190,14 +191,14 @@ fn rebuild_index() -> Result<(), String> {
             .head(&tenant)
             .map_err(|error| format!("cannot read the log head for {tenant:?}: {error:?}"))?;
         projector
-            .project(&tenant, &log, head.clone())
+            .project(&tenant, &log, &head)
             .map_err(|error| format!("cannot rebuild the index for {tenant:?}: {error:?}"))?;
         let mark = projector
             .mark(&tenant)
             .map_err(|error| format!("cannot read the mark for {tenant:?}: {error:?}"))?;
         let watermark = mark.map_or(0, |mark| mark.watermark.0);
         println!("{tenant:?} indexed through {watermark} of {}", head.0);
-        drop(_lock);
+        drop(lock);
     }
     Ok(())
 }

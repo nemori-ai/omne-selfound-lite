@@ -46,7 +46,7 @@ fn error_response(status: StatusCode, code: ErrorCode, message: impl Into<String
     let body = Error {
         code,
         message: message.into(),
-        details: Default::default(),
+        details: std::collections::HashMap::new(),
     };
     let payload = serde_json::json!({ "error": body });
     (status, axum::Json(payload)).into_response()
@@ -90,19 +90,15 @@ async fn put_content(
     };
     // Read with a ceiling of our own so an oversized body is a named refusal
     // rather than the framework's generic limit error.
-    let body =
-        match axum::body::to_bytes(body, usize::try_from(state.max_bytes).unwrap_or(usize::MAX))
-            .await
-        {
-            Ok(bytes) => bytes,
-            Err(_) => {
-                return error_response(
-                    StatusCode::PAYLOAD_TOO_LARGE,
-                    ErrorCode::MediaTooLarge,
-                    format!("the body is over the {} byte limit", state.max_bytes),
-                );
-            }
-        };
+    let Ok(body) =
+        axum::body::to_bytes(body, usize::try_from(state.max_bytes).unwrap_or(usize::MAX)).await
+    else {
+        return error_response(
+            StatusCode::PAYLOAD_TOO_LARGE,
+            ErrorCode::MediaTooLarge,
+            format!("the body is over the {} byte limit", state.max_bytes),
+        );
+    };
     let existed = match state.content.size(&principal.tenant, &digest) {
         Ok(size) => size.is_some(),
         Err(error) => {
@@ -177,41 +173,14 @@ async fn get_content(
         return error_response(StatusCode::CONFLICT, ErrorCode::ContentCorrupt, detail);
     }
 
-    let requested = headers
-        .get(header::RANGE)
-        .and_then(|value| value.to_str().ok())
-        .map(parse_range);
-
-    let (start, end, status, content_range) = match requested {
-        None => {
-            if size == 0 {
-                (0, 0, StatusCode::OK, None)
-            } else {
-                (0, size - 1, StatusCode::OK, None)
-            }
-        }
-        Some(None) => {
-            return error_response(
-                StatusCode::RANGE_NOT_SATISFIABLE,
-                ErrorCode::RangeInvalid,
-                "the Range header is not `bytes=start-end`",
-            );
-        }
-        Some(Some((start, end))) => {
-            if start > end || end >= size {
-                return error_response(
-                    StatusCode::RANGE_NOT_SATISFIABLE,
-                    ErrorCode::RangeInvalid,
-                    format!("bytes {start}-{end} are outside a {size}-byte object"),
-                );
-            }
-            (
-                start,
-                end,
-                StatusCode::PARTIAL_CONTENT,
-                Some(format!("bytes {start}-{end}/{size}")),
-            )
-        }
+    let Selection {
+        start,
+        end,
+        status,
+        content_range,
+    } = match select(&headers, size) {
+        Ok(selection) => selection,
+        Err(refusal) => return refusal,
     };
     let length = if size == 0 { 0 } else { end - start + 1 };
     if length > state.max_bytes {
@@ -259,6 +228,52 @@ async fn get_content(
         header::HeaderValue::from_static("application/octet-stream"),
     );
     response
+}
+
+/// The bytes one GET answers with, and how the answer is labelled.
+struct Selection {
+    start: u64,
+    end: u64,
+    status: StatusCode,
+    content_range: Option<String>,
+}
+
+/// Choose what a request asks for from a `size`-byte object: all of it
+/// without a Range header, the named bytes with one. An empty object has no
+/// byte to name, so both ends are 0 and the caller reads nothing.
+fn select(headers: &HeaderMap, size: u64) -> Result<Selection, Response> {
+    let requested = headers
+        .get(header::RANGE)
+        .and_then(|value| value.to_str().ok())
+        .map(parse_range);
+    match requested {
+        None => Ok(Selection {
+            start: 0,
+            end: size.saturating_sub(1),
+            status: StatusCode::OK,
+            content_range: None,
+        }),
+        Some(None) => Err(error_response(
+            StatusCode::RANGE_NOT_SATISFIABLE,
+            ErrorCode::RangeInvalid,
+            "the Range header is not `bytes=start-end`",
+        )),
+        Some(Some((start, end))) => {
+            if start > end || end >= size {
+                return Err(error_response(
+                    StatusCode::RANGE_NOT_SATISFIABLE,
+                    ErrorCode::RangeInvalid,
+                    format!("bytes {start}-{end} are outside a {size}-byte object"),
+                ));
+            }
+            Ok(Selection {
+                start,
+                end,
+                status: StatusCode::PARTIAL_CONTENT,
+                content_range: Some(format!("bytes {start}-{end}/{size}")),
+            })
+        }
+    }
 }
 
 /// Parse `bytes=start-end`. A suffix or open-ended range is refused: the

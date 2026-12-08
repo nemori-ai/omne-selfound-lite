@@ -130,14 +130,14 @@ fn accepted(verdict: Verdict) -> (Vec<AtomicOp>, Vec<Settled>) {
         Verdict::Accept {
             effects, settled, ..
         } => (effects, settled),
-        other => panic!("expected accept, got {other:?}"),
+        other @ Verdict::Reject { .. } => panic!("expected accept, got {other:?}"),
     }
 }
 
 fn refused(verdict: Verdict) -> Vec<Violation> {
     match verdict {
         Verdict::Reject { violations } => violations,
-        other => panic!("expected reject, got {other:?}"),
+        other @ Verdict::Accept { .. } => panic!("expected reject, got {other:?}"),
     }
 }
 

@@ -327,7 +327,9 @@ fn listing_pages_with_total_partial_and_next() {
             next,
             ..
         } => (items, total, partial, next),
-        other => panic!("expected served, got {other:?}"),
+        other @ engram_contract::ItemListResult::NotCaughtUp { .. } => {
+            panic!("expected served, got {other:?}")
+        }
     };
     assert_eq!(items.len(), 2);
     assert_eq!(total, 5);
@@ -350,7 +352,9 @@ fn listing_pages_with_total_partial_and_next() {
             assert!(partial);
             assert_eq!(next.unwrap().to_string(), "notes/d.md");
         }
-        other => panic!("expected served, got {other:?}"),
+        other @ engram_contract::ItemListResult::NotCaughtUp { .. } => {
+            panic!("expected served, got {other:?}")
+        }
     }
 }
 
@@ -375,7 +379,9 @@ fn listing_filters_by_kind() {
             assert!(items.is_empty());
             assert_eq!(total, 0);
         }
-        other => panic!("expected served, got {other:?}"),
+        other @ engram_contract::ItemListResult::NotCaughtUp { .. } => {
+            panic!("expected served, got {other:?}")
+        }
     }
 }
 
@@ -436,7 +442,7 @@ fn corruption_before_the_tail_is_maintenance_not_a_guess() {
     value["checksum"] = serde_json::Value::String("0".repeat(64));
     let _ = first;
     lines[0] = serde_json::to_string(&value).unwrap();
-    std::fs::write(&log_path, lines.join("\n") + "\n").unwrap();
+    std::fs::write(&log_path, format!("{}\n", lines.join("\n"))).unwrap();
 
     let log = FileLog::new(harness.dir.path());
     let states = FileState::new(harness.dir.path());

@@ -54,7 +54,7 @@ impl BoundaryError {
         Error {
             code,
             message,
-            details: Default::default(),
+            details: std::collections::HashMap::new(),
         }
     }
 }

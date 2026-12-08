@@ -78,7 +78,7 @@ impl Projector {
         &self,
         tenant: &TenantId,
         log: &dyn LogStore,
-        head: Position,
+        head: &Position,
     ) -> Result<(), IndexError> {
         let mut mark = self.index.mark(tenant)?;
         let usable = mark
@@ -118,7 +118,7 @@ impl Projector {
         &self,
         tenant: &TenantId,
         log: &dyn LogStore,
-        head: Position,
+        head: &Position,
     ) -> Option<Warning> {
         match self.project(tenant, log, head) {
             Ok(()) => {

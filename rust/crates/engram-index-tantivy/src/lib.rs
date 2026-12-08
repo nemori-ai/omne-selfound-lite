@@ -177,20 +177,24 @@ impl Tokenizer for GramTokenizer {
     }
 }
 
+#[expect(
+    clippy::needless_pass_by_value,
+    reason = "`map_err` hands the error over by value, and this is what it calls"
+)]
 fn io(error: tantivy::TantivyError) -> IndexError {
     IndexError::Io(error.to_string())
 }
 
 fn mark_of(index: &Index) -> Result<Option<IndexMark>, IndexError> {
-    let metas = index.load_metas().map_err(io)?;
-    let Some(payload) = metas.payload else {
-        return Ok(None);
-    };
     #[derive(serde::Deserialize)]
     struct Payload {
         indexed_through: u64,
         fingerprint: String,
     }
+    let metas = index.load_metas().map_err(io)?;
+    let Some(payload) = metas.payload else {
+        return Ok(None);
+    };
     let parsed: Payload = serde_json::from_str(&payload)
         .map_err(|error| IndexError::Corrupt(format!("bad index payload: {error}")))?;
     Ok(Some(IndexMark {
