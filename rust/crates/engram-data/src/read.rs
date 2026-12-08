@@ -243,7 +243,7 @@ fn value_of(source: &Source<'_>, target: &Target) -> Result<RecordedValue, ReadE
     }
 }
 
-/// What a not_found reply echoes: the address as the caller spelled it.
+/// What a `not_found` reply echoes: the address as the caller spelled it.
 fn echo(address: &Address) -> (Option<Path>, Option<ItemId>, Option<Version>) {
     match address {
         Address::Path(path) => (Some(path.clone()), None, None),

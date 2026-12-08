@@ -605,7 +605,7 @@ mod tests {
     #[test]
     fn empty_batch_accepts_with_no_effects() {
         let (effects, warnings) = accept(finish(&model(1024), &case(vec![]), Supplied::Missing));
-        assert!(effects.is_empty());
+        assert_eq!(effects, Vec::<AtomicOp>::new());
         assert!(warnings.is_empty());
     }
 

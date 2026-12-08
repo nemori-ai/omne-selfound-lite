@@ -17,8 +17,8 @@ fn slices(body: &str) -> Vec<&str> {
 
 #[test]
 fn empty_and_blank_bodies_have_no_passages() {
-    assert!(passages("").is_empty());
-    assert!(passages("\n\n  \n\t\n").is_empty());
+    assert_eq!(passages(""), Vec::<engram_data::Passage>::new());
+    assert_eq!(passages("\n\n  \n\t\n"), Vec::<engram_data::Passage>::new());
 }
 
 #[test]

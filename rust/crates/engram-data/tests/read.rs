@@ -3,6 +3,11 @@
 //! A range is byte-closed and both ends lie on character boundaries. These
 //! tests pin the four refusals and the slice a hit address relies on.
 
+#![expect(
+    clippy::unwrap_used,
+    reason = "in a test helper a failed unwrap is the failing assertion"
+)]
+
 mod common;
 
 use std::sync::RwLock;

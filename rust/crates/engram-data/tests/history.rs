@@ -4,6 +4,11 @@
 //! change, numbered 1 to n) and V-6 (the list is rebuilt from the log alone;
 //! a snapshot is a cache). Each test names what turns it red.
 
+#![expect(
+    clippy::unwrap_used,
+    reason = "in a test helper a failed unwrap is the failing assertion"
+)]
+
 mod common;
 
 use std::sync::atomic::Ordering;
@@ -256,7 +261,7 @@ fn a_snapshot_of_another_format_is_discarded_and_refolded() {
     match &*rig.states.stored.lock().unwrap() {
         Stored::Snapshot(saved) => assert_eq!(saved.format, STATE_FORMAT),
         _ => panic!("the refolded state was not saved"),
-    };
+    }
 }
 
 /// A snapshot that does not parse is a lost cache, not a stopped tenant.

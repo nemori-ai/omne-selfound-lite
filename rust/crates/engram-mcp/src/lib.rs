@@ -212,7 +212,7 @@ impl EngramMcp {
                         "match applies to keyword mode only".to_owned(),
                     ));
                 }
-                let limit = request.limit.map(|limit| limit.get()).unwrap_or(10);
+                let limit = request.limit.map_or(10, std::num::NonZero::get);
                 let state = runtime.state.read().map_err(|_| {
                     BoundaryError::InvalidRequest("the current state lock is poisoned".to_owned())
                 })?;
@@ -308,15 +308,14 @@ impl EngramMcp {
                     request
                         .prefix
                         .as_ref()
-                        .map(|prefix| String::from(prefix.clone()))
-                        .unwrap_or_default()
+                        .map_or_default(|prefix| String::from(prefix.clone()))
                         .as_str(),
                     request.kind.map(|kind| match kind {
                         engram_contract::ItemListRequestKind::Text => engram_data::ItemKind::Text,
                         engram_contract::ItemListRequestKind::Media => engram_data::ItemKind::Media,
                     }),
                     request.cursor.as_ref(),
-                    request.limit.map(|limit| limit.get()),
+                    request.limit.map(std::num::NonZero::get),
                     request.at_least.as_ref(),
                 )
                 .map_err(|error| BoundaryError::Named(error.code, error.message))?;
@@ -363,7 +362,7 @@ impl EngramMcp {
                     &state,
                     &address(request.path, request.item_id, None)?,
                     request.cursor.as_ref(),
-                    request.limit.map(|limit| limit.get()),
+                    request.limit.map(std::num::NonZero::get),
                     request.at_least.as_ref(),
                 )
                 .map_err(|error| BoundaryError::Named(error.code, error.message))?;
@@ -447,8 +446,10 @@ fn commit_one(
 fn attribution(subject: &str, tool: &str) -> Attribution {
     let occurred_at = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
-        .map(|elapsed| format!("unix:{}", elapsed.as_secs()))
-        .unwrap_or_else(|_| "unix:0".to_owned());
+        .map_or_else(
+            |_| "unix:0".to_owned(),
+            |elapsed| format!("unix:{}", elapsed.as_secs()),
+        );
     Attribution {
         initiated_by: subject.to_owned(),
         intent: format!("tool:{tool}"),

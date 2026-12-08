@@ -204,7 +204,7 @@ impl Committer {
 
         let mut record = LogRecord {
             position: position.0,
-            operation_id: operation.clone(),
+            operation_id: operation,
             fingerprint: request,
             batch: canonical_batch(&batch.envelopes),
             attribution: batch
@@ -251,8 +251,7 @@ impl Committer {
         }
 
         if let Some(projector) = &self.projector
-            && let Some(warning) =
-                projector.after_commit(tenant, self.log.as_ref(), position.clone())
+            && let Some(warning) = projector.after_commit(tenant, self.log.as_ref(), position)
         {
             receipt.warnings.push(warning);
         }

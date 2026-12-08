@@ -77,7 +77,7 @@ impl Projector {
             self.index.reset(tenant, &self.fingerprint)?;
             mark = None;
         }
-        let mut from = mark.map(|mark| mark.watermark.0).unwrap_or(0);
+        let mut from = mark.map_or(0, |mark| mark.watermark.0);
         while from < head.0 {
             let records = log
                 .read(tenant, Position::from(from), PROJECT_BATCH)

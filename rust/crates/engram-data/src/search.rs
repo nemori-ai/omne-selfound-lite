@@ -107,8 +107,7 @@ pub fn search_literal(
     let prefix = query
         .prefix
         .as_ref()
-        .map(|prefix| prefix.to_string())
-        .unwrap_or_default();
+        .map_or_default(|prefix| prefix.to_string());
 
     let mut hits = Vec::new();
     for (path, reference) in &state.items_by_path {
@@ -291,8 +290,7 @@ pub fn search_keyword(
     let indexed_through = projector
         .mark(tenant)
         .map_err(|error| ReadError::new(ErrorCode::Degraded, format!("{error:?}")))?
-        .map(|mark| mark.watermark)
-        .unwrap_or_else(|| Position::from(0u64));
+        .map_or_else(|| Position::from(0u64), |mark| mark.watermark);
     if let Some(requested) = at_least
         && requested.0 > indexed_through.0
     {

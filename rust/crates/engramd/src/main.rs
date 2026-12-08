@@ -195,7 +195,7 @@ fn rebuild_index() -> Result<(), String> {
         let mark = projector
             .mark(&tenant)
             .map_err(|error| format!("cannot read the mark for {tenant:?}: {error:?}"))?;
-        let watermark = mark.map(|mark| mark.watermark.0).unwrap_or(0);
+        let watermark = mark.map_or(0, |mark| mark.watermark.0);
         println!("{tenant:?} indexed through {watermark} of {}", head.0);
         drop(_lock);
     }

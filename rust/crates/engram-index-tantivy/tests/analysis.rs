@@ -41,7 +41,7 @@ fn japanese_and_korean_produce_terms() {
             .iter()
             .any(|term| term.contains("検索"))
     );
-    assert!(!terms("기반").is_empty());
+    assert_ne!(terms("기반"), Vec::<String>::new());
 }
 
 #[test]

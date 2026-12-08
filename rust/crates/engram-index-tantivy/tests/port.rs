@@ -4,6 +4,11 @@
 //! directory is a named error rather than a panic, and a directory that
 //! refuses writes surfaces an error the caller can report.
 
+#![expect(
+    clippy::unwrap_used,
+    reason = "in a test helper a failed unwrap is the failing assertion"
+)]
+
 use std::os::unix::fs::PermissionsExt;
 
 use engram_contract::{ItemId, Path, Position, TenantId, Version};

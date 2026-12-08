@@ -7,6 +7,11 @@
 //! no effect). The cells follow the totalization table of moves and
 //! deletes; each test names what turns it red.
 
+#![expect(
+    clippy::unwrap_used,
+    reason = "in a test helper a failed unwrap is the failing assertion"
+)]
+
 use std::collections::BTreeMap;
 use std::num::NonZeroU64;
 
@@ -177,7 +182,7 @@ fn deleting_a_current_item_leaves_a_tombstone_version() {
     }
 }
 
-/// Nothing to delete is not_found, with or without a base; a stale base is
+/// Nothing to delete is `not_found`, with or without a base; a stale base is
 /// a version conflict. Removing either check turns this red.
 #[test]
 fn a_delete_is_refused_by_name() {
@@ -302,7 +307,7 @@ fn moving_to_the_same_path_is_already_in_the_target_state() {
     );
     assert_eq!(outcome.asked, ["a.md"]);
     let (effects, settled) = accepted(outcome.verdict);
-    assert!(effects.is_empty());
+    assert_eq!(effects, Vec::<engram_kernel::AtomicOp>::new());
     assert_eq!(
         (settled[0].item_id.to_string(), settled[0].version.get()),
         ("i1".to_owned(), 5)

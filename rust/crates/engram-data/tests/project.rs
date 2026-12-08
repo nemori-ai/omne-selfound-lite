@@ -4,6 +4,11 @@
 //! The index here is a fake on purpose: it is the one test double the slice
 //! allows, because a real backend cannot be made to fail on demand.
 
+#![expect(
+    clippy::unwrap_used,
+    reason = "in a test helper a failed unwrap is the failing assertion"
+)]
+
 use std::sync::{Arc, Mutex};
 
 use engram_contract::{ItemId, OperationId, Position, Receipt, TenantId, Version};

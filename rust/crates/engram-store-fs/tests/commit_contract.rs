@@ -4,6 +4,11 @@
 //! only test double the design allows (`Supplied`) lives inside the kernel
 //! and is not reachable from this layer.
 
+#![expect(
+    clippy::unwrap_used,
+    reason = "in a test helper a failed unwrap is the failing assertion"
+)]
+
 use std::path::Path as FsPath;
 use std::sync::{Arc, RwLock};
 
@@ -211,7 +216,7 @@ fn reading_a_missing_path_is_not_found() {
     let harness = harness();
     match read(&harness, "notes/none.md") {
         TextReadResult::NotFound { path, .. } => {
-            assert_eq!(path.unwrap().to_string(), "notes/none.md")
+            assert_eq!(path.unwrap().to_string(), "notes/none.md");
         }
         other => panic!("expected not_found, got {other:?}"),
     }
@@ -327,7 +332,7 @@ fn listing_pages_with_total_partial_and_next() {
     assert_eq!(items.len(), 2);
     assert_eq!(total, 5);
     assert!(partial);
-    let cursor = next.clone().unwrap();
+    let cursor = next.unwrap();
     assert_eq!(cursor.to_string(), "notes/b.md");
 
     let second =
