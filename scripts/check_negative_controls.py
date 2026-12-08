@@ -18,6 +18,7 @@ rejected while the human-authored one passes.
 
 from __future__ import annotations
 
+import json
 import os
 import shutil
 import subprocess
@@ -50,6 +51,14 @@ def card(text: str) -> str:
     head, rest = text.split(begin, 1)
     _, tail = rest.split(end, 1)
     return head + begin + "\n改过\n" + end + tail
+
+
+def with_module_member(text: str) -> str:
+    document = json.loads(text)
+    document["server"]["members"].append(
+        {"point": "agent.tools", "key": "engram-extra", "module": "index.js"}
+    )
+    return json.dumps(document, indent=2, ensure_ascii=False) + "\n"
 
 
 CASES = [
@@ -95,6 +104,27 @@ CASES = [
         ".meta_harness/design/ubiquitous_language/README.md",
         lambda text: text.replace("| 语义内核 | 值 |", "| 语义内核 | 流程 |", 1),
         "ul-table",
+    ),
+    Case(
+        "edited-skill-body",
+        "check_plugin.py",
+        "plugin/harness-lite/skills/engram/SKILL.md",
+        lambda text: text.replace("persistent store", "durable store", 1),
+        "plugin-text",
+    ),
+    Case(
+        "edited-prompt-section",
+        "check_plugin.py",
+        "plugin/harness-lite/plugin.json",
+        lambda text: text.replace("persistent store", "durable store", 1),
+        "plugin-text",
+    ),
+    Case(
+        "member-with-module",
+        "check_plugin.py",
+        "plugin/harness-lite/plugin.json",
+        with_module_member,
+        "plugin-members",
     ),
 ]
 
@@ -183,7 +213,7 @@ def main() -> int:
         tree = prepare(Path(directory))
 
         clean_ok = True
-        for script in ("check_docs.py", "check_design.py"):
+        for script in ("check_docs.py", "check_design.py", "check_plugin.py"):
             code, output = run(tree, script)
             print(f"{'PASS' if code == 0 else 'FAIL'}  clean-{script}")
             if code != 0:
@@ -196,9 +226,8 @@ def main() -> int:
             existed = target.exists()
             original = target.read_text(encoding="utf-8") if existed else ""
             mutated = case.mutate(original)
-            if target.suffix == ".md" or not existed:
-                target.parent.mkdir(parents=True, exist_ok=True)
-                target.write_text(mutated, encoding="utf-8")
+            target.parent.mkdir(parents=True, exist_ok=True)
+            target.write_text(mutated, encoding="utf-8")
             code, output = run(tree, case.script)
             red = code != 0 and f"FAIL  {case.label}" in output
             print(f"{'PASS' if red else 'FAIL'}  {case.name:<20} {case.label}")

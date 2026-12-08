@@ -8,6 +8,8 @@ on:
       - "scripts/**"
       - "tests/**"
       - "rust/**"
+      - "contracts/**"
+      - "plugin/**"
       - "rust-toolchain.toml"
       - "pyproject.toml"
       - "uv.lock"
