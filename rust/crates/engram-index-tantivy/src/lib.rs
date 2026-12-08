@@ -27,6 +27,11 @@ pub use analysis::ANALYSIS_ID;
 
 const WRITER_BUDGET_BYTES: usize = 20_000_000;
 
+/// An in-memory count or offset as a wire `u64`.
+fn wire(offset: usize) -> u64 {
+    u64::try_from(offset).expect("usize is at most 64 bits wide on every supported target")
+}
+
 pub struct TantivyIndex {
     root: PathBuf,
     tenants: Mutex<HashMap<String, TenantHandle>>,
@@ -307,9 +312,12 @@ impl KeywordIndex for TantivyIndex {
                 ));
             }
             let boolean = BooleanQuery::new(clauses);
-            let top = TopDocs::with_limit(query.limit.max(1) as usize)
-                .and_offset(query.offset as usize)
-                .order_by_score();
+            // A limit or offset this target cannot address saturates: the page is
+            // then as large as memory allows, or starts past every match.
+            let top =
+                TopDocs::with_limit(usize::try_from(query.limit.max(1)).unwrap_or(usize::MAX))
+                    .and_offset(usize::try_from(query.offset).unwrap_or(usize::MAX))
+                    .order_by_score();
             let (total, docs) = searcher.search(&boolean, &(Count, top)).map_err(io)?;
             let mut candidates = Vec::with_capacity(docs.len());
             for (score, address) in docs {
@@ -349,7 +357,7 @@ impl KeywordIndex for TantivyIndex {
             }
             Ok(CandidatePage {
                 candidates,
-                total: total as u64,
+                total: wire(total),
             })
         })
     }
@@ -359,7 +367,7 @@ impl KeywordIndex for TantivyIndex {
         let mut found: Vec<(u64, u64)> = analysis::grams(passage)
             .into_iter()
             .filter(|(term, _, _)| wanted.iter().any(|want| want == term))
-            .map(|(_, start, end)| (start as u64, end as u64 - 1))
+            .map(|(_, start, end)| (wire(start), wire(end) - 1))
             .collect();
         found.sort_unstable();
         found.dedup();

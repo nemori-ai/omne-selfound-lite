@@ -14,6 +14,7 @@ use std::collections::BTreeMap;
 use engram_contract::{ItemId, OperationId, Path, Position, Receipt, Version};
 use serde::{Deserialize, Serialize};
 
+use crate::offset;
 use crate::ports::{LoadError, LogStore, StateError, StateStore};
 use crate::record::{AttributionRecord, LogRecord, RecordedEffect, RecordedValue};
 
@@ -143,7 +144,7 @@ impl CurrentState {
                         .rows
                         .last()
                         .is_some_and(|row| row.change == Change::Deleted);
-                    (history.rows.len() as u64, buried)
+                    (offset::wire(history.rows.len()), buried)
                 })
             });
             let position = record.position;

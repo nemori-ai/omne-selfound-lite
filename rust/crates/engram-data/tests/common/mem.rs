@@ -20,6 +20,7 @@ use std::num::NonZeroU64;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, RwLock};
 
+use super::wire;
 use engram_contract::{
     Digest, ItemId, OperationId, Path, Position, Receipt, SubmitResult, TenantId, Version,
 };
@@ -59,7 +60,7 @@ pub(crate) struct MemLog {
 
 impl LogStore for MemLog {
     fn head(&self, _tenant: &TenantId) -> Result<Position, LogError> {
-        Ok(Position::from(self.records.lock().unwrap().len() as u64))
+        Ok(Position::from(wire(self.records.lock().unwrap().len())))
     }
     fn append(
         &self,
@@ -154,7 +155,7 @@ pub(crate) fn media_digest(index: usize) -> Digest {
 }
 
 pub(crate) fn media_size(index: usize) -> u64 {
-    10 + index as u64
+    10 + wire(index)
 }
 
 #[derive(Default)]
@@ -184,7 +185,7 @@ impl ContentStore for MemContent {
         self.sizes
             .lock()
             .unwrap()
-            .insert(digest.to_string(), bytes.len() as u64);
+            .insert(digest.to_string(), wire(bytes.len()));
         Ok(())
     }
     fn size(&self, _tenant: &TenantId, digest: &Digest) -> Result<Option<u64>, ContentError> {

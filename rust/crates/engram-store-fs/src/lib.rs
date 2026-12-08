@@ -14,6 +14,11 @@ use engram_data::ports::{Fingerprint, LogError, LogStore, StateError, StateStore
 use engram_data::record::LogRecord;
 use fs2::FileExt;
 
+/// An in-memory length as the `u64` that files and positions are measured in.
+fn wire(length: usize) -> u64 {
+    u64::try_from(length).expect("usize is at most 64 bits wide on every supported target")
+}
+
 #[derive(Debug)]
 pub struct FileLog {
     root: PathBuf,
@@ -78,7 +83,7 @@ impl WriteLock for FileLock {}
 
 impl LogStore for FileLog {
     fn head(&self, tenant: &TenantId) -> Result<Position, LogError> {
-        Ok(Position::from(self.records(tenant)?.len() as u64))
+        Ok(Position::from(wire(self.records(tenant)?.len())))
     }
 
     fn append(
@@ -166,7 +171,7 @@ impl LogStore for FileLog {
                 .write(true)
                 .open(&path)
                 .map_err(|error| LogError::Io(error.to_string()))?;
-            file.set_len(valid_end as u64)
+            file.set_len(wire(valid_end))
                 .map_err(|error| LogError::Io(error.to_string()))?;
             file.sync_all()
                 .map_err(|error| LogError::Io(error.to_string()))?;
@@ -201,7 +206,7 @@ impl LogStore for FileLog {
                 .write(true)
                 .open(&path)
                 .map_err(|error| LogError::Io(error.to_string()))?;
-            file.set_len(keep as u64)
+            file.set_len(wire(keep))
                 .map_err(|error| LogError::Io(error.to_string()))?;
             file.sync_all()
                 .map_err(|error| LogError::Io(error.to_string()))?;

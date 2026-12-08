@@ -12,6 +12,7 @@ use std::sync::atomic::{AtomicU32, Ordering};
 use engram_contract::{Position, TenantId, Warning, WarningCode};
 
 use crate::current::CurrentState;
+use crate::offset;
 use crate::passage::passages;
 use crate::ports::{IndexError, IndexMark, IndexOp, KeywordIndex, LogStore, PassageDoc};
 use crate::record::{RecordedEffect, RecordedValue};
@@ -166,7 +167,9 @@ fn collect_ops(record: &crate::record::LogRecord, ops: &mut Vec<IndexOp>) {
                 version: version.clone(),
                 start: passage.start,
                 end: passage.end,
-                text: body[passage.start as usize..=passage.end as usize].to_owned(),
+                text: offset::closed_slice(body, passage.start, passage.end)
+                    .expect("a passage lies inside the body it was cut from")
+                    .to_owned(),
             })
             .collect();
         ops.push(IndexOp::ReplaceItem {

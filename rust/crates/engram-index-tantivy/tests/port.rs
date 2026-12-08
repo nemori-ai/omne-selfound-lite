@@ -39,7 +39,12 @@ fn passage(path: &str, text: &str, start: u64, end: u64) -> PassageDoc {
 fn op(item: &str, path: &str, text: &str) -> IndexOp {
     IndexOp::ReplaceItem {
         item_id: ItemId::try_from(item).unwrap(),
-        passages: vec![passage(path, text, 0, text.len() as u64 - 1)],
+        passages: vec![passage(
+            path,
+            text,
+            0,
+            u64::try_from(text.len()).unwrap() - 1,
+        )],
     }
 }
 

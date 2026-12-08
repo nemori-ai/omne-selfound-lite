@@ -29,6 +29,11 @@ pub(crate) const MEDIA_COUNT: usize = 3;
 pub(crate) const STEPS: usize = 60;
 pub(crate) const SEEDS: u64 = 64;
 
+/// A count as the `u64` that versions, positions and sizes are measured in.
+pub(crate) fn wire(count: usize) -> u64 {
+    u64::try_from(count).expect("usize is at most 64 bits wide on every supported target")
+}
+
 pub(crate) struct Lcg(u64);
 
 impl Lcg {
@@ -47,6 +52,11 @@ impl Lcg {
 
     fn below(&mut self, bound: u64) -> u64 {
         self.next() % bound
+    }
+
+    /// An index into a collection of `count` elements.
+    fn index(&mut self, count: usize) -> usize {
+        usize::try_from(self.below(wire(count))).expect("a value below a usize fits in a usize")
     }
 }
 
@@ -100,7 +110,7 @@ pub(crate) fn generate(seed: u64, steps: usize, vocabulary: Vocabulary) -> Vec<O
     let mut rng = Lcg::new(seed);
     let mut ops = Vec::with_capacity(steps);
     for step in 0..steps {
-        let path = rng.below(PATHS.len() as u64) as usize;
+        let path = rng.index(PATHS.len());
         let base = match rng.below(20) {
             0..=11 => Base::None,
             12..=16 => Base::Current,
@@ -122,12 +132,12 @@ pub(crate) fn generate(seed: u64, steps: usize, vocabulary: Vocabulary) -> Vec<O
             },
             45..=59 => Op::MediaWrite {
                 path,
-                media: rng.below(MEDIA_COUNT as u64) as usize,
+                media: rng.index(MEDIA_COUNT),
                 base,
             },
             60..=79 => Op::Move {
                 from: path,
-                to: rng.below(PATHS.len() as u64) as usize,
+                to: rng.index(PATHS.len()),
                 base,
             },
             _ => Op::Delete { path, base },
@@ -205,7 +215,7 @@ impl Model {
     }
 
     pub(crate) fn latest(&self, item: usize) -> u64 {
-        self.items[item].len() as u64
+        wire(self.items[item].len())
     }
 
     pub(crate) fn is_deleted(&self, item: usize) -> bool {

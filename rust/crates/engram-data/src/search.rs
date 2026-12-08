@@ -11,6 +11,7 @@ use engram_contract::{
 use serde::{Deserialize, Serialize};
 
 use crate::current::{CurrentState, ItemKind};
+use crate::offset;
 use crate::passage::passages;
 use crate::ports::{IndexError, KeywordQuery};
 use crate::project::{Projector, Readiness, readiness};
@@ -121,7 +122,7 @@ pub fn search_literal(
         let body = item.body.as_deref().unwrap_or_default();
         collect_hits(path, reference, body, &query.text, &mut hits);
     }
-    let total = hits.len() as u64;
+    let total = offset::wire(hits.len());
     if let Some((after_path, after_start)) = &after {
         hits.retain(|hit| {
             let path = hit.path.to_string();
@@ -129,8 +130,8 @@ pub fn search_literal(
                 || (path.as_str() == after_path.as_str() && hit.range.start > *after_start)
         });
     }
-    let partial = hits.len() as u64 > query.limit;
-    hits.truncate(query.limit as usize);
+    let partial = offset::wire(hits.len()) > query.limit;
+    hits.truncate(offset::bound(query.limit));
     let next = partial
         .then(|| {
             hits.last()
@@ -166,19 +167,16 @@ fn collect_hits(
     while let Some(index) = body[cursor..].find(text) {
         let start = cursor + index;
         let end = start + text.len();
+        let found = (offset::wire(start), offset::wire(end - 1));
         if let Some(passage) = passages
             .iter()
-            .find(|passage| passage.start as usize <= start && start <= passage.end as usize)
+            .find(|passage| passage.start <= found.0 && found.0 <= passage.end)
         {
             match grouped.last_mut() {
                 Some((key_start, _, matches)) if *key_start == passage.start => {
-                    matches.push((start as u64, (end - 1) as u64));
+                    matches.push(found);
                 }
-                _ => grouped.push((
-                    passage.start,
-                    passage.end,
-                    vec![(start as u64, (end - 1) as u64)],
-                )),
+                _ => grouped.push((passage.start, passage.end, vec![found])),
             }
         }
         cursor = end;
@@ -219,9 +217,9 @@ fn snippet(
     passage_end: u64,
     first: (u64, u64),
 ) -> (String, ByteRange) {
-    let start = passage_start as usize;
-    let end = passage_end as usize;
-    let center = first.0 as usize;
+    let [start, end, center] = [passage_start, passage_end, first.0].map(|offset| {
+        offset::index(offset).expect("a passage and its matches lie inside the body")
+    });
     let mut window_start = center.saturating_sub(MAX_SNIPPET_BYTES / 2).max(start);
     let mut window_end = (window_start + MAX_SNIPPET_BYTES - 1).min(end);
     window_start = window_end.saturating_sub(MAX_SNIPPET_BYTES - 1).max(start);
@@ -234,8 +232,8 @@ fn snippet(
     (
         body[window_start..=window_end].to_owned(),
         ByteRange {
-            start: window_start as u64,
-            end: window_end as u64,
+            start: offset::wire(window_start),
+            end: offset::wire(window_end),
         },
     )
 }
@@ -337,7 +335,7 @@ pub fn search_keyword(
             consumed += 1;
             if let Some(hit) = review(state, projector, query, candidate) {
                 hits.push(hit);
-                if hits.len() as u64 == query.limit {
+                if offset::wire(hits.len()) == query.limit {
                     break;
                 }
             }
@@ -347,7 +345,8 @@ pub fn search_keyword(
         // must not skip the candidates it never looked at.
         offset += consumed;
         let exhausted = consumed < want || offset >= total;
-        if hits.len() as u64 == query.limit || exhausted || round + 1 == MAX_BACKFILL_ROUNDS {
+        if offset::wire(hits.len()) == query.limit || exhausted || round + 1 == MAX_BACKFILL_ROUNDS
+        {
             break;
         }
     }
@@ -412,15 +411,7 @@ fn review(
         return None;
     }
     let body = item.body.as_deref()?;
-    let start = candidate.start as usize;
-    let end = candidate.end as usize;
-    if start > end || end >= body.len() {
-        return None;
-    }
-    if !body.is_char_boundary(start) || !body.is_char_boundary(end + 1) {
-        return None;
-    }
-    let passage = &body[start..=end];
+    let passage = offset::closed_slice(body, candidate.start, candidate.end)?;
     let spans: Vec<(u64, u64)> = projector
         .index()
         .spans(&query.text, passage)

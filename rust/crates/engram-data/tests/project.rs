@@ -26,7 +26,7 @@ struct FakeIndex {
     applies: Mutex<u32>,
     resets: Mutex<u32>,
     failing: Mutex<bool>,
-    passages: Mutex<u32>,
+    passages: Mutex<usize>,
 }
 
 impl KeywordIndex for FakeIndex {
@@ -48,7 +48,7 @@ impl KeywordIndex for FakeIndex {
         let mut passages = self.passages.lock().unwrap();
         for op in ops {
             let IndexOp::ReplaceItem { passages: docs, .. } = op;
-            *passages += docs.len() as u32;
+            *passages += docs.len();
         }
         *self.mark.lock().unwrap() = Some(mark.clone());
         *self.applies.lock().unwrap() += 1;
@@ -86,7 +86,7 @@ struct FakeLog {
 
 impl LogStore for FakeLog {
     fn head(&self, _tenant: &TenantId) -> Result<Position, LogError> {
-        Ok(Position::from(self.records.len() as u64))
+        Ok(Position::from(u64::try_from(self.records.len()).unwrap()))
     }
     fn append(&self, _t: &TenantId, _e: Position, _r: &LogRecord) -> Result<Position, LogError> {
         unimplemented!("the projector never appends")

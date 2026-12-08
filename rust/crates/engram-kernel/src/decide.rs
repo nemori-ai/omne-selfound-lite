@@ -280,7 +280,8 @@ fn within_limit(
     what: &str,
 ) -> Result<(), Violation> {
     let limit = model.limits.text_body_bytes;
-    if body.len() as u64 > limit {
+    let within = u64::try_from(body.len()).is_ok_and(|size| size <= limit);
+    if !within {
         return Err(violation(
             envelope,
             ErrorCode::BodyTooLarge,

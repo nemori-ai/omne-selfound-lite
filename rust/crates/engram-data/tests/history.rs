@@ -15,7 +15,7 @@ use std::sync::atomic::Ordering;
 
 use common::mem::{Rig, Stored, applied, attribution, item_id, path, tenant, version};
 use common::{
-    Change as ModelChange, Model, Op, Outcome, PATHS, SEEDS, STEPS, Vocabulary, generate,
+    Change as ModelChange, Model, Op, Outcome, PATHS, SEEDS, STEPS, Vocabulary, generate, wire,
 };
 use engram_contract::{Position, SubmitResult};
 use engram_data::current::{Change, CurrentState, STATE_FORMAT, VersionRow};
@@ -180,7 +180,7 @@ fn any_sequence_leaves_contiguous_rows_that_match_the_model() {
                 let rows = rows(&state, &ids[item]);
                 assert_eq!(rows.len(), versions.len(), "{context}");
                 for (index, (row, expected)) in rows.iter().zip(versions).enumerate() {
-                    assert_eq!(row.version.get(), index as u64 + 1, "{context}");
+                    assert_eq!(row.version.get(), wire(index) + 1, "{context}");
                     assert_eq!(row.path.to_string(), expected.path, "{context}");
                     let change = match expected.change {
                         ModelChange::Created => Change::Created,
@@ -384,7 +384,7 @@ fn one_record_can_carry_two_versions_of_one_item() {
 
 fn push(rig: &Rig, effect: engram_data::RecordedEffect, intent: &str) {
     let mut records = rig.log.records.lock().unwrap();
-    let position = records.len() as u64 + 1;
+    let position = wire(records.len()) + 1;
     let (item, version) = match &effect {
         engram_data::RecordedEffect::PutNode {
             item_id, version, ..

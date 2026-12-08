@@ -81,7 +81,7 @@ fn a_range_returns_its_slice_and_the_full_size() {
     let range = range.expect("a range read carries its range");
     assert_eq!(range.start, 1);
     assert_eq!(range.end, 5);
-    assert_eq!(size, Some("héllo wörld".len() as u64));
+    assert_eq!(size, Some(common::wire("héllo wörld".len())));
 }
 
 #[test]
