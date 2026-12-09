@@ -19,6 +19,7 @@
 | I-33 | 契约测试：端口符合性用例与隔离契约，每种后端跑同一套 | [`storage-backends`](../domains/storage-backends/README.md) |
 | I-2、I-6、I-16 | 规格，由类型守：穷尽的和类型，envelope 的必填字段 | [`semantic-kernel`](../domains/semantic-kernel/README.md) |
 | I-21、I-25、I-26、I-35、I-36、I-37、I-41 | 规格，写在各自领域页；清除与策略的传播由契约测试核对 | [`product-shell`](../domains/product-shell/README.md)、[`commit-and-ledger`](../domains/commit-and-ledger/README.md)、[`access-boundary`](../domains/access-boundary/README.md) |
+| I-42、I-43、I-44、I-45、I-46、I-47、I-48、I-49 | 规格，写在各自领域页；区间编辑与区间换算由性质测试核对，其余由契约测试与端口符合性用例核对 | [`semantic-kernel`](../domains/semantic-kernel/README.md)、[`commit-and-ledger`](../domains/commit-and-ledger/README.md)、[`projection-and-read`](../domains/projection-and-read/README.md)、[`access-boundary`](../domains/access-boundary/README.md)、[`storage-backends`](../domains/storage-backends/README.md)、[`product-shell`](../domains/product-shell/README.md) |
 
 Alloy 的结构模型与 SHACL 形状补充其中几条：有界的反例实例见 [`structures/`](verification/structures/formal-mapping.md)，演化分类与约束合取的判定见 [`evolution/`](verification/evolution/formal-mapping.md)。
 
@@ -72,6 +73,7 @@ T2 先于 T3。一条检查必须先在坏输入上红过，它在好输入上�
 - 性能没有被证明。增量判据的代价类可以从定理的形状读出，数值要测量。
 - 置信度、矛盾、衰减这类消费者域的语义不在形式化件之内。engram 不裁决真假与效用（I-21），这些机制只有规范。
 - CEL 表达式的语义没有被形式化。第二层约束在模型里只被当作一个谓词。
+- 区间编辑的重定位与区间换算没有被形式化，成组提交与写者租约也没有。前者的结论来自对任意输入的性质测试，后者来自契约测试与端口符合性用例。
 - 哈希与内容摘要的抗碰撞性是假设。字节的持久性、备份与复制不由模型回答，由内容角色的端口符合性用例与恢复演练回答。
 - 加密与密钥销毁没有被形式化。清除的彻底性由契约测试与后端的清除能力回答。
 - 抽取处理器对媒体的语义没有被形式化。模型只说抽取产物的依据形状，不说 OCR 或转写是否正确。

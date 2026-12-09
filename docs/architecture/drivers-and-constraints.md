@@ -68,6 +68,16 @@ agent 的知识大多先以自然语言出现。要求先建模再存，会把�
 
 底座因此把原件当成一等知识：字节按摘要保存，不可改写；抽取产物是派生，指回原件的确切版本与区间。只存抽取文字、不存原件，等于把证据换成了摘要。
 
+### A10 写者是复数，人也在其中
+
+一个租户里同时有多个写者：几个 agent，几个人，替人行动的 agent。他们改同一批知识，多数时候改的不是同一处。
+
+每个租户已经有一个全序，所以并发的修改不需要另一种合并。后到的修改按它所基于的版本重新定位；只有它要改的那一段被别人动过，它才被拒绝。两个写者改写同一段是语义上的冲突，要让后到的一方知道，不替他们合并。
+
+agent 的写大多是受人之托。归因因此分清谁在行动、替谁行动；替人行动不放大权限。
+
+在线状态、光标这类东西的寿命是一次会话。它们不是知识，不进日志。
+
 ## 驱动因素：本体论
 
 本体论先问四件事：存在什么，凭什么算同一个，怎样变化，彼此怎样依赖。
@@ -201,7 +211,7 @@ agent 写领域本体。底座提供一个最小的、内容中立的元模型�
 
 ## 不变式
 
-「谁守」指领域或接缝。I-1 到 I-20 与 I-27 到 I-41 的完整陈述归它所属领域的领域页，本表只索引；I-21 到 I-26 跨领域，完整陈述在本表。有形式化件守着的，最后一列链接到对应的形式化映射。
+「谁守」指领域或接缝。I-1 到 I-20 与 I-27 到 I-49 的完整陈述归它所属领域的领域页，本表只索引；I-21 到 I-26 跨领域，完整陈述在本表。有形式化件守着的，最后一列链接到对应的形式化映射。
 
 | 编号 | 性质 | 谁守 | 形式化 |
 | --- | --- | --- | --- |
@@ -246,6 +256,14 @@ agent 写领域本体。底座提供一个最小的、内容中立的元模型�
 | I-39 | 见[它所属领域](../domains/storage-backends/README.md)的不变式一节 | [存储后端与搭配](../domains/storage-backends/README.md)、[提交与账本](../domains/commit-and-ledger/README.md) | [algebra](verification/algebra/formal-mapping.md) |
 | I-40 | 见[它所属领域](../domains/semantic-kernel/README.md)的不变式一节 | [语义内核](../domains/semantic-kernel/README.md)、[提交与账本](../domains/commit-and-ledger/README.md) | [algebra](verification/algebra/formal-mapping.md)、[metamodel](verification/metamodel/formal-mapping.md) |
 | I-41 | 见[它所属领域](../domains/semantic-kernel/README.md)的不变式一节 | [语义内核](../domains/semantic-kernel/README.md)、[边界层](../domains/access-boundary/README.md)、[产品壳](../domains/product-shell/README.md) |  |
+| I-42 | 见[它所属领域](../domains/semantic-kernel/README.md)的不变式一节 | [语义内核](../domains/semantic-kernel/README.md)、[提交与账本](../domains/commit-and-ledger/README.md) |  |
+| I-43 | 见[它所属领域](../domains/commit-and-ledger/README.md)的不变式一节 | [提交与账本](../domains/commit-and-ledger/README.md) |  |
+| I-44 | 见[它所属领域](../domains/semantic-kernel/README.md)的不变式一节 | [语义内核](../domains/semantic-kernel/README.md)、[投影与读面](../domains/projection-and-read/README.md) |  |
+| I-45 | 见[它所属领域](../domains/access-boundary/README.md)的不变式一节 | [边界层](../domains/access-boundary/README.md)、[提交与账本](../domains/commit-and-ledger/README.md) |  |
+| I-46 | 见[它所属领域](../domains/access-boundary/README.md)的不变式一节 | [边界层](../domains/access-boundary/README.md)、[提交与账本](../domains/commit-and-ledger/README.md) |  |
+| I-47 | 见[它所属领域](../domains/projection-and-read/README.md)的不变式一节 | [投影与读面](../domains/projection-and-read/README.md)、[边界层](../domains/access-boundary/README.md) |  |
+| I-48 | 见[它所属领域](../domains/commit-and-ledger/README.md)的不变式一节 | [提交与账本](../domains/commit-and-ledger/README.md)、[存储后端与搭配](../domains/storage-backends/README.md) |  |
+| I-49 | 见[它所属领域](../domains/product-shell/README.md)的不变式一节 | [产品壳](../domains/product-shell/README.md)、契约 |  |
 
 ## 性能类
 
