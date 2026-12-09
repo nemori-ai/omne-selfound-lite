@@ -164,4 +164,5 @@ pub fn authorize(principal: &Principal, verb: Verb) -> Result<(), BoundaryError>
 }
 
 pub mod content;
+mod uploads;
 pub use content::content_router;

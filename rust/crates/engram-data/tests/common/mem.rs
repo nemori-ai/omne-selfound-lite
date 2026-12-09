@@ -32,8 +32,8 @@ use engram_contract::{
     Digest, ItemId, OperationId, Path, Position, Receipt, SubmitResult, TenantId, Version,
 };
 use engram_data::ports::{
-    AcquireError, Applied, ContentError, ContentStore, Direction, KeyRange, Lease, LogError,
-    LogStore, StateError, StateStore, StateView, Write,
+    AcquireError, Applied, Begun, ContentError, ContentStore, Direction, KeyRange, Lease, LogError,
+    LogStore, StateError, StateStore, StateView, Upload, UploadId, Write,
 };
 use engram_data::record::LogRecord;
 use engram_data::seal::SealedRecord;
@@ -692,6 +692,53 @@ impl ContentStore for MemContent {
     ) -> Result<Vec<u8>, ContentError> {
         Err(ContentError::Missing)
     }
+    // This store stands in for bytes that are already there; nothing is
+    // sent to it in parts.
+    async fn begin_upload(
+        &self,
+        _tenant: &TenantId,
+        _digest: &Digest,
+        _size: u64,
+    ) -> Result<Begun, ContentError> {
+        Err(no_uploads())
+    }
+    async fn upload(&self, _tenant: &TenantId, _upload: &UploadId) -> Result<Upload, ContentError> {
+        Err(no_uploads())
+    }
+    async fn put_part(
+        &self,
+        _tenant: &TenantId,
+        _upload: &UploadId,
+        _part: u64,
+        _bytes: &[u8],
+    ) -> Result<(), ContentError> {
+        Err(no_uploads())
+    }
+    async fn complete_upload(
+        &self,
+        _tenant: &TenantId,
+        _upload: &UploadId,
+    ) -> Result<(), ContentError> {
+        Err(no_uploads())
+    }
+    async fn abort_upload(
+        &self,
+        _tenant: &TenantId,
+        _upload: &UploadId,
+    ) -> Result<(), ContentError> {
+        Err(no_uploads())
+    }
+    async fn expire_uploads(
+        &self,
+        _tenant: &TenantId,
+        _now: SystemTime,
+    ) -> Result<u64, ContentError> {
+        Err(no_uploads())
+    }
+}
+
+fn no_uploads() -> ContentError {
+    ContentError::Io("this test store takes no uploads".to_owned())
 }
 
 /// Item ids in minting order, so a failure message names the same ids on

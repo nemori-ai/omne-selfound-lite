@@ -3,7 +3,8 @@
 //! Bytes travel here rather than through MCP's JSON: `PUT /content/<digest>`
 //! stores bytes that hash to the digest, `GET /content/<digest>` serves them,
 //! optionally as a `Range` slice. Authentication and tenancy are the same as
-//! the MCP face: the tenant comes from the bearer token.
+//! the MCP face: the tenant comes from the bearer token. An object too large
+//! for one `PUT` is sent in parts under `/content/uploads` (see `uploads`).
 
 use std::sync::Arc;
 
@@ -22,7 +23,8 @@ use crate::{BoundaryError, Tokens, Verb, authorize};
 pub struct ContentState {
     pub tokens: Tokens,
     pub content: Arc<dyn ContentStore>,
-    /// The largest body or range one call may carry.
+    /// The largest body one whole `PUT` may carry, and the largest range
+    /// one `GET` answers with.
     pub max_bytes: u64,
 }
 
@@ -39,10 +41,15 @@ impl std::fmt::Debug for ContentState {
 pub fn content_router(state: ContentState) -> Router {
     Router::new()
         .route("/content/{digest}", put(put_content).get(get_content))
+        .merge(crate::uploads::routes())
         .with_state(state)
 }
 
-fn error_response(status: StatusCode, code: ErrorCode, message: impl Into<String>) -> Response {
+pub(crate) fn error_response(
+    status: StatusCode,
+    code: ErrorCode,
+    message: impl Into<String>,
+) -> Response {
     let body = Error {
         code,
         message: message.into(),
@@ -52,7 +59,7 @@ fn error_response(status: StatusCode, code: ErrorCode, message: impl Into<String
     (status, axum::Json(payload)).into_response()
 }
 
-fn grant(
+pub(crate) fn grant(
     tokens: &Tokens,
     headers: &HeaderMap,
     verb: Verb,
@@ -88,16 +95,30 @@ async fn put_content(
             );
         }
     };
+    let too_large = || {
+        error_response(
+            StatusCode::PAYLOAD_TOO_LARGE,
+            ErrorCode::MediaTooLarge,
+            format!(
+                "the body is over the {} byte limit of one PUT; a larger object is sent in \
+                 parts: POST /content/uploads with its digest and size, PUT each part to \
+                 /content/uploads/<upload_id>/parts/<n>, then POST \
+                 /content/uploads/<upload_id>/complete",
+                state.max_bytes
+            ),
+        )
+    };
+    // A body that says it is too long is refused before any of it is read:
+    // a sender that waits to be told to go on never sends it.
+    if declared_length(&headers).is_some_and(|length| length > state.max_bytes) {
+        return too_large();
+    }
     // Read with a ceiling of our own so an oversized body is a named refusal
     // rather than the framework's generic limit error.
     let Ok(body) =
         axum::body::to_bytes(body, usize::try_from(state.max_bytes).unwrap_or(usize::MAX)).await
     else {
-        return error_response(
-            StatusCode::PAYLOAD_TOO_LARGE,
-            ErrorCode::MediaTooLarge,
-            format!("the body is over the {} byte limit", state.max_bytes),
-        );
+        return too_large();
     };
     let existed = match state.content.size(&principal.tenant, &digest).await {
         Ok(size) => size.is_some(),
@@ -125,6 +146,16 @@ async fn put_content(
             format!("{error:?}"),
         ),
     }
+}
+
+/// The length a request says its body has, when it says one.
+pub(crate) fn declared_length(headers: &HeaderMap) -> Option<u64> {
+    headers
+        .get(header::CONTENT_LENGTH)?
+        .to_str()
+        .ok()?
+        .parse()
+        .ok()
 }
 
 async fn get_content(

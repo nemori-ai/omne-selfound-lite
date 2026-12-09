@@ -69,7 +69,9 @@
         "source_not_found",
         "too_many_sources",
         "not_writer",
-        "writer_busy"
+        "writer_busy",
+        "upload_not_found",
+        "upload_incomplete"
       ]
     },
     "Origin": {

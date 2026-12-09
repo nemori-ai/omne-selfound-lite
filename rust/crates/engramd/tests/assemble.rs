@@ -8,6 +8,7 @@ use std::collections::BTreeMap;
 use std::path::PathBuf;
 
 use engram_data::composition::{Capability, Composition};
+use engram_data::ports::UploadLimits;
 use engramd::assemble::{self, Source};
 use engramd::home::{Startup, TokenSource};
 
@@ -99,7 +100,7 @@ fn the_backends_the_plan_names_are_the_ones_opened() {
     let dir = tempfile::tempdir().unwrap();
     let composition: Composition = serde_json::from_str(SQLITE).unwrap();
     let plan = assemble::plan(&composition).unwrap();
-    let assembled = assemble::assemble(plan, dir.path()).unwrap();
+    let assembled = assemble::assemble(plan, dir.path(), UploadLimits::default()).unwrap();
     assert!(
         dir.path().join("db/main.db").is_file(),
         "the database is where it was put"
@@ -111,7 +112,7 @@ fn the_backends_the_plan_names_are_the_ones_opened() {
 
     let minimal = assemble::plan(&Composition::minimal().with_keyword_index()).unwrap();
     let dir = tempfile::tempdir().unwrap();
-    let assembled = assemble::assemble(minimal, dir.path()).unwrap();
+    let assembled = assemble::assemble(minimal, dir.path(), UploadLimits::default()).unwrap();
     assert!(assembled.keyword.is_some());
     assert!(
         !dir.path().join("engram.db").exists(),

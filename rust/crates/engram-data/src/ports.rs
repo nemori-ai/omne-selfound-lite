@@ -84,6 +84,83 @@ pub enum ContentError {
     Missing,
     Corrupt(String),
     InvalidRange(String),
+    /// The declared size is over what the store takes.
+    TooLarge {
+        limit: u64,
+    },
+    /// No upload in progress goes by this id: it was never begun, or it was
+    /// abandoned, or it ran out.
+    UploadNotFound,
+    /// The upload is already complete: its bytes are stored and stay as
+    /// they are.
+    UploadCompleted,
+    /// Parts are still missing, so the upload cannot be completed yet. It
+    /// stays in progress.
+    UploadIncomplete {
+        missing: Vec<u64>,
+    },
+    /// A part that is not what the upload declared: a number past the last
+    /// part, a size other than the part's, or bytes other than the ones
+    /// already received under that number.
+    PartRefused(String),
+}
+
+/// An upload in progress, as the store that holds it names it. The name
+/// means something to that store only; everyone else hands it back as it
+/// was given.
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+pub struct UploadId(String);
+
+impl UploadId {
+    pub fn new(name: impl Into<String>) -> Self {
+        Self(name.into())
+    }
+
+    pub fn as_str(&self) -> &str {
+        &self.0
+    }
+}
+
+/// Where an upload stands: how its bytes are cut into parts, and which
+/// parts have arrived. Every part is `part_bytes` long but the last, which
+/// is what remains.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Upload {
+    pub id: UploadId,
+    pub part_bytes: u64,
+    /// The numbers of the parts received, from 0, in order.
+    pub received: Vec<u64>,
+}
+
+/// What beginning an upload comes to.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Begun {
+    /// The digest already has bytes of this size: there is nothing to send.
+    Exists,
+    /// An upload is in progress: a new one, or the one begun earlier for
+    /// the same digest and size, with the parts it has.
+    InProgress(Upload),
+}
+
+/// The bounds a store keeps on uploads in parts.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct UploadLimits {
+    /// The size of every part but the last.
+    pub part_bytes: u64,
+    /// The largest object an upload may declare.
+    pub total_bytes: u64,
+    /// How long an upload nobody touches is kept.
+    pub kept_for: Duration,
+}
+
+impl Default for UploadLimits {
+    fn default() -> Self {
+        Self {
+            part_bytes: 8 << 20,
+            total_bytes: 16 << 30,
+            kept_for: Duration::from_hours(24),
+        }
+    }
 }
 
 #[derive(Debug)]
@@ -201,6 +278,47 @@ pub trait ContentStore: Send + Sync {
         start: u64,
         end: u64,
     ) -> Result<Vec<u8>, ContentError>;
+
+    /// Begin sending the bytes of `digest` in parts, or go on with the
+    /// upload begun earlier for the same digest and size. A size over the
+    /// store's bound is refused as [`ContentError::TooLarge`]. Nothing of an
+    /// upload can be read, or counts as stored, until it is completed.
+    async fn begin_upload(
+        &self,
+        tenant: &TenantId,
+        digest: &engram_contract::Digest,
+        size: u64,
+    ) -> Result<Begun, ContentError>;
+    /// Where an upload in progress stands.
+    async fn upload(&self, tenant: &TenantId, upload: &UploadId) -> Result<Upload, ContentError>;
+    /// Receive one part. Sending a part again with the same bytes changes
+    /// nothing; with other bytes it is refused.
+    async fn put_part(
+        &self,
+        tenant: &TenantId,
+        upload: &UploadId,
+        part: u64,
+        bytes: &[u8],
+    ) -> Result<(), ContentError>;
+    /// Put the parts together and store them under the digest, once every
+    /// part is there and the whole hashes to it. With parts missing the
+    /// upload stays in progress ([`ContentError::UploadIncomplete`]). Bytes
+    /// that do not hash to the digest end the upload and leave nothing
+    /// ([`ContentError::Corrupt`]). Completing a completed upload changes
+    /// nothing.
+    async fn complete_upload(
+        &self,
+        tenant: &TenantId,
+        upload: &UploadId,
+    ) -> Result<(), ContentError>;
+    /// Give an upload in progress up: its parts are dropped. Giving up what
+    /// is not in progress changes nothing, except that a completed upload
+    /// is not undone ([`ContentError::UploadCompleted`]).
+    async fn abort_upload(&self, tenant: &TenantId, upload: &UploadId) -> Result<(), ContentError>;
+    /// Drop the tenant's uploads that nobody has touched for longer than
+    /// the store keeps them, as of `now`. Returns how many were dropped.
+    async fn expire_uploads(&self, tenant: &TenantId, now: SystemTime)
+    -> Result<u64, ContentError>;
 }
 
 /// One change to current state: a key gets a value, or stops existing.

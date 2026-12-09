@@ -19,9 +19,10 @@ use std::time::Duration;
 
 use engram_boundary::{Tokens, content::ContentState, content_router};
 use engram_data::composition::Composition;
+use engram_data::ports::{ContentStore, UploadLimits};
 use engram_data::{Projector, Stores, UuidIds, Writer, WriterLimits, catch_up};
 use engram_kernel::{ActiveModel, History, Limits, Policy};
-use engram_mcp::{EngramMcp, Runtime, TenantRuntime};
+use engram_mcp::{ContentFace, EngramMcp, Runtime, TenantRuntime};
 use engram_store_fs::FileLog;
 use engramd::assemble::{self, Assembled};
 use engramd::home::{self, ProcessEnv, Startup};
@@ -32,7 +33,10 @@ use tokio::net::TcpListener;
 const DEFAULT_BIND: &str = "127.0.0.1:8787";
 const DEFAULT_TEXT_BODY_BYTES: u64 = 1_048_576;
 const DEFAULT_SOURCES_PER_ITEM: u64 = 1024;
-const DEFAULT_MEDIA_BYTES: u64 = 67_108_864;
+/// The largest media object: 16 GiB.
+const DEFAULT_MEDIA_BYTES: u64 = 17_179_869_184;
+/// The largest media object one whole `PUT` carries: 64 MiB.
+const DEFAULT_MEDIA_PUT_BYTES: u64 = 67_108_864;
 const DEFAULT_RANGE_BYTES: u64 = 16_777_216;
 
 #[tokio::main]
@@ -77,15 +81,23 @@ fn print_token(startup: &Startup) -> Result<(), String> {
 struct Settings {
     bind: String,
     model: ActiveModel,
-    media_bytes: u64,
+    /// The largest body of one whole `PUT` to the content endpoint.
+    media_put_bytes: u64,
     range_bytes: u64,
     keyword_index: bool,
     writer: WriterLimits,
+    uploads: UploadLimits,
 }
 
 impl Settings {
     fn from_env() -> Result<Self, String> {
         let media_bytes = env_u64("ENGRAM_MEDIA_BYTES", DEFAULT_MEDIA_BYTES)?;
+        let defaults = UploadLimits::default();
+        let part_bytes = env_u64("ENGRAM_PART_BYTES", defaults.part_bytes)?;
+        if part_bytes == 0 {
+            return Err("ENGRAM_PART_BYTES is 0; a part holds at least one byte".to_owned());
+        }
+        let upload_seconds = env_u64("ENGRAM_UPLOAD_SECONDS", defaults.kept_for.as_secs())?;
         Ok(Self {
             bind: std::env::var("ENGRAM_BIND").unwrap_or_else(|_| DEFAULT_BIND.to_owned()),
             model: ActiveModel {
@@ -100,10 +112,17 @@ impl Settings {
                     media_bytes_immutable: true,
                 },
             },
-            media_bytes,
+            // One PUT never carries more than an object may hold.
+            media_put_bytes: env_u64("ENGRAM_MEDIA_PUT_BYTES", DEFAULT_MEDIA_PUT_BYTES)?
+                .min(media_bytes),
             range_bytes: env_u64("ENGRAM_RANGE_BYTES", DEFAULT_RANGE_BYTES)?,
             keyword_index: env_switch("ENGRAM_KEYWORD_INDEX")?.unwrap_or(true),
             writer: writer_limits()?,
+            uploads: UploadLimits {
+                part_bytes,
+                total_bytes: media_bytes,
+                kept_for: Duration::from_secs(upload_seconds),
+            },
         })
     }
 }
@@ -153,7 +172,11 @@ async fn serve(startup: &Startup, tokens: &Tokens, settings: &Settings) -> Resul
         Composition::minimal()
     };
     let composition = assemble::load(&assemble::source(&ProcessEnv, startup), minimal)?;
-    let assembled = assemble::assemble(assemble::plan(&composition)?, &startup.data_root)?;
+    let assembled = assemble::assemble(
+        assemble::plan(&composition)?,
+        &startup.data_root,
+        settings.uploads,
+    )?;
     let limits = settings.writer;
     let tenants = tenants(&assembled, tokens, settings, limits).await?;
     let running: Vec<Arc<TenantRuntime>> = tenants.values().cloned().collect();
@@ -162,11 +185,20 @@ async fn serve(startup: &Startup, tokens: &Tokens, settings: &Settings) -> Resul
     runtime.group_limit = limits.group;
     // The content endpoint exists only when a backend holds the bytes.
     let content_routes = assembled.content.as_ref().map(|content| {
-        runtime.content_base = Some(content_base.clone());
+        runtime.content = Some(ContentFace {
+            base: content_base.clone(),
+            put_limit: settings.media_put_bytes,
+            uploads: settings.uploads,
+        });
+        tokio::spawn(sweep_uploads(
+            Arc::clone(content),
+            tokens.clone(),
+            settings.uploads.kept_for,
+        ));
         content_router(ContentState {
             tokens: tokens.clone(),
             content: Arc::clone(content),
-            max_bytes: settings.media_bytes,
+            max_bytes: settings.media_put_bytes,
         })
     });
     let runtime = Arc::new(runtime);
@@ -181,8 +213,9 @@ async fn serve(startup: &Startup, tokens: &Tokens, settings: &Settings) -> Resul
     if let Some(content_routes) = content_routes {
         router = router.merge(content_routes);
     }
+    let largest_body = settings.media_put_bytes.max(settings.uploads.part_bytes);
     let router = router.layer(axum::extract::DefaultBodyLimit::max(
-        usize::try_from(settings.media_bytes).unwrap_or(usize::MAX),
+        usize::try_from(largest_body).unwrap_or(usize::MAX),
     ));
     // Two lines, never a secret: where it listens, and where its
     // configuration came from.
@@ -200,6 +233,26 @@ async fn serve(startup: &Startup, tokens: &Tokens, settings: &Settings) -> Resul
             }
             Ok(())
         }
+    }
+}
+
+/// Drop the uploads in parts that nobody has touched for longer than they
+/// are kept: once now, for those a process before this one left, then a
+/// few times within every such period, for as long as the process runs.
+async fn sweep_uploads(content: Arc<dyn ContentStore>, tokens: Tokens, kept_for: Duration) {
+    let pause = (kept_for / 4).clamp(Duration::from_secs(1), Duration::from_secs(3600));
+    loop {
+        let mut seen = std::collections::BTreeSet::new();
+        for grant in tokens.grants() {
+            if seen.insert(grant.tenant.to_string()) {
+                // An upload that could not be dropped now is met again at
+                // the next pass.
+                let _ = content
+                    .expire_uploads(&grant.tenant, std::time::SystemTime::now())
+                    .await;
+            }
+        }
+        tokio::time::sleep(pause).await;
     }
 }
 
@@ -329,7 +382,11 @@ async fn import(startup: &Startup) -> Result<(), String> {
         &assemble::source(&ProcessEnv, startup),
         Composition::minimal(),
     )?;
-    let assembled = assemble::assemble(assemble::plan(&composition)?, &startup.data_root)?;
+    let assembled = assemble::assemble(
+        assemble::plan(&composition)?,
+        &startup.data_root,
+        UploadLimits::default(),
+    )?;
     if assembled.plan.log.kind() == "file" {
         return Err(format!(
             "the composition keeps its log on `{}`, a file backend: there is nothing to import \
@@ -364,7 +421,11 @@ async fn rebuild_index(startup: &Startup) -> Result<(), String> {
         &assemble::source(&ProcessEnv, startup),
         Composition::minimal().with_keyword_index(),
     )?;
-    let assembled = assemble::assemble(assemble::plan(&composition)?, &startup.data_root)?;
+    let assembled = assemble::assemble(
+        assemble::plan(&composition)?,
+        &startup.data_root,
+        UploadLimits::default(),
+    )?;
     let Some(index) = assembled.keyword.clone() else {
         return Err("the composition has no keyword index to rebuild".to_owned());
     };

@@ -16,7 +16,7 @@ use engram_contract::{
 };
 use serde_json::{Value, json};
 
-const ERROR_CODES: [&str; 24] = [
+const ERROR_CODES: [&str; 26] = [
     "invalid_request",
     "no_grant",
     "not_found",
@@ -41,6 +41,8 @@ const ERROR_CODES: [&str; 24] = [
     "too_many_sources",
     "not_writer",
     "writer_busy",
+    "upload_not_found",
+    "upload_incomplete",
 ];
 
 const DIGEST: &str = "sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
@@ -489,7 +491,8 @@ fn describe_results_round_trip() {
         "limits": {
             "text_body_bytes": 1, "media_bytes": 2, "range_bytes": 3,
             "sources_per_item": 4, "list_limit": 5, "search_limit": 6,
-            "group_batches": 7
+            "group_batches": 7, "media_put_bytes": 8, "part_bytes": 9,
+            "upload_seconds": 10
         },
         "access_paths": [
             {"name": "by_path", "status": "ready", "provider": "main"},

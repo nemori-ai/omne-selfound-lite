@@ -165,7 +165,19 @@ macro_rules! content_port {
             size_is_the_stored_byte_count,
             verify_passes_stored_bytes_and_names_missing_ones,
             read_range_gives_the_bytes_between_both_ends,
-            tenants_hold_separate_content
+            tenants_hold_separate_content,
+            begin_starts_an_upload_or_says_the_bytes_exist,
+            without_an_upload_there_is_nothing_to_send_to,
+            beginning_again_goes_on_with_the_parts_received,
+            a_part_is_received_once_and_only_as_declared,
+            an_upload_with_parts_missing_stays_in_progress,
+            a_completed_upload_is_stored_under_its_digest,
+            bytes_that_do_not_hash_to_the_digest_end_the_upload,
+            an_abandoned_upload_leaves_nothing,
+            an_upload_nobody_touches_runs_out,
+            a_completed_upload_stays_as_it_is,
+            an_upload_over_the_bound_is_refused_at_the_start,
+            an_empty_object_completes_with_no_parts
         }
     };
 }

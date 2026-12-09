@@ -19,6 +19,7 @@ use engram_contract::{
 use engram_data::composition::Plan;
 use engram_data::describe::{Wiring, describe};
 use engram_data::lineage::item_lineage;
+use engram_data::ports::UploadLimits;
 use engram_data::{
     Address, KeywordRequest, LiteralQuery, LogStore, Projector, ReadError, Source, StateStore,
     StateView, Writer, list_items, list_versions, read_media_range, read_text_range,
@@ -63,13 +64,24 @@ pub struct Runtime {
     /// The composition this process was assembled from. What `describe`
     /// says is served, and by which backend, is read from it.
     pub plan: Plan,
-    /// The base URL the content endpoint is reachable at; `None` when the
-    /// composition has no content role and no endpoint is served.
-    pub content_base: Option<String>,
+    /// The content endpoint; `None` when the composition has no content
+    /// role and no endpoint is served.
+    pub content: Option<ContentFace>,
     /// The largest byte range one `media_read` may resolve.
     pub range_limit: u64,
     /// The most writes a writer commits together.
     pub group_limit: usize,
+}
+
+/// The content endpoint as this process serves it.
+#[derive(Clone, Debug)]
+pub struct ContentFace {
+    /// The base URL the endpoint is reachable at.
+    pub base: String,
+    /// The largest body one whole `PUT` may carry.
+    pub put_limit: u64,
+    /// The bounds on uploads in parts.
+    pub uploads: UploadLimits,
 }
 
 impl Runtime {
@@ -77,7 +89,7 @@ impl Runtime {
         Self {
             tenants,
             plan,
-            content_base: None,
+            content: None,
             range_limit: 0,
             group_limit: 1,
         }
@@ -264,7 +276,8 @@ impl EngramMcp {
             }
             "media_read" => {
                 let request: MediaRangeRequest = parse(arguments)?;
-                let Some(content_base) = &self.runtime.content_base else {
+                let Some(content_base) = self.runtime.content.as_ref().map(|face| &face.base)
+                else {
                     return Err(BoundaryError::Named(
                         ErrorCode::Unsupported,
                         "this deployment has no content role, so it serves no media bytes"
@@ -334,9 +347,13 @@ impl EngramMcp {
         at_least: Option<&engram_contract::Position>,
     ) -> Result<engram_contract::DescribeResult, ReadError> {
         let model_limits = &runtime.writer.model().limits;
+        let content = self.runtime.content.as_ref();
         let limits = ServiceLimits {
             text_body_bytes: model_limits.text_body_bytes,
             media_bytes: model_limits.media_bytes,
+            media_put_bytes: content.map(|face| face.put_limit),
+            part_bytes: content.and_then(|face| std::num::NonZeroU64::new(face.uploads.part_bytes)),
+            upload_seconds: content.map(|face| face.uploads.kept_for.as_secs()),
             range_bytes: self.runtime.range_limit,
             sources_per_item: model_limits.sources_per_item,
             list_limit: engram_data::read::MAX_LIMIT,
@@ -356,7 +373,7 @@ impl EngramMcp {
             limits: &limits,
             plan: &self.runtime.plan,
             keyword: runtime.projector.as_deref(),
-            content_base: self.runtime.content_base.as_deref(),
+            content_base: content.map(|face| face.base.as_str()),
             writer: runtime.writer.holds_lease(),
         };
         let caller = CallerInfo {

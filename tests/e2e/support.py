@@ -122,6 +122,7 @@ class Daemon:
                     keyword_index=env.get("ENGRAM_KEYWORD_INDEX") != "off",
                 )
             )
+        self.data_root = data_root
         self.process = subprocess.Popen(
             [str(BINARY)],
             stdout=subprocess.PIPE,

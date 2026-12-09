@@ -96,6 +96,21 @@
           "type": "integer",
           "minimum": 0
         },
+        "media_put_bytes": {
+          "description": "The largest media object one whole PUT to the content endpoint may carry. A larger one is sent in parts. Absent when no backend holds media bytes.",
+          "type": "integer",
+          "minimum": 0
+        },
+        "part_bytes": {
+          "description": "The size of each part of an upload in parts, except the last. Absent when no backend holds media bytes.",
+          "type": "integer",
+          "minimum": 1
+        },
+        "upload_seconds": {
+          "description": "How long an upload in parts that nobody touches is kept before its parts are dropped. Absent when no backend holds media bytes.",
+          "type": "integer",
+          "minimum": 0
+        },
         "range_bytes": {
           "description": "The largest byte range one media_read may resolve.",
           "type": "integer",

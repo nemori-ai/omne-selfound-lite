@@ -105,6 +105,9 @@ fn limits() -> ServiceLimits {
     ServiceLimits {
         text_body_bytes: 11,
         media_bytes: 22,
+        media_put_bytes: Some(23),
+        part_bytes: std::num::NonZeroU64::new(24),
+        upload_seconds: Some(25),
         range_bytes: 33,
         sources_per_item: 44,
         list_limit: 55,

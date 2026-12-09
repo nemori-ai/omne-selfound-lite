@@ -22,6 +22,8 @@ counted as passing.
     C11  on SQLite a second process serves reads only, takes over when the
          writer is gone, and a writer held up past its lease writes nothing;
          on files a second process does not serve
+    C12  a 100 MiB object is sent in parts, goes on after an interruption,
+         and nothing of it can be read or referred to before it is complete
     C13  a data directory an earlier program wrote reads back as recorded,
          started as it is and imported into SQLite
 
@@ -57,6 +59,7 @@ REPO = pathlib.Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(REPO / "tests" / "e2e"))
 
 import processes  # noqa: E402  # pyright: ignore[reportMissingImports]
+import uploads  # noqa: E402  # pyright: ignore[reportMissingImports]
 from support import (  # noqa: E402  # pyright: ignore[reportMissingImports]
     BINARY,
     FIXTURES,
@@ -1060,10 +1063,152 @@ def several_processes(root: pathlib.Path) -> tuple[bool, str]:
     )
 
 
+# --- C12: an object sent in parts ---------------------------------------------
+
+BIG_BYTES = 100 * 1024 * 1024
+# What the process may hold more of, between requests, while it takes the
+# object in: a few parts' worth, far from the object's size.
+GROWTH_LIMIT_MB = 32.0
+
+
+def big_object() -> bytes:
+    """100 MiB that no two parts of share: each mebibyte begins with its number."""
+    block = bytes(range(256)) * 4096
+    return b"".join(
+        index.to_bytes(8, "big") + block[8:] for index in range(BIG_BYTES // len(block))
+    )
+
+
+def charged_mb(pid: int) -> float:
+    """The memory a process holds, without what it freed.
+
+    On macOS `ps` goes on counting pages a process has freed until the
+    system takes them back, so after a run of large short-lived buffers its
+    resident size says hundreds of megabytes for a process holding a few.
+    `vmmap` reports the physical footprint, which leaves those pages out.
+    Elsewhere the resident size is the reading there is.
+    """
+    if sys.platform == "darwin":
+        shown = subprocess.run(
+            ["vmmap", "-summary", str(pid)], capture_output=True, text=True, check=False
+        ).stdout
+        for line in shown.splitlines():
+            if line.startswith("Physical footprint:"):
+                value = line.split(":", 1)[1].strip()
+                return float(value[:-1]) * {"K": 1 / 1024, "M": 1.0, "G": 1024.0}[value[-1]]
+    return resident_mb(pid)
+
+
+def register_media(client: Mcp, path: str, digest: str, size: int) -> dict:
+    return client.call(
+        "media_write",
+        {"path": path, "media_type": "application/octet-stream", "size": size, "digest": digest},
+    )
+
+
+def upload_in_parts(root: pathlib.Path, env: dict[str, str]) -> tuple[bool, str]:
+    """Send 100 MiB in parts across a restart, then read it back by range."""
+    data = big_object()
+    digest = uploads.digest_of(data)
+    half = None
+    daemon = Daemon(root, extra_env=env)
+    try:
+        client = Mcp(daemon.address)
+        limits = client.call("describe", {})["limits"]
+        # A sender that asks before it sends 100 MiB is told no by name.
+        whole_put, refusal = uploads.offer(daemon.address, "PUT", f"/content/{digest}", len(data))
+        whole_code = uploads.error_of(refusal)["code"] if whole_put != 100 else "go on"
+        half = uploads.send(daemon.address, data, stop_after=6)
+        unread, _ = uploads.read_range(daemon.address, digest, 0, 0)
+        early = register_media(client, "media/big.bin", digest, len(data))
+        early_complete, body = uploads.complete(daemon.address, half["upload_id"])
+        early_code = uploads.error_of(body)["code"]
+    finally:
+        daemon.stop()
+
+    daemon = Daemon(root, extra_env=env)
+    try:
+        client = Mcp(daemon.address)
+        baseline = charged_mb(daemon.process.pid)
+        peak = baseline
+        resumed_status, resumed = uploads.begin(daemon.address, digest, len(data))
+        for part in range(resumed["parts"]):
+            if part in resumed["received"]:
+                continue
+            piece = uploads.part_of(data, resumed["part_bytes"], part)
+            uploads.put_part(daemon.address, resumed["upload_id"], part, piece)
+            peak = max(peak, charged_mb(daemon.process.pid))
+        started = time.perf_counter()
+        completed, _ = uploads.complete(daemon.address, resumed["upload_id"])
+        completing = time.perf_counter() - started
+        peak = max(peak, charged_mb(daemon.process.pid))
+        registered = register_media(client, "media/big.bin", digest, len(data))
+        # Ranges inside a part, across the cut between two, and the last bytes.
+        cut = resumed["part_bytes"]
+        ranges = [(0, 65535), (cut - 4096, cut + 4095), (len(data) - 65536, len(data) - 1)]
+        same = []
+        range_seconds = []
+        for start, end in ranges:
+            started = time.perf_counter()
+            status, body = uploads.read_range(daemon.address, digest, start, end)
+            range_seconds.append(time.perf_counter() - started)
+            same.append(status == 206 and body == data[start : end + 1])
+        stat = client.call("media_stat", {"path": "media/big.bin"})
+        # The whole object, in the largest ranges one read gives, hashes to
+        # the digest. Every range read checks the whole object first, so the
+        # fewer the reads the sooner this is done.
+        hasher = hashlib.sha256()
+        step = limits["range_bytes"]
+        for start in range(0, len(data), step):
+            end = min(start + step, len(data)) - 1
+            _, body = uploads.read_range(daemon.address, digest, start, end)
+            hasher.update(body)
+        read_back = "sha256:" + hasher.hexdigest()
+    finally:
+        daemon.stop()
+    left = root / "tenant-a" / "content" / "uploads"
+    leftovers = sorted(entry.name for entry in left.iterdir()) if left.exists() else []
+    growth = peak - baseline
+    holds = (
+        (whole_put, whole_code) == (413, "media_too_large")
+        and limits["media_put_bytes"] < len(data) <= limits["media_bytes"]
+        and half["sent"] == [0, 1, 2, 3, 4, 5]
+        and unread == 404
+        and early.get("outcome") == "rejected"
+        and early["violations"][0]["code"] == "content_missing"
+        and (early_complete, early_code) == (409, "upload_incomplete")
+        and resumed_status == 200
+        and resumed["upload_id"] == half["upload_id"]
+        and resumed["received"] == [0, 1, 2, 3, 4, 5]
+        and completed == 204
+        and registered.get("outcome") == "applied"
+        and all(same)
+        and read_back == digest
+        and stat["item"]["size"] == len(data)
+        and not leftovers
+        and growth <= GROWTH_LIMIT_MB
+    )
+    return holds, (
+        f"{len(data) >> 20} MiB in {resumed.get('parts')} parts of "
+        f"{resumed.get('part_bytes', 0) >> 20} MiB; one whole PUT of it is refused with "
+        f"{whole_put} {whole_code} before any of it is sent; 6 parts sent, then before "
+        f"completing: a read is {unread}, media_write is "
+        f"{early.get('outcome')} ({early['violations'][0]['code']}), completing is "
+        f"{early_complete} {early_code}; after a restart the same upload "
+        f"{resumed.get('upload_id') == half['upload_id']} lists parts "
+        f"{resumed.get('received')}; the rest sent, completing took {completing:.1f} s and "
+        f"answered {completed}; media_write {registered.get('outcome')}; "
+        f"{sum(same)} of {len(ranges)} ranges read back the same ({min(range_seconds):.1f} s "
+        f"each: a range read checks the whole object first) and the whole object read back "
+        f"hashes to its digest {read_back == digest}; no parts left {not leftovers}; the "
+        f"process held {growth:.0f} MB more at most, between parts, while taking it in (limit "
+        f"{GROWTH_LIMIT_MB:.0f})"
+    )
+
+
 PENDING = {
     "C4": "port conformance: run `python3 scripts/check.py --tier t1` and the adapters' tests",
     "C8": "a request that hangs up: run `uv run pytest tests/e2e/test_storage_line.py -q`",
-    "C12": "chunked upload: slice 07",
     "C14": "the materialized directory: slice 08",
     "C15": "readings on record: slice 09",
 }
@@ -1101,6 +1246,8 @@ def main() -> int:
             per_composition("C10", root, describe_is_what_serves)
         if wanted("C11"):
             criterion("C11", lambda: several_processes(root))
+        if wanted("C12"):
+            per_composition("C12", root, upload_in_parts)
         if wanted("C13"):
             criterion("C13", lambda: old_directories_read_back(root))
     for name, reason in PENDING.items():

@@ -87,6 +87,8 @@ cargo run --quiet --manifest-path rust/Cargo.toml -p engramd -- token
 
 日志与现行状态都放在 SQLite 里时，可以对同一个数据根再起一个进程。它只服务读，写被拒为 `not_writer`；写者退出或死掉之后，它在一个租约时长加一个续期间隔之内自己接手。租约缺省 10 秒，用 `ENGRAM_LEASE_SECONDS` 改，续期间隔是它的十分之三。文件目录搭配只由一个进程服务：第二个进程不启动，并说出是哪个租户被占着。
 
+原件字节走内容端点。一次整传（`PUT /content/<摘要>`）最多 64 MiB，用 `ENGRAM_MEDIA_PUT_BYTES` 改；更大的分片传，一个原件最多 16 GiB（`ENGRAM_MEDIA_BYTES`），一片 8 MiB（`ENGRAM_PART_BYTES`），没人碰的上传留 24 小时（`ENGRAM_UPLOAD_SECONDS`）。这几个数 `describe` 都会报。
+
 已有的文件目录数据要搬进搭配指的日志，用 `import` 子命令。它只读文件，按位置原样搬记录，可以重复执行；目标里已经有别的历史时拒绝并保持原样：
 
 ```bash
