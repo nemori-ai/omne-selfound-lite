@@ -108,3 +108,26 @@ fn a_third_run_request_keeps_its_fingerprint() {
         );
     }
 }
+
+/// The record schema in the contract describes these same lines. Read
+/// through the type generated from it, every line the earlier releases wrote
+/// holds the value the hand-written type reads; a field the schema lacks, or
+/// spells another way, turns this red on the line that carries it.
+#[test]
+fn the_generated_record_type_reads_what_the_hand_written_one_reads() {
+    let logs = [
+        THIRD_RUN_LOG,
+        include_str!("fixtures/fifth-slice-log-a.jsonl"),
+        include_str!("fixtures/fifth-slice-log-b.jsonl"),
+    ];
+    for line in logs.iter().flat_map(|log| log.lines()) {
+        let by_hand: LogRecord = serde_json::from_str(line).unwrap();
+        let generated: engram_contract::RecordV1 = serde_json::from_str(line).unwrap();
+        assert_eq!(
+            serde_json::to_value(&generated).unwrap(),
+            serde_json::to_value(&by_hand).unwrap(),
+            "record {} reads differently",
+            by_hand.position
+        );
+    }
+}

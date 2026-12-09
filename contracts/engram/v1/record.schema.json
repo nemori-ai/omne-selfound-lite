@@ -1,0 +1,256 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://omne.selfound/contracts/engram/v1/record.schema.json",
+  "$defs": {
+    "RecordV1": {
+      "description": "A log record of format 1: one accepted batch as the first releases wrote it, one compact JSON object per line. The record carries its own position, its operation id and a checksum over itself with the checksum left empty. Written lines are never rewritten; this shape is frozen.",
+      "type": "object",
+      "properties": {
+        "position": { "$ref": "common.schema.json#/$defs/Position" },
+        "operation_id": {
+          "oneOf": [{ "$ref": "common.schema.json#/$defs/OperationId" }, { "type": "null" }]
+        },
+        "fingerprint": { "type": "string" },
+        "batch": {
+          "type": "array",
+          "items": { "$ref": "#/$defs/RecordV1Envelope" }
+        },
+        "attribution": {
+          "type": "array",
+          "items": { "$ref": "#/$defs/RecordV1Attribution" }
+        },
+        "effects": {
+          "type": "array",
+          "items": { "$ref": "#/$defs/RecordV1Effect" }
+        },
+        "receipt": { "$ref": "#/$defs/RecordV1Receipt" },
+        "checksum": { "type": "string" }
+      },
+      "required": [
+        "position",
+        "operation_id",
+        "fingerprint",
+        "batch",
+        "attribution",
+        "effects",
+        "receipt",
+        "checksum"
+      ]
+    },
+    "RecordV1Envelope": {
+      "description": "The semantic fields of one envelope of a format 1 batch, without attribution.",
+      "type": "object",
+      "properties": {
+        "kind": { "type": "string" },
+        "item_id": { "$ref": "common.schema.json#/$defs/ItemId" },
+        "path": { "$ref": "common.schema.json#/$defs/Path" },
+        "payload": { "$ref": "#/$defs/RecordV1Payload" },
+        "based_on": {
+          "oneOf": [{ "$ref": "common.schema.json#/$defs/Version" }, { "type": "null" }]
+        }
+      },
+      "required": ["kind", "item_id", "path", "payload", "based_on"]
+    },
+    "RecordV1Payload": {
+      "description": "What a format 1 envelope asked for. The text forms carry a claim only when the request made one.",
+      "oneOf": [
+        {
+          "type": "object",
+          "properties": {
+            "form": { "const": "text" },
+            "body": { "type": "string" },
+            "derivation": { "$ref": "#/$defs/RecordV1Claim" }
+          },
+          "required": ["form", "body"]
+        },
+        {
+          "type": "object",
+          "properties": {
+            "form": { "const": "text_append" },
+            "addition": { "type": "string" },
+            "derivation": { "$ref": "#/$defs/RecordV1Claim" }
+          },
+          "required": ["form", "addition"]
+        },
+        {
+          "type": "object",
+          "properties": {
+            "form": { "const": "media" },
+            "media_type": { "type": "string" },
+            "size": { "type": "integer", "minimum": 0 },
+            "digest": { "type": "string" },
+            "title": { "type": ["string", "null"] }
+          },
+          "required": ["form", "media_type", "size", "digest", "title"]
+        },
+        {
+          "type": "object",
+          "properties": {
+            "form": { "const": "move" },
+            "to": { "$ref": "common.schema.json#/$defs/Path" }
+          },
+          "required": ["form", "to"]
+        },
+        {
+          "type": "object",
+          "properties": {
+            "form": { "const": "delete" }
+          },
+          "required": ["form"]
+        }
+      ]
+    },
+    "RecordV1Span": {
+      "description": "A closed byte interval.",
+      "type": "object",
+      "properties": {
+        "start": { "type": "integer", "minimum": 0 },
+        "end": { "type": "integer", "minimum": 0 }
+      },
+      "required": ["start", "end"]
+    },
+    "RecordV1Range": {
+      "description": "A closed interval of a source, counted in a unit.",
+      "type": "object",
+      "properties": {
+        "unit": { "type": "string", "enum": ["bytes", "ms", "pages"] },
+        "start": { "type": "integer", "minimum": 0 },
+        "end": { "type": "integer", "minimum": 0 }
+      },
+      "required": ["unit", "start", "end"]
+    },
+    "RecordV1Citation": {
+      "description": "One cited source: an item at one version, optionally a range of it, and the part of the citing text it supports.",
+      "type": "object",
+      "properties": {
+        "item_id": { "$ref": "common.schema.json#/$defs/ItemId" },
+        "version": { "$ref": "common.schema.json#/$defs/Version" },
+        "range": {
+          "oneOf": [{ "$ref": "#/$defs/RecordV1Range" }, { "type": "null" }]
+        },
+        "at": {
+          "oneOf": [{ "$ref": "#/$defs/RecordV1Span" }, { "type": "null" }]
+        }
+      },
+      "required": ["item_id", "version", "range", "at"]
+    },
+    "RecordV1Claim": {
+      "description": "A derivation claim as the request made it. Each at is relative to the text of that request.",
+      "type": "object",
+      "properties": {
+        "kind": { "type": "string" },
+        "processor": { "type": "string" },
+        "sources": {
+          "type": "array",
+          "items": { "$ref": "#/$defs/RecordV1Citation" }
+        }
+      },
+      "required": ["kind", "processor", "sources"]
+    },
+    "RecordV1Derivation": {
+      "description": "Provenance as a format 1 record keeps it on a text value. span is the part of the body it covers; each at is relative to the whole body.",
+      "type": "object",
+      "properties": {
+        "kind": { "type": "string" },
+        "processor": { "type": "string" },
+        "span": {
+          "oneOf": [{ "$ref": "#/$defs/RecordV1Span" }, { "type": "null" }]
+        },
+        "citations": {
+          "type": "array",
+          "items": { "$ref": "#/$defs/RecordV1Citation" }
+        }
+      },
+      "required": ["kind", "processor", "span", "citations"]
+    },
+    "RecordV1Attribution": {
+      "description": "Who asked for an envelope and why, as recorded. It never enters a fingerprint.",
+      "type": "object",
+      "properties": {
+        "initiated_by": { "type": "string" },
+        "intent": { "type": "string" },
+        "occurred_at": { "type": "string" },
+        "parent_tx": { "type": ["string", "null"] }
+      },
+      "required": ["initiated_by", "intent", "occurred_at", "parent_tx"]
+    },
+    "RecordV1Value": {
+      "description": "The value a format 1 put leaves on an item. A text that is not derived writes no derivations.",
+      "oneOf": [
+        {
+          "type": "object",
+          "properties": {
+            "kind": { "const": "text" },
+            "body": { "type": "string" },
+            "derivations": {
+              "type": "array",
+              "items": { "$ref": "#/$defs/RecordV1Derivation" }
+            }
+          },
+          "required": ["kind", "body"]
+        },
+        {
+          "type": "object",
+          "properties": {
+            "kind": { "const": "media" },
+            "media_type": { "type": "string" },
+            "size": { "type": "integer", "minimum": 0 },
+            "digest": { "type": "string" },
+            "title": { "type": ["string", "null"] }
+          },
+          "required": ["kind", "media_type", "size", "digest", "title"]
+        }
+      ]
+    },
+    "RecordV1Effect": {
+      "description": "One effect of a format 1 batch. A put writes a whole item; a move is a put that gives an item another path. A delete leaves the item's tombstone version and names the path it had.",
+      "oneOf": [
+        {
+          "type": "object",
+          "properties": {
+            "op": { "const": "put_node" },
+            "item_id": { "$ref": "common.schema.json#/$defs/ItemId" },
+            "path": { "$ref": "common.schema.json#/$defs/Path" },
+            "version": { "$ref": "common.schema.json#/$defs/Version" },
+            "value": { "$ref": "#/$defs/RecordV1Value" }
+          },
+          "required": ["op", "item_id", "path", "version", "value"]
+        },
+        {
+          "type": "object",
+          "properties": {
+            "op": { "const": "delete_node" },
+            "item_id": { "$ref": "common.schema.json#/$defs/ItemId" },
+            "path": { "$ref": "common.schema.json#/$defs/Path" },
+            "version": { "$ref": "common.schema.json#/$defs/Version" }
+          },
+          "required": ["op", "item_id", "path", "version"]
+        }
+      ]
+    },
+    "RecordV1Warning": {
+      "description": "A non-fatal note a format 1 receipt carried.",
+      "type": "object",
+      "properties": {
+        "code": { "type": "string" },
+        "message": { "type": "string" }
+      },
+      "required": ["code", "message"]
+    },
+    "RecordV1Receipt": {
+      "description": "The receipt a format 1 record keeps: what the accepted write returned.",
+      "type": "object",
+      "properties": {
+        "position": { "$ref": "common.schema.json#/$defs/Position" },
+        "operation_id": { "$ref": "common.schema.json#/$defs/OperationId" },
+        "item_id": { "$ref": "common.schema.json#/$defs/ItemId" },
+        "version": { "$ref": "common.schema.json#/$defs/Version" },
+        "warnings": {
+          "type": "array",
+          "items": { "$ref": "#/$defs/RecordV1Warning" }
+        }
+      },
+      "required": ["position", "item_id", "version", "warnings"]
+    }
+  }
+}

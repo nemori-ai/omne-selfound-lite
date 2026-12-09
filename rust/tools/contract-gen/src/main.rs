@@ -16,7 +16,7 @@ use serde_json::{Map, Value, json};
 use typify::{TypeSpace, TypeSpaceSettings};
 
 /// Definition files merged into one contract namespace, in this order.
-const DEFINITION_FILES: [&str; 7] = [
+const DEFINITION_FILES: [&str; 9] = [
     "common.schema.json",
     "text.schema.json",
     "media.schema.json",
@@ -24,6 +24,8 @@ const DEFINITION_FILES: [&str; 7] = [
     "search.schema.json",
     "lineage.schema.json",
     "describe.schema.json",
+    "graph.schema.json",
+    "record.schema.json",
 ];
 
 const TOOLS_FILE: &str = "tools.schema.json";

@@ -1,0 +1,684 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://omne.selfound/contracts/engram/v1/graph.schema.json",
+  "$defs": {
+    "TypeName": {
+      "description": "The name of a node type or an edge type in this space. `text` and `media` are the two built-in node types and cannot be declared.",
+      "type": "string",
+      "minLength": 1,
+      "maxLength": 128
+    },
+    "FieldName": {
+      "description": "The name of a declared field of a type.",
+      "type": "string",
+      "minLength": 1,
+      "maxLength": 128
+    },
+    "NodeKey": {
+      "description": "The caller's own name for a node of a declared type. A type and a key together address at most one current node, the way a path addresses at most one current text or media item. At most 256 bytes of UTF-8.",
+      "type": "string",
+      "minLength": 1,
+      "maxLength": 256
+    },
+    "TypeKind": {
+      "description": "Whether a declared type is a node type or an edge type.",
+      "type": "string",
+      "enum": ["node", "edge"]
+    },
+    "FieldType": {
+      "description": "The value type of a declared field. time is an RFC 3339 timestamp.",
+      "type": "string",
+      "enum": ["text", "integer", "number", "boolean", "time"]
+    },
+    "Timestamp": {
+      "description": "A moment as an RFC 3339 timestamp, such as 2026-01-02T03:04:05Z.",
+      "type": "string",
+      "minLength": 1,
+      "maxLength": 64
+    },
+    "FieldDeclaration": {
+      "description": "One field of a type: its name, its value type and whether every node or edge of the type must carry it. An absent required means optional.",
+      "type": "object",
+      "properties": {
+        "name": { "$ref": "#/$defs/FieldName" },
+        "value": { "$ref": "#/$defs/FieldType" },
+        "required": { "type": "boolean" }
+      },
+      "required": ["name", "value"],
+      "additionalProperties": false
+    },
+    "Field": {
+      "description": "One field of a node or an edge: the declared name, the value type and the value. The type must be the one the field was declared with.",
+      "oneOf": [
+        {
+          "type": "object",
+          "properties": {
+            "name": { "$ref": "#/$defs/FieldName" },
+            "type": { "const": "text" },
+            "value": { "type": "string" }
+          },
+          "required": ["name", "type", "value"],
+          "additionalProperties": false
+        },
+        {
+          "type": "object",
+          "properties": {
+            "name": { "$ref": "#/$defs/FieldName" },
+            "type": { "const": "integer" },
+            "value": { "type": "integer" }
+          },
+          "required": ["name", "type", "value"],
+          "additionalProperties": false
+        },
+        {
+          "type": "object",
+          "properties": {
+            "name": { "$ref": "#/$defs/FieldName" },
+            "type": { "const": "number" },
+            "value": { "type": "number" }
+          },
+          "required": ["name", "type", "value"],
+          "additionalProperties": false
+        },
+        {
+          "type": "object",
+          "properties": {
+            "name": { "$ref": "#/$defs/FieldName" },
+            "type": { "const": "boolean" },
+            "value": { "type": "boolean" }
+          },
+          "required": ["name", "type", "value"],
+          "additionalProperties": false
+        },
+        {
+          "type": "object",
+          "properties": {
+            "name": { "$ref": "#/$defs/FieldName" },
+            "type": { "const": "time" },
+            "value": { "$ref": "#/$defs/Timestamp" }
+          },
+          "required": ["name", "type", "value"],
+          "additionalProperties": false
+        }
+      ]
+    },
+    "ItemRef": {
+      "description": "An item named by the identifier the server minted for it.",
+      "type": "object",
+      "properties": {
+        "id": { "$ref": "common.schema.json#/$defs/ItemId" }
+      },
+      "required": ["id"],
+      "additionalProperties": false
+    },
+    "KeyRef": {
+      "description": "A node named by its type and the caller's key.",
+      "type": "object",
+      "properties": {
+        "type": { "$ref": "#/$defs/TypeName" },
+        "key": { "$ref": "#/$defs/NodeKey" }
+      },
+      "required": ["type", "key"],
+      "additionalProperties": false
+    },
+    "NodeRef": {
+      "description": "How a call names a node or an edge end: by identifier, which reaches any current item (a node, an edge, a text or a media item), or by type and key, which reaches a node of a declared type.",
+      "oneOf": [{ "$ref": "#/$defs/ItemRef" }, { "$ref": "#/$defs/KeyRef" }]
+    },
+    "TypeDefineRequest": {
+      "description": "Declare a node type or an edge type, or add to one already declared. An edge type names the types its two ends may have. Declaring again what is already declared changes nothing. Only relaxing changes are accepted for an existing type: a new optional field, a required field made optional, a further end type.",
+      "type": "object",
+      "properties": {
+        "kind": { "$ref": "#/$defs/TypeKind" },
+        "name": { "$ref": "#/$defs/TypeName" },
+        "fields": {
+          "type": "array",
+          "items": { "$ref": "#/$defs/FieldDeclaration" },
+          "maxItems": 64
+        },
+        "from": {
+          "type": "array",
+          "items": { "$ref": "#/$defs/TypeName" },
+          "minItems": 1,
+          "maxItems": 64
+        },
+        "to": {
+          "type": "array",
+          "items": { "$ref": "#/$defs/TypeName" },
+          "minItems": 1,
+          "maxItems": 64
+        },
+        "operation_id": { "$ref": "common.schema.json#/$defs/OperationId" }
+      },
+      "required": ["kind", "name"],
+      "additionalProperties": false
+    },
+    "TypeDeclaration": {
+      "description": "A type as it stands: its kind, name and fields; for an edge type, the types its ends may have; how many current nodes or edges have it; and whether it is one of the two built-in types.",
+      "type": "object",
+      "properties": {
+        "kind": { "$ref": "#/$defs/TypeKind" },
+        "name": { "$ref": "#/$defs/TypeName" },
+        "fields": {
+          "type": "array",
+          "items": { "$ref": "#/$defs/FieldDeclaration" }
+        },
+        "from": {
+          "type": "array",
+          "items": { "$ref": "#/$defs/TypeName" }
+        },
+        "to": {
+          "type": "array",
+          "items": { "$ref": "#/$defs/TypeName" }
+        },
+        "count": { "type": "integer", "minimum": 0 },
+        "builtin": { "type": "boolean" }
+      },
+      "required": ["kind", "name", "fields", "count", "builtin"],
+      "additionalProperties": false
+    },
+    "TypeReceipt": {
+      "description": "What an accepted declaration returns: where it sits in the log, the schema version it produced and the type as it now stands.",
+      "type": "object",
+      "properties": {
+        "position": { "$ref": "common.schema.json#/$defs/Position" },
+        "operation_id": { "$ref": "common.schema.json#/$defs/OperationId" },
+        "schema_version": { "type": "integer", "minimum": 0 },
+        "type": { "$ref": "#/$defs/TypeDeclaration" },
+        "warnings": {
+          "type": "array",
+          "items": { "$ref": "common.schema.json#/$defs/Warning" }
+        }
+      },
+      "required": ["position", "schema_version", "type", "warnings"],
+      "additionalProperties": false
+    },
+    "TypeDefineResult": {
+      "description": "The outcome of a declaration: applied, replayed, unchanged, rejected, conflict or not_servable. unchanged means the declaration brought nothing new; the schema version did not move.",
+      "oneOf": [
+        {
+          "type": "object",
+          "properties": {
+            "outcome": { "const": "applied" },
+            "receipt": { "$ref": "#/$defs/TypeReceipt" }
+          },
+          "required": ["outcome", "receipt"],
+          "additionalProperties": false
+        },
+        {
+          "type": "object",
+          "properties": {
+            "outcome": { "const": "replayed" },
+            "receipt": { "$ref": "#/$defs/TypeReceipt" }
+          },
+          "required": ["outcome", "receipt"],
+          "additionalProperties": false
+        },
+        {
+          "type": "object",
+          "properties": {
+            "outcome": { "const": "unchanged" },
+            "schema_version": { "type": "integer", "minimum": 0 },
+            "type": { "$ref": "#/$defs/TypeDeclaration" },
+            "position": { "$ref": "common.schema.json#/$defs/Position" }
+          },
+          "required": ["outcome", "schema_version", "type", "position"],
+          "additionalProperties": false
+        },
+        {
+          "type": "object",
+          "properties": {
+            "outcome": { "const": "rejected" },
+            "violations": {
+              "type": "array",
+              "items": { "$ref": "common.schema.json#/$defs/Violation" }
+            }
+          },
+          "required": ["outcome", "violations"],
+          "additionalProperties": false
+        },
+        {
+          "type": "object",
+          "properties": {
+            "outcome": { "const": "conflict" },
+            "code": { "$ref": "common.schema.json#/$defs/ErrorCode" },
+            "message": { "type": "string" },
+            "details": { "type": "object", "additionalProperties": { "type": "string" } }
+          },
+          "required": ["outcome", "code", "message"],
+          "additionalProperties": false
+        },
+        {
+          "type": "object",
+          "properties": {
+            "outcome": { "const": "not_servable" },
+            "code": { "$ref": "common.schema.json#/$defs/ErrorCode" },
+            "message": { "type": "string" }
+          },
+          "required": ["outcome", "code", "message"],
+          "additionalProperties": false
+        }
+      ]
+    },
+    "TypeListRequest": {
+      "description": "List the types of this space as they stand, the two built-in ones included.",
+      "type": "object",
+      "properties": {
+        "at_least": { "$ref": "common.schema.json#/$defs/Position" }
+      },
+      "additionalProperties": false
+    },
+    "TypeListResult": {
+      "description": "The current types and the schema version they stand at.",
+      "oneOf": [
+        {
+          "type": "object",
+          "properties": {
+            "outcome": { "const": "served" },
+            "types": {
+              "type": "array",
+              "items": { "$ref": "#/$defs/TypeDeclaration" }
+            },
+            "schema_version": { "type": "integer", "minimum": 0 },
+            "position": { "$ref": "common.schema.json#/$defs/Position" }
+          },
+          "required": ["outcome", "types", "schema_version", "position"],
+          "additionalProperties": false
+        },
+        {
+          "type": "object",
+          "properties": {
+            "outcome": { "const": "not_caught_up" },
+            "watermark": { "$ref": "common.schema.json#/$defs/Position" },
+            "requested": { "$ref": "common.schema.json#/$defs/Position" }
+          },
+          "required": ["outcome", "watermark", "requested"],
+          "additionalProperties": false
+        }
+      ]
+    },
+    "GraphNode": {
+      "description": "A node to write: its declared type, the caller's key and its fields. Writing a type and key that already name a current node writes that node's next version, and the fields given replace the ones it had. derived_from says which stored items the node was drawn from; a citation's at has no meaning here and is refused.",
+      "type": "object",
+      "properties": {
+        "type": { "$ref": "#/$defs/TypeName" },
+        "key": { "$ref": "#/$defs/NodeKey" },
+        "fields": {
+          "type": "array",
+          "items": { "$ref": "#/$defs/Field" },
+          "maxItems": 64
+        },
+        "derived_from": { "$ref": "lineage.schema.json#/$defs/DerivedFrom" }
+      },
+      "required": ["type", "key"],
+      "additionalProperties": false
+    },
+    "GraphEdge": {
+      "description": "An edge to write: its declared type and its two ends. An end is any current item, or a node written earlier in the same call. One type holds at most one current edge between the same two ends; writing it again writes that edge's next version.",
+      "type": "object",
+      "properties": {
+        "type": { "$ref": "#/$defs/TypeName" },
+        "from": { "$ref": "#/$defs/NodeRef" },
+        "to": { "$ref": "#/$defs/NodeRef" },
+        "fields": {
+          "type": "array",
+          "items": { "$ref": "#/$defs/Field" },
+          "maxItems": 64
+        },
+        "derived_from": { "$ref": "lineage.schema.json#/$defs/DerivedFrom" }
+      },
+      "required": ["type", "from", "to"],
+      "additionalProperties": false
+    },
+    "GraphWriteRequest": {
+      "description": "Write nodes and edges in one call: all of them are accepted or none is. Nodes are judged before edges, each list in the order given. At most 200 elements in all.",
+      "type": "object",
+      "properties": {
+        "nodes": {
+          "type": "array",
+          "items": { "$ref": "#/$defs/GraphNode" },
+          "maxItems": 200
+        },
+        "edges": {
+          "type": "array",
+          "items": { "$ref": "#/$defs/GraphEdge" },
+          "maxItems": 200
+        },
+        "operation_id": { "$ref": "common.schema.json#/$defs/OperationId" }
+      },
+      "additionalProperties": false
+    },
+    "Written": {
+      "description": "One element of an accepted call: the identifier of the node or edge and the version it now has. An element that already stood as written keeps the version it had.",
+      "type": "object",
+      "properties": {
+        "item_id": { "$ref": "common.schema.json#/$defs/ItemId" },
+        "version": { "$ref": "common.schema.json#/$defs/Version" }
+      },
+      "required": ["item_id", "version"],
+      "additionalProperties": false
+    },
+    "GraphReceipt": {
+      "description": "What an accepted graph write returns: its log position, and for every node and every edge of the call, in the order given, its identifier and version.",
+      "type": "object",
+      "properties": {
+        "position": { "$ref": "common.schema.json#/$defs/Position" },
+        "operation_id": { "$ref": "common.schema.json#/$defs/OperationId" },
+        "nodes": {
+          "type": "array",
+          "items": { "$ref": "#/$defs/Written" }
+        },
+        "edges": {
+          "type": "array",
+          "items": { "$ref": "#/$defs/Written" }
+        },
+        "warnings": {
+          "type": "array",
+          "items": { "$ref": "common.schema.json#/$defs/Warning" }
+        }
+      },
+      "required": ["position", "nodes", "edges", "warnings"],
+      "additionalProperties": false
+    },
+    "GraphWriteResult": {
+      "description": "The outcome of a graph write: applied, replayed, unchanged, rejected, conflict or not_servable. A rejected call names, for each refused element, which element it is and what would have been accepted; nothing of the call is kept.",
+      "oneOf": [
+        {
+          "type": "object",
+          "properties": {
+            "outcome": { "const": "applied" },
+            "receipt": { "$ref": "#/$defs/GraphReceipt" }
+          },
+          "required": ["outcome", "receipt"],
+          "additionalProperties": false
+        },
+        {
+          "type": "object",
+          "properties": {
+            "outcome": { "const": "replayed" },
+            "receipt": { "$ref": "#/$defs/GraphReceipt" }
+          },
+          "required": ["outcome", "receipt"],
+          "additionalProperties": false
+        },
+        {
+          "type": "object",
+          "properties": {
+            "outcome": { "const": "unchanged" },
+            "nodes": {
+              "type": "array",
+              "items": { "$ref": "#/$defs/Written" }
+            },
+            "edges": {
+              "type": "array",
+              "items": { "$ref": "#/$defs/Written" }
+            },
+            "position": { "$ref": "common.schema.json#/$defs/Position" }
+          },
+          "required": ["outcome", "nodes", "edges", "position"],
+          "additionalProperties": false
+        },
+        {
+          "type": "object",
+          "properties": {
+            "outcome": { "const": "rejected" },
+            "violations": {
+              "type": "array",
+              "items": { "$ref": "common.schema.json#/$defs/Violation" }
+            }
+          },
+          "required": ["outcome", "violations"],
+          "additionalProperties": false
+        },
+        {
+          "type": "object",
+          "properties": {
+            "outcome": { "const": "conflict" },
+            "code": { "$ref": "common.schema.json#/$defs/ErrorCode" },
+            "message": { "type": "string" },
+            "details": { "type": "object", "additionalProperties": { "type": "string" } }
+          },
+          "required": ["outcome", "code", "message"],
+          "additionalProperties": false
+        },
+        {
+          "type": "object",
+          "properties": {
+            "outcome": { "const": "not_servable" },
+            "code": { "$ref": "common.schema.json#/$defs/ErrorCode" },
+            "message": { "type": "string" }
+          },
+          "required": ["outcome", "code", "message"],
+          "additionalProperties": false
+        }
+      ]
+    },
+    "GraphItemKind": {
+      "description": "What a structural read found at an identifier.",
+      "type": "string",
+      "enum": ["node", "edge"]
+    },
+    "GraphItem": {
+      "description": "A node or an edge as a read serves it. A node carries its key; an edge carries the identifiers of its two ends. schema_version is the schema the version was judged against.",
+      "type": "object",
+      "properties": {
+        "item_id": { "$ref": "common.schema.json#/$defs/ItemId" },
+        "kind": { "$ref": "#/$defs/GraphItemKind" },
+        "type": { "$ref": "#/$defs/TypeName" },
+        "key": { "$ref": "#/$defs/NodeKey" },
+        "from": { "$ref": "common.schema.json#/$defs/ItemId" },
+        "to": { "$ref": "common.schema.json#/$defs/ItemId" },
+        "version": { "$ref": "common.schema.json#/$defs/Version" },
+        "schema_version": { "type": "integer", "minimum": 0 },
+        "fields": {
+          "type": "array",
+          "items": { "$ref": "#/$defs/Field" }
+        }
+      },
+      "required": ["item_id", "kind", "type", "version", "schema_version", "fields"],
+      "additionalProperties": false
+    },
+    "NodeReadRequest": {
+      "description": "Read a node by identifier or by type and key, optionally at an earlier version (version needs the identifier). An identifier may also name an edge.",
+      "type": "object",
+      "properties": {
+        "node": { "$ref": "#/$defs/NodeRef" },
+        "version": { "$ref": "common.schema.json#/$defs/Version" },
+        "at_least": { "$ref": "common.schema.json#/$defs/Position" }
+      },
+      "required": ["node"],
+      "additionalProperties": false
+    },
+    "NodeReadResult": {
+      "description": "The closed outcome set of a structural read. latest_version and deleted accompany served when the read was addressed by identifier. sources_total counts the citations of the served version and sources carries the first of them; item_lineage pages through the rest.",
+      "oneOf": [
+        {
+          "type": "object",
+          "properties": {
+            "outcome": { "const": "served" },
+            "item": { "$ref": "#/$defs/GraphItem" },
+            "latest_version": { "$ref": "common.schema.json#/$defs/Version" },
+            "deleted": { "type": "boolean" },
+            "sources_total": { "type": "integer", "minimum": 0 },
+            "sources": {
+              "type": "array",
+              "items": { "$ref": "lineage.schema.json#/$defs/SourceEntry" }
+            },
+            "position": { "$ref": "common.schema.json#/$defs/Position" }
+          },
+          "required": ["outcome", "item", "sources_total", "sources", "position"],
+          "additionalProperties": false
+        },
+        {
+          "type": "object",
+          "properties": {
+            "outcome": { "const": "not_found" },
+            "node": { "$ref": "#/$defs/NodeRef" }
+          },
+          "required": ["outcome", "node"],
+          "additionalProperties": false
+        },
+        {
+          "type": "object",
+          "properties": {
+            "outcome": { "const": "not_caught_up" },
+            "watermark": { "$ref": "common.schema.json#/$defs/Position" },
+            "requested": { "$ref": "common.schema.json#/$defs/Position" }
+          },
+          "required": ["outcome", "watermark", "requested"],
+          "additionalProperties": false
+        }
+      ]
+    },
+    "NodeSummary": {
+      "description": "One node in a listing.",
+      "type": "object",
+      "properties": {
+        "item_id": { "$ref": "common.schema.json#/$defs/ItemId" },
+        "key": { "$ref": "#/$defs/NodeKey" },
+        "version": { "$ref": "common.schema.json#/$defs/Version" }
+      },
+      "required": ["item_id", "key", "version"],
+      "additionalProperties": false
+    },
+    "NodeListRequest": {
+      "description": "List the current nodes of one declared type in key order, optionally only the keys with a prefix. An absent limit means 50; more than 200 is refused, never truncated. cursor is the next of the page before.",
+      "type": "object",
+      "properties": {
+        "type": { "$ref": "#/$defs/TypeName" },
+        "key_prefix": { "type": "string", "maxLength": 256 },
+        "limit": { "type": "integer", "minimum": 1 },
+        "cursor": { "$ref": "#/$defs/NodeKey" },
+        "at_least": { "$ref": "common.schema.json#/$defs/Position" }
+      },
+      "required": ["type"],
+      "additionalProperties": false
+    },
+    "NodeListResult": {
+      "description": "A bounded list of nodes. total and partial are always present; next appears exactly when partial is true.",
+      "oneOf": [
+        {
+          "type": "object",
+          "properties": {
+            "outcome": { "const": "served" },
+            "nodes": {
+              "type": "array",
+              "items": { "$ref": "#/$defs/NodeSummary" }
+            },
+            "total": { "type": "integer", "minimum": 0 },
+            "partial": { "type": "boolean" },
+            "next": { "$ref": "#/$defs/NodeKey" },
+            "position": { "$ref": "common.schema.json#/$defs/Position" }
+          },
+          "required": ["outcome", "nodes", "total", "partial", "position"],
+          "additionalProperties": false
+        },
+        {
+          "type": "object",
+          "properties": {
+            "outcome": { "const": "not_caught_up" },
+            "watermark": { "$ref": "common.schema.json#/$defs/Position" },
+            "requested": { "$ref": "common.schema.json#/$defs/Position" }
+          },
+          "required": ["outcome", "watermark", "requested"],
+          "additionalProperties": false
+        }
+      ]
+    },
+    "WalkDirection": {
+      "description": "Which edges a walk follows from each item it reaches: the ones leaving it, the ones arriving at it, or both.",
+      "type": "string",
+      "enum": ["out", "in", "both"]
+    },
+    "WalkedEdge": {
+      "description": "An edge a walk followed, and the step it was followed at: 1 for an edge at the starting item.",
+      "type": "object",
+      "properties": {
+        "item_id": { "$ref": "common.schema.json#/$defs/ItemId" },
+        "type": { "$ref": "#/$defs/TypeName" },
+        "from": { "$ref": "common.schema.json#/$defs/ItemId" },
+        "to": { "$ref": "common.schema.json#/$defs/ItemId" },
+        "depth": { "type": "integer", "minimum": 1 }
+      },
+      "required": ["item_id", "type", "from", "to", "depth"],
+      "additionalProperties": false
+    },
+    "WalkedItem": {
+      "description": "An item a walk reached and the fewest steps it was reached in. A node of a declared type carries its key; a text or a media item carries its path.",
+      "type": "object",
+      "properties": {
+        "item_id": { "$ref": "common.schema.json#/$defs/ItemId" },
+        "type": { "$ref": "#/$defs/TypeName" },
+        "key": { "$ref": "#/$defs/NodeKey" },
+        "path": { "$ref": "common.schema.json#/$defs/Path" },
+        "version": { "$ref": "common.schema.json#/$defs/Version" },
+        "depth": { "type": "integer", "minimum": 1 }
+      },
+      "required": ["item_id", "type", "version", "depth"],
+      "additionalProperties": false
+    },
+    "GraphWalkRequest": {
+      "description": "Walk from one item along current edges, breadth first, never reaching an item twice. An absent direction means out; an absent depth means 1 and more than 3 is refused; an absent limit means 50 edges and more than 200 is refused.",
+      "type": "object",
+      "properties": {
+        "from": { "$ref": "#/$defs/NodeRef" },
+        "edge_types": {
+          "type": "array",
+          "items": { "$ref": "#/$defs/TypeName" },
+          "minItems": 1,
+          "maxItems": 64
+        },
+        "direction": { "$ref": "#/$defs/WalkDirection" },
+        "depth": { "type": "integer", "minimum": 1 },
+        "limit": { "type": "integer", "minimum": 1 },
+        "at_least": { "$ref": "common.schema.json#/$defs/Position" }
+      },
+      "required": ["from"],
+      "additionalProperties": false
+    },
+    "GraphWalkResult": {
+      "description": "The edges a walk followed and the items it reached, each with its step. partial is true when the limit stopped the walk; stopped_at then names the step it stopped in, and every earlier step is complete.",
+      "oneOf": [
+        {
+          "type": "object",
+          "properties": {
+            "outcome": { "const": "served" },
+            "start": { "$ref": "common.schema.json#/$defs/ItemId" },
+            "edges": {
+              "type": "array",
+              "items": { "$ref": "#/$defs/WalkedEdge" }
+            },
+            "items": {
+              "type": "array",
+              "items": { "$ref": "#/$defs/WalkedItem" }
+            },
+            "partial": { "type": "boolean" },
+            "stopped_at": { "type": "integer", "minimum": 1 },
+            "position": { "$ref": "common.schema.json#/$defs/Position" }
+          },
+          "required": ["outcome", "start", "edges", "items", "partial", "position"],
+          "additionalProperties": false
+        },
+        {
+          "type": "object",
+          "properties": {
+            "outcome": { "const": "not_found" },
+            "from": { "$ref": "#/$defs/NodeRef" }
+          },
+          "required": ["outcome", "from"],
+          "additionalProperties": false
+        },
+        {
+          "type": "object",
+          "properties": {
+            "outcome": { "const": "not_caught_up" },
+            "watermark": { "$ref": "common.schema.json#/$defs/Position" },
+            "requested": { "$ref": "common.schema.json#/$defs/Position" }
+          },
+          "required": ["outcome", "watermark", "requested"],
+          "additionalProperties": false
+        }
+      ]
+    }
+  }
+}

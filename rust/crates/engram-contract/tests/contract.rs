@@ -16,7 +16,7 @@ use engram_contract::{
 };
 use serde_json::{Value, json};
 
-const ERROR_CODES: [&str; 26] = [
+const ERROR_CODES: [&str; 35] = [
     "invalid_request",
     "no_grant",
     "not_found",
@@ -43,6 +43,15 @@ const ERROR_CODES: [&str; 26] = [
     "writer_busy",
     "upload_not_found",
     "upload_incomplete",
+    "type_not_found",
+    "type_conflict",
+    "evolution_not_relaxing",
+    "field_undeclared",
+    "field_type",
+    "field_missing",
+    "endpoint_not_found",
+    "endpoint_type",
+    "has_edges",
 ];
 
 const DIGEST: &str = "sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";

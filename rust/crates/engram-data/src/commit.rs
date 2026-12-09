@@ -221,11 +221,8 @@ impl Deciding<'_> {
             let engram_kernel::Payload::Media { digest, size, .. } = &envelope.payload else {
                 continue;
             };
-            let violation = |code, message: &str| WireViolation {
-                code,
-                message: message.to_owned(),
-                path: Some(envelope.path.clone()),
-            };
+            let violation =
+                |code, message: &str| violation_at(&envelope.path, code, message.to_owned());
             let Some(content) = self.content else {
                 return Some(violation(
                     ErrorCode::Unsupported,
@@ -288,18 +285,25 @@ fn record_of(request: String, batch: &Batch, effects: &[AtomicOp], receipt: &Rec
 
 /// A kernel violation in the shape a caller receives.
 fn on_the_wire(violation: engram_kernel::Violation) -> WireViolation {
-    WireViolation {
-        code: violation.code,
-        message: violation.message,
-        path: Some(violation.path),
-    }
+    violation_at(&violation.path, violation.code, violation.message)
 }
 
 fn io_violation(envelope: &engram_kernel::Envelope, error: &ContentError) -> WireViolation {
+    violation_at(
+        &envelope.path,
+        ErrorCode::Maintenance,
+        format!("the content store failed: {error:?}"),
+    )
+}
+
+/// A violation about the item at one path, with nothing more to say.
+fn violation_at(path: &engram_contract::Path, code: ErrorCode, message: String) -> WireViolation {
     WireViolation {
-        code: ErrorCode::Maintenance,
-        message: format!("the content store failed: {error:?}"),
-        path: Some(envelope.path.clone()),
+        code,
+        message,
+        path: Some(path.clone()),
+        element: None,
+        details: std::collections::HashMap::new(),
     }
 }
 
