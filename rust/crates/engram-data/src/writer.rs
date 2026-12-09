@@ -10,9 +10,12 @@
 //! committed all the same, and asking again under the same operation id
 //! gets the receipt.
 //!
-//! The writer holds the tenant's lease on the log. Without it every batch is
-//! refused as `not_writer`, and the writer asks for the lease again when the
-//! next batch comes.
+//! The writer holds the tenant's lease on the log and looks after it between
+//! groups: it renews the lease it holds, and asks for the tenant when it
+//! holds none, so a tenant whose writer is gone is taken over without
+//! anyone having to write first. Without the lease every batch is refused
+//! as `not_writer`. Whether a writer still is the writer is never decided
+//! by its own clock: the log checks the lease in the append itself.
 
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -24,6 +27,7 @@ use engram_contract::{
 use engram_kernel::{ActiveModel, Batch};
 use tokio::sync::mpsc::error::TrySendError;
 use tokio::sync::{mpsc, oneshot};
+use tokio::time::Instant;
 
 use crate::commit::{Deciding, IdSource, Settled};
 use crate::fold::catch_up;
@@ -48,6 +52,9 @@ pub struct WriterLimits {
     pub wait: Duration,
     /// How long a lease lasts when it is not renewed.
     pub lease: Duration,
+    /// How often the writer looks after its lease between groups: renews
+    /// the one it holds, asks for the tenant when it holds none.
+    pub renew: Duration,
 }
 
 impl Default for WriterLimits {
@@ -57,6 +64,7 @@ impl Default for WriterLimits {
             queue: 1024,
             wait: Duration::from_secs(5),
             lease: Duration::from_secs(10),
+            renew: Duration::from_secs(3),
         }
     }
 }
@@ -287,10 +295,25 @@ impl Group {
 }
 
 impl Task {
-    /// The writer's loop: take a group, commit it, answer it. Only the
-    /// order is here; each step is a function below.
+    /// The writer's loop: take a group, commit it, answer it; between
+    /// groups, look after the lease. Only the order is here; each step is a
+    /// function below.
     async fn run(mut self, mut inbox: mpsc::Receiver<Message>) {
-        while let Some(first) = inbox.recv().await {
+        let period = self.limits.renew.max(Duration::from_millis(1));
+        let mut due = Instant::now() + period;
+        loop {
+            // Checked before each group too, so a writer that is never idle
+            // still renews.
+            if Instant::now() >= due {
+                self.look_after_the_lease().await;
+                due = Instant::now() + period;
+            }
+            let Ok(message) = tokio::time::timeout_at(due, inbox.recv()).await else {
+                continue;
+            };
+            let Some(first) = message else {
+                break;
+            };
             let (jobs, stop) = self.take_group(first, &mut inbox);
             if !jobs.is_empty() {
                 let answers = match self.commit(&jobs).await {
@@ -350,6 +373,9 @@ impl Task {
         if group.records.is_empty() {
             return Ok(group.landed(&[]));
         }
+        #[cfg(debug_assertions)]
+        crate::crash::pause_at("before_append").await;
+
         if let Err(refusal) = self.append(&lease, &head, &group.records).await {
             return Ok(group.lost(&refusal));
         }
@@ -489,6 +515,51 @@ impl Task {
             .await?;
         self.hold(Some(lease));
         Ok(())
+    }
+
+    /// What the writer does about its lease when no group is being
+    /// committed. Holding one, it renews it. A renewal the log refuses
+    /// means another writer has the tenant: this one forgets its lease and
+    /// refuses batches from here on. A renewal that fails for any other
+    /// reason changes nothing: the lease stands or falls at the next append,
+    /// where the log checks it. Holding none, it asks for the tenant, and
+    /// on getting it makes ready to commit before a batch asks it to.
+    async fn look_after_the_lease(&mut self) {
+        if self.stopped {
+            return;
+        }
+        let Some(lease) = self.lease.clone() else {
+            if self.acquire().await.is_ok() {
+                self.make_ready().await;
+            }
+            return;
+        };
+        match self
+            .stores
+            .log
+            .renew(&self.tenant, &lease, self.limits.lease)
+            .await
+        {
+            Ok(renewed) => {
+                self.hold(Some(renewed));
+            }
+            Err(LogError::NotWriter) => {
+                self.hold(None);
+            }
+            Err(_) => {}
+        }
+    }
+
+    /// After taking a tenant over: redo the current state up to the log
+    /// head and bring the side-band along. A failure here is not the
+    /// takeover's: the first group does both again before it is decided.
+    async fn make_ready(&self) {
+        let Ok(head) = self.stores.log.head(&self.tenant).await else {
+            return;
+        };
+        if self.caught_up_view(&head).await.is_ok() {
+            self.advance(&head).await;
+        }
     }
 
     /// Keep or forget the lease, and say so to whoever asks the writer.

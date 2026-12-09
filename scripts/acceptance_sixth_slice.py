@@ -19,7 +19,11 @@ counted as passing.
          that is not valid stops it with the rule it breaks
     C10  describe names the backends that serve, and what it says is
          unsupported is refused
-    C13  a data directory an earlier program wrote reads back as recorded
+    C11  on SQLite a second process serves reads only, takes over when the
+         writer is gone, and a writer held up past its lease writes nothing;
+         on files a second process does not serve
+    C13  a data directory an earlier program wrote reads back as recorded,
+         started as it is and imported into SQLite
 
 Usage:
     python3 scripts/acceptance_sixth_slice.py
@@ -52,6 +56,7 @@ from collections.abc import Callable
 REPO = pathlib.Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(REPO / "tests" / "e2e"))
 
+import processes  # noqa: E402  # pyright: ignore[reportMissingImports]
 from support import (  # noqa: E402  # pyright: ignore[reportMissingImports]
     BINARY,
     FIXTURES,
@@ -106,13 +111,10 @@ FIFTH_WITH_HOST = f"{FIFTH_PASSES} C24 C24:NOT RUN C26:NOT RUN C27"
 # The compositions the per-composition criteria run on, by the name
 # `tests/e2e/support.py` knows them under.
 COMPOSITIONS = ["file", "sqlite"]
-# A criterion that is not built on a composition yet: it prints NOT RUN there.
-NOT_YET: dict[str, dict[str, str]] = {
-    "C6": {"sqlite": "a restart after a kill waits for the lease to run out: slice 06"},
-}
 
 SCALES = (250, 1000, 2500)
 TIMED_WRITES = 50
+TIMED_BLOCKS = 5
 COST_LIMIT = 2.0
 CRASH_SEED = 20
 AT_ONCE = 32
@@ -324,6 +326,14 @@ def commit_cost(root: pathlib.Path, env: dict[str, str]) -> tuple[bool, str]:
     The keyword index is off, as it was when the start commit was measured
     (52, 230 and 601 ms): it adds the same cost to every commit at any size,
     which would hide the growth this criterion is about.
+
+    Every commit waits for the disk to sync, and on a machine that is doing
+    other work the time of a sync rises several-fold for a second or two at
+    a time: a file that does nothing but sync shows the same rises at the
+    same moments. Such a rise only ever adds time. So each size is timed in
+    several blocks and read at its least disturbed one; a cost that grows
+    with what is stored raises every block of the larger size alike. All
+    the blocks are printed.
     """
     body = ("The ingestion service moved to the new queue this week. " * 18)[:1000] + "\n"
     daemon = Daemon(root, extra_env=index_off(root, env))
@@ -336,21 +346,27 @@ def commit_cost(root: pathlib.Path, env: dict[str, str]) -> tuple[bool, str]:
             while written < scale:
                 client.call("text_write", {"path": f"notes/{written:06d}.md", "body": body})
                 written += 1
-            samples = []
-            for _ in range(TIMED_WRITES):
-                started = time.perf_counter()
-                client.call("text_write", {"path": f"notes/{written:06d}.md", "body": body})
-                samples.append((time.perf_counter() - started) * 1000)
-                written += 1
-            medians.append(statistics.median(samples))
+            blocks = []
+            for _ in range(TIMED_BLOCKS):
+                samples = []
+                for _ in range(TIMED_WRITES):
+                    started = time.perf_counter()
+                    client.call("text_write", {"path": f"notes/{written:06d}.md", "body": body})
+                    samples.append((time.perf_counter() - started) * 1000)
+                    written += 1
+                blocks.append(statistics.median(samples))
+            medians.append(min(blocks))
             said.append(
-                f"{scale} stored: {medians[-1]:.1f} ms, {resident_mb(daemon.process.pid):.0f} MB"
+                f"{scale} stored: {medians[-1]:.1f} ms (blocks "
+                + ", ".join(f"{block:.1f}" for block in blocks)
+                + f"), {resident_mb(daemon.process.pid):.0f} MB"
             )
     finally:
         daemon.stop()
     ratio = medians[-1] / medians[0]
     return ratio <= COST_LIMIT, (
-        f"keyword index off; median of {TIMED_WRITES} writes of 1 KB and resident memory at "
+        f"keyword index off; median of {TIMED_WRITES} writes of 1 KB, the lowest of "
+        f"{TIMED_BLOCKS} blocks, and resident memory at "
         + "; ".join(said)
         + f"; {SCALES[-1]} against {SCALES[0]}: x{ratio:.2f}, limit x{COST_LIMIT:g}"
     )
@@ -360,8 +376,9 @@ def commit_cost(root: pathlib.Path, env: dict[str, str]) -> tuple[bool, str]:
 
 
 def log_positions(root: pathlib.Path) -> list[int]:
-    log = root / "tenant-a" / "log.jsonl"
-    return [json.loads(line)["position"] for line in log.read_text().splitlines()]
+    """The positions in tenant-a's log, read from where this data root keeps it."""
+    composition = "sqlite" if (root / "engram.db").exists() else "file"
+    return processes.stored_positions(root, composition)
 
 
 def killed_after_append(root: pathlib.Path, env: dict[str, str]) -> tuple[bool, str]:
@@ -401,7 +418,17 @@ def killed_after_append(root: pathlib.Path, env: dict[str, str]) -> tuple[bool, 
     try:
         client = Mcp(daemon.address)
         read = client.call("text_read", {"path": lost["path"]})
-        after = client.call("text_write", {"path": "crash/after.md", "body": "the next write"})
+        # A killed process cannot give its lease up. Where the lease is a
+        # row in the log's own store it has to run out before the next
+        # process writes; where it is a lock the system drops, it is free.
+        next_write = {"path": "crash/after.md", "body": "the next write"}
+        started = time.monotonic()
+        bound = processes.takeover_bound(None)
+        after = client.call("text_write", next_write)
+        while after.get("code") == "not_writer" and time.monotonic() - started < bound:
+            time.sleep(0.25)
+            after = client.call("text_write", next_write)
+        waited = time.monotonic() - started
     finally:
         daemon.stop()
     positions = log_positions(root)
@@ -420,7 +447,9 @@ def killed_after_append(root: pathlib.Path, env: dict[str, str]) -> tuple[bool, 
         f"process was killed before the state took it (read then: {unseen.get('outcome')}); "
         f"restarted, it reads {read.get('outcome')} at position {read.get('position')}; the "
         f"next write is {after.get('outcome')} at position "
-        f"{after.get('receipt', {}).get('position')}; log positions 1..{len(positions)} "
+        f"{after.get('receipt', {}).get('position')}, {waited:.1f} s after the restart (the "
+        f"killed writer's lease may take up to {bound:.0f} s to be taken over); log positions "
+        f"1..{len(positions)} "
         f"contiguous {positions == list(range(1, len(positions) + 1))}"
     )
 
@@ -428,12 +457,8 @@ def killed_after_append(root: pathlib.Path, env: dict[str, str]) -> tuple[bool, 
 def per_composition(
     name: str, root: pathlib.Path, body: Callable[[pathlib.Path, dict[str, str]], tuple[bool, str]]
 ) -> None:
-    """Run a criterion on each composition; where it is not built yet, say so."""
+    """Run a criterion on each composition."""
     for composition in COMPOSITIONS:
-        pending = NOT_YET.get(name, {}).get(composition)
-        if pending is not None:
-            not_run(name, f"{composition} composition: {pending}")
-            continue
         data = root / f"{name.lower()}-{composition}"
 
         def on_this(composition: str = composition, data: pathlib.Path = data) -> tuple[bool, str]:
@@ -902,33 +927,142 @@ def describe_is_what_serves(root: pathlib.Path, env: dict[str, str]) -> tuple[bo
 
 
 def old_directories_read_back(root: pathlib.Path) -> tuple[bool, str]:
+    """Each old directory twice: started as it is, and imported into SQLite."""
     holds = True
     said = []
     for name in OLD_DIRECTORIES:
         fixture = FIXTURES / name
-        data = root / f"c13-{name}"
-        shutil.copytree(fixture / "data", data)
         recorded = json.loads((fixture / "digests.json").read_text())["log_sha256"]
         reads = json.loads((fixture / "reads.json").read_text())
-        daemon = Daemon(data)
-        try:
-            differences = replay_recorded_reads(daemon.address, reads)
-        finally:
-            daemon.stop()
-        unchanged = log_digests(data) == recorded
-        holds = holds and not differences and unchanged and len(reads) >= 50
-        said.append(
-            f"{name}: {len(reads) - len(differences)} of {len(reads)} recorded reads answer the "
-            f"same, log bytes unchanged {unchanged}"
-            + (f", first difference {differences[0]}" if differences else "")
-        )
-    return holds, "; ".join(said) + "; file composition (the import into SQLite is not built yet)"
+        holds = holds and len(reads) >= 50
+        for composition in COMPOSITIONS:
+            data = root / f"c13-{name}-{composition}"
+            shutil.copytree(fixture / "data", data)
+            env = composition_env(data, composition)
+            imported = ""
+            if composition != "file":
+                # Asked for by name: nothing is imported by starting.
+                code, _, err = processes.engramd_once(data, env, "import")
+                rows = sum(
+                    len(processes.stored_positions(data, composition, tenant))
+                    for tenant in sorted({grant["tenant"] for grant in TOKENS.values()})
+                )
+                lines = sum(
+                    len((tenant / "log.jsonl").read_text().splitlines())
+                    for tenant in data.iterdir()
+                    if (tenant / "log.jsonl").exists()
+                )
+                holds = holds and code == 0 and rows == lines
+                imported = f"import exit {code}, {rows} of {lines} records carried" + (
+                    f" ({err.strip()})" if code != 0 else ""
+                )
+            daemon = Daemon(data, extra_env=env)
+            try:
+                differences = replay_recorded_reads(daemon.address, reads)
+            finally:
+                daemon.stop()
+            unchanged = log_digests(data) == recorded
+            holds = holds and not differences and unchanged
+            said.append(
+                f"{name} on {composition}: "
+                + (f"{imported}; " if imported else "")
+                + f"{len(reads) - len(differences)} of {len(reads)} recorded reads answer the "
+                f"same, log files unchanged {unchanged}"
+                + (f", first difference {differences[0]}" if differences else "")
+            )
+    return holds, "; ".join(said)
+
+
+# --- C11: several processes on one data root ----------------------------------
+
+NOT_WRITER = "not_servable/not_writer"
+
+
+def several_processes(root: pathlib.Path) -> tuple[bool, str]:
+    """The scenarios of `tests/e2e/processes.py`, on the daemon's own lease."""
+    roots = {name: root / f"c11-{name}" for name in ("reads", "kill", "stop", "stall", "files")}
+    for data in roots.values():
+        data.mkdir()
+    reads_only = processes.a_second_process_serves_reads_only(roots["reads"], None)
+    second_reads = (
+        reads_only["second_reads"].get("outcome") == "served"
+        and reads_only["second_reads_later"]["item"]["body"] == "written again"
+        and reads_only["second_is_writer"] is False
+        and reads_only["second_write"] == NOT_WRITER
+        and reads_only["second_write_after_a_lease"] == NOT_WRITER
+        and reads_only["first_still_writer"] is True
+        and reads_only["positions"] == [1, 2]
+    )
+
+    taken = processes.the_other_process_takes_over(roots["kill"], None)
+    bound = taken["bound"]
+    took_over = (
+        taken["write_before_the_kill"] == NOT_WRITER
+        and taken["seconds_until_writer"] is not None
+        and taken["seconds_until_writer"] <= bound
+        and taken["write_after"] == "applied"
+        and taken["positions"] == [1, 2]
+        and taken["keyword_search_refused"] is False
+        and taken["keyword_hits"] == 1
+    )
+
+    stopped = processes.a_stopped_writer_is_refused_when_it_resumes(roots["stop"], None)
+    resumed_refused = (
+        stopped["seconds_until_writer"] is not None
+        and stopped["write_meanwhile"] == "applied"
+        and stopped["resumed_write"] == NOT_WRITER
+        and stopped["resumed_write_again"] == NOT_WRITER
+        and stopped["old_is_writer"] is False
+        and stopped["new_is_writer"] is True
+        and stopped["late_text_on_new"] == "not_found"
+        and stopped["positions_after_resume"] == [1, 2]
+        and stopped["next_write_position"] == 3
+    )
+
+    stalled = processes.a_commit_stalled_past_the_lease_does_not_land(roots["stall"], None)
+    stalled_refused = (
+        stalled["seconds_until_writer"] is not None
+        and stalled["stalled_write"] == NOT_WRITER
+        and stalled["positions_before_release"] == [1]
+        and stalled["positions_after_release"] == [1]
+        and stalled["stalled_text_on_new"] == "not_found"
+        and stalled["next_write_position"] == 2
+    )
+
+    files = processes.a_second_process_on_files_does_not_serve(roots["files"])
+    files_refuse = (
+        files["second_exit"] not in (0, None)
+        and files["second_listened"] is False
+        and "tenant-a" in files["second_said"]
+        and "another process" in files["second_said"]
+        and files["first_goes_on"] == "applied"
+    )
+
+    def seconds(value: float | None) -> str:
+        return "never" if value is None else f"{value:.1f} s"
+
+    holds = second_reads and took_over and resumed_refused and stalled_refused and files_refuse
+    return holds, (
+        f"SQLite: the second process reads what the first writes, says writer "
+        f"{reads_only['second_is_writer']}, and its writes are {reads_only['second_write']} at "
+        f"once and {reads_only['second_write_after_a_lease']} after more than a lease; log "
+        f"positions {reads_only['positions']}. Writer killed: the other says it is the writer "
+        f"after {seconds(taken['seconds_until_writer'])} without being written to (bound "
+        f"{bound:.0f} s), its write is {taken['write_after']} at position "
+        f"{taken['position_after']}, keyword search serves {taken['keyword_hits']} hit. Writer "
+        f"stopped by SIGSTOP for {stopped['seconds_stopped']:.1f} s: the other took over after "
+        f"{seconds(stopped['seconds_until_writer'])} and wrote; resumed, its writes are "
+        f"{stopped['resumed_write']} twice, log positions {stopped['positions_after_resume']}, "
+        f"the next write is at {stopped['next_write_position']}. Commit held up before its "
+        f"append until the other had the tenant: let go, it is {stalled['stalled_write']}, log "
+        f"positions {stalled['positions_after_release']}. Files: a second process exits "
+        f"{files['second_exit']} saying {files['second_said']!r}"
+    )
 
 
 PENDING = {
     "C4": "port conformance: run `python3 scripts/check.py --tier t1` and the adapters' tests",
     "C8": "a request that hangs up: run `uv run pytest tests/e2e/test_storage_line.py -q`",
-    "C11": "two processes and the lease: slice 06",
     "C12": "chunked upload: slice 07",
     "C14": "the materialized directory: slice 08",
     "C15": "readings on record: slice 09",
@@ -965,6 +1099,8 @@ def main() -> int:
             criterion("C9", lambda: compositions_take_effect_or_stop(root))
         if wanted("C10"):
             per_composition("C10", root, describe_is_what_serves)
+        if wanted("C11"):
+            criterion("C11", lambda: several_processes(root))
         if wanted("C13"):
             criterion("C13", lambda: old_directories_read_back(root))
     for name, reason in PENDING.items():

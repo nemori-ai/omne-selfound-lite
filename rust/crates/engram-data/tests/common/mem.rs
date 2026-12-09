@@ -142,6 +142,11 @@ pub(crate) struct MemLog {
     /// An append waits for this before it lands: a test that holds it keeps
     /// the writer busy.
     pub gate: tokio::sync::Mutex<()>,
+    /// The holder whose renewals do not reach the log, as those of a
+    /// process cut off from its store would not.
+    cut_off: Mutex<Option<String>>,
+    /// How many renewals were granted.
+    pub renewals: AtomicU64,
 }
 
 /// The lease a log last granted, and whether it was given up since.
@@ -205,6 +210,23 @@ impl MemLog {
                 SystemTime::UNIX_EPOCH,
             );
         }
+    }
+
+    /// Cut the writer that holds the lease now off from the log: from here
+    /// on its renewals fail as a store that cannot be reached would fail
+    /// them, until [`Self::reconnect`].
+    pub(crate) fn cut_the_holder_off(&self) {
+        let holder = self
+            .lease
+            .lock()
+            .unwrap()
+            .as_ref()
+            .map(|granted| granted.lease.holder().to_owned());
+        *self.cut_off.lock().unwrap() = holder;
+    }
+
+    pub(crate) fn reconnect(&self) {
+        *self.cut_off.lock().unwrap() = None;
     }
 
     /// The log of another tenant than the tests' own, made when first
@@ -292,10 +314,14 @@ impl LogStore for MemLog {
         if let Some(other) = self.other(tenant) {
             return other.renew(tenant, lease, ttl).await;
         }
+        if self.cut_off.lock().unwrap().as_deref() == Some(lease.holder()) {
+            return Err(LogError::Io("the log cannot be reached".to_owned()));
+        }
         if !self.stands(lease) {
             return Err(LogError::NotWriter);
         }
         let renewed = Lease::granted(lease.holder(), lease.epoch(), SystemTime::now() + ttl);
+        self.renewals.fetch_add(1, Ordering::SeqCst);
         *self.lease.lock().unwrap() = Some(Granted {
             lease: renewed.clone(),
             released: false,

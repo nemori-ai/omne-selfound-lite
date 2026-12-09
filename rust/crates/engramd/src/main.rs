@@ -5,16 +5,24 @@
 //! table, never from a request. With no configuration at all it keeps both
 //! under a home directory (see [`engramd::home`]); `engramd token` prints the
 //! generated token, and nothing else ever does.
+//!
+//! Which backends it runs on is the deployment's composition (see
+//! [`engramd::assemble`]). On a composition whose log and state other
+//! processes can see, a second process serves the same tenants read-only
+//! and takes a tenant over when its writer is gone; on any other, a tenant
+//! one process is serving is not served by a second.
 
 use std::collections::BTreeMap;
 use std::process::ExitCode;
 use std::sync::Arc;
+use std::time::Duration;
 
 use engram_boundary::{Tokens, content::ContentState, content_router};
 use engram_data::composition::Composition;
 use engram_data::{Projector, Stores, UuidIds, Writer, WriterLimits, catch_up};
 use engram_kernel::{ActiveModel, History, Limits, Policy};
 use engram_mcp::{EngramMcp, Runtime, TenantRuntime};
+use engram_store_fs::FileLog;
 use engramd::assemble::{self, Assembled};
 use engramd::home::{self, ProcessEnv, Startup};
 use rmcp::transport::streamable_http_server::session::local::LocalSessionManager;
@@ -43,9 +51,10 @@ async fn run() -> Result<(), String> {
     match std::env::args().nth(1).as_deref() {
         Some("token") => return print_token(&startup),
         Some("rebuild-index") => return rebuild_index(&startup).await,
+        Some("import") => return import(&startup).await,
         Some(other) => {
             return Err(format!(
-                "unknown subcommand {other:?}; known: token, rebuild-index"
+                "unknown subcommand {other:?}; known: token, rebuild-index, import"
             ));
         }
         None => {}
@@ -71,6 +80,7 @@ struct Settings {
     media_bytes: u64,
     range_bytes: u64,
     keyword_index: bool,
+    writer: WriterLimits,
 }
 
 impl Settings {
@@ -93,8 +103,34 @@ impl Settings {
             media_bytes,
             range_bytes: env_u64("ENGRAM_RANGE_BYTES", DEFAULT_RANGE_BYTES)?,
             keyword_index: env_switch("ENGRAM_KEYWORD_INDEX")?.unwrap_or(true),
+            writer: writer_limits()?,
         })
     }
+}
+
+/// The writer's bounds, with the lease as long as the deployment says. The
+/// renewal interval keeps its proportion to the lease, so a tenant whose
+/// writer is gone is taken over within a lease and a third of one.
+fn writer_limits() -> Result<WriterLimits, String> {
+    let defaults = WriterLimits::default();
+    let Ok(raw) = std::env::var("ENGRAM_LEASE_SECONDS") else {
+        return Ok(defaults);
+    };
+    let seconds = raw
+        .parse::<u32>()
+        .ok()
+        .filter(|seconds| *seconds > 0)
+        .ok_or_else(|| {
+            format!(
+                "ENGRAM_LEASE_SECONDS is {raw:?}; it must be a whole number of seconds, 1 or more"
+            )
+        })?;
+    let lease = Duration::from_secs(u64::from(seconds));
+    Ok(WriterLimits {
+        lease,
+        renew: lease * 3 / 10,
+        ..defaults
+    })
 }
 
 async fn serve(startup: &Startup, tokens: &Tokens, settings: &Settings) -> Result<(), String> {
@@ -118,7 +154,7 @@ async fn serve(startup: &Startup, tokens: &Tokens, settings: &Settings) -> Resul
     };
     let composition = assemble::load(&assemble::source(&ProcessEnv, startup), minimal)?;
     let assembled = assemble::assemble(assemble::plan(&composition)?, &startup.data_root)?;
-    let limits = WriterLimits::default();
+    let limits = settings.writer;
     let tenants = tenants(&assembled, tokens, settings, limits).await?;
     let running: Vec<Arc<TenantRuntime>> = tenants.values().cloned().collect();
     let mut runtime = Runtime::new(tenants, assembled.plan.clone());
@@ -222,14 +258,29 @@ async fn tenants(
         )
         .await
         .map_err(|error| format!("cannot load tenant {tenant_id}: {error:?}"))?;
+        // A tenant another process is writing can be served here only off
+        // a log and a state that process's writes show up in.
+        if !writer.holds_lease() && !assembled.plan.shared_across_processes() {
+            return Err(format!(
+                "tenant {tenant_id} is being served by another process, and this composition \
+                 keeps its log on `{}` ({}) and its state on `{}` ({}), which one process \
+                 serves at a time",
+                assembled.plan.log.name,
+                assembled.plan.log.kind(),
+                assembled.plan.state.name,
+                assembled.plan.state.kind(),
+            ));
+        }
         // Redo: bring the state up to the log before anything is served.
         let head = catch_up(&tenant, assembled.log.as_ref(), assembled.states.as_ref())
             .await
             .map_err(|error| format!("cannot load tenant {tenant_id}: {error:?}"))?;
         assembled.settled(&tenant).await?;
-        if let Some(projector) = &projector {
-            // Startup catch-up: serve only after the side-band has folded the
-            // whole log. A failure leaves it stale rather than blocking.
+        // Startup catch-up: serve only after the side-band has folded the
+        // whole log. A failure leaves it stale rather than blocking. The
+        // side-band is the writer's to advance; a process that is not the
+        // writer reads what the writer built.
+        if let Some(projector) = projector.as_ref().filter(|_| writer.holds_lease()) {
             let _ = projector
                 .project(&tenant, assembled.log.as_ref(), &head)
                 .await;
@@ -266,6 +317,40 @@ fn env_u64(name: &str, default: u64) -> Result<u64, String> {
             .map_err(|error| format!("{name} is not a byte count: {error}")),
         Err(_) => Ok(default),
     }
+}
+
+/// Carry every tenant's log from the file backend at the data root into
+/// the log this deployment's composition names, record for record. The
+/// files are only read; what the composition's log already holds must be
+/// the same records.
+async fn import(startup: &Startup) -> Result<(), String> {
+    let tokens = home::load_tokens(&startup.tokens).map_err(|error| error.to_string())?;
+    let composition = assemble::load(
+        &assemble::source(&ProcessEnv, startup),
+        Composition::minimal(),
+    )?;
+    let assembled = assemble::assemble(assemble::plan(&composition)?, &startup.data_root)?;
+    if assembled.plan.log.kind() == "file" {
+        return Err(format!(
+            "the composition keeps its log on `{}`, a file backend: there is nothing to import \
+             into; name the composition to import into with ENGRAM_COMPOSITION",
+            assembled.plan.log.name
+        ));
+    }
+    let from = FileLog::new(startup.data_root.clone());
+    let mut seen = std::collections::BTreeSet::new();
+    for grant in tokens.grants() {
+        let tenant = grant.tenant.clone();
+        if !seen.insert(tenant.to_string()) {
+            continue;
+        }
+        let copied = engramd::import::copy_log(&tenant, &from, assembled.log.as_ref()).await?;
+        println!(
+            "{tenant:?} imported {} records into `{}`; {} were there already",
+            copied.copied, assembled.plan.log.name, copied.already
+        );
+    }
+    Ok(())
 }
 
 /// Reset every tenant's keyword index and fold the log again. A running

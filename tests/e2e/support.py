@@ -6,6 +6,7 @@ client: no in-process shortcuts, no fakes.
 
 from __future__ import annotations
 
+import atexit
 import hashlib
 import http.client
 import json
@@ -138,6 +139,9 @@ class Daemon:
             self.process.kill()
             raise RuntimeError(f"the daemon did not start: {line!r} {stderr!r}")
         self.address = line.split(" ", 1)[1]
+        # A test that fails before it stops its daemon must not leave it
+        # running: a daemon that is left renews its leases for good.
+        atexit.register(self.stop)
 
     def stop(self) -> None:
         if self.process.poll() is None:
@@ -159,6 +163,9 @@ class Mcp:
         self.token = token
         self.session: str | None = None
         self.next_id = 1
+        # How long one request may take; a test that holds a request up on
+        # purpose raises it.
+        self.timeout = 10.0
         self.initialize()
 
     def _post(self, payload: dict, *, auth: bool = True) -> tuple[int, dict, str]:
@@ -172,7 +179,7 @@ class Mcp:
         if self.session:
             headers["Mcp-Session-Id"] = self.session
             headers["MCP-Protocol-Version"] = "2025-06-18"
-        connection = http.client.HTTPConnection(self.host, self.port, timeout=10)
+        connection = http.client.HTTPConnection(self.host, self.port, timeout=self.timeout)
         connection.request("POST", "/mcp", body=json.dumps(payload), headers=headers)
         response = connection.getresponse()
         body = response.read().decode()

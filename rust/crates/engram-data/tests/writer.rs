@@ -14,6 +14,9 @@
 //!   caught up.
 //! - A writer without the tenant's lease refuses as `not_writer`; a full
 //!   queue is waited on and then refused as `writer_busy`.
+//! - The writer looks after its lease between groups: idle or busy it keeps
+//!   the tenant, a tenant whose writer is gone is taken over unasked, and a
+//!   writer that was taken over steps aside at its next renewal.
 //! - A caller that stops waiting does not take its batch back.
 //!
 //! Each test names what turns it red.
@@ -773,4 +776,153 @@ fn a_writer_that_shuts_down_gives_the_lease_up() {
     );
     assert_eq!(applied(second.write("b.md", "b", None)).position.0, 2);
     assert_eq!(first.log.epoch(), 2);
+}
+
+// --- the lease, looked after between groups --------------------------------------
+
+/// A lease and a renewal interval short enough for a test to wait through.
+fn quick() -> WriterLimits {
+    limits(|limits| {
+        limits.lease = Duration::from_millis(200);
+        limits.renew = Duration::from_millis(50);
+    })
+}
+
+/// Let the writers' tasks run for this long.
+fn pass(millis: u64) {
+    wait(async { tokio::time::sleep(Duration::from_millis(millis)).await });
+}
+
+/// Give the writers' tasks time until `holds`, for at most three seconds.
+fn until(what: &str, holds: impl Fn() -> bool) {
+    for _ in 0..300 {
+        if holds() {
+            return;
+        }
+        pass(10);
+    }
+    panic!("not within three seconds: {what}");
+}
+
+/// A writer with nothing to commit keeps the tenant. It renews its lease
+/// without being asked, so after several lease lengths of idleness another
+/// process still cannot take over, and the next write lands in the epoch
+/// the first one did. It renews once an interval, not as fast as it can.
+/// Renewing only when a batch comes, or without pause, turns this red.
+#[test]
+fn an_idle_writer_keeps_the_tenant() {
+    let started = std::time::Instant::now();
+    let first = rig_with(quick());
+    applied(first.write("a.md", "one", None));
+    let second = Rig::over(
+        Arc::clone(&first.log),
+        Arc::clone(&first.states),
+        1024,
+        quick(),
+    );
+    pass(700);
+    assert!(first.writer.holds_lease(), "the first is still the writer");
+    assert!(!second.writer.holds_lease(), "the second did not get in");
+    assert_eq!(
+        refusal(&second.write("b.md", "b", None)),
+        ErrorCode::NotWriter
+    );
+    assert_eq!(applied(first.write("a.md", "two", Some(1))).position.0, 2);
+    assert_eq!(first.log.epoch(), 1, "one grant, renewed");
+    let renewals = u128::from(first.log.renewals.load(Ordering::SeqCst));
+    let most = started.elapsed().as_millis() / 50 + 2;
+    assert!(
+        (4..=most).contains(&renewals),
+        "one renewal per 50 ms: at least 4 and at most {most}, got {renewals}"
+    );
+}
+
+/// A writer that is never idle renews all the same: writes that keep
+/// coming for several lease lengths do not let the lease run out under
+/// them. Renewing only when the queue is empty turns this red.
+#[test]
+fn a_busy_writer_keeps_the_tenant() {
+    let first = rig_with(quick());
+    let second = Rig::over(
+        Arc::clone(&first.log),
+        Arc::clone(&first.states),
+        1024,
+        quick(),
+    );
+    let started = std::time::Instant::now();
+    let mut written = 0_u64;
+    while started.elapsed() < Duration::from_millis(700) {
+        let landed = applied(first.write(&format!("busy/{written}.md"), "x", None));
+        written += 1;
+        assert_eq!(landed.position.0, written);
+    }
+    assert!(!second.writer.holds_lease(), "the second did not get in");
+    assert_eq!(first.log.epoch(), 1, "one grant, renewed under load");
+}
+
+/// A writer cut off from its store for longer than the lease loses the
+/// tenant to another process, which takes over without anyone writing to
+/// it and brings its own state up to the log first. Back in reach, the old
+/// writer learns at its next renewal that it is not the writer: it steps
+/// aside without a write having to fail first, refuses as `not_writer`, and
+/// nothing of it is in the log. Taking over only when a batch comes, or
+/// asking for the tenant back under the old grant, turns this red.
+#[test]
+fn a_writer_cut_off_past_its_lease_is_taken_over_and_steps_aside() {
+    let old = rig_with(quick());
+    applied(old.write("a.md", "one", None));
+    // Another process: the same log, a state of its own.
+    let new = Rig::over(
+        Arc::clone(&old.log),
+        Arc::new(MemStates::default()),
+        1024,
+        quick(),
+    );
+    assert!(!new.writer.holds_lease());
+    // A write the other process's state has not folded.
+    applied(old.write("a.md", "two", Some(1)));
+    assert_eq!(new.view().watermark().0, 1);
+
+    old.log.cut_the_holder_off();
+    until("the other process takes the tenant over", || {
+        new.writer.holds_lease()
+    });
+    assert_eq!(old.log.epoch(), 2, "a takeover is a new epoch");
+    assert_eq!(
+        new.view().watermark().0,
+        2,
+        "the new writer redid its state before anything was asked of it"
+    );
+
+    old.log.reconnect();
+    until("the old writer learns it was taken over", || {
+        !old.writer.holds_lease()
+    });
+    assert_eq!(refusal(&old.write("b.md", "b", None)), ErrorCode::NotWriter);
+    pass(300);
+    assert!(new.writer.holds_lease(), "the new writer keeps the tenant");
+    assert!(!old.writer.holds_lease());
+    assert_eq!(old.log.epoch(), 2, "the old writer did not get it back");
+    assert_eq!(
+        positions(&new),
+        [1, 2],
+        "nothing of the old writer's landed after it was cut off"
+    );
+    assert_eq!(applied(new.write("b.md", "b", None)).position.0, 3);
+}
+
+/// A renewal that fails is not a lost lease. A writer cut off from its
+/// store while nobody else asks for the tenant is still the writer when it
+/// is back, in the same epoch, even though the lease ran out meanwhile.
+/// Giving the tenant up at the first failed renewal turns this red.
+#[test]
+fn a_failed_renewal_alone_does_not_cost_the_tenant() {
+    let only = rig_with(quick());
+    applied(only.write("a.md", "one", None));
+    only.log.cut_the_holder_off();
+    pass(500);
+    assert!(only.writer.holds_lease());
+    only.log.reconnect();
+    assert_eq!(applied(only.write("a.md", "two", Some(1))).position.0, 2);
+    assert_eq!(only.log.epoch(), 1);
 }

@@ -381,7 +381,7 @@ fn each_adapter_declares_what_its_roles_require() {
     let expected: [(&str, &[Role], bool); 3] = [
         ("file", &[Role::Log, Role::State, Role::Content], false),
         ("sqlite", &[Role::Log, Role::State], true),
-        ("tantivy", &[Role::Sideband], false),
+        ("tantivy", &[Role::Sideband], true),
     ];
     for (declaration, (kind, roles, shared)) in adapters().iter().zip(expected) {
         assert_eq!(declaration.kind, kind);
