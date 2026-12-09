@@ -4,6 +4,8 @@
 //! its own I/O stays off the caller's thread. The log role stores sealed
 //! records and does not look inside them.
 
+use std::time::{Duration, SystemTime};
+
 use async_trait::async_trait;
 use engram_contract::{OperationId, Path, Position, TenantId};
 
@@ -17,6 +19,63 @@ pub enum LogError {
     Io(String),
     Corrupt(String),
     Maintenance(String),
+    /// The lease shown is not the tenant's lease: it was released, or
+    /// another holder took the tenant over. Nothing was written.
+    NotWriter,
+}
+
+/// Why a lease was not granted.
+#[derive(Debug)]
+pub enum AcquireError {
+    /// Another holder has the tenant's lease until `expires`.
+    Held {
+        expires: SystemTime,
+    },
+    Log(LogError),
+}
+
+/// A writer's lease on one tenant's log: who holds it, in which epoch, and
+/// until when. A tenant has at most one lease at a time and its epoch only
+/// grows, so a record lands only from the holder of the newest epoch. The
+/// clock decides when a lease may be taken over and never orders anything.
+///
+/// A lease is what [`LogStore::acquire`] answers; an append cannot be asked
+/// for without one.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Lease {
+    holder: String,
+    epoch: u64,
+    expires: SystemTime,
+}
+
+impl Lease {
+    /// The lease a log backend grants. Only a backend's `acquire` and
+    /// `renew` make one.
+    pub fn granted(holder: &str, epoch: u64, expires: SystemTime) -> Self {
+        Self {
+            holder: holder.to_owned(),
+            epoch,
+            expires,
+        }
+    }
+
+    pub fn holder(&self) -> &str {
+        &self.holder
+    }
+
+    pub fn epoch(&self) -> u64 {
+        self.epoch
+    }
+
+    pub fn expires(&self) -> SystemTime {
+        self.expires
+    }
+
+    /// Whether this is the same grant as `other`: the same holder in the
+    /// same epoch. A renewal moves the expiry and stays the same grant.
+    pub fn same_grant(&self, other: &Self) -> bool {
+        self.epoch == other.epoch && self.holder == other.holder
+    }
 }
 
 #[derive(Debug)]
@@ -50,19 +109,43 @@ pub enum LoadError {
     Maintenance(String),
 }
 
-/// A held writer lock. Releasing is the implementation's business; dropping
-/// the guard must release it.
-pub trait WriteLock: Send {}
-
 /// The append-only log. Appending is the commit point.
 #[async_trait]
 pub trait LogStore: Send + Sync {
+    /// The position of the last record. Bytes of an append that never
+    /// landed whole are not counted.
     async fn head(&self, tenant: &TenantId) -> Result<Position, LogError>;
+    /// Take the tenant's lease for `holder`. Granted when nobody holds one,
+    /// when the one held has expired, or when it was released; each of those
+    /// starts a new epoch. The holder of an unexpired lease gets that lease
+    /// back unchanged. A grant leaves the log ending in a whole record.
+    async fn acquire(
+        &self,
+        tenant: &TenantId,
+        holder: &str,
+        ttl: Duration,
+    ) -> Result<Lease, AcquireError>;
+    /// Move the lease's expiry to `ttl` from now. The epoch stays. A lease
+    /// that expired and that nobody took over can still be renewed.
+    async fn renew(
+        &self,
+        tenant: &TenantId,
+        lease: &Lease,
+        ttl: Duration,
+    ) -> Result<Lease, LogError>;
+    /// Give the lease up. The epoch stays; the next grant starts a new one.
+    /// Releasing what is not held by anyone changes nothing.
+    async fn release(&self, tenant: &TenantId, lease: &Lease) -> Result<(), LogError>;
     /// Append the records after `expected`, all of them or none. Their
     /// positions follow `expected` without a gap. Returns the new head.
+    ///
+    /// The lease is checked in the same storage operation that lands the
+    /// records: under a lease that is not the tenant's, nothing lands and
+    /// the answer is [`LogError::NotWriter`].
     async fn append(
         &self,
         tenant: &TenantId,
+        lease: &Lease,
         expected: Position,
         records: &[SealedRecord],
     ) -> Result<Position, LogError>;
@@ -80,9 +163,6 @@ pub trait LogStore: Send + Sync {
         tenant: &TenantId,
         operation: &OperationId,
     ) -> Result<Option<Position>, LogError>;
-    async fn repair_tail(&self, tenant: &TenantId) -> Result<Position, LogError>;
-    /// Take the per-tenant writer lock. Held across the whole submit.
-    async fn write_lock(&self, tenant: &TenantId) -> Result<Box<dyn WriteLock>, LogError>;
 }
 
 /// The content role: bytes addressed by digest, written once, read back and

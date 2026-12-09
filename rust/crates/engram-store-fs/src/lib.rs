@@ -1,9 +1,17 @@
 //! File-directory implementations of the log, state and content ports.
 //!
-//! Layout per tenant: `<root>/<tenant>/log.jsonl`, `log.lock`, `state.json`.
-//! Appends are whole lines plus one `sync_all`; the tail is repaired under the
-//! writer lock. Current state lives in memory; `state.json` is its checkpoint,
-//! written to a temporary file and renamed, never on the commit path.
+//! Layout per tenant: `<root>/<tenant>/log.jsonl`, `log.lock`, `log.lease`,
+//! `state.json`. Appends are whole lines plus one `sync_all`; the tail is
+//! repaired by the lease holder. Current state lives in memory; `state.json`
+//! is its checkpoint, written to a temporary file and renamed, never on the
+//! commit path.
+//!
+//! The writer's lease is an exclusive lock on `log.lock`, held for as long
+//! as the lease is, plus the epoch in `log.lease`. The lock is what keeps a
+//! second process out, and the operating system drops it when its holder
+//! dies; the epoch only grows, across holders and across restarts. A lease
+//! another process holds cannot be taken over while that process lives,
+//! whatever its expiry says: this backend serves one process.
 //!
 //! A record is a complete line: a trailing segment with no newline is a torn
 //! append that never committed, and no read counts it. A format-1 line is the
@@ -25,14 +33,14 @@ use std::io::{Read, Seek, SeekFrom, Write as _};
 use std::ops::Bound;
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex, PoisonError};
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use async_trait::async_trait;
 use engram_contract::{Digest, OperationId, Position, TenantId};
 use engram_data::offset;
 use engram_data::ports::{
-    Applied, ContentError, ContentStore, Direction, KeyRange, LogError, LogStore, StateError,
-    StateStore, StateView, Write, WriteLock,
+    AcquireError, Applied, ContentError, ContentStore, Direction, KeyRange, Lease, LogError,
+    LogStore, StateError, StateStore, StateView, Write,
 };
 use engram_data::seal::SealedRecord;
 use fs2::FileExt;
@@ -86,6 +94,70 @@ struct LogFiles {
     /// Per tenant log file: what is known about its lines. Each table has
     /// its own lock, so one tenant's append never holds up another's read.
     tables: Mutex<HashMap<PathBuf, Arc<Mutex<LineTable>>>>,
+    /// The leases held through this handle, by tenant directory.
+    leases: Mutex<HashMap<PathBuf, HeldLease>>,
+}
+
+/// A lease held through this handle. The lock on `log.lock` lives exactly
+/// as long as this does.
+#[derive(Debug)]
+struct HeldLease {
+    lease: Lease,
+    lock: File,
+}
+
+/// Whether a lease on disk is held or was given up.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Standing {
+    Held,
+    Released,
+}
+
+/// `log.lease` as it is written.
+#[derive(Default, Serialize, Deserialize)]
+struct LeaseFile {
+    epoch: u64,
+    holder: String,
+    /// When the lease runs out, in milliseconds since the Unix epoch.
+    expires_ms: u64,
+    released: bool,
+}
+
+impl LeaseFile {
+    /// What the tenant's lease file says. A file that is missing or does not
+    /// parse says nothing: no lease was ever granted that left a trace.
+    fn read(dir: &std::path::Path) -> Self {
+        fs::read(dir.join("log.lease"))
+            .ok()
+            .and_then(|bytes| serde_json::from_slice(&bytes).ok())
+            .unwrap_or_default()
+    }
+
+    /// Replace the tenant's lease file: a temporary file, synced, renamed.
+    fn write(dir: &std::path::Path, lease: &Lease, standing: Standing) -> Result<(), LogError> {
+        let since_epoch = lease
+            .expires()
+            .duration_since(UNIX_EPOCH)
+            .unwrap_or_default();
+        let file = Self {
+            epoch: lease.epoch(),
+            holder: lease.holder().to_owned(),
+            expires_ms: u64::try_from(since_epoch.as_millis()).unwrap_or(u64::MAX),
+            released: standing == Standing::Released,
+        };
+        let bytes = serde_json::to_vec(&file).expect("a lease file is serializable");
+        let staging = dir.join(format!("log.lease.tmp-{}", uuid::Uuid::new_v4()));
+        {
+            let mut staged = File::create(&staging).map_err(log_io)?;
+            staged.write_all(&bytes).map_err(log_io)?;
+            staged.sync_all().map_err(log_io)?;
+        }
+        fs::rename(&staging, dir.join("log.lease")).map_err(log_io)
+    }
+
+    fn expires(&self) -> SystemTime {
+        UNIX_EPOCH + Duration::from_millis(self.expires_ms)
+    }
 }
 
 /// What is known about the complete lines of one log file.
@@ -247,10 +319,22 @@ impl LogFiles {
     fn append(
         &self,
         tenant: &TenantId,
+        lease: &Lease,
         expected: &Position,
         records: &[SealedRecord],
     ) -> Result<Position, LogError> {
-        self.ensure_dir(tenant)?;
+        let dir = self.ensure_dir(tenant)?;
+        // The leases stay locked until the records are synced: the check and
+        // the append are one step to anyone else asking for the lease.
+        let leases = self.leases.lock().unwrap_or_else(PoisonError::into_inner);
+        if !leases
+            .get(&dir)
+            .is_some_and(|held| held.lease.same_grant(lease))
+        {
+            return Err(LogError::NotWriter);
+        }
+        // A torn tail left by an append that failed is dropped first.
+        self.repair_tail(tenant)?;
         let path = self.log_path(tenant)?;
         // Create the file, so the table below has something to open.
         OpenOptions::new()
@@ -444,18 +528,101 @@ impl LogFiles {
         Ok(Position::from(repaired.unwrap_or(0)))
     }
 
-    fn write_lock(&self, tenant: &TenantId) -> Result<Box<dyn WriteLock>, LogError> {
-        let dir = self.ensure_dir(tenant)?;
-        let path = dir.join("log.lock");
+    /// The lock file's handle, exclusively locked, or `None` when another
+    /// handle or another process holds the lock.
+    fn lock(dir: &std::path::Path) -> Result<Option<File>, LogError> {
         let file = OpenOptions::new()
             .create(true)
             .truncate(false)
             .read(true)
             .write(true)
-            .open(&path)
+            .open(dir.join("log.lock"))
             .map_err(log_io)?;
-        file.lock_exclusive().map_err(log_io)?;
-        Ok(Box::new(FileLock { _file: file }))
+        match file.try_lock_exclusive() {
+            Ok(()) => Ok(Some(file)),
+            Err(error) if error.kind() == fs2::lock_contended_error().kind() => Ok(None),
+            Err(error) => Err(log_io(error)),
+        }
+    }
+
+    fn acquire(
+        &self,
+        tenant: &TenantId,
+        holder: &str,
+        ttl: Duration,
+    ) -> Result<Lease, AcquireError> {
+        let dir = self.ensure_dir(tenant).map_err(AcquireError::Log)?;
+        let now = SystemTime::now();
+        let mut leases = self.leases.lock().unwrap_or_else(PoisonError::into_inner);
+        let lock = match leases.remove(&dir) {
+            Some(held) if held.lease.expires() > now => {
+                // Unexpired: the holder's own lease as it is, a refusal to
+                // anyone else.
+                let lease = held.lease.clone();
+                leases.insert(dir, held);
+                return if lease.holder() == holder {
+                    Ok(lease)
+                } else {
+                    Err(AcquireError::Held {
+                        expires: lease.expires(),
+                    })
+                };
+            }
+            // Expired, the holder's own or another's: the lock carries over
+            // into the new epoch.
+            Some(held) => held.lock,
+            None => match Self::lock(&dir).map_err(AcquireError::Log)? {
+                Some(lock) => lock,
+                None => {
+                    return Err(AcquireError::Held {
+                        expires: LeaseFile::read(&dir).expires().max(now),
+                    });
+                }
+            },
+        };
+        let lease = Lease::granted(holder, LeaseFile::read(&dir).epoch + 1, now + ttl);
+        LeaseFile::write(&dir, &lease, Standing::Held).map_err(AcquireError::Log)?;
+        // The new holder starts from a log that ends in a whole record.
+        self.repair_tail(tenant).map_err(AcquireError::Log)?;
+        leases.insert(
+            dir,
+            HeldLease {
+                lease: lease.clone(),
+                lock,
+            },
+        );
+        Ok(lease)
+    }
+
+    fn renew(&self, tenant: &TenantId, lease: &Lease, ttl: Duration) -> Result<Lease, LogError> {
+        let dir = self.tenant_dir(tenant)?;
+        let mut leases = self.leases.lock().unwrap_or_else(PoisonError::into_inner);
+        let Some(held) = leases
+            .get_mut(&dir)
+            .filter(|held| held.lease.same_grant(lease))
+        else {
+            return Err(LogError::NotWriter);
+        };
+        let renewed = Lease::granted(lease.holder(), lease.epoch(), SystemTime::now() + ttl);
+        LeaseFile::write(&dir, &renewed, Standing::Held)?;
+        held.lease = renewed.clone();
+        Ok(renewed)
+    }
+
+    fn release(&self, tenant: &TenantId, lease: &Lease) -> Result<(), LogError> {
+        let dir = self.tenant_dir(tenant)?;
+        let mut leases = self.leases.lock().unwrap_or_else(PoisonError::into_inner);
+        match leases.get(&dir) {
+            // Nobody holds a lease through this handle: nothing to release.
+            None => Ok(()),
+            Some(held) if held.lease.same_grant(lease) => {
+                LeaseFile::write(&dir, lease, Standing::Released)?;
+                // Dropping the entry drops the lock.
+                leases.remove(&dir);
+                Ok(())
+            }
+            Some(_) => Err(LogError::NotWriter),
+        }
     }
 }
 
@@ -465,6 +632,7 @@ impl FileLog {
             files: Arc::new(LogFiles {
                 root: root.into(),
                 tables: Mutex::new(HashMap::new()),
+                leases: Mutex::new(HashMap::new()),
             }),
         }
     }
@@ -480,27 +648,58 @@ impl FileLog {
     }
 }
 
-struct FileLock {
-    _file: File,
-}
-
-impl WriteLock for FileLock {}
-
 #[async_trait]
 impl LogStore for FileLog {
     async fn head(&self, tenant: &TenantId) -> Result<Position, LogError> {
         self.run(tenant, LogFiles::head).await
     }
 
+    async fn acquire(
+        &self,
+        tenant: &TenantId,
+        holder: &str,
+        ttl: Duration,
+    ) -> Result<Lease, AcquireError> {
+        let files = Arc::clone(&self.files);
+        let tenant = tenant.clone();
+        let holder = holder.to_owned();
+        off_thread(
+            |lost| AcquireError::Log(LogError::Io(lost)),
+            move || files.acquire(&tenant, &holder, ttl),
+        )
+        .await
+    }
+
+    async fn renew(
+        &self,
+        tenant: &TenantId,
+        lease: &Lease,
+        ttl: Duration,
+    ) -> Result<Lease, LogError> {
+        let lease = lease.clone();
+        self.run(tenant, move |files, tenant| {
+            files.renew(tenant, &lease, ttl)
+        })
+        .await
+    }
+
+    async fn release(&self, tenant: &TenantId, lease: &Lease) -> Result<(), LogError> {
+        let lease = lease.clone();
+        self.run(tenant, move |files, tenant| files.release(tenant, &lease))
+            .await
+    }
+
     async fn append(
         &self,
         tenant: &TenantId,
+        lease: &Lease,
         expected: Position,
         records: &[SealedRecord],
     ) -> Result<Position, LogError> {
+        let lease = lease.clone();
         let records = records.to_vec();
         self.run(tenant, move |files, tenant| {
-            files.append(tenant, &expected, &records)
+            files.append(tenant, &lease, &expected, &records)
         })
         .await
     }
@@ -527,14 +726,6 @@ impl LogStore for FileLog {
             files.position_of(tenant, &operation)
         })
         .await
-    }
-
-    async fn repair_tail(&self, tenant: &TenantId) -> Result<Position, LogError> {
-        self.run(tenant, LogFiles::repair_tail).await
-    }
-
-    async fn write_lock(&self, tenant: &TenantId) -> Result<Box<dyn WriteLock>, LogError> {
-        self.run(tenant, LogFiles::write_lock).await
     }
 }
 

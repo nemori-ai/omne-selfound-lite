@@ -12,12 +12,13 @@
 mod common;
 
 use std::sync::{Arc, Mutex};
+use std::time::Duration;
 
 use common::mem::wait;
 use engram_contract::{ItemId, OperationId, Position, Receipt, TenantId, Version};
 use engram_data::ports::{
-    CandidatePage, IndexError, IndexMark, IndexOp, KeywordIndex, KeywordQuery, LogError, LogStore,
-    WriteLock,
+    AcquireError, CandidatePage, IndexError, IndexMark, IndexOp, KeywordIndex, KeywordQuery, Lease,
+    LogError, LogStore,
 };
 use engram_data::project::{Projector, Readiness, readiness};
 use engram_data::record::LogRecord;
@@ -81,9 +82,6 @@ impl KeywordIndex for FakeIndex {
     }
 }
 
-struct NoLock;
-impl WriteLock for NoLock {}
-
 struct FakeLog {
     records: Vec<LogRecord>,
 }
@@ -93,13 +91,28 @@ impl LogStore for FakeLog {
     async fn head(&self, _tenant: &TenantId) -> Result<Position, LogError> {
         Ok(Position::from(u64::try_from(self.records.len()).unwrap()))
     }
+    async fn acquire(
+        &self,
+        _t: &TenantId,
+        _holder: &str,
+        _ttl: Duration,
+    ) -> Result<Lease, AcquireError> {
+        unimplemented!("the projector never writes")
+    }
+    async fn renew(&self, _t: &TenantId, _l: &Lease, _ttl: Duration) -> Result<Lease, LogError> {
+        unimplemented!("the projector never writes")
+    }
+    async fn release(&self, _t: &TenantId, _l: &Lease) -> Result<(), LogError> {
+        unimplemented!("the projector never writes")
+    }
     async fn append(
         &self,
         _t: &TenantId,
+        _l: &Lease,
         _e: Position,
         _r: &[SealedRecord],
     ) -> Result<Position, LogError> {
-        unimplemented!("the projector never appends")
+        unimplemented!("the projector never writes")
     }
     async fn read(
         &self,
@@ -121,12 +134,6 @@ impl LogStore for FakeLog {
         _o: &OperationId,
     ) -> Result<Option<Position>, LogError> {
         Ok(None)
-    }
-    async fn repair_tail(&self, tenant: &TenantId) -> Result<Position, LogError> {
-        self.head(tenant).await
-    }
-    async fn write_lock(&self, _tenant: &TenantId) -> Result<Box<dyn WriteLock>, LogError> {
-        Ok(Box::new(NoLock))
     }
 }
 

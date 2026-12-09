@@ -86,7 +86,7 @@ fn two_envelopes_in_one_record_keep_their_own_attribution() {
     let rig = Rig::new();
     let envelope = |at: &str, who: &str| Envelope {
         kind: MutationKind::TextPut,
-        item_id: item_id(&rig.committer.mint_item_id()),
+        item_id: item_id(&rig.writer.mint_item_id()),
         path: path(at),
         payload: Payload::Text {
             body: format!("by {who}"),
@@ -95,8 +95,7 @@ fn two_envelopes_in_one_record_keep_their_own_attribution() {
         based_on: None,
         attribution: attribution(who, &format!("intent of {who}")),
     };
-    let result = wait(rig.committer.submit(
-        &tenant(),
+    let result = wait(rig.writer.submit(
         None,
         &Batch {
             envelopes: vec![envelope("a.md", "alice"), envelope("b.md", "bob")],
@@ -374,8 +373,7 @@ fn one_record_can_carry_two_versions_of_one_item() {
         None,
         "tool:text_append",
     );
-    let receipt = applied(wait(rig.committer.submit(
-        &tenant(),
+    let receipt = applied(wait(rig.writer.submit(
         None,
         &Batch {
             envelopes: vec![write, append],

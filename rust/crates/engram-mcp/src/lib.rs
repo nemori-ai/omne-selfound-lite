@@ -19,8 +19,8 @@ use engram_contract::{
 use engram_data::describe::{Wiring, describe};
 use engram_data::lineage::item_lineage;
 use engram_data::{
-    Address, Committer, KeywordRequest, LiteralQuery, LogStore, Projector, ReadError, Source,
-    StateStore, StateView, list_items, list_versions, read_media_range, read_text_range,
+    Address, KeywordRequest, LiteralQuery, LogStore, Projector, ReadError, Source, StateStore,
+    StateView, Writer, list_items, list_versions, read_media_range, read_text_range,
     search_keyword, search_literal, stat_media,
 };
 use engram_kernel::{
@@ -35,9 +35,9 @@ use rmcp::model::{
 use rmcp::{RoleServer, ServerHandler};
 use serde_json::{Value, json};
 
-/// One tenant's services. A committer is tenant-scoped by construction.
+/// One tenant's services. A writer is tenant-scoped by construction.
 pub struct TenantRuntime {
-    pub committer: Committer,
+    pub writer: Writer,
     /// The tenant's current state. Every read opens one view of it.
     pub states: Arc<dyn StateStore>,
     /// The tenant's log, for reading the values of past versions.
@@ -49,7 +49,7 @@ pub struct TenantRuntime {
 impl std::fmt::Debug for TenantRuntime {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("TenantRuntime")
-            .field("committer", &self.committer)
+            .field("writer", &self.writer)
             .field("projector", &self.projector)
             .finish_non_exhaustive()
     }
@@ -207,7 +207,7 @@ impl EngramMcp {
         match verb {
             Verb::Write => {
                 let write = write_of(tool, arguments)?;
-                commit_one(&runtime, &tenant, &principal.subject, tool, write).await
+                commit_one(&runtime, &principal.subject, tool, write).await
             }
             Verb::Read => self.read(&runtime, principal, tool, arguments).await,
         }
@@ -321,7 +321,7 @@ impl EngramMcp {
         source: &Source<'_>,
         at_least: Option<&engram_contract::Position>,
     ) -> Result<engram_contract::DescribeResult, ReadError> {
-        let model_limits = &runtime.committer.model().limits;
+        let model_limits = &runtime.writer.model().limits;
         let limits = ServiceLimits {
             text_body_bytes: model_limits.text_body_bytes,
             media_bytes: model_limits.media_bytes,
@@ -606,14 +606,13 @@ struct Write {
 /// coordinator. The coordinator's answer travels back unchanged.
 async fn commit_one(
     runtime: &TenantRuntime,
-    tenant: &engram_contract::TenantId,
     subject: &str,
     tool: &str,
     write: Write,
 ) -> Result<Value, BoundaryError> {
     let envelope = Envelope {
         kind: write.kind,
-        item_id: ItemId::try_from(runtime.committer.mint_item_id())
+        item_id: ItemId::try_from(runtime.writer.mint_item_id())
             .map_err(|error| BoundaryError::InvalidRequest(error.to_string()))?,
         path: write.path,
         payload: write.payload,
@@ -621,9 +620,8 @@ async fn commit_one(
         attribution: attribution(subject, tool),
     };
     let result = runtime
-        .committer
+        .writer
         .submit(
-            tenant,
             write.operation_id,
             &Batch {
                 envelopes: vec![envelope],

@@ -21,8 +21,9 @@ pub mod record;
 pub mod seal;
 pub mod search;
 pub mod state;
+pub mod writer;
 
-pub use commit::{Committer, IdSource, UuidIds};
+pub use commit::{IdSource, UuidIds};
 pub use fold::{FoldError, catch_up, fold};
 pub use locate::{Address, Located, locate};
 pub use overlay::Overlay;
@@ -30,7 +31,7 @@ pub use passage::{MAX_PASSAGE_BYTES, Passage, passages};
 pub use ports::{
     Candidate, CandidatePage, Fingerprint, IndexError, IndexMark, IndexOp, KeywordIndex,
     KeywordQuery, LoadError, LogError, LogStore, PassageDoc, StateError, StateStore, StateView,
-    Write, WriteLock,
+    Write,
 };
 pub use project::{PROJECT_BATCH, Projector, Readiness, readiness};
 pub use read::{
@@ -43,3 +44,4 @@ pub use search::{
     KeywordRequest, LiteralQuery, MAX_BACKFILL_ROUNDS, search_keyword, search_literal,
 };
 pub use state::{Change, ItemEntry, ItemKind, PathEntry, StoredMedia, VersionRow};
+pub use writer::{Stores, Writer, WriterLimits};

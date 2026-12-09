@@ -36,6 +36,8 @@ const CONTENT: &str = "http://127.0.0.1:9";
 struct FakeIndex {
     mark: Mutex<Option<IndexMark>>,
     failing: Mutex<bool>,
+    /// How many applies took effect.
+    applied: Mutex<u64>,
 }
 
 impl FakeIndex {
@@ -65,6 +67,7 @@ impl KeywordIndex for FakeIndex {
             return Err(IndexError::Io("injected".to_owned()));
         }
         *self.mark.lock().unwrap() = Some(mark.clone());
+        *self.applied.lock().unwrap() += 1;
         Ok(())
     }
     async fn reset(&self, _tenant: &TenantId, fingerprint: &str) -> Result<(), IndexError> {
@@ -425,4 +428,56 @@ fn a_view_not_reached_yet_is_not_caught_up() {
         ask(&store, None, Some(CONTENT), Some(&Position::from(2u64))).unwrap(),
         DescribeResult::Served { .. }
     ));
+}
+
+/// The writer advances the keyword side-band once per group, to the group's
+/// last position, after the group is durable. An index that does not
+/// advance does not undo the group: every receipt of it carries the warning
+/// and the records stay. Leaving the side-band out of the commit, or
+/// advancing it once per batch, turns this red.
+#[test]
+fn the_writer_advances_the_side_band_once_per_group() {
+    let index = Arc::new(FakeIndex::default());
+    let rig = Rig::indexed(Arc::new(Projector::new(Arc::<FakeIndex>::clone(&index))));
+    let group = |names: [&str; 3]| {
+        rig.together(
+            names
+                .iter()
+                .map(|name| (None, rig.text(name, "body", None)))
+                .collect(),
+        )
+    };
+    let warnings = |answers: &[engram_contract::SubmitResult]| -> Vec<Vec<String>> {
+        answers
+            .iter()
+            .map(|answer| match answer {
+                engram_contract::SubmitResult::Applied { receipt } => receipt
+                    .warnings
+                    .iter()
+                    .map(|warning| warning.code.to_string())
+                    .collect(),
+                other => panic!("expected applied, got {other:?}"),
+            })
+            .collect()
+    };
+
+    let landed = group(["a.md", "b.md", "c.md"]);
+    assert_eq!(warnings(&landed), vec![Vec::<String>::new(); 3]);
+    assert_eq!(
+        *index.applied.lock().unwrap(),
+        1,
+        "one advance for the group"
+    );
+    let mark = index.mark.lock().unwrap().clone().unwrap();
+    assert_eq!(mark.watermark.0, 3, "through the group's last position");
+
+    *index.failing.lock().unwrap() = true;
+    let behind = group(["d.md", "e.md", "f.md"]);
+    assert_eq!(
+        warnings(&behind),
+        vec![vec!["index_behind".to_owned()]; 3],
+        "the group stands and says the index is behind"
+    );
+    assert_eq!(rig.log.len(), 6);
+    assert_eq!(rig.view().watermark().0, 6);
 }

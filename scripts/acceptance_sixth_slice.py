@@ -12,6 +12,7 @@ counted as passing.
     C3   a slow write does not hold up a read on another connection
     C6   a process killed between the log append and the state apply comes
          back with that write readable
+    C7   writes that arrive together all land, at positions in a row
     C13  a data directory an earlier program wrote reads back as recorded
 
 Usage:
@@ -99,6 +100,9 @@ SCALES = (250, 1000, 2500)
 TIMED_WRITES = 50
 COST_LIMIT = 2.0
 CRASH_SEED = 20
+AT_ONCE = 32
+RATE_CLIENTS = 4
+RATE_SECONDS = 3.0
 SEEDED_ITEMS = 1000
 READ_SECONDS = 6.0
 IDLE_SECONDS = 2.0
@@ -409,6 +413,69 @@ def per_composition(
         not_run(name, f"the {composition} composition is not built yet")
 
 
+# --- C7: writes that arrive together ------------------------------------------
+
+
+def writes_at_once(root: pathlib.Path) -> tuple[bool, str]:
+    """32 connections each send one write at the same moment."""
+    daemon = Daemon(root)
+    try:
+        clients = [Mcp(daemon.address) for _ in range(AT_ONCE)]
+        start = threading.Barrier(AT_ONCE)
+        answers: list[dict] = [{} for _ in range(AT_ONCE)]
+
+        def write_once(slot: int) -> None:
+            start.wait()
+            answers[slot] = clients[slot].call(
+                "text_write", {"path": f"together/{slot:02d}.md", "body": f"write {slot}"}
+            )
+
+        threads = [threading.Thread(target=write_once, args=(slot,)) for slot in range(AT_ONCE)]
+        for thread in threads:
+            thread.start()
+        for thread in threads:
+            thread.join()
+        applied = [answer for answer in answers if answer.get("outcome") == "applied"]
+        positions = sorted(answer["receipt"]["position"] for answer in applied)
+        items = {answer["receipt"]["item_id"] for answer in applied}
+
+        # How many writes a few clients get through, for the record.
+        stop = time.monotonic() + RATE_SECONDS
+        landed = [0] * RATE_CLIENTS
+
+        def keep_writing(slot: int) -> None:
+            while time.monotonic() < stop:
+                clients[slot].call(
+                    "text_write", {"path": f"rate/{slot}.md", "body": f"{landed[slot]}"}
+                )
+                landed[slot] += 1
+
+        threads = [
+            threading.Thread(target=keep_writing, args=(slot,)) for slot in range(RATE_CLIENTS)
+        ]
+        for thread in threads:
+            thread.start()
+        for thread in threads:
+            thread.join()
+    finally:
+        daemon.stop()
+    logged = log_positions(root)
+    holds = (
+        len(applied) == AT_ONCE
+        and positions == list(range(1, AT_ONCE + 1))
+        and len(items) == AT_ONCE
+        and logged == list(range(1, len(logged) + 1))
+    )
+    return holds, (
+        f"{AT_ONCE} connections wrote at once: {len(applied)} applied, positions "
+        f"{positions[0] if positions else None}..{positions[-1] if positions else None} "
+        f"in a row {positions == list(range(1, AT_ONCE + 1))}, {len(items)} receipts with their "
+        f"own item; then {RATE_CLIENTS} clients landed {sum(landed)} writes in "
+        f"{RATE_SECONDS:g} s ({sum(landed) / RATE_SECONDS:.0f} per second; the start commit "
+        f"did 11); log positions 1..{len(logged)} contiguous; file composition"
+    )
+
+
 # --- C13: old data directories ------------------------------------------------
 
 
@@ -439,8 +506,7 @@ def old_directories_read_back(root: pathlib.Path) -> tuple[bool, str]:
 PENDING = {
     "C4": "port conformance on both backends: slice 04",
     "C5": "the same answers on both compositions: slice 04",
-    "C7": "group commit: slice 03",
-    "C8": "a request that hangs up: slice 03",
+    "C8": "a request that hangs up: run `uv run pytest tests/e2e/test_storage_line.py -q`",
     "C9": "compositions and their refusals: slice 05",
     "C10": "a self-description that names providers: slice 05",
     "C11": "two processes and the lease: slice 06",
@@ -472,6 +538,8 @@ def main() -> int:
             criterion("C3", lambda: slow_writes_do_not_hold_up_reads(root))
         if wanted("C6"):
             per_composition("C6", root, killed_after_append)
+        if wanted("C7"):
+            criterion("C7", lambda: writes_at_once(root / "c7"))
         if wanted("C13"):
             criterion("C13", lambda: old_directories_read_back(root))
     for name, reason in PENDING.items():

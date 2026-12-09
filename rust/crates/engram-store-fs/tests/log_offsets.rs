@@ -16,7 +16,7 @@ use std::fs::OpenOptions;
 use std::path::Path as FsPath;
 
 use engram_contract::{Position, Receipt, TenantId};
-use engram_data::ports::LogStore;
+use engram_data::ports::{Lease, LogStore};
 use engram_data::record::LogRecord;
 use engram_data::seal::seal;
 use engram_store_fs::FileLog;
@@ -34,6 +34,18 @@ fn wait<F: Future>(future: F) -> F::Output {
 
 fn tenant() -> TenantId {
     TenantId::try_from("tenant-a").unwrap()
+}
+
+/// The tenant's lease through this handle: taken when the handle does not
+/// hold it yet, the same one back when it does.
+fn lease(log: &FileLog) -> Lease {
+    wait(log.acquire(&tenant(), "a-writer", std::time::Duration::from_secs(60))).unwrap()
+}
+
+/// Give the lease up, so another handle can write the way the next process
+/// would.
+fn hand_over(log: &FileLog) {
+    wait(log.release(&tenant(), &lease(log))).unwrap();
 }
 
 /// A valid record at `position` whose operation id names it, so a test can
@@ -67,6 +79,7 @@ fn append(log: &FileLog, count: u64) {
         let position = head.0 + 1;
         wait(log.append(
             &tenant(),
+            &lease(log),
             head,
             &[seal(&record(
                 position,
@@ -124,8 +137,10 @@ fn records_appended_after_a_read_are_seen() {
     append(&log, 4);
     assert_every_window(&log, 9);
 
-    // Another handle on the same directory appends; this one still sees it.
+    // Another handle on the same directory appends, once it has the lease;
+    // this one still sees it.
     let other = FileLog::new(dir.path());
+    hand_over(&log);
     append(&other, 3);
     assert_every_window(&log, 12);
 }
@@ -211,6 +226,7 @@ fn lines_reordered_in_a_file_of_the_same_length_are_not_read_by_old_offsets() {
     for position in 1..=6 {
         wait(log.append(
             &tenant(),
+            &lease(&log),
             Position::from(position - 1),
             &[seal(&record(position, 10))],
         ))
@@ -268,26 +284,30 @@ fn a_record_reads_by_its_offset_past_a_damaged_earlier_line() {
 }
 
 /// An append never lands behind a torn line: the two would fuse into one
-/// corrupt record. The writer repairs the tail first; an append that finds
-/// one anyway is refused. Letting the append through turns this red.
+/// corrupt record. The lease holder is the only writer, so bytes after the
+/// last whole record are an append of its own that never landed, and it
+/// drops them before it writes. Writing after them turns this red.
 #[test]
-fn an_append_behind_a_torn_line_is_refused() {
+fn an_append_drops_a_torn_line_before_it_lands() {
     let dir = tempfile::tempdir().unwrap();
     let log = FileLog::new(dir.path());
     append(&log, 2);
+    let whole = std::fs::read(log_file(dir.path())).unwrap();
     let mut file = OpenOptions::new()
         .append(true)
         .open(log_file(dir.path()))
         .unwrap();
     std::io::Write::write_all(&mut file, b"{\"position\":3,\"oper").unwrap();
-    let before = std::fs::read(log_file(dir.path())).unwrap();
     let head = wait(log.head(&tenant())).unwrap();
-    assert!(wait(log.append(&tenant(), head, &[seal(&record(3, 0))])).is_err());
-    assert_eq!(
-        std::fs::read(log_file(dir.path())).unwrap(),
-        before,
-        "nothing is written"
-    );
+    assert_eq!(head.0, 2, "the torn line is not counted");
+
+    let third = seal(&record(3, 0));
+    wait(log.append(&tenant(), &lease(&log), head, std::slice::from_ref(&third))).unwrap();
+    let mut expected = whole;
+    expected.extend_from_slice(third.bytes());
+    expected.push(b'\n');
+    assert_eq!(std::fs::read(log_file(dir.path())).unwrap(), expected);
+    assert_eq!(positions(&FileLog::new(dir.path()), 1, 10), [1, 2, 3]);
 }
 
 /// The log role answers where an operation id was appended, from any handle
@@ -310,6 +330,7 @@ fn an_operation_id_is_found_at_its_position_by_any_handle() {
 
     let other = FileLog::new(dir.path());
     assert_eq!(at(&other, "op-5"), Some(5), "a fresh handle scans the file");
+    hand_over(&log);
     append(&other, 2);
     assert_eq!(
         at(&log, "op-7"),
@@ -332,14 +353,26 @@ fn a_group_lands_whole_or_not_at_all() {
             .map(|position| seal(&record(*position, 5)))
             .collect()
     };
-    let head = wait(log.append(&tenant(), Position::from(0), &group(&[1, 2, 3]))).unwrap();
+    let head = wait(log.append(
+        &tenant(),
+        &lease(&log),
+        Position::from(0),
+        &group(&[1, 2, 3]),
+    ))
+    .unwrap();
     assert_eq!(head.0, 3);
     assert_eq!(positions(&log, 1, 10), [1, 2, 3]);
     let before = std::fs::read(log_file(dir.path())).unwrap();
 
     for (expected, refused) in [(3u64, vec![4u64, 6]), (3, vec![5, 6]), (2, vec![3, 4])] {
         assert!(
-            wait(log.append(&tenant(), Position::from(expected), &group(&refused))).is_err(),
+            wait(log.append(
+                &tenant(),
+                &lease(&log),
+                Position::from(expected),
+                &group(&refused)
+            ))
+            .is_err(),
             "expected {expected}, positions {refused:?}"
         );
         assert_eq!(
@@ -350,7 +383,8 @@ fn a_group_lands_whole_or_not_at_all() {
     }
     assert_eq!(wait(log.head(&tenant())).unwrap().0, 3);
 
-    let head = wait(log.append(&tenant(), Position::from(3), &group(&[4, 5]))).unwrap();
+    let head =
+        wait(log.append(&tenant(), &lease(&log), Position::from(3), &group(&[4, 5]))).unwrap();
     assert_eq!(head.0, 5);
     assert_eq!(positions(&FileLog::new(dir.path()), 1, 10), [1, 2, 3, 4, 5]);
 }

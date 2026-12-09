@@ -12,7 +12,9 @@ use std::process::ExitCode;
 use std::sync::Arc;
 
 use engram_boundary::{Tokens, content::ContentState, content_router};
-use engram_data::{Committer, KeywordIndex, LogStore, Projector, UuidIds, catch_up};
+use engram_data::{
+    KeywordIndex, LogStore, Projector, Stores, UuidIds, Writer, WriterLimits, catch_up,
+};
 use engram_index_tantivy::TantivyIndex;
 use engram_kernel::{ActiveModel, History, Limits, Policy};
 use engram_mcp::{EngramMcp, Runtime, TenantRuntime};
@@ -162,6 +164,22 @@ async fn tenants(
         if tenants.contains_key(&tenant_id) {
             continue;
         }
+        // The writer first: taking the tenant's lease mends a log that was
+        // left mid-append.
+        let writer = Writer::start(
+            tenant.clone(),
+            Stores {
+                log: Arc::<FileLog>::clone(&log),
+                states: Arc::<FileState>::clone(&states),
+                content: Arc::<FileContent>::clone(content),
+                projector: projector.clone(),
+            },
+            settings.model.clone(),
+            Arc::new(UuidIds),
+            WriterLimits::default(),
+        )
+        .await
+        .map_err(|error| format!("cannot load tenant {tenant_id}: {error:?}"))?;
         // Redo: bring the state up to the log, then leave a checkpoint the
         // next start can begin from, before anything is served.
         let head = catch_up(&tenant, log.as_ref(), states.as_ref())
@@ -171,15 +189,7 @@ async fn tenants(
             .checkpoint(&tenant)
             .await
             .map_err(|error| format!("cannot checkpoint tenant {tenant_id}: {error:?}"))?;
-        let mut committer = Committer::new(
-            Arc::<FileLog>::clone(&log),
-            Arc::<FileState>::clone(&states),
-            Arc::<FileContent>::clone(content),
-            settings.model.clone(),
-            Arc::new(UuidIds),
-        );
         if let Some(projector) = &projector {
-            committer.set_projector(Arc::clone(projector));
             // Startup catch-up: serve only after the side-band has folded the
             // whole log. A failure leaves it stale rather than blocking.
             let _ = projector.project(&tenant, log.as_ref(), &head).await;
@@ -187,7 +197,7 @@ async fn tenants(
         tenants.insert(
             tenant_id,
             Arc::new(TenantRuntime {
-                committer,
+                writer,
                 states: Arc::<FileState>::clone(&states),
                 log: Arc::<FileLog>::clone(&log),
                 projector: projector.clone(),
@@ -233,10 +243,12 @@ async fn rebuild_index(startup: &Startup) -> Result<(), String> {
         if !seen.insert(tenant.to_string()) {
             continue;
         }
-        let lock = log
-            .write_lock(&tenant)
+        // The tenant's lease keeps a running daemon's writer out while the
+        // index is rebuilt.
+        let lease = log
+            .acquire(&tenant, "rebuild-index", WriterLimits::default().lease)
             .await
-            .map_err(|error| format!("cannot take the writer lock for {tenant:?}: {error:?}"))?;
+            .map_err(|error| format!("cannot take the writer lease for {tenant:?}: {error:?}"))?;
         projector
             .reset(&tenant)
             .await
@@ -255,7 +267,9 @@ async fn rebuild_index(startup: &Startup) -> Result<(), String> {
             .map_err(|error| format!("cannot read the mark for {tenant:?}: {error:?}"))?;
         let watermark = mark.map_or(0, |mark| mark.watermark.0);
         println!("{tenant:?} indexed through {watermark} of {}", head.0);
-        drop(lock);
+        log.release(&tenant, &lease)
+            .await
+            .map_err(|error| format!("cannot release the lease for {tenant:?}: {error:?}"))?;
     }
     Ok(())
 }

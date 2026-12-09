@@ -306,7 +306,7 @@ pub async fn catch_up(
     log: &dyn LogStore,
     states: &dyn StateStore,
 ) -> Result<Position, LoadError> {
-    let head = log.repair_tail(tenant).await.map_err(LoadError::Log)?;
+    let head = log.head(tenant).await.map_err(LoadError::Log)?;
     loop {
         let view = states.view(tenant).await.map_err(LoadError::State)?;
         let watermark = view.watermark().0;
@@ -326,7 +326,7 @@ pub async fn catch_up(
                 LogError::Corrupt(detail) | LogError::Maintenance(detail) => {
                     LoadError::Maintenance(detail)
                 }
-                io @ LogError::Io(_) => LoadError::Log(io),
+                other @ (LogError::Io(_) | LogError::NotWriter) => LoadError::Log(other),
             })?;
         let Some(last) = records.last() else {
             return Err(LoadError::Maintenance(format!(

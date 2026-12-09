@@ -17,7 +17,7 @@ use crate::lineage;
 use crate::locate::{Address, Located, locate};
 use crate::offset;
 use crate::ports::{LogStore, StateError, StateView};
-use crate::record::{RecordedEffect, RecordedValue};
+use crate::record::{LogRecord, RecordedEffect, RecordedValue};
 use crate::seal::read_opened;
 use crate::state::{self, Change, ItemEntry, ItemKind, SCAN_PAGE, VersionRow};
 
@@ -234,21 +234,32 @@ pub async fn past_value(
         .into_iter()
         .next()
         .ok_or_else(|| maintenance(format!("the log has no record at {at}")))?;
+    value_in(&record, item_id, row)
+}
+
+/// The value `record` gave the item at the row's version. The record is the
+/// one at the row's position, in the log or about to be.
+pub(crate) fn value_in(
+    record: &LogRecord,
+    item_id: &ItemId,
+    row: &VersionRow,
+) -> Result<RecordedValue, ReadError> {
     record
         .effects
-        .into_iter()
+        .iter()
         .find_map(|effect| match effect {
             RecordedEffect::PutNode {
                 item_id: id,
                 version,
                 value,
                 ..
-            } if &id == item_id && version.get() == row.version.get() => Some(value),
+            } if id == item_id && version.get() == row.version.get() => Some(value.clone()),
             _ => None,
         })
         .ok_or_else(|| {
             maintenance(format!(
-                "record {at} does not carry version {} of the item",
+                "record {} does not carry version {} of the item",
+                record.position,
                 row.version.get()
             ))
         })

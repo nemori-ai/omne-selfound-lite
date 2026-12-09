@@ -15,10 +15,12 @@ use std::sync::Arc;
 use engram_contract::{
     ErrorCode, OperationId, Path, Position, SubmitResult, TenantId, TextReadResult,
 };
-use engram_data::ports::{LogStore, StateStore};
+use engram_data::ports::{AcquireError, LogError, LogStore, StateStore};
 use engram_data::record::LogRecord;
 use engram_data::seal::{SealedRecord, read_opened};
-use engram_data::{Address, Committer, ItemKind, Source, UuidIds, catch_up, read_text};
+use engram_data::{
+    Address, ItemKind, Source, Stores, UuidIds, Writer, WriterLimits, catch_up, read_text,
+};
 use engram_kernel::{
     ActiveModel, Attribution, Batch, CitationClaim, DerivationClaim, Envelope, History, Limits,
     MutationKind, Payload, Policy, RangeUnit, SourceRange,
@@ -38,6 +40,7 @@ const TENANT: &str = "tenant-a";
 fn wait<F: Future>(future: F) -> F::Output {
     thread_local! {
         static RUNTIME: tokio::runtime::Runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_time()
             .build()
             .expect("a current-thread runtime builds");
     }
@@ -48,7 +51,7 @@ struct Harness {
     dir: TempDir,
     log: Arc<FileLog>,
     states: Arc<FileState>,
-    committer: Committer,
+    writer: Writer,
 }
 
 fn model(text_bytes: u64) -> ActiveModel {
@@ -70,19 +73,12 @@ fn harness_with(text_bytes: u64) -> Harness {
     let dir = tempfile::tempdir().unwrap();
     let log = Arc::new(FileLog::new(dir.path()));
     let states = Arc::new(FileState::new(dir.path()));
-    wait(catch_up(&tenant(TENANT), log.as_ref(), states.as_ref())).unwrap();
-    let committer = Committer::new(
-        Arc::<FileLog>::clone(&log),
-        Arc::<FileState>::clone(&states),
-        Arc::new(FileContent::new(dir.path())),
-        model(text_bytes),
-        Arc::new(UuidIds),
-    );
+    let writer = start(dir.path(), TENANT, &log, &states, text_bytes);
     Harness {
         dir,
         log,
         states,
-        committer,
+        writer,
     }
 }
 
@@ -90,20 +86,46 @@ fn harness() -> Harness {
     harness_with(1024)
 }
 
-/// Reopen the tenant exactly as a restarted process would: same directory,
-/// a fresh log handle, state rebuilt from the checkpoint and the log.
-fn reopen(harness: &Harness) -> (Committer, Arc<FileState>) {
+/// Start a tenant the way a process does: its writer first, which takes the
+/// lease and mends the log's tail, then the state caught up with the log.
+fn start(
+    root: &FsPath,
+    tenant_name: &str,
+    log: &Arc<FileLog>,
+    states: &Arc<FileState>,
+    text_bytes: u64,
+) -> Writer {
+    wait(async {
+        let writer = Writer::start(
+            tenant(tenant_name),
+            Stores {
+                log: Arc::<FileLog>::clone(log),
+                states: Arc::<FileState>::clone(states),
+                content: Arc::new(FileContent::new(root)),
+                projector: None,
+            },
+            model(text_bytes),
+            Arc::new(UuidIds),
+            WriterLimits::default(),
+        )
+        .await
+        .unwrap();
+        catch_up(&tenant(tenant_name), log.as_ref(), states.as_ref())
+            .await
+            .unwrap();
+        writer
+    })
+}
+
+/// Reopen the tenant exactly as a restarted process would: the old writer
+/// is gone and its lease with it; same directory, a fresh log handle, state
+/// rebuilt from the checkpoint and the log.
+fn reopen(harness: &Harness) -> (Writer, Arc<FileState>) {
+    wait(harness.writer.shutdown());
     let log = Arc::new(FileLog::new(harness.dir.path()));
     let states = Arc::new(FileState::new(harness.dir.path()));
-    wait(catch_up(&tenant(TENANT), log.as_ref(), states.as_ref())).unwrap();
-    let committer = Committer::new(
-        log,
-        Arc::<FileState>::clone(&states),
-        Arc::new(FileContent::new(harness.dir.path())),
-        model(1024),
-        Arc::new(UuidIds),
-    );
-    (committer, states)
+    let writer = start(harness.dir.path(), TENANT, &log, &states, 1024);
+    (writer, states)
 }
 
 /// The log position the tenant's current state stands at.
@@ -179,8 +201,7 @@ fn put_with(
     based_on: Option<u64>,
     operation: Option<&str>,
 ) -> SubmitResult {
-    wait(harness.committer.submit(
-        &tenant(TENANT),
+    wait(harness.writer.submit(
         operation.map(op),
         &Batch {
             envelopes: vec![envelope(path_value, body, based_on)],
@@ -195,8 +216,7 @@ fn append(harness: &Harness, path_value: &str, addition: &str) -> SubmitResult {
         addition: addition.to_owned(),
         derivation: None,
     };
-    wait(harness.committer.submit(
-        &tenant(TENANT),
+    wait(harness.writer.submit(
         None,
         &Batch {
             envelopes: vec![base],
@@ -477,7 +497,6 @@ fn restart_reads_the_same_text_back() {
     assert_eq!(served_body(&read_back).0, "persisted");
     // The restarted coordinator keeps writing at the right position.
     let result = wait(restarted.submit(
-        &tenant(TENANT),
         None,
         &Batch {
             envelopes: vec![envelope("notes/c.md", "third", None)],
@@ -525,17 +544,51 @@ fn corruption_before_the_tail_is_maintenance_not_a_guess() {
     lines[0] = serde_json::to_string(&value).unwrap();
     std::fs::write(&log_path, format!("{}\n", lines.join("\n"))).unwrap();
 
-    let log = FileLog::new(harness.dir.path());
-    let states = FileState::new(harness.dir.path());
-    let result = wait(catch_up(&tenant(TENANT), &log, &states));
+    // The process that wrote the log is gone, and its lease with it.
+    wait(harness.writer.shutdown());
+    // A non-tail corrupt record is not skipped and not cut off: the lease
+    // is not granted over a log that cannot be mended, so no writer starts.
+    let log = Arc::new(FileLog::new(harness.dir.path()));
+    let head = wait(log.head(&tenant(TENANT)));
+    assert!(head.is_ok(), "head still counts lines; taking over refuses");
+    let refused = wait(log.acquire(
+        &tenant(TENANT),
+        "next-writer",
+        WriterLimits::default().lease,
+    ));
     assert!(
-        result.is_err(),
+        matches!(refused, Err(AcquireError::Log(LogError::Maintenance(_)))),
+        "{refused:?}"
+    );
+    let started = wait(Writer::start(
+        tenant(TENANT),
+        Stores {
+            log: Arc::<FileLog>::clone(&log),
+            states: Arc::new(FileState::new(harness.dir.path())),
+            content: Arc::new(FileContent::new(harness.dir.path())),
+            projector: None,
+        },
+        model(1024),
+        Arc::new(UuidIds),
+        WriterLimits::default(),
+    ));
+    assert!(
+        matches!(started, Err(LogError::Maintenance(_))),
+        "a writer must not start over a damaged log"
+    );
+    // And a state folded from the log does not guess past the damage
+    // either. (A checkpoint already past the record does not read it again.)
+    let _ = std::fs::remove_file(harness.dir.path().join(TENANT).join("state.json"));
+    let states = FileState::new(harness.dir.path());
+    assert!(
+        wait(catch_up(&tenant(TENANT), log.as_ref(), &states)).is_err(),
         "a non-tail corrupt record must not be skipped"
     );
-    // The writer path also refuses rather than continuing at a wrong head.
-    let error = wait(log.head(&tenant(TENANT)));
-    assert!(error.is_ok(), "head still counts lines; repair refuses");
-    assert!(wait(log.repair_tail(&tenant(TENANT))).is_err());
+    assert_eq!(
+        std::fs::read_to_string(&log_path).unwrap().lines().count(),
+        2,
+        "nothing is cut off"
+    );
 }
 
 #[test]
@@ -575,7 +628,6 @@ fn replay_survives_a_restart() {
     put_with(&harness, "notes/a.md", "hello", None, Some("op-1"));
     let (restarted, _) = reopen(&harness);
     let replay = wait(restarted.submit(
-        &tenant(TENANT),
         Some(op("op-1")),
         &Batch {
             envelopes: vec![envelope("notes/a.md", "hello", None)],
@@ -593,22 +645,14 @@ fn two_tenants_cannot_see_or_overwrite_each_other() {
     put(&harness, "notes/a.md", "tenant-a text", None);
 
     // A second tenant through the same ports: its own log, its own state.
-    let other = tenant("tenant-b");
-    wait(catch_up(
-        &other,
-        harness.log.as_ref(),
-        harness.states.as_ref(),
-    ))
-    .unwrap();
-    let other_committer = Committer::new(
-        Arc::<FileLog>::clone(&harness.log),
-        Arc::<FileState>::clone(&harness.states),
-        Arc::new(FileContent::new(harness.dir.path())),
-        model(1024),
-        Arc::new(UuidIds),
+    let other_writer = start(
+        harness.dir.path(),
+        "tenant-b",
+        &harness.log,
+        &harness.states,
+        1024,
     );
-    let result = wait(other_committer.submit(
-        &other,
+    let result = wait(other_writer.submit(
         None,
         &Batch {
             envelopes: vec![envelope("notes/a.md", "tenant-b text", None)],
@@ -669,11 +713,7 @@ fn the_log_is_the_commit_point_so_the_checkpoint_is_only_a_cache() {
 #[test]
 fn an_empty_batch_is_refused_rather_than_succeeding_emptily() {
     let harness = harness();
-    match wait(
-        harness
-            .committer
-            .submit(&tenant(TENANT), None, &Batch { envelopes: vec![] }),
-    ) {
+    match wait(harness.writer.submit(None, &Batch { envelopes: vec![] })) {
         SubmitResult::NotServable { code, .. } => assert_eq!(code, ErrorCode::InvalidRequest),
         other => panic!("expected not_servable, got {other:?}"),
     }
@@ -710,8 +750,7 @@ fn item_envelope(
 }
 
 fn submit_one(harness: &Harness, envelope: Envelope, operation: Option<&str>) -> SubmitResult {
-    wait(harness.committer.submit(
-        &tenant(TENANT),
+    wait(harness.writer.submit(
         operation.map(op),
         &Batch {
             envelopes: vec![envelope],
@@ -893,8 +932,7 @@ fn put_claimed(
         body: body.to_owned(),
         derivation: Some(derivation),
     };
-    wait(harness.committer.submit(
-        &tenant(TENANT),
+    wait(harness.writer.submit(
         operation.map(op),
         &Batch {
             envelopes: vec![claimed],
@@ -911,7 +949,7 @@ fn source_with_two_versions(harness: &Harness) -> engram_contract::ItemId {
 
 // Property guarded: P-1 through the file backend's supply. A citation of a
 // past version is grounded in that version's value, read from the log
-// inside the writer lock: the range fits version 1 and not version 2, so
+// by the writer task: the range fits version 1 and not version 2, so
 // answering from the current value, or deadlocking on the log, turns it red.
 #[test]
 fn a_claim_citing_a_past_version_is_grounded_in_the_log() {
