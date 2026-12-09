@@ -211,7 +211,7 @@ agent 写领域本体。底座提供一个最小的、内容中立的元模型�
 
 ## 不变式
 
-「谁守」指领域或接缝。I-1 到 I-20 与 I-27 到 I-49 的完整陈述归它所属领域的领域页，本表只索引；I-21 到 I-26 跨领域，完整陈述在本表。有形式化件守着的，最后一列链接到对应的形式化映射。
+「谁守」指领域或接缝。I-1 到 I-20 与 I-27 到 I-52 的完整陈述归它所属领域的领域页，本表只索引；I-21 到 I-26 跨领域，完整陈述在本表。有形式化件守着的，最后一列链接到对应的形式化映射。
 
 | 编号 | 性质 | 谁守 | 形式化 |
 | --- | --- | --- | --- |
@@ -264,6 +264,9 @@ agent 写领域本体。底座提供一个最小的、内容中立的元模型�
 | I-47 | 见[它所属领域](../domains/projection-and-read/README.md)的不变式一节 | [投影与读面](../domains/projection-and-read/README.md)、[边界层](../domains/access-boundary/README.md) |  |
 | I-48 | 见[它所属领域](../domains/commit-and-ledger/README.md)的不变式一节 | [提交与账本](../domains/commit-and-ledger/README.md)、[存储后端与搭配](../domains/storage-backends/README.md) |  |
 | I-49 | 见[它所属领域](../domains/product-shell/README.md)的不变式一节 | [产品壳](../domains/product-shell/README.md)、契约 |  |
+| I-50 | 见[它所属领域](../domains/semantic-kernel/README.md)的不变式一节 | [语义内核](../domains/semantic-kernel/README.md)、[提交与账本](../domains/commit-and-ledger/README.md)、[投影与读面](../domains/projection-and-read/README.md) |  |
+| I-51 | 见[它所属领域](../domains/projection-and-read/README.md)的不变式一节 | [投影与读面](../domains/projection-and-read/README.md)、[存储后端与搭配](../domains/storage-backends/README.md)、[提交与账本](../domains/commit-and-ledger/README.md) |  |
+| I-52 | 见[它所属领域](../domains/commit-and-ledger/README.md)的不变式一节 | [提交与账本](../domains/commit-and-ledger/README.md)、[存储后端与搭配](../domains/storage-backends/README.md) |  |
 
 ## 性能类
 
