@@ -10,11 +10,14 @@ counted as passing.
          character changed, reach the verdicts they reached on the start commit
     C2   a commit costs the same however much is stored
     C3   a slow write does not hold up a read on another connection
+    C4   every backend runs, for each role it takes, every case of that
+         role's conformance suite
     C5   the same calls on the file and the SQLite composition answer every
          read the same, and the end-to-end suite passes on SQLite
     C6   a process killed between the log append and the state apply comes
          back with that write readable
     C7   writes that arrive together all land, at positions in a row
+    C8   a write whose caller hangs up is committed whole or not at all
     C9   a composition file is what the process is assembled from, and one
          that is not valid stops it with the rule it breaks
     C10  describe names the backends that serve, and what it says is
@@ -29,6 +32,8 @@ counted as passing.
     C14  the file backend keeps each text as a file at its path; a path that
          cannot be a file name is listed instead; the copy is rebuilt from
          the log, and a file changed by hand is reported and changes no read
+    C15  the readings on record: what a restart costs after 2,500 writes;
+         the structural readings and the mutation runs are separate commands
 
 Usage:
     python3 scripts/acceptance_sixth_slice.py
@@ -125,7 +130,7 @@ COST_LIMIT = 2.0
 CRASH_SEED = 20
 AT_ONCE = 32
 RATE_CLIENTS = 4
-RATE_SECONDS = 3.0
+RATE_SECONDS = 10.0
 SEEDED_ITEMS = 1000
 READ_SECONDS = 6.0
 IDLE_SECONDS = 2.0
@@ -535,6 +540,108 @@ def writes_at_once(root: pathlib.Path) -> tuple[bool, str]:
         f"own item; then {RATE_CLIENTS} clients landed {sum(landed)} writes in "
         f"{RATE_SECONDS:g} s ({sum(landed) / RATE_SECONDS:.0f} per second; the start commit "
         f"did 11); log positions 1..{len(logged)} contiguous; file composition"
+    )
+
+
+# --- C4: every backend runs its roles' conformance suites ---------------------
+
+# Which roles each backend takes (the storage-backends page), and where its
+# tests are.
+BACKENDS = {
+    "file": ("engram-store-fs", ["log", "lease", "state", "content"]),
+    "sqlite": ("engram-store-sqlite", ["log", "lease", "state"]),
+    "tantivy": ("engram-index-tantivy", ["keyword"]),
+}
+SUITE_CASES = re.compile(r"\$mode;\s*(\w+);\s*\$new;\s*([^}]*)\}")
+PASSED_TEST = re.compile(r"^test (?:\w+::)*(\w+) \.\.\. ok$", re.MULTILINE)
+
+
+def suites() -> dict[str, list[str]]:
+    """The cases of each suite, read from where the suites are declared."""
+    declared = (REPO / "rust/crates/engram-conformance/src/lib.rs").read_text(encoding="utf-8")
+    return {
+        module: [case.strip() for case in cases.split(",") if case.strip()]
+        for module, cases in SUITE_CASES.findall(declared)
+    }
+
+
+def conformance() -> tuple[bool, str]:
+    """Each backend's tests ran every case of the suites of the roles it takes."""
+    cases = suites()
+    static = subprocess.run(
+        [sys.executable, "scripts/check_conformance.py"],
+        cwd=REPO,
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    holds = static.returncode == 0 and all(len(cases.get(role, [])) >= 5 for role in cases)
+    said = [f"static check exit {static.returncode}"]
+    for backend, (package, roles) in BACKENDS.items():
+        ran = subprocess.run(
+            ["cargo", "test", "--manifest-path", "rust/Cargo.toml", "-p", package, "--tests"],
+            cwd=REPO,
+            capture_output=True,
+            text=True,
+            check=False,
+            timeout=1800,
+        )
+        passed = set(PASSED_TEST.findall(ran.stdout))
+        counts = []
+        for role in roles:
+            wanted = cases.get(role, [])
+            missing = [case for case in wanted if case not in passed]
+            holds = holds and bool(wanted) and not missing
+            counts.append(
+                f"{role} {len(wanted) - len(missing)}/{len(wanted)}"
+                + (f" (not run: {missing[0]})" if missing else "")
+            )
+        holds = holds and ran.returncode == 0
+        said.append(f"{backend} backend (exit {ran.returncode}): " + ", ".join(counts))
+    return holds, "; ".join(said)
+
+
+# --- C8: a caller that hangs up -----------------------------------------------
+
+
+def hang_ups() -> tuple[bool, str]:
+    """The hang-up cases over HTTP on both compositions, and the one in the data plane."""
+    holds = True
+    said = []
+    for composition in COMPOSITIONS:
+        ran = subprocess.run(
+            [
+                *["uv", "run", "pytest", "tests/e2e/test_storage_line.py", "-q"],
+                *["-k", "hangs_up", "-p", "no:cacheprovider"],
+            ],
+            cwd=REPO,
+            capture_output=True,
+            text=True,
+            check=False,
+            env={**os.environ, "ENGRAM_E2E_COMPOSITION": composition},
+            timeout=600,
+        )
+        counts = re.search(r"(\d+) passed", ran.stdout)
+        passed = int(counts.group(1)) if counts else 0
+        holds = holds and ran.returncode == 0 and passed == 2
+        said.append(f"{composition} composition: {passed} of 2 hang-up cases pass")
+    inside = subprocess.run(
+        [
+            *["cargo", "test", "--manifest-path", "rust/Cargo.toml", "-p", "engram-data"],
+            *["--test", "writer", "a_caller_that_stops_waiting_does_not_take_its_batch_back"],
+        ],
+        cwd=REPO,
+        capture_output=True,
+        text=True,
+        check=False,
+        timeout=1800,
+    )
+    kept = "1 passed" in inside.stdout and inside.returncode == 0
+    return holds and kept, (
+        "a write whose client hangs up at once, and one that hangs up 30 ms into 1 MB: asked "
+        "again under the same operation id, each has one version and one record; "
+        + "; ".join(said)
+        + f"; in the writer task a caller that stops waiting leaves its batch committed {kept}"
     )
 
 
@@ -1126,6 +1233,21 @@ def upload_in_parts(root: pathlib.Path, env: dict[str, str]) -> tuple[bool, str]
         early = register_media(client, "media/big.bin", digest, len(data))
         early_complete, body = uploads.complete(daemon.address, half["upload_id"])
         early_code = uploads.error_of(body)["code"]
+        # Over the total bound: refused when it is begun, before a byte is sent.
+        over_status, over = uploads.begin(daemon.address, digest, limits["media_bytes"] + 1)
+        over_code = over.get("error", {}).get("code")
+        # Two parts that arrive whole and do not hash to the digest declared.
+        wrong = bytearray(data[: limits["part_bytes"] + 4096])
+        claimed = uploads.digest_of(bytes(wrong))
+        wrong[limits["part_bytes"] + 7] ^= 0xFF
+        _, begun = uploads.begin(daemon.address, claimed, len(wrong))
+        for part in range(begun["parts"]):
+            piece = uploads.part_of(bytes(wrong), begun["part_bytes"], part)
+            uploads.put_part(daemon.address, begun["upload_id"], part, piece)
+        corrupt_status, body = uploads.complete(daemon.address, begun["upload_id"])
+        corrupt_code = uploads.error_of(body)["code"]
+        corrupt_read, _ = uploads.read_range(daemon.address, claimed, 0, 0)
+        corrupt_left = (root / "tenant-a/content/uploads" / begun["upload_id"]).exists()
     finally:
         daemon.stop()
 
@@ -1180,6 +1302,10 @@ def upload_in_parts(root: pathlib.Path, env: dict[str, str]) -> tuple[bool, str]
         and early.get("outcome") == "rejected"
         and early["violations"][0]["code"] == "content_missing"
         and (early_complete, early_code) == (409, "upload_incomplete")
+        and (over_status, over_code) == (413, "media_too_large")
+        and (corrupt_status, corrupt_code) == (400, "content_corrupt")
+        and corrupt_read == 404
+        and not corrupt_left
         and resumed_status == 200
         and resumed["upload_id"] == half["upload_id"]
         and resumed["received"] == [0, 1, 2, 3, 4, 5]
@@ -1205,7 +1331,10 @@ def upload_in_parts(root: pathlib.Path, env: dict[str, str]) -> tuple[bool, str]
         f"each: a range read checks the whole object first) and the whole object read back "
         f"hashes to its digest {read_back == digest}; no parts left {not leftovers}; the "
         f"process held {growth:.0f} MB more at most, between parts, while taking it in (limit "
-        f"{GROWTH_LIMIT_MB:.0f})"
+        f"{GROWTH_LIMIT_MB:.0f}); an object declared one byte over the {limits['media_bytes']} "
+        f"byte bound is refused at the start with {over_status} {over_code}; two parts that do "
+        f"not hash to the digest declared: completing is {corrupt_status} {corrupt_code}, a "
+        f"read is {corrupt_read}, parts left {corrupt_left}"
     )
 
 
@@ -1293,11 +1422,48 @@ def texts_as_files(root: pathlib.Path) -> tuple[bool, str]:
     )
 
 
-PENDING = {
-    "C4": "port conformance: run `python3 scripts/check.py --tier t1` and the adapters' tests",
-    "C8": "a request that hangs up: run `uv run pytest tests/e2e/test_storage_line.py -q`",
-    "C15": "readings on record: slice 09",
-}
+# --- C15: the readings on record -----------------------------------------------
+
+RESTART_STORED = 2500
+
+
+def restart_cost(root: pathlib.Path, env: dict[str, str]) -> tuple[bool, str]:
+    """What a restart costs once 2,500 texts are stored, and that it serves them."""
+    quiet = index_off(root, env)
+    daemon = Daemon(root, extra_env=quiet)
+    try:
+        client = Mcp(daemon.address)
+        for index in range(RESTART_STORED):
+            client.call("text_write", {"path": f"notes/{index:05d}.md", "body": f"note {index}"})
+    finally:
+        daemon.stop()
+    times = []
+    served = True
+    for _ in range(3):
+        started = time.perf_counter()
+        daemon = Daemon(root, extra_env=quiet)
+        try:
+            last = Mcp(daemon.address).call(
+                "text_read", {"path": f"notes/{RESTART_STORED - 1:05d}.md"}
+            )
+            times.append(time.perf_counter() - started)
+            served = served and last.get("outcome") == "served"
+            served = served and last["position"] == RESTART_STORED
+        finally:
+            daemon.stop()
+    return served, (
+        f"keyword index off; {RESTART_STORED} texts stored; from starting the process to its "
+        f"first answer: {min(times):.2f} s (three restarts: "
+        + ", ".join(f"{one:.2f}" for one in times)
+        + f"); the last write is served at position {RESTART_STORED} {served}. The start "
+        "commit took 0.58 s on the file backend. The structural readings come from `python3 "
+        "scripts/quality_read.py` and the mutation runs from `cargo mutants`; neither is run "
+        "here"
+    )
+
+
+# Criteria of this run that the script does not implement yet. None are left.
+PENDING: dict[str, str] = {}
 
 
 def main() -> int:
@@ -1320,12 +1486,16 @@ def main() -> int:
             per_composition("C2", root, commit_cost)
         if wanted("C3"):
             criterion("C3", lambda: slow_writes_do_not_hold_up_reads(root))
+        if wanted("C4"):
+            criterion("C4", conformance)
         if wanted("C5"):
             criterion("C5", lambda: same_answers_on_both(root))
         if wanted("C6"):
             per_composition("C6", root, killed_after_append)
         if wanted("C7"):
             criterion("C7", lambda: writes_at_once(root / "c7"))
+        if wanted("C8"):
+            criterion("C8", hang_ups)
         if wanted("C9"):
             criterion("C9", lambda: compositions_take_effect_or_stop(root))
         if wanted("C10"):
@@ -1338,6 +1508,8 @@ def main() -> int:
             criterion("C13", lambda: old_directories_read_back(root))
         if wanted("C14"):
             criterion("C14", lambda: texts_as_files(root / "c14"))
+        if wanted("C15"):
+            per_composition("C15", root, restart_cost)
     for name, reason in PENDING.items():
         if wanted(name):
             not_run(name, f"not built yet: {reason}")

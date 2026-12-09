@@ -117,3 +117,30 @@ fn staging_again_lays_the_later_writes_over_the_earlier() {
     assert_eq!(wait(overlay.get(b"a")).unwrap(), Some(b"back".to_vec()));
     assert_eq!(wait(overlay.get(b"b")).unwrap(), None);
 }
+
+/// A whole family is read page by page and nothing is lost at a page's
+/// edge: exactly one page, exactly two, and a few entries past them all
+/// come back whole and in key order. Stopping when a page comes back full
+/// turns this red.
+#[test]
+fn a_whole_family_is_read_across_full_pages() {
+    for count in [511_u32, 512, 513, 1024, 1027] {
+        let states = MemStates::default();
+        let puts: Vec<Write> = (0..count)
+            .map(|index| Write::Put(format!("k{index:05}").into_bytes(), vec![1]))
+            .collect();
+        apply(&states, 1, &puts);
+        let view = wait(states.view(&tenant())).unwrap();
+        let everything = KeyRange {
+            start: b"k".to_vec(),
+            end: b"l".to_vec(),
+        };
+        let read = wait(engram_data::state::scan_all(view.as_ref(), everything)).unwrap();
+        let keys: Vec<String> = read
+            .iter()
+            .map(|(key, _)| String::from_utf8(key.clone()).unwrap())
+            .collect();
+        let expected: Vec<String> = (0..count).map(|index| format!("k{index:05}")).collect();
+        assert_eq!(keys, expected, "{count} entries");
+    }
+}

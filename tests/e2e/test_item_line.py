@@ -131,6 +131,10 @@ def test_history_is_bounded_and_pages_do_not_skip_or_repeat(client):
     assert client.call("item_history", {**item, "limit": 200})["total"] == 7
     assert error_code(client, "item_history", {**item, "limit": 0}) == "invalid_request"
 
+    # A page that holds exactly what there is has nothing after it.
+    exact = client.call("item_history", {**item, "limit": 7})
+    assert (len(exact["entries"]), exact["partial"], "next" in exact) == (7, False, False)
+
     first = client.call("item_history", {**item, "limit": 3})
     assert [entry["version"] for entry in first["entries"]] == [7, 6, 5]
     assert (first["total"], first["partial"], first["next"]) == (7, True, 5)

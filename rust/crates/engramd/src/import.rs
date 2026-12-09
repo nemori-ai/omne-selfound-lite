@@ -20,6 +20,16 @@ const PAGE: usize = 256;
 /// every page.
 const LEASE: Duration = Duration::from_secs(30);
 
+/// The name one run of an operator command takes a tenant's lease under.
+/// It is this run's alone: a lease is handed back to whoever asks under
+/// its holder's name, so two runs under one name would both hold it.
+pub fn lease_holder(command: &str) -> String {
+    let started = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |since| since.as_nanos());
+    format!("{command}-{}-{started}", std::process::id())
+}
+
 /// What an import did for one tenant.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Copied {
@@ -40,7 +50,7 @@ pub async fn copy_log(
     to: &dyn LogStore,
 ) -> Result<Copied, String> {
     let lease = to
-        .acquire(tenant, "import", LEASE)
+        .acquire(tenant, &lease_holder("import"), LEASE)
         .await
         .map_err(|error| match error {
             AcquireError::Held { .. } => format!(

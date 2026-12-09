@@ -584,6 +584,16 @@ fn a_file_changed_from_outside_is_left_alone_until_a_rebuild() {
     );
     assert_eq!(served.skipped(), Vec::new());
 
+    // Serving the tenant again is not a rebuild: the edited files a person
+    // left stay as they are across a restart.
+    wait(served.writer.shutdown());
+    let (log, writer) = serve(served.dir.path());
+    let after_restart = served.files();
+    assert_eq!(after_restart.get("notes/b.md").unwrap(), "edited by hand");
+    assert_eq!(after_restart.get("notes/c.md").unwrap(), "edited by hand");
+    wait(writer.shutdown());
+    drop(log);
+
     let (through, skipped) = wait(served.log.rebuild_files(&tenant())).unwrap();
     assert_eq!((through.0, skipped), (7, Vec::new()));
     assert_eq!(
@@ -662,4 +672,36 @@ fn one_kind_of_difference_is_a_difference() {
     assert!(!one(|drift| drift.changed.push("a".to_owned())).is_none());
     assert!(!one(|drift| drift.missing.push("a".to_owned())).is_none());
     assert!(!one(|drift| drift.unexpected.push("a".to_owned())).is_none());
+}
+
+/// The copy is not on the commit path: a write whose copy cannot be made
+/// is committed all the same, and the copy catches up at the next write
+/// that can be copied, with every text it missed. Failing the write, or
+/// leaving out what was missed, turns this red.
+#[test]
+fn a_copy_that_cannot_be_written_does_not_fail_the_write_and_catches_up() {
+    use std::os::unix::fs::PermissionsExt;
+    let served = served();
+    served.write("notes/a.md", "alpha", None);
+    let files = served.tenant_dir().join("files");
+    let locked = |mode: u32| {
+        std::fs::set_permissions(&files, std::fs::Permissions::from_mode(mode)).unwrap();
+    };
+    locked(0o555);
+    served.write("b.md", "bravo, while the copy could not be written", None);
+    served.write("c.md", "charlie, likewise", None);
+    locked(0o755);
+    assert_eq!(served.files(), texts(&[("notes/a.md", "alpha")]));
+
+    served.write("d.md", "delta", None);
+    assert_eq!(
+        served.files(),
+        texts(&[
+            ("b.md", "bravo, while the copy could not be written"),
+            ("c.md", "charlie, likewise"),
+            ("d.md", "delta"),
+            ("notes/a.md", "alpha"),
+        ])
+    );
+    assert!(served.check().is_none());
 }

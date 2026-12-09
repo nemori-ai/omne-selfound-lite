@@ -193,3 +193,20 @@ fn many_small_changes_do_not_leave_a_segment_each() {
         .count();
     assert!(segments <= 12, "40 commits left {segments} segments");
 }
+
+/// The spans of a hit are where the query's terms stand in the passage, as
+/// closed byte ranges, each once and in order. A term that is not in the
+/// query marks nothing.
+#[test]
+fn spans_are_the_closed_byte_ranges_of_the_querys_terms() {
+    let directory = tempfile::tempdir().unwrap();
+    let index = TantivyIndex::new(directory.path());
+    let passage = "alpha beta alpha";
+    assert_eq!(index.spans("alpha", passage), [(0, 4), (11, 15)]);
+    assert_eq!(index.spans("beta", passage), [(6, 9)]);
+    assert_eq!(
+        index.spans("beta alpha", passage),
+        [(0, 4), (6, 9), (11, 15)]
+    );
+    assert_eq!(index.spans("gamma", passage), Vec::<(u64, u64)>::new());
+}

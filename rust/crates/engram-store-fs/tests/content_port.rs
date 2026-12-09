@@ -244,3 +244,29 @@ fn what_cannot_be_read_is_an_error_not_an_absence() {
     assert_eq!(wait(content.expire_uploads(&tenant, far)).unwrap(), 1);
     assert!(uploads.join("stray").is_file());
 }
+
+/// A store told to keep uploads for longer than a clock can count keeps
+/// them: the sweep neither drops them nor fails. Adding the time to keep to
+/// the time last touched without a bound turns this red, by a panic.
+#[test]
+fn uploads_kept_for_ever_are_never_swept() {
+    let dir = tempfile::tempdir().unwrap();
+    let limits = UploadLimits {
+        part_bytes: 16,
+        total_bytes: 4096,
+        kept_for: Duration::MAX,
+    };
+    let content = FileContent::with_limits(dir.path(), limits);
+    let tenant = TenantId::try_from("tenant-a").unwrap();
+    let bytes = b"bytes of an upload that is never finished";
+    let digest =
+        Digest::try_from(format!("sha256:{}", engram_data::record::sha256_hex(bytes))).unwrap();
+    let size = u64::try_from(bytes.len()).unwrap();
+    let Begun::InProgress(upload) = wait(content.begin_upload(&tenant, &digest, size)).unwrap()
+    else {
+        panic!("nothing was stored yet");
+    };
+    let far = std::time::SystemTime::now() + Duration::from_secs(1 << 32);
+    assert_eq!(wait(content.expire_uploads(&tenant, far)).unwrap(), 0);
+    assert_eq!(wait(content.upload(&tenant, &upload.id)).unwrap(), upload);
+}

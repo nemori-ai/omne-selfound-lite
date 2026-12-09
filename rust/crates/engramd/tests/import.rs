@@ -355,3 +355,25 @@ async fn a_tenant_that_is_being_written_is_left_alone() {
     assert!(refused.contains("another process"), "{refused}");
     assert_eq!(all(&to).await.len(), 0);
 }
+
+/// Two imports of one tenant at once do not both get in: each run takes
+/// the lease under a name of its own, so the second finds the tenant held.
+/// One shared holder name turns this red: the log hands a lease back to
+/// whoever asks under its holder's name.
+#[tokio::test]
+async fn a_second_run_of_a_command_does_not_share_the_firsts_lease() {
+    use engramd::import::lease_holder;
+    let one = lease_holder("import");
+    tokio::time::sleep(Duration::from_millis(2)).await;
+    let two = lease_holder("import");
+    assert_ne!(one, two);
+    assert!(one.starts_with("import-"));
+
+    let (root, _from) = source(3);
+    let (to, _) = database(root.path());
+    to.acquire(&tenant(), &one, Duration::from_secs(10))
+        .await
+        .expect("the first run takes the tenant");
+    let second = to.acquire(&tenant(), &two, Duration::from_secs(10)).await;
+    assert!(second.is_err(), "the second run is kept out");
+}

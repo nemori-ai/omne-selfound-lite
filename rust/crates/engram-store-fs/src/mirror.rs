@@ -19,11 +19,11 @@
 
 use std::collections::BTreeMap;
 use std::fs;
-use std::io;
+use std::io::{self, Read as _};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 
-use engram_data::record::{LogRecord, RecordedEffect, RecordedValue, sha256_hex};
+use engram_data::record::{LogRecord, RecordedEffect, RecordedValue, Sha256Hex, sha256_hex};
 use serde::{Deserialize, Serialize};
 
 const FILES: &str = "files";
@@ -178,6 +178,21 @@ pub struct Mirror {
 
 fn key(name: &str) -> String {
     sha256_hex(name.as_bytes())
+}
+
+/// SHA-256 of a file's bytes, read a buffer at a time: a file somebody put
+/// in the copy may be of any size.
+fn digest_of(file: &Path) -> io::Result<String> {
+    let mut file = fs::File::open(file)?;
+    let mut hasher = Sha256Hex::default();
+    let mut buffer = vec![0_u8; 1 << 16];
+    loop {
+        let read = file.read(&mut buffer)?;
+        if read == 0 {
+            return Ok(hasher.finish());
+        }
+        hasher.update(&buffer[..read]);
+    }
 }
 
 fn absent_is_none<T>(read: io::Result<T>) -> io::Result<Option<T>> {
@@ -393,10 +408,9 @@ impl Mirror {
 
     /// Whether the file at `target` is one of the bodies the copy knows.
     fn standing(target: &Path, ours: &[Option<&str>]) -> io::Result<Standing> {
-        let Some(bytes) = absent_is_none(fs::read(target))? else {
+        let Some(digest) = absent_is_none(digest_of(target))? else {
             return Ok(Standing::Nothing);
         };
-        let digest = sha256_hex(&bytes);
         Ok(if ours.contains(&Some(digest.as_str())) {
             Standing::Ours
         } else {
@@ -492,8 +506,8 @@ impl Mirror {
                 if entry.file_type()?.is_dir() {
                     pending.push(inside);
                 } else {
-                    let name = inside.to_string_lossy().replace('\\', "/");
-                    found.insert(name, sha256_hex(&fs::read(entry.path())?));
+                    let name = inside.to_string_lossy().into_owned();
+                    found.insert(name, digest_of(&entry.path())?);
                 }
             }
         }

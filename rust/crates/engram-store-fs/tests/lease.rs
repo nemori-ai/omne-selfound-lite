@@ -117,3 +117,44 @@ fn a_lease_file_that_does_not_parse_does_not_block_a_grant() {
     let next = take(&fresh.another_handle(), "next", LONG).unwrap();
     assert_eq!(next.holder(), "next");
 }
+
+/// A handle kept out is told when the holder's lease runs out, as the
+/// holder's own lease says it: a caller that waits needs the real time.
+/// Answering with the present moment turns this red.
+#[test]
+fn a_handle_kept_out_learns_when_the_lease_runs_out() {
+    let fresh = Fresh::new();
+    let held = take(&fresh.log, "first", LONG).unwrap();
+    let refused = take(&fresh.another_handle(), "second", LONG);
+    let Err(AcquireError::Held { expires }) = refused else {
+        panic!("the second handle got in: {refused:?}");
+    };
+    let apart = expires
+        .duration_since(held.expires())
+        .or_else(|_| held.expires().duration_since(expires))
+        .unwrap();
+    assert!(apart < Duration::from_millis(5), "{apart:?} apart");
+    assert!(expires > std::time::SystemTime::now() + LONG / 2);
+}
+
+/// A tenant id is used as a directory name only when it is safe as one:
+/// an id that would leave the data root, or name a directory inside
+/// another tenant's, is refused by the log before anything is touched.
+/// Joining the id to the root as it comes turns this red.
+#[test]
+fn a_tenant_id_that_is_not_a_safe_directory_name_is_refused() {
+    let fresh = Fresh::new();
+    for unsafe_id in ["..", "a/b", "a.b", "tenant a", "../escape", "a_b/../c"] {
+        let Ok(tenant) = TenantId::try_from(unsafe_id) else {
+            continue;
+        };
+        let head = wait(fresh.log.head(&tenant));
+        assert!(head.is_err(), "{unsafe_id:?}: {head:?}");
+        let taken = wait(fresh.log.acquire(&tenant, "first", LONG));
+        assert!(taken.is_err(), "{unsafe_id:?}: {taken:?}");
+    }
+    for safe_id in ["tenant-a", "Tenant_9"] {
+        let tenant = TenantId::try_from(safe_id).unwrap();
+        assert_eq!(wait(fresh.log.head(&tenant)).unwrap().0, 0, "{safe_id}");
+    }
+}

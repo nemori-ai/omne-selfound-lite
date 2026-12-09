@@ -200,6 +200,35 @@ fn a_reset_removes_the_checkpoint() {
     assert_eq!(whole(&fresh.reopened()), (0, Vec::new()));
 }
 
+/// A reset with nothing saved has nothing to remove, and says so by
+/// succeeding. Treating the missing file as a failure turns this red.
+#[test]
+fn a_reset_with_nothing_saved_succeeds() {
+    let fresh = Fresh::new();
+    assert!(!fresh.checkpoint_file().exists());
+    wait(fresh.states.reset(&tenant())).unwrap();
+    assert_eq!(whole(&fresh.states), (0, Vec::new()));
+}
+
+/// A checkpoint that cannot be removed fails the reset: an old checkpoint
+/// left beside an empty table would come back at the next start. Reading
+/// "cannot remove" as "was not there" turns this red.
+#[cfg(unix)]
+#[test]
+fn a_checkpoint_that_cannot_be_removed_fails_the_reset() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let (fresh, _) = checkpointed();
+    let file = fresh.checkpoint_file();
+    let folder = file.parent().unwrap().to_path_buf();
+    let before = std::fs::metadata(&folder).unwrap().permissions();
+    std::fs::set_permissions(&folder, std::fs::Permissions::from_mode(0o500)).unwrap();
+    let reset = wait(fresh.states.reset(&tenant()));
+    std::fs::set_permissions(&folder, before).unwrap();
+    assert!(reset.is_err(), "the checkpoint is still there: {reset:?}");
+    assert!(file.exists());
+}
+
 /// An apply does not rewrite the checkpoint: the first one of a process
 /// leaves one behind in the background, and the applies right after it leave
 /// the file as it is until one is asked for. Saving the table on every

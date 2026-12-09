@@ -247,3 +247,22 @@ fn a_damaged_or_misplaced_record_fails_the_whole_read_by_name() {
     ));
     assert!(wait(log.head(&tenant())).is_ok());
 }
+
+/// A digest taken a piece at a time is the digest of the pieces put
+/// together, however they are cut. A backend hashes an object it cannot
+/// hold at once this way, so a difference here is a stored object that
+/// fails its own check.
+#[test]
+fn a_digest_taken_in_pieces_is_the_digest_of_the_whole() {
+    use engram_data::record::{Sha256Hex, sha256_hex};
+    let bytes: Vec<u8> = (0..=250_u8).cycle().take(10_000).collect();
+    for piece in [1, 7, 4096, 10_000, 20_000] {
+        let mut hasher = Sha256Hex::default();
+        for chunk in bytes.chunks(piece) {
+            hasher.update(chunk);
+        }
+        assert_eq!(hasher.finish(), sha256_hex(&bytes), "pieces of {piece}");
+    }
+    assert_eq!(Sha256Hex::default().finish(), sha256_hex(b""));
+    assert_ne!(sha256_hex(b"a"), sha256_hex(b""));
+}

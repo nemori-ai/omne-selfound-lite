@@ -312,6 +312,11 @@ fn readiness_is_stale_exactly_when_the_mark_lags_or_a_strike_stands() {
     let state = Position::from(3u64);
 
     assert_eq!(
+        wait(readiness(&projector, &Position::from(0u64), &tenant())).unwrap(),
+        Readiness::Ready,
+        "nothing written and nothing indexed is caught up"
+    );
+    assert_eq!(
         wait(readiness(&projector, &state, &tenant())).unwrap(),
         Readiness::Stale,
         "no mark while state has a watermark is stale"
