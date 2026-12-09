@@ -19,7 +19,7 @@ use std::time::Duration;
 
 use engram_boundary::{Tokens, content::ContentState, content_router};
 use engram_data::composition::Composition;
-use engram_data::ports::{ContentStore, UploadLimits};
+use engram_data::ports::{ContentStore, LogStore, UploadLimits};
 use engram_data::{Projector, Stores, UuidIds, Writer, WriterLimits, catch_up};
 use engram_kernel::{ActiveModel, History, Limits, Policy};
 use engram_mcp::{ContentFace, EngramMcp, Runtime, TenantRuntime};
@@ -56,9 +56,12 @@ async fn run() -> Result<(), String> {
         Some("token") => return print_token(&startup),
         Some("rebuild-index") => return rebuild_index(&startup).await,
         Some("import") => return import(&startup).await,
+        Some("rebuild-files") => return files(&startup, FilesWork::Rebuild).await,
+        Some("check-files") => return files(&startup, FilesWork::Check).await,
         Some(other) => {
             return Err(format!(
-                "unknown subcommand {other:?}; known: token, rebuild-index, import"
+                "unknown subcommand {other:?}; known: token, rebuild-index, import, \
+                 rebuild-files, check-files"
             ));
         }
         None => {}
@@ -408,6 +411,101 @@ async fn import(startup: &Startup) -> Result<(), String> {
         );
     }
     Ok(())
+}
+
+/// What is asked of the copy of the texts kept as files.
+#[derive(Clone, Copy)]
+enum FilesWork {
+    /// Remove it and fold it again from the log.
+    Rebuild,
+    /// Say how it differs from the log, and change nothing.
+    Check,
+}
+
+/// Rebuild every tenant's copy of the texts as files, or check it against
+/// the log. Either is asked for by name and runs with the tenant's lease,
+/// so a process that is serving the tenant keeps it out.
+async fn files(startup: &Startup, work: FilesWork) -> Result<(), String> {
+    let tokens = home::load_tokens(&startup.tokens).map_err(|error| error.to_string())?;
+    let composition = assemble::load(
+        &assemble::source(&ProcessEnv, startup),
+        Composition::minimal(),
+    )?;
+    let log = assemble::file_log(&assemble::plan(&composition)?, &startup.data_root)?;
+    let mut seen = std::collections::BTreeSet::new();
+    let mut differing = 0;
+    for grant in tokens.grants() {
+        let tenant = grant.tenant.clone();
+        let name = tenant.to_string();
+        if !seen.insert(name.clone()) {
+            continue;
+        }
+        let lease = log
+            .acquire(&tenant, "files", WriterLimits::default().lease)
+            .await
+            .map_err(|error| {
+                format!("tenant {name} is being served; stop that process first ({error:?})")
+            })?;
+        let done = files_of_one(&log, &tenant, &name, work).await;
+        let released = log.release(&tenant, &lease).await;
+        differing += done?;
+        released.map_err(|error| format!("cannot release the lease for {name}: {error:?}"))?;
+    }
+    if differing > 0 {
+        return Err(format!(
+            "{differing} file(s) differ from the log; `engramd rebuild-files` puts the log's \
+             text back"
+        ));
+    }
+    Ok(())
+}
+
+/// Do `work` for one tenant and print what came of it. Gives how many
+/// files differ from the log.
+async fn files_of_one(
+    log: &FileLog,
+    tenant: &engram_contract::TenantId,
+    name: &str,
+    work: FilesWork,
+) -> Result<usize, String> {
+    let (differing, skipped) = match work {
+        FilesWork::Rebuild => {
+            let (through, skipped) = log
+                .rebuild_files(tenant)
+                .await
+                .map_err(|error| format!("cannot rebuild the files of {name}: {error:?}"))?;
+            println!("{name} files rebuilt through {}", through.0);
+            (0, skipped)
+        }
+        FilesWork::Check => {
+            let (drift, skipped) = log
+                .check_files(tenant)
+                .await
+                .map_err(|error| format!("cannot check the files of {name}: {error:?}"))?;
+            println!(
+                "{name} files through {}: {} changed, {} missing, {} unexpected",
+                drift.through,
+                drift.changed.len(),
+                drift.missing.len(),
+                drift.unexpected.len()
+            );
+            for (what, paths) in [
+                ("changed", &drift.changed),
+                ("missing", &drift.missing),
+                ("unexpected", &drift.unexpected),
+            ] {
+                for path in paths {
+                    println!("  {what} {path}");
+                }
+            }
+            let differing = drift.changed.len() + drift.missing.len() + drift.unexpected.len();
+            (differing, skipped)
+        }
+    };
+    for one in &skipped {
+        println!("  skipped {}: {}", one.path, one.why);
+    }
+    Ok(differing)
 }
 
 /// Reset every tenant's keyword index and fold the log again. A running

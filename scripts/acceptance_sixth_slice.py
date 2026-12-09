@@ -26,6 +26,9 @@ counted as passing.
          and nothing of it can be read or referred to before it is complete
     C13  a data directory an earlier program wrote reads back as recorded,
          started as it is and imported into SQLite
+    C14  the file backend keeps each text as a file at its path; a path that
+         cannot be a file name is listed instead; the copy is rebuilt from
+         the log, and a file changed by hand is reported and changes no read
 
 Usage:
     python3 scripts/acceptance_sixth_slice.py
@@ -1206,10 +1209,93 @@ def upload_in_parts(root: pathlib.Path, env: dict[str, str]) -> tuple[bool, str]
     )
 
 
+# --- C14: the texts kept as files ---------------------------------------------
+
+
+def copy_of(root: pathlib.Path) -> dict[str, str]:
+    """Every file of tenant-a's copy of the texts, by path, with its text."""
+    base = root / "tenant-a" / "files"
+    if not base.exists():
+        return {}
+    return {
+        str(file.relative_to(base)): file.read_text(encoding="utf-8")
+        for file in sorted(base.rglob("*"))
+        if file.is_file()
+    }
+
+
+def texts_as_files(root: pathlib.Path) -> tuple[bool, str]:
+    """Write, look in the directory, throw the copy away, edit it by hand."""
+    root.mkdir()
+    env = {"ENGRAM_KEYWORD_INDEX": "off"}
+    texts = {
+        "notes/plan.md": "Repaint the east wall before winter.\n",
+        "笔记/会议.md": "上线推迟到周四。\n",
+        "archive/2026/old.md": "kept for the record",
+    }
+    daemon = Daemon(root, extra_env=env)
+    try:
+        client = Mcp(daemon.address)
+        for path, body in texts.items():
+            client.call("text_write", {"path": path, "body": body})
+        client.call("text_write", {"path": "../outside.md", "body": "has no place"})
+        written = copy_of(root)
+        skipped_file = root / "tenant-a" / "files.skipped.json"
+        skipped = json.loads(skipped_file.read_text()) if skipped_file.exists() else []
+        unsafe_read = client.call("text_read", {"path": "../outside.md"})
+    finally:
+        daemon.stop()
+    escaped = (root / "tenant-a" / "outside.md").exists() or (root / "outside.md").exists()
+
+    shutil.rmtree(root / "tenant-a" / "files")
+    shutil.rmtree(root / "tenant-a" / "files.meta")
+    rebuilt_code, rebuilt_out, _ = processes.engramd_once(root, env, "rebuild-files")
+    rebuilt = copy_of(root)
+    clean_code, _, _ = processes.engramd_once(root, env, "check-files")
+
+    edited = root / "tenant-a" / "files" / "notes" / "plan.md"
+    edited.write_text("edited by hand")
+    daemon = Daemon(root, extra_env=env)
+    try:
+        read = Mcp(daemon.address).call("text_read", {"path": "notes/plan.md"})
+    finally:
+        daemon.stop()
+    drift_code, drift_out, drift_err = processes.engramd_once(root, env, "check-files")
+    still_edited = edited.read_text() == "edited by hand"
+    processes.engramd_once(root, env, "rebuild-files")
+    restored = copy_of(root)
+
+    holds = (
+        written == texts
+        and [(entry["path"], entry["reason"]) for entry in skipped]
+        == [("../outside.md", "parent_component")]
+        and unsafe_read.get("outcome") == "served"
+        and not escaped
+        and rebuilt_code == 0
+        and rebuilt == texts
+        and clean_code == 0
+        and read["item"]["body"] == texts["notes/plan.md"]
+        and drift_code not in (0, None)
+        and "changed notes/plan.md" in drift_out
+        and still_edited
+        and restored == texts
+    )
+    return holds, (
+        f"{len(written)} texts written, {len(written)} files at the same paths with the same "
+        f"text {written == texts}; `../outside.md` is not written anywhere {not escaped}, is "
+        f"listed as {[entry['reason'] for entry in skipped]} and still reads "
+        f"{unsafe_read.get('outcome')}; copy removed, rebuild-files exits {rebuilt_code} "
+        f"({rebuilt_out.splitlines()[0] if rebuilt_out else ''}) and the files are the same "
+        f"{rebuilt == texts}, check-files exits {clean_code}; a file edited by hand: the read "
+        f"answers the committed text {read['item']['body'] == texts['notes/plan.md']}, "
+        f"check-files exits {drift_code} saying {drift_err.strip()!r} and leaves the file "
+        f"{still_edited}, rebuild-files puts the text back {restored == texts}"
+    )
+
+
 PENDING = {
     "C4": "port conformance: run `python3 scripts/check.py --tier t1` and the adapters' tests",
     "C8": "a request that hangs up: run `uv run pytest tests/e2e/test_storage_line.py -q`",
-    "C14": "the materialized directory: slice 08",
     "C15": "readings on record: slice 09",
 }
 
@@ -1250,6 +1336,8 @@ def main() -> int:
             per_composition("C12", root, upload_in_parts)
         if wanted("C13"):
             criterion("C13", lambda: old_directories_read_back(root))
+        if wanted("C14"):
+            criterion("C14", lambda: texts_as_files(root / "c14"))
     for name, reason in PENDING.items():
         if wanted(name):
             not_run(name, f"not built yet: {reason}")

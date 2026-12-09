@@ -150,6 +150,21 @@ fn no_adapter(planned: &Planned, role: &str) -> String {
     )
 }
 
+/// The file backend's log of a plan, as itself: for the work only that
+/// backend has, the copy of the texts it keeps as files. A plan whose log
+/// is on another backend has no such copy, which is said by name.
+pub fn file_log(plan: &Plan, data_root: &Path) -> Result<FileLog, String> {
+    if plan.log.kind() != "file" {
+        return Err(format!(
+            "the composition keeps its log on `{}` ({}); the texts are kept as files only \
+             where the file backend holds the log",
+            plan.log.name,
+            plan.log.kind()
+        ));
+    }
+    Ok(FileLog::new(place(&plan.log, data_root, "")))
+}
+
 /// Open the backends `plan` names under `data_root`. `uploads` are the
 /// bounds the content backend keeps on uploads in parts.
 pub fn assemble(plan: Plan, data_root: &Path, uploads: UploadLimits) -> Result<Assembled, String> {

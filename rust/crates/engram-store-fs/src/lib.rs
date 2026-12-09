@@ -16,7 +16,13 @@
 //! A record is a complete line: a trailing segment with no newline is a torn
 //! append that never committed, and no read counts it. A format-1 line is the
 //! record's own bytes with nothing beside them, so the line is handed to the
-//! data plane to be framed; this crate never looks inside a record.
+//! data plane to be framed; the log never looks inside a record.
+//!
+//! When this backend takes the log role it also keeps the texts as files a
+//! person can open, under `<root>/<tenant>/files/` (see [`mirror`]). That
+//! copy is folded from the records as they are appended and caught up when
+//! the lease is taken. It is the one part of this crate that reads what a
+//! record did; nothing is ever read back from it.
 //!
 //! Per tenant the log keeps a table in memory: where each line starts, which
 //! position each operation id was appended at, and how many lines have been
@@ -35,6 +41,8 @@ use std::path::PathBuf;
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
+pub mod mirror;
+
 use async_trait::async_trait;
 use engram_contract::{Digest, OperationId, Position, TenantId};
 use engram_data::composition::{BackendDeclaration, Guarantee, Role};
@@ -46,6 +54,7 @@ use engram_data::ports::{
 use engram_data::record::Sha256Hex;
 use engram_data::seal::SealedRecord;
 use fs2::FileExt;
+pub use mirror::{Case, Drift, Mirror, Skipped, Unplaced, folded, placement};
 use serde::{Deserialize, Serialize};
 use tokio::sync::{OwnedRwLockReadGuard, RwLock};
 
@@ -117,6 +126,9 @@ pub struct FileLog {
     files: Arc<LogFiles>,
 }
 
+/// How many records are folded into the copy of the texts at a time.
+const MIRROR_BATCH: usize = 256;
+
 #[derive(Debug)]
 struct LogFiles {
     root: PathBuf,
@@ -125,6 +137,8 @@ struct LogFiles {
     tables: Mutex<HashMap<PathBuf, Arc<Mutex<LineTable>>>>,
     /// The leases held through this handle, by tenant directory.
     leases: Mutex<HashMap<PathBuf, HeldLease>>,
+    /// The copies of the texts kept as files, by tenant directory.
+    mirrors: Mutex<HashMap<PathBuf, Arc<Mirror>>>,
 }
 
 /// A lease held through this handle. The lock on `log.lock` lives exactly
@@ -345,6 +359,82 @@ impl LogFiles {
         Ok(Position::from(head.unwrap_or(0)))
     }
 
+    /// The tenant's copy of the texts as files, opened once per handle.
+    fn mirror(&self, tenant: &TenantId) -> Result<Arc<Mirror>, LogError> {
+        let dir = self.ensure_dir(tenant)?;
+        let mut mirrors = self.mirrors.lock().unwrap_or_else(PoisonError::into_inner);
+        if let Some(mirror) = mirrors.get(&dir) {
+            return Ok(Arc::clone(mirror));
+        }
+        let mirror = Arc::new(Mirror::open(&dir).map_err(log_io)?);
+        mirrors.insert(dir, Arc::clone(&mirror));
+        Ok(mirror)
+    }
+
+    /// Fold into `mirror` the records from its watermark up to `through`.
+    fn fold_into(&self, tenant: &TenantId, mirror: &Mirror, through: u64) -> Result<(), LogError> {
+        while mirror.mark() < through {
+            let from = Position::from(mirror.mark() + 1);
+            let wanted = usize::try_from(through - mirror.mark()).unwrap_or(usize::MAX);
+            let records = self.read(tenant, &from, wanted.min(MIRROR_BATCH))?;
+            if records.is_empty() {
+                break;
+            }
+            for sealed in &records {
+                let record = sealed
+                    .open()
+                    .map_err(|error| LogError::Corrupt(error.to_string()))?;
+                mirror.apply(&record).map_err(log_io)?;
+            }
+        }
+        Ok(())
+    }
+
+    /// Bring the tenant's copy up to the log head. A copy that stands past
+    /// the head, or has no watermark, is folded again from the first record.
+    fn catch_mirror_up(&self, tenant: &TenantId, mirror: &Mirror) -> Result<(), LogError> {
+        let head = self.head(tenant)?.0;
+        if mirror.mark() == 0 || mirror.mark() > head {
+            mirror.reset().map_err(log_io)?;
+        }
+        self.fold_into(tenant, mirror, head)
+    }
+
+    /// The copy after records were appended behind `before`: the records
+    /// themselves when it stood at `before`, or whatever it is behind by.
+    /// The copy is derived: a failure here leaves it behind, to be caught
+    /// up at the next append or lease, and never fails the append.
+    fn mirror_appended(&self, tenant: &TenantId, before: u64, records: &[SealedRecord]) {
+        let Ok(mirror) = self.mirror(tenant) else {
+            return;
+        };
+        if mirror.mark() != before || before == 0 {
+            let _ = self.catch_mirror_up(tenant, &mirror);
+            return;
+        }
+        for sealed in records {
+            let Ok(record) = sealed.open() else {
+                return;
+            };
+            if mirror.apply(&record).is_err() {
+                return;
+            }
+        }
+    }
+
+    /// Fold a copy nobody touched into `scratch`, up to where `mirror`
+    /// stands, and say how `mirror` differs from it.
+    fn compare_with_the_log(
+        &self,
+        tenant: &TenantId,
+        mirror: &Mirror,
+        scratch: &std::path::Path,
+    ) -> Result<Drift, LogError> {
+        let expected = Mirror::open_as(scratch, mirror.case()).map_err(log_io)?;
+        self.fold_into(tenant, &expected, mirror.mark())?;
+        mirror.drift_from(&expected).map_err(log_io)
+    }
+
     fn append(
         &self,
         tenant: &TenantId,
@@ -415,9 +505,11 @@ impl LogFiles {
             }
             Ok(table.head())
         })?;
-        appended
+        let head = appended
             .map(Position::from)
-            .ok_or_else(|| LogError::Io("the log file vanished while appending".to_owned()))
+            .ok_or_else(|| LogError::Io("the log file vanished while appending".to_owned()))?;
+        self.mirror_appended(tenant, expected.0, records);
+        Ok(head)
     }
 
     /// The raw lines at positions `from..` (at most `limit`), by the table.
@@ -613,6 +705,11 @@ impl LogFiles {
         LeaseFile::write(&dir, &lease, Standing::Held).map_err(AcquireError::Log)?;
         // The new holder starts from a log that ends in a whole record.
         self.repair_tail(tenant).map_err(AcquireError::Log)?;
+        // And brings the copy of the texts up to it; a copy that cannot be
+        // brought up stays behind and is not a reason to refuse the lease.
+        if let Ok(mirror) = self.mirror(tenant) {
+            let _ = self.catch_mirror_up(tenant, &mirror);
+        }
         leases.insert(
             dir,
             HeldLease {
@@ -662,8 +759,51 @@ impl FileLog {
                 root: root.into(),
                 tables: Mutex::new(HashMap::new()),
                 leases: Mutex::new(HashMap::new()),
+                mirrors: Mutex::new(HashMap::new()),
             }),
         }
+    }
+
+    /// Remove the tenant's copy of the texts and fold it again from the
+    /// log. The caller holds the tenant's lease, so nothing is appended
+    /// meanwhile. Gives the position the copy stands at and what it left
+    /// out.
+    pub async fn rebuild_files(
+        &self,
+        tenant: &TenantId,
+    ) -> Result<(Position, Vec<Skipped>), LogError> {
+        self.run(tenant, |files, tenant| {
+            let mirror = files.mirror(tenant)?;
+            mirror.reset().map_err(log_io)?;
+            files.catch_mirror_up(tenant, &mirror)?;
+            let skipped = mirror.skipped().map_err(log_io)?;
+            Ok((Position::from(mirror.mark()), skipped))
+        })
+        .await
+    }
+
+    /// Compare the tenant's copy of the texts with what the log gives at
+    /// the position the copy stands at. Changes nothing in the copy. The
+    /// caller holds the tenant's lease.
+    pub async fn check_files(&self, tenant: &TenantId) -> Result<(Drift, Vec<Skipped>), LogError> {
+        self.run(tenant, |files, tenant| {
+            let mirror = files.mirror(tenant)?;
+            let scratch = files
+                .tenant_dir(tenant)?
+                .join(format!("files.check-{}", uuid::Uuid::new_v4().simple()));
+            let compared = files.compare_with_the_log(tenant, &mirror, &scratch);
+            // The scratch copy goes whether or not the comparison was made.
+            let removed = fs::remove_dir_all(&scratch);
+            let drift = compared?;
+            match removed {
+                Err(error) if error.kind() != std::io::ErrorKind::NotFound => {
+                    return Err(log_io(error));
+                }
+                _ => {}
+            }
+            Ok((drift, mirror.skipped().map_err(log_io)?))
+        })
+        .await
     }
 
     async fn run<T: Send + 'static>(
