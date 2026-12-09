@@ -19,6 +19,7 @@ tokio = { workspace = true, features = ["rt", "sync", "time"] }
 engram-conformance.workspace = true
 engram-store-fs.workspace = true
 engram-store-sqlite.workspace = true
+engram-index-tantivy.workspace = true
 tempfile.workspace = true
 tokio = { workspace = true, features = ["rt", "sync", "time"] }
 

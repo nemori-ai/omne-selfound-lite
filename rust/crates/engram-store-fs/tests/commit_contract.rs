@@ -101,7 +101,7 @@ fn start(
             Stores {
                 log: Arc::<FileLog>::clone(log),
                 states: Arc::<FileState>::clone(states),
-                content: Arc::new(FileContent::new(root)),
+                content: Some(Arc::new(FileContent::new(root))),
                 projector: None,
             },
             model(text_bytes),
@@ -565,7 +565,7 @@ fn corruption_before_the_tail_is_maintenance_not_a_guess() {
         Stores {
             log: Arc::<FileLog>::clone(&log),
             states: Arc::new(FileState::new(harness.dir.path())),
-            content: Arc::new(FileContent::new(harness.dir.path())),
+            content: Some(Arc::new(FileContent::new(harness.dir.path()))),
             projector: None,
         },
         model(1024),

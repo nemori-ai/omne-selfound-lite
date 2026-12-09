@@ -13,10 +13,14 @@ engram-kernel.workspace = true
 engram-boundary.workspace = true
 engram-mcp.workspace = true
 engram-store-fs.workspace = true
+engram-store-sqlite.workspace = true
 axum.workspace = true
 rmcp = { workspace = true }
 serde_json.workspace = true
 tokio = { workspace = true, features = ["rt-multi-thread", "macros", "net", "signal", "sync"] }
+
+[dev-dependencies]
+tempfile.workspace = true
 
 [lints]
 workspace = true

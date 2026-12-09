@@ -15,6 +15,7 @@
 //! next batch comes.
 
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
 use engram_contract::{
@@ -65,7 +66,9 @@ impl Default for WriterLimits {
 pub struct Stores {
     pub log: Arc<dyn LogStore>,
     pub states: Arc<dyn StateStore>,
-    pub content: Arc<dyn ContentStore>,
+    /// The content role, when the composition has one. Without it a batch
+    /// that registers media is refused by name.
+    pub content: Option<Arc<dyn ContentStore>>,
     /// The keyword side-band, advanced after each group when there is one.
     pub projector: Option<Arc<Projector>>,
 }
@@ -82,6 +85,8 @@ impl std::fmt::Debug for Stores {
 /// One tenant's writer, as a request sees it: a queue to hand a batch to.
 pub struct Writer {
     queue: mpsc::Sender<Message>,
+    /// Whether the task holds the tenant's lease, as of its last group.
+    holds_lease: Arc<AtomicBool>,
     wait: Duration,
     model: ActiveModel,
     ids: Arc<dyn IdSource>,
@@ -136,8 +141,10 @@ impl Writer {
             limits,
             holder: format!("{}-{}", std::process::id(), uuid::Uuid::new_v4()),
             lease: None,
+            holds_lease: Arc::new(AtomicBool::new(false)),
             stopped: false,
         };
+        let holds_lease = Arc::clone(&task.holds_lease);
         match task.acquire().await {
             Ok(()) | Err(AcquireError::Held { .. }) => {}
             Err(AcquireError::Log(error)) => return Err(error),
@@ -145,6 +152,7 @@ impl Writer {
         tokio::spawn(task.run(inbox));
         Ok(Self {
             queue,
+            holds_lease,
             wait: limits.wait,
             model,
             ids,
@@ -157,6 +165,13 @@ impl Writer {
 
     pub fn mint_item_id(&self) -> String {
         self.ids.item_id()
+    }
+
+    /// Whether this process is the tenant's writer, as far as it knows: it
+    /// was granted the lease and has not since been refused under it. A
+    /// writer that was taken over learns so at its next append.
+    pub fn holds_lease(&self) -> bool {
+        self.holds_lease.load(Ordering::SeqCst)
     }
 
     /// Commit one batch, or say why not. The answer comes once the batch's
@@ -216,6 +231,8 @@ struct Task {
     /// Who this writer is to the log's lease.
     holder: String,
     lease: Option<Lease>,
+    /// What [`Writer::holds_lease`] reads: whether `lease` is set.
+    holds_lease: Arc<AtomicBool>,
     stopped: bool,
 }
 
@@ -366,7 +383,7 @@ impl Task {
         {
             Ok(_) => Ok(()),
             Err(LogError::NotWriter) => {
-                self.lease = None;
+                self.hold(None);
                 Err(not_servable(
                     ErrorCode::NotWriter,
                     "this process is no longer the tenant's writer",
@@ -415,7 +432,7 @@ impl Task {
         let deciding = Deciding {
             tenant: &self.tenant,
             log: self.stores.log.as_ref(),
-            content: self.stores.content.as_ref(),
+            content: self.stores.content.as_deref(),
             model: &self.model,
         };
         let mut state = Overlay::new(view);
@@ -470,8 +487,14 @@ impl Task {
             .log
             .acquire(&self.tenant, &self.holder, self.limits.lease)
             .await?;
-        self.lease = Some(lease);
+        self.hold(Some(lease));
         Ok(())
+    }
+
+    /// Keep or forget the lease, and say so to whoever asks the writer.
+    fn hold(&mut self, lease: Option<Lease>) -> Option<Lease> {
+        self.holds_lease.store(lease.is_some(), Ordering::SeqCst);
+        std::mem::replace(&mut self.lease, lease)
     }
 
     /// A view of current state that stands at the log head. A state left
@@ -514,7 +537,7 @@ impl Task {
     /// Give the lease up and commit nothing more.
     async fn step_down(&mut self) {
         self.stopped = true;
-        if let Some(lease) = self.lease.take() {
+        if let Some(lease) = self.hold(None) {
             // A lease that cannot be released runs out by itself.
             let _ = self.stores.log.release(&self.tenant, &lease).await;
         }

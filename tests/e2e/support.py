@@ -37,6 +37,53 @@ TOOLS = [
     "describe",
 ]
 
+# The storage compositions the suites can run on. `file` is the minimal one:
+# no composition file is given. The others are written to a file beside the
+# data root and named to the daemon.
+COMPOSITIONS: dict[str, dict | None] = {
+    "file": None,
+    "sqlite": {
+        "backends": [
+            {"name": "main", "kind": "sqlite"},
+            {"name": "files", "kind": "file"},
+            {"name": "keywords", "kind": "tantivy"},
+        ],
+        "roles": {
+            "log": ["main"],
+            "state": ["main"],
+            "content": ["files"],
+            "sideband": ["keywords"],
+        },
+    },
+}
+# The composition every daemon of this run starts on, unless a test names one.
+COMPOSITION = os.environ.get("ENGRAM_E2E_COMPOSITION", "file")
+assert COMPOSITION in COMPOSITIONS, f"ENGRAM_E2E_COMPOSITION is {COMPOSITION!r}"
+
+
+def composition_env(
+    data_root: pathlib.Path, name: str, *, keyword_index: bool = True
+) -> dict[str, str]:
+    """The environment that starts a daemon at `data_root` on composition `name`.
+
+    The minimal composition needs none. For the others the composition is
+    written beside the data root, not inside it. `ENGRAM_KEYWORD_INDEX` is an
+    input of the minimal composition only, so with the index off the file
+    leaves the side-band out, which is what the switch means.
+    """
+    composition = COMPOSITIONS[name]
+    if composition is None:
+        return {}
+    if not keyword_index:
+        composition = {
+            "backends": [entry for entry in composition["backends"] if entry["kind"] != "tantivy"],
+            "roles": {**composition["roles"], "sideband": []},
+        }
+    file = data_root.parent / f"{data_root.name}.composition.json"
+    file.write_text(json.dumps(composition), encoding="utf-8")
+    return {"ENGRAM_COMPOSITION": str(file)}
+
+
 TOKENS = {
     "token-a": {"tenant": "tenant-a", "subject": "agent-a", "verbs": ["read", "write"]},
     "token-a-read": {"tenant": "tenant-a", "subject": "agent-a", "verbs": ["read"]},
@@ -66,6 +113,14 @@ class Daemon:
             }
         )
         env.update(extra_env or {})
+        if "ENGRAM_COMPOSITION" not in env:
+            env.update(
+                composition_env(
+                    data_root,
+                    COMPOSITION,
+                    keyword_index=env.get("ENGRAM_KEYWORD_INDEX") != "off",
+                )
+            )
         self.process = subprocess.Popen(
             [str(BINARY)],
             stdout=subprocess.PIPE,

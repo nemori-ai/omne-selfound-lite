@@ -65,7 +65,7 @@ impl Composition {
                 states: Arc::clone(&states),
                 // The media bytes are fixtures; the content role is not what
                 // is compared here.
-                content: Arc::new(MemContent::with_fixtures(MEDIA_COUNT)),
+                content: Some(Arc::new(MemContent::with_fixtures(MEDIA_COUNT))),
                 projector: None,
             },
             1024,

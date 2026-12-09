@@ -24,6 +24,7 @@ use engram_contract::{
     ServiceInfo, ServiceLimits, TenantId, ToolSummary,
 };
 use engram_data::ReadError;
+use engram_data::composition::{Composition, Plan, validate};
 use engram_data::describe::{TOOLS_NOTE, Wiring, describe};
 use engram_data::ports::{
     CandidatePage, IndexError, IndexMark, IndexOp, KeywordIndex, KeywordQuery,
@@ -108,7 +109,35 @@ fn limits() -> ServiceLimits {
         sources_per_item: 44,
         list_limit: 55,
         search_limit: 66,
+        group_batches: std::num::NonZeroU64::new(77).unwrap(),
     }
+}
+
+/// What a composition under test has beyond a log and a state.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Parts {
+    /// Content, and the keyword side-band.
+    All,
+    /// Neither content nor a side-band.
+    Bare,
+}
+
+/// The plan a process with these parts was assembled from: the minimal
+/// composition with or without its content role and keyword side-band.
+fn plan_of(parts: Parts) -> Plan {
+    let mut composition = Composition::minimal();
+    if parts != Parts::Bare {
+        composition = composition.with_keyword_index();
+    }
+    if parts == Parts::Bare {
+        composition.roles.content.clear();
+    }
+    let adapters = [
+        engram_store_fs::DECLARATION,
+        engram_store_sqlite::DECLARATION,
+        engram_index_tantivy::DECLARATION,
+    ];
+    validate(&composition, &adapters).unwrap()
 }
 
 fn caller() -> CallerInfo {
@@ -146,15 +175,44 @@ fn ask(
 ) -> Result<DescribeResult, ReadError> {
     let reader = rig.reader();
     let source = reader.source();
+    let plan = plan_of(Parts::All);
+    said_on(
+        &source,
+        &plan,
+        keyword,
+        content_base,
+        Standing::Writer,
+        at_least,
+    )
+}
+
+/// Whether the describing process holds the tenant's lease.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Standing {
+    Writer,
+    NotWriter,
+}
+
+/// The description of a process assembled from `plan`.
+fn said_on(
+    source: &engram_data::Source<'_>,
+    plan: &Plan,
+    keyword: Option<&Projector>,
+    content_base: Option<&str>,
+    standing: Standing,
+    at_least: Option<&Position>,
+) -> Result<DescribeResult, ReadError> {
     let service = service();
     let limits = limits();
     let wiring = Wiring {
         service: &service,
         limits: &limits,
+        plan,
         keyword,
         content_base,
+        writer: standing == Standing::Writer,
     };
-    wait(describe(&source, &caller(), &wiring, &tools(), at_least))
+    wait(describe(source, &caller(), &wiring, &tools(), at_least))
 }
 
 fn paths(result: DescribeResult) -> Vec<AccessPath> {
@@ -480,4 +538,162 @@ fn the_writer_advances_the_side_band_once_per_group() {
     );
     assert_eq!(rig.log.len(), 6);
     assert_eq!(rig.view().watermark().0, 6);
+}
+
+// --- who serves what -----------------------------------------------------------
+
+/// Each access path names the backend of the plan that serves it: the state
+/// for what is read from current state, the log for past versions, the
+/// content role for media, the keyword provider for keyword search; a path
+/// nothing serves names nobody. The composition is given role by role, and
+/// the description says whether this process is the tenant's writer. A
+/// description that works its providers out for itself, apart from the
+/// plan, turns this red.
+#[test]
+fn every_path_names_the_backend_of_the_plan_that_serves_it() {
+    let composition: Composition = serde_json::from_str(
+        r#"{
+            "backends": [
+                {"name": "ledger", "kind": "sqlite"},
+                {"name": "now", "kind": "file"},
+                {"name": "bytes", "kind": "file"},
+                {"name": "spare-words", "kind": "tantivy"},
+                {"name": "words", "kind": "tantivy"}
+            ],
+            "roles": {
+                "log": ["ledger"], "state": ["now"], "content": ["bytes"],
+                "sideband": ["words", "spare-words"]
+            }
+        }"#,
+    )
+    .unwrap();
+    let adapters = [
+        engram_store_fs::DECLARATION,
+        engram_store_sqlite::DECLARATION,
+        engram_index_tantivy::DECLARATION,
+    ];
+    let plan = validate(&composition, &adapters).unwrap();
+    let store = rig(1);
+    let index = Arc::new(FakeIndex::default());
+    index.caught_up_to(1);
+    let projector = Projector::new(Arc::<FakeIndex>::clone(&index));
+    let reader = store.reader();
+
+    let DescribeResult::Served {
+        access_paths,
+        composition,
+        writer,
+        ..
+    } = said_on(
+        &reader.source(),
+        &plan,
+        Some(&projector),
+        Some(CONTENT),
+        Standing::Writer,
+        None,
+    )
+    .unwrap()
+    else {
+        panic!("expected served");
+    };
+    let providers: Vec<(AccessPathName, Option<&str>)> = access_paths
+        .iter()
+        .map(|path| (path.name, path.provider.as_deref()))
+        .collect();
+    assert_eq!(
+        providers,
+        [
+            (AccessPathName::ByPath, Some("now")),
+            (AccessPathName::ByVersion, Some("ledger")),
+            (AccessPathName::History, Some("now")),
+            (AccessPathName::ByPrefix, Some("now")),
+            (AccessPathName::LiteralSearch, Some("now")),
+            (AccessPathName::KeywordSearch, Some("words")),
+            (AccessPathName::SemanticSearch, None),
+            (AccessPathName::Lineage, Some("now")),
+            (AccessPathName::MediaRange, Some("bytes")),
+        ]
+    );
+    let named =
+        |backend: &engram_contract::BackendInfo| (backend.name.clone(), backend.kind.clone());
+    assert_eq!(
+        named(&composition.log),
+        ("ledger".to_owned(), "sqlite".to_owned())
+    );
+    assert_eq!(
+        named(&composition.state),
+        ("now".to_owned(), "file".to_owned())
+    );
+    assert_eq!(
+        composition.content.as_ref().map(named),
+        Some(("bytes".to_owned(), "file".to_owned()))
+    );
+    assert_eq!(
+        composition.sidebands.iter().map(named).collect::<Vec<_>>(),
+        [
+            ("words".to_owned(), "tantivy".to_owned()),
+            ("spare-words".to_owned(), "tantivy".to_owned())
+        ]
+    );
+    assert!(writer);
+
+    // The same store, described by a process that is not the writer.
+    let DescribeResult::Served { writer, .. } = said_on(
+        &reader.source(),
+        &plan,
+        Some(&projector),
+        Some(CONTENT),
+        Standing::NotWriter,
+        None,
+    )
+    .unwrap() else {
+        panic!("expected served");
+    };
+    assert!(!writer);
+}
+
+/// A plan without a content role, or without a keyword provider, says so:
+/// the path is unsupported, names nobody, and the composition leaves the
+/// role out. A content endpoint that happens to be up does not make media
+/// readable when no backend holds the bytes.
+#[test]
+fn a_role_the_plan_leaves_out_serves_nothing() {
+    let store = rig(1);
+    let reader = store.reader();
+    let plan = plan_of(Parts::Bare);
+    let DescribeResult::Served {
+        access_paths,
+        composition,
+        ..
+    } = said_on(
+        &reader.source(),
+        &plan,
+        None,
+        Some(CONTENT),
+        Standing::Writer,
+        None,
+    )
+    .unwrap()
+    else {
+        panic!("expected served");
+    };
+    for name in [AccessPathName::MediaRange, AccessPathName::KeywordSearch] {
+        let path = access_paths.iter().find(|path| path.name == name).unwrap();
+        assert_eq!(path.status, AccessPathStatus::Unsupported, "{name:?}");
+        assert_eq!(path.provider, None, "{name:?}");
+        assert!(path.note.is_some(), "{name:?} says why");
+    }
+    assert!(composition.content.is_none());
+    assert!(composition.sidebands.is_empty());
+    assert_eq!(composition.log.name, "files");
+}
+
+/// The limits are the ones handed in, the new one among them.
+#[test]
+fn the_group_limit_is_reported() {
+    let DescribeResult::Served { limits, .. } = ask(&rig(0), None, Some(CONTENT), None).unwrap()
+    else {
+        panic!("expected served");
+    };
+    assert_eq!(limits.group_batches.get(), 77);
 }

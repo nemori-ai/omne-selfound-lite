@@ -74,6 +74,17 @@ cargo run --quiet --manifest-path rust/Cargo.toml -p engramd -- token
 
 同时给 `ENGRAM_DATA_ROOT` 与 `ENGRAM_TOKENS` 时按显式配置起，不读也不建家目录。
 
+哪个后端担任日志、现行状态、内容与旁路，由一份搭配说明。不给搭配时，文件目录后端担任前三个角色，关键词索引是旁路。要换后端，在家目录放一份 `composition.json`，或让 `ENGRAM_COMPOSITION` 指向一份：
+
+```json
+{
+  "backends": [{"name": "main", "kind": "sqlite"}, {"name": "files", "kind": "file"}],
+  "roles": {"log": ["main"], "state": ["main"], "content": ["files"]}
+}
+```
+
+搭配不合法、`ENGRAM_COMPOSITION` 指的文件不在或读不通时，进程不启动，并说出违反的是哪一条。规则见[存储后端](docs/domains/storage-backends/README.md)。
+
 `plugin/harness-lite/` 是给 `omne-harness-lite` 的 plugin：一个接入点、一个技能、一段提示词，没有代码。在宿主的命令行里装上、填地址与密钥、连上：
 
 ```bash

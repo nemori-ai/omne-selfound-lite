@@ -82,3 +82,35 @@ def test_asking_only_which_cases_fail_is_not_running_the_suite(tmp_path: Path) -
 def test_a_crate_that_takes_no_role_owes_nothing(tmp_path: Path) -> None:
     crate(tmp_path, "data", "pub trait LogStore {}\n// impl LogStore for Nothing {}\n", "")
     assert check_conformance.findings(tmp_path) == []
+
+
+DECLARATION = """
+pub const DECLARATION: BackendDeclaration = BackendDeclaration {
+    kind: "disk",
+    roles: &[Role::Log, Role::State],
+    conformance: &[%s],
+};
+"""
+
+
+def test_a_declaration_that_lists_the_roles_taken_passes(tmp_path: Path) -> None:
+    crate(tmp_path, "store-disk", ADAPTER + DECLARATION % "Role::Log, Role::State", "")
+    assert check_conformance.misdeclared(tmp_path) == []
+
+
+def test_a_declaration_that_claims_a_role_not_taken_is_reported(tmp_path: Path) -> None:
+    listed = "Role::Log, Role::State, Role::Content"
+    crate(tmp_path, "store-disk", ADAPTER + DECLARATION % listed, "")
+    assert check_conformance.misdeclared(tmp_path) == [("store-disk", ["ContentStore"], [])]
+
+
+def test_a_role_taken_and_left_out_of_the_declaration_is_reported(tmp_path: Path) -> None:
+    crate(tmp_path, "store-disk", ADAPTER + DECLARATION % "Role::Log", "")
+    assert check_conformance.misdeclared(tmp_path) == [("store-disk", [], ["StateStore"])]
+
+
+def test_an_adapter_without_a_declaration_is_reported(tmp_path: Path) -> None:
+    crate(tmp_path, "store-disk", ADAPTER, "")
+    assert check_conformance.misdeclared(tmp_path) == [
+        ("store-disk", [], ["LogStore", "StateStore"])
+    ]

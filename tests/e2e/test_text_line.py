@@ -153,6 +153,7 @@ def test_restart_reads_the_same_text_back(tmp_path):
         second.stop()
 
 
+@pytest.mark.data_files
 def test_a_torn_tail_is_truncated_across_a_restart(tmp_path):
     build_binary()
     first = Daemon(tmp_path)

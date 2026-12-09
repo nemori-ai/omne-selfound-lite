@@ -16,6 +16,7 @@ use engram_contract::{
     SearchRequestMode, ServiceInfo, ServiceLimits, TOOL_SCHEMAS, TextAppendRequest, TextPutRequest,
     TextReadRequest, ToolSummary,
 };
+use engram_data::composition::Plan;
 use engram_data::describe::{Wiring, describe};
 use engram_data::lineage::item_lineage;
 use engram_data::{
@@ -59,22 +60,26 @@ impl std::fmt::Debug for TenantRuntime {
 #[derive(Debug)]
 pub struct Runtime {
     tenants: BTreeMap<String, Arc<TenantRuntime>>,
-    /// The loopback base URL the content endpoint is reachable at.
-    pub content_base: String,
+    /// The composition this process was assembled from. What `describe`
+    /// says is served, and by which backend, is read from it.
+    pub plan: Plan,
+    /// The base URL the content endpoint is reachable at; `None` when the
+    /// composition has no content role and no endpoint is served.
+    pub content_base: Option<String>,
     /// The largest byte range one `media_read` may resolve.
     pub range_limit: u64,
+    /// The most writes a writer commits together.
+    pub group_limit: usize,
 }
 
 impl Runtime {
-    pub fn new(
-        tenants: BTreeMap<String, Arc<TenantRuntime>>,
-        content_base: String,
-        range_limit: u64,
-    ) -> Self {
+    pub fn new(tenants: BTreeMap<String, Arc<TenantRuntime>>, plan: Plan) -> Self {
         Self {
             tenants,
-            content_base,
-            range_limit,
+            plan,
+            content_base: None,
+            range_limit: 0,
+            group_limit: 1,
         }
     }
 
@@ -259,6 +264,13 @@ impl EngramMcp {
             }
             "media_read" => {
                 let request: MediaRangeRequest = parse(arguments)?;
+                let Some(content_base) = &self.runtime.content_base else {
+                    return Err(BoundaryError::Named(
+                        ErrorCode::Unsupported,
+                        "this deployment has no content role, so it serves no media bytes"
+                            .to_owned(),
+                    ));
+                };
                 answered(
                     read_media_range(
                         &source,
@@ -266,7 +278,7 @@ impl EngramMcp {
                         request.start,
                         request.end,
                         request.at_least.as_ref(),
-                        &self.runtime.content_base,
+                        content_base,
                         self.runtime.range_limit,
                     )
                     .await,
@@ -329,6 +341,10 @@ impl EngramMcp {
             sources_per_item: model_limits.sources_per_item,
             list_limit: engram_data::read::MAX_LIMIT,
             search_limit: engram_data::search::MAX_LIMIT,
+            group_batches: std::num::NonZeroU64::new(engram_data::offset::wire(
+                self.runtime.group_limit,
+            ))
+            .unwrap_or(std::num::NonZeroU64::MIN),
         };
         let service = ServiceInfo {
             name: "engram".to_owned(),
@@ -338,8 +354,10 @@ impl EngramMcp {
         let wiring = Wiring {
             service: &service,
             limits: &limits,
+            plan: &self.runtime.plan,
             keyword: runtime.projector.as_deref(),
-            content_base: Some(self.runtime.content_base.as_str()),
+            content_base: self.runtime.content_base.as_deref(),
+            writer: runtime.writer.holds_lease(),
         };
         let caller = CallerInfo {
             tenant: principal.tenant.clone(),
@@ -788,7 +806,27 @@ mod tests {
     }
 
     fn face(tokens: &str) -> EngramMcp {
-        let runtime = Runtime::new(BTreeMap::new(), "http://127.0.0.1:1".to_owned(), 1);
+        // No tool is called on this face, so the plan names a backend
+        // without saying anything of it.
+        let files = engram_data::composition::Planned {
+            name: "files".to_owned(),
+            path: None,
+            declaration: engram_data::composition::BackendDeclaration {
+                kind: "file",
+                roles: &[],
+                guarantees: &[],
+                capabilities: &[],
+                shared_across_processes: false,
+                conformance: &[],
+            },
+        };
+        let plan = Plan {
+            log: files.clone(),
+            state: files,
+            content: None,
+            sidebands: Vec::new(),
+        };
+        let runtime = Runtime::new(BTreeMap::new(), plan);
         EngramMcp::new(Arc::new(runtime), Tokens::from_json(tokens).unwrap())
     }
 

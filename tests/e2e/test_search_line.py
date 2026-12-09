@@ -281,6 +281,7 @@ def _search_page(client):
     return client.call("search", {"query": "needle", "limit": 50})
 
 
+@pytest.mark.data_files
 def test_deleting_the_index_and_restarting_reproduces_the_hits(tmp_path):
     build_binary()
     server = Daemon(tmp_path)
@@ -307,6 +308,7 @@ def test_deleting_the_index_and_restarting_reproduces_the_hits(tmp_path):
         server.stop()
 
 
+@pytest.mark.data_files
 def test_rebuild_index_reports_each_tenant(tmp_path):
     build_binary()
     server = Daemon(tmp_path)

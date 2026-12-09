@@ -10,9 +10,15 @@ counted as passing.
          character changed, reach the verdicts they reached on the start commit
     C2   a commit costs the same however much is stored
     C3   a slow write does not hold up a read on another connection
+    C5   the same calls on the file and the SQLite composition answer every
+         read the same, and the end-to-end suite passes on SQLite
     C6   a process killed between the log append and the state apply comes
          back with that write readable
     C7   writes that arrive together all land, at positions in a row
+    C9   a composition file is what the process is assembled from, and one
+         that is not valid stops it with the rule it breaks
+    C10  describe names the backends that serve, and what it says is
+         unsupported is refused
     C13  a data directory an earlier program wrote reads back as recorded
 
 Usage:
@@ -28,8 +34,10 @@ from __future__ import annotations
 
 import argparse
 import contextlib
+import hashlib
 import http.client
 import json
+import os
 import pathlib
 import re
 import shutil
@@ -45,13 +53,17 @@ REPO = pathlib.Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(REPO / "tests" / "e2e"))
 
 from support import (  # noqa: E402  # pyright: ignore[reportMissingImports]
+    BINARY,
     FIXTURES,
     OLD_DIRECTORIES,
+    TOKENS,
     Daemon,
     Mcp,
     build_binary,
+    composition_env,
     log_digests,
     replay_recorded_reads,
+    without_address,
 )
 
 FAILURES: list[str] = []
@@ -91,10 +103,13 @@ FIFTH_WITHOUT_HOST = f"{FIFTH_PASSES} C24:NOT RUN C26:NOT RUN C27"
 FIFTH_WITH_HOST = f"{FIFTH_PASSES} C24 C24:NOT RUN C26:NOT RUN C27"
 
 # C3: the two loads the baseline could not serve reads under.
-# Compositions this script runs the per-composition criteria on, by name and
-# the environment that selects them, and the ones not built yet.
-COMPOSITIONS: list[tuple[str, dict[str, str]]] = [("file", {})]
-UNBUILT_COMPOSITIONS = ["sqlite"]
+# The compositions the per-composition criteria run on, by the name
+# `tests/e2e/support.py` knows them under.
+COMPOSITIONS = ["file", "sqlite"]
+# A criterion that is not built on a composition yet: it prints NOT RUN there.
+NOT_YET: dict[str, dict[str, str]] = {
+    "C6": {"sqlite": "a restart after a kill waits for the lease to run out: slice 06"},
+}
 
 SCALES = (250, 1000, 2500)
 TIMED_WRITES = 50
@@ -284,6 +299,18 @@ def slow_writes_do_not_hold_up_reads(root: pathlib.Path) -> tuple[bool, str]:
 # --- C2: commit cost against what is stored -----------------------------------
 
 
+def index_off(root: pathlib.Path, env: dict[str, str]) -> dict[str, str]:
+    """`env` for the same composition without its keyword side-band."""
+    if "ENGRAM_COMPOSITION" not in env:
+        return {**env, "ENGRAM_KEYWORD_INDEX": "off"}
+    given = json.loads(pathlib.Path(env["ENGRAM_COMPOSITION"]).read_text(encoding="utf-8"))
+    given["backends"] = [entry for entry in given["backends"] if entry["kind"] != "tantivy"]
+    given["roles"]["sideband"] = []
+    file = root.parent / f"{root.name}.no-index.json"
+    file.write_text(json.dumps(given), encoding="utf-8")
+    return {**env, "ENGRAM_COMPOSITION": str(file)}
+
+
 def resident_mb(pid: int) -> float:
     listed = subprocess.run(
         ["ps", "-o", "rss=", "-p", str(pid)], capture_output=True, text=True, check=True
@@ -299,7 +326,7 @@ def commit_cost(root: pathlib.Path, env: dict[str, str]) -> tuple[bool, str]:
     which would hide the growth this criterion is about.
     """
     body = ("The ingestion service moved to the new queue this week. " * 18)[:1000] + "\n"
-    daemon = Daemon(root, extra_env={**env, "ENGRAM_KEYWORD_INDEX": "off"})
+    daemon = Daemon(root, extra_env=index_off(root, env))
     medians: list[float] = []
     said = []
     try:
@@ -401,16 +428,20 @@ def killed_after_append(root: pathlib.Path, env: dict[str, str]) -> tuple[bool, 
 def per_composition(
     name: str, root: pathlib.Path, body: Callable[[pathlib.Path, dict[str, str]], tuple[bool, str]]
 ) -> None:
-    """Run a criterion on each composition that exists; the rest are not run."""
-    for composition, env in COMPOSITIONS:
+    """Run a criterion on each composition; where it is not built yet, say so."""
+    for composition in COMPOSITIONS:
+        pending = NOT_YET.get(name, {}).get(composition)
+        if pending is not None:
+            not_run(name, f"{composition} composition: {pending}")
+            continue
+        data = root / f"{name.lower()}-{composition}"
 
-        def on_this(composition: str = composition, env: dict[str, str] = env) -> tuple[bool, str]:
-            holds, detail = body(root / f"{name.lower()}-{composition}", env)
+        def on_this(composition: str = composition, data: pathlib.Path = data) -> tuple[bool, str]:
+            data.mkdir(parents=True, exist_ok=True)
+            holds, detail = body(data, composition_env(data, composition))
             return holds, f"{composition} composition: {detail}"
 
         criterion(name, on_this)
-    for composition in UNBUILT_COMPOSITIONS:
-        not_run(name, f"the {composition} composition is not built yet")
 
 
 # --- C7: writes that arrive together ------------------------------------------
@@ -476,6 +507,397 @@ def writes_at_once(root: pathlib.Path) -> tuple[bool, str]:
     )
 
 
+# --- C5: the same calls on both compositions ----------------------------------
+
+
+def upload(address: str, data: bytes) -> str:
+    """Store media bytes through the content endpoint and give their digest."""
+    digest = "sha256:" + hashlib.sha256(data).hexdigest()
+    host, port = address.rsplit(":", 1)
+    connection = http.client.HTTPConnection(host, int(port), timeout=10)
+    try:
+        connection.request(
+            "PUT", f"/content/{digest}", body=data, headers={"Authorization": "Bearer token-a"}
+        )
+        response = connection.getresponse()
+        response.read()
+        assert response.status in (200, 201, 204), response.status
+    finally:
+        connection.close()
+    return digest
+
+
+# How many of the transcript's calls are writes; the rest are reads.
+WRITES_IN_TRANSCRIPT = 12
+WALL_CLOCK = re.compile(r'"occurred_at": "unix:\d+"')
+
+
+def transcript(address: str) -> list[tuple[str, str]]:
+    """One fixed series of writes, then every kind of read: (label, answer).
+
+    Item ids are minted by each daemon, so they are replaced by the order
+    they were minted in; the daemon's own address and the clock time it
+    stamps on a write are replaced by fixed ones. What is left must be the
+    same on every composition. `describe` leaves out the composition and
+    the providers, which differ by design.
+    """
+    client = Mcp(address)
+    minted: list[str] = []
+    said: list[tuple[str, dict | list]] = []
+
+    def write(label: str, tool: str, arguments: dict) -> dict:
+        reply = client.call(tool, arguments)
+        said.append((label, reply))
+        item = reply.get("receipt", {}).get("item_id")
+        if item is not None and item not in minted:
+            minted.append(item)
+        return reply
+
+    def read(label: str, tool: str, arguments: dict) -> None:
+        is_error, reply = client.call_raw(tool, arguments)
+        said.append((label, {"is_error": is_error, "reply": reply}))
+
+    alpha = write("write alpha", "text_write", {"path": "notes/alpha.md", "body": "Alpha.\n" * 3})
+    write("overwrite alpha", "text_write", {"path": "notes/alpha.md", "body": "Alpha two."})
+    write("append alpha", "text_append", {"path": "notes/alpha.md", "addition": " And more."})
+    write(
+        "stale base",
+        "text_write",
+        {"path": "notes/alpha.md", "body": "late", "based_on": 1},
+    )
+    beta = write("write beta", "text_write", {"path": "notes/beta.md", "body": "Beta needle."})
+    picture = b"\x89PNG fake picture bytes for the comparison"
+    digest = upload(address, picture)
+    write(
+        "register media",
+        "media_write",
+        {
+            "path": "media/picture.png",
+            "digest": digest,
+            "size": len(picture),
+            "media_type": "image/png",
+        },
+    )
+    write("move beta", "item_move", {"from": "notes/beta.md", "to": "archive/beta.md"})
+    write("write gamma", "text_write", {"path": "notes/gamma.md", "body": "Gamma needle."})
+    write("delete gamma", "item_delete", {"path": "notes/gamma.md"})
+    derived = write(
+        "derived from alpha and beta",
+        "text_write",
+        {
+            "path": "derived/summary.md",
+            "body": "A summary with a needle.",
+            "derived_from": {
+                "kind": "summary",
+                "processor": "acceptance",
+                "sources": [
+                    {"item_id": alpha["receipt"]["item_id"], "version": 2},
+                    {"item_id": beta["receipt"]["item_id"], "version": 1},
+                ],
+            },
+        },
+    )
+    write(
+        "replay by operation id",
+        "text_write",
+        {"path": "notes/once.md", "body": "once", "operation_id": "op-once"},
+    )
+    write(
+        "the same operation again",
+        "text_write",
+        {"path": "notes/once.md", "body": "once", "operation_id": "op-once"},
+    )
+
+    for path in ["notes/alpha.md", "archive/beta.md", "notes/beta.md", "notes/gamma.md"]:
+        read(f"text at {path}", "text_read", {"path": path})
+    for version in (1, 2, 3, 4):
+        read(
+            f"alpha at version {version}",
+            "text_read",
+            {"item_id": alpha["receipt"]["item_id"], "version": version},
+        )
+    read("alpha, bytes 0 to 4", "text_read", {"path": "notes/alpha.md", "start": 0, "end": 4})
+    for arguments in (
+        {},
+        {"prefix": "notes/"},
+        {"limit": 2},
+        {"limit": 2, "cursor": "derived/summary.md"},
+        {"kind": "media"},
+    ):
+        read(f"list {arguments}", "item_list", arguments)
+    for path in ("notes/alpha.md", "archive/beta.md"):
+        read(f"history of {path}", "item_history", {"path": path})
+    read("history, one row", "item_history", {"path": "notes/alpha.md", "limit": 1})
+    for direction in ("sources", "derived"):
+        for item in (alpha, beta, derived):
+            read(
+                f"lineage {direction} of item {minted.index(item['receipt']['item_id'])}",
+                "item_lineage",
+                {"item_id": item["receipt"]["item_id"], "direction": direction},
+            )
+    for arguments in (
+        {"query": "needle"},
+        {"query": "needle", "mode": "literal"},
+        {"query": "needle", "mode": "literal", "prefix": "archive/"},
+        {"query": "Alpha", "mode": "literal", "origin": "original"},
+        {"query": "nothing-has-this"},
+    ):
+        read(f"search {arguments}", "search", arguments)
+    read("media stat", "media_stat", {"path": "media/picture.png"})
+    read("media read", "media_read", {"path": "media/picture.png", "start": 0, "end": 3})
+    described = client.call("describe", {})
+    described.pop("composition")
+    for path in described["access_paths"]:
+        path.pop("provider", None)
+    said.append(("describe", described))
+
+    normalized = []
+    for label, reply in said:
+        text = json.dumps(without_address(reply) if isinstance(reply, dict) else reply)
+        for number, item in enumerate(minted):
+            text = text.replace(item, f"item-{number}")
+        normalized.append((label, WALL_CLOCK.sub('"occurred_at": "then"', text)))
+    return normalized
+
+
+def suite_on_sqlite() -> tuple[bool, str]:
+    """The end-to-end suite with every daemon on the SQLite composition."""
+    ran = subprocess.run(
+        ["uv", "run", "pytest", "tests/e2e", "-q", "-p", "no:cacheprovider"],
+        cwd=REPO,
+        capture_output=True,
+        text=True,
+        check=False,
+        env={**os.environ, "ENGRAM_E2E_COMPOSITION": "sqlite"},
+        timeout=1800,
+    )
+    counts = re.search(r"(\d+) passed(?:, (\d+) skipped)?", ran.stdout)
+    skipped = re.search(r"(\d+) data_files test\(s\) skipped", ran.stdout)
+    passed = int(counts.group(1)) if counts else 0
+    marked = int(skipped.group(1)) if skipped else -1
+    held = ran.returncode == 0 and passed > 0 and marked >= 0
+    return held, (
+        f"end-to-end suite on SQLite: exit {ran.returncode}, {passed} passed, "
+        f"{marked} tests of the file backend's own files skipped"
+    )
+
+
+def same_answers_on_both(root: pathlib.Path) -> tuple[bool, str]:
+    transcripts = {}
+    for composition in COMPOSITIONS:
+        data = root / f"c5-{composition}"
+        data.mkdir(parents=True)
+        daemon = Daemon(data, extra_env=composition_env(data, composition))
+        try:
+            transcripts[composition] = transcript(daemon.address)
+        finally:
+            daemon.stop()
+    first, second = (transcripts[name] for name in COMPOSITIONS)
+    assert len(first) == len(second), "the two daemons were sent the same calls"
+    different = [label for index, (label, here) in enumerate(first) if here != second[index][1]]
+    reads = len(first) - WRITES_IN_TRANSCRIPT
+    suite_held, suite_said = suite_on_sqlite()
+    return not different and len(first) >= 40 and suite_held, (
+        f"{len(first)} calls ({reads} of them reads) sent to a daemon on each of "
+        f"{' and '.join(COMPOSITIONS)}: {len(first) - len(different)} answer the same"
+        + (f", first difference at `{different[0]}`" if different else "")
+        + f"; {suite_said}"
+    )
+
+
+# --- C9, C10: the composition and what describe says of it -------------------
+
+
+def engramd_once(
+    root: pathlib.Path, env: dict[str, str], *arguments: str
+) -> subprocess.CompletedProcess:
+    full = {
+        **os.environ,
+        "ENGRAM_DATA_ROOT": str(root),
+        "ENGRAM_BIND": "127.0.0.1:0",
+        "ENGRAM_TOKENS": json.dumps({"tokens": TOKENS}),
+        **env,
+    }
+    return subprocess.run(
+        [str(BINARY), *arguments], capture_output=True, text=True, env=full, check=False, timeout=30
+    )
+
+
+SQLITE = {"name": "main", "kind": "sqlite"}
+FILES = {"name": "files", "kind": "file"}
+# Every refusal of the composition table: what is wrong, and what the
+# process must say.
+INVALID: list[tuple[str, dict, list[str]]] = [
+    (
+        "an unknown kind",
+        {"backends": [SQLITE, {"name": "odd", "kind": "parquet"}], "roles": {}},
+        ["`odd`", "`parquet`"],
+    ),
+    (
+        "a backend that is not listed",
+        {"backends": [SQLITE], "roles": {"log": ["main"], "state": ["nowhere"]}},
+        ["state role", "`nowhere`"],
+    ),
+    ("no log", {"backends": [SQLITE], "roles": {"state": ["main"]}}, ["log role"]),
+    (
+        "two logs",
+        {"backends": [SQLITE, FILES], "roles": {"log": ["main", "files"], "state": ["main"]}},
+        ["log role", "main, files"],
+    ),
+    ("no state", {"backends": [SQLITE], "roles": {"log": ["main"]}}, ["state role"]),
+    (
+        "two states",
+        {"backends": [SQLITE, FILES], "roles": {"log": ["main"], "state": ["main", "files"]}},
+        ["state role", "main, files"],
+    ),
+    (
+        "two content authorities",
+        {
+            "backends": [SQLITE, FILES, {"name": "more", "kind": "file"}],
+            "roles": {"log": ["main"], "state": ["main"], "content": ["files", "more"]},
+        },
+        ["content role", "files, more"],
+    ),
+    (
+        "a role outside the backend's declaration",
+        {
+            "backends": [SQLITE, FILES],
+            "roles": {"log": ["main"], "state": ["main"], "content": ["main"]},
+        },
+        ["`main`", "content role"],
+    ),
+]
+
+
+def compositions_take_effect_or_stop(root: pathlib.Path) -> tuple[bool, str]:
+    holds = True
+    said = []
+    # No composition: the minimal one, with the keyword switch still in force.
+    for switch, sidebands in (("on", ["keywords"]), ("off", [])):
+        data = root / f"c9-minimal-{switch}"
+        data.mkdir(parents=True)
+        daemon = Daemon(data, extra_env={"ENGRAM_KEYWORD_INDEX": switch, "ENGRAM_COMPOSITION": ""})
+        try:
+            composition = Mcp(daemon.address).call("describe", {})["composition"]
+        finally:
+            daemon.stop()
+        roles = [composition[role]["kind"] for role in ("log", "state", "content")]
+        holds = holds and roles == ["file"] * 3
+        holds = holds and [entry["name"] for entry in composition["sidebands"]] == sidebands
+    said.append(
+        "no composition: the file backend takes log, state and content; the keyword switch "
+        "decides the side-band"
+    )
+
+    # A composition file that names SQLite: the database is what holds the log.
+    data = root / "c9-sqlite"
+    data.mkdir(parents=True)
+    daemon = Daemon(data, extra_env=composition_env(data, "sqlite"))
+    try:
+        client = Mcp(daemon.address)
+        client.call("text_write", {"path": "a.md", "body": "in the database"})
+        composition = client.call("describe", {})["composition"]
+    finally:
+        daemon.stop()
+    in_database = (data / "engram.db").is_file() and not (data / "tenant-a" / "log.jsonl").exists()
+    holds = holds and composition["log"] == SQLITE and composition["state"] == SQLITE
+    holds = holds and in_database
+    said.append(
+        "a composition naming SQLite: log and state are `main` (sqlite), kept in engram.db "
+        f"{in_database}"
+    )
+
+    # Every invalid composition stops the process with the rule.
+    stopped = 0
+    for label, composition, named in INVALID:
+        data = root / f"c9-invalid-{stopped}"
+        data.mkdir(parents=True)
+        file = root / f"c9-invalid-{stopped}.json"
+        file.write_text(json.dumps(composition), encoding="utf-8")
+        ran = engramd_once(data, {"ENGRAM_COMPOSITION": str(file)})
+        refused = (
+            ran.returncode != 0
+            and "LISTENING" not in ran.stdout
+            and "the composition is not valid" in ran.stderr
+            and all(part in ran.stderr for part in named)
+            and not list(data.iterdir())
+        )
+        if not refused:
+            holds = False
+            said.append(f"NOT refused: {label}: exit {ran.returncode}, {ran.stderr.strip()[:160]}")
+        stopped += refused
+    said.append(
+        f"{stopped} of {len(INVALID)} invalid compositions stop the process, exit non-zero, "
+        "naming the rule"
+    )
+    return holds, "; ".join(said)
+
+
+def describe_is_what_serves(root: pathlib.Path, env: dict[str, str]) -> tuple[bool, str]:
+    """What describe says against what the data root shows and what a call does."""
+    daemon = Daemon(root, extra_env=env)
+    try:
+        client = Mcp(daemon.address)
+        client.call("text_write", {"path": "a.md", "body": "kingfisher"})
+        described = client.call("describe", {})
+        found = client.call("search", {"query": "kingfisher"})
+    finally:
+        daemon.stop()
+    composition = described["composition"]
+    paths = {path["name"]: path for path in described["access_paths"]}
+    log_kind = composition["log"]["kind"]
+    where = {"file": root / "tenant-a" / "log.jsonl", "sqlite": root / "engram.db"}
+    log_is_there = (
+        where[log_kind].exists() and not where["sqlite" if log_kind == "file" else "file"].exists()
+    )
+    state = composition["state"]["name"]
+    providers_hold = (
+        all(
+            paths[name].get("provider") == state
+            for name in ("by_path", "history", "by_prefix", "literal_search", "lineage")
+        )
+        and paths["by_version"].get("provider") == composition["log"]["name"]
+        and paths["media_range"].get("provider") == composition["content"]["name"]
+        and paths["keyword_search"].get("provider") == composition["sidebands"][0]["name"]
+        and "provider" not in paths["semantic_search"]
+    )
+    ready_reads = paths["keyword_search"]["status"] == "ready" and found.get("total") == 1
+
+    off = root.parent / f"{root.name}-off"
+    off.mkdir()
+    daemon = Daemon(off, extra_env=index_off(off, composition_env(off, log_kind)))
+    try:
+        client = Mcp(daemon.address)
+        client.call("text_write", {"path": "a.md", "body": "kingfisher"})
+        keyword = {path["name"]: path for path in client.call("describe", {})["access_paths"]}[
+            "keyword_search"
+        ]
+        is_error, refused = client.call_raw("search", {"query": "kingfisher"})
+    finally:
+        daemon.stop()
+    unsupported_is_refused = (
+        keyword["status"] == "unsupported"
+        and "provider" not in keyword
+        and is_error
+        and refused.get("code") == "unsupported"
+    )
+    holds = (
+        log_is_there
+        and providers_hold
+        and ready_reads
+        and unsupported_is_refused
+        and described["writer"] is True
+        and described["limits"]["group_batches"] == 64
+    )
+    return holds, (
+        f"log on `{composition['log']['name']}` ({log_kind}) and its file is there {log_is_there}; "
+        f"each path names the backend that serves it {providers_hold}; keyword search said ready "
+        f"and served {found.get('total')} hit; with the index off it says "
+        f"{keyword['status']} and the search is refused as {refused.get('code')}; writer "
+        f"{described['writer']}; group limit {described['limits']['group_batches']}"
+    )
+
+
 # --- C13: old data directories ------------------------------------------------
 
 
@@ -500,15 +922,12 @@ def old_directories_read_back(root: pathlib.Path) -> tuple[bool, str]:
             f"same, log bytes unchanged {unchanged}"
             + (f", first difference {differences[0]}" if differences else "")
         )
-    return holds, "; ".join(said) + "; file composition (the SQLite composition is not built yet)"
+    return holds, "; ".join(said) + "; file composition (the import into SQLite is not built yet)"
 
 
 PENDING = {
-    "C4": "port conformance on both backends: slice 04",
-    "C5": "the same answers on both compositions: slice 04",
+    "C4": "port conformance: run `python3 scripts/check.py --tier t1` and the adapters' tests",
     "C8": "a request that hangs up: run `uv run pytest tests/e2e/test_storage_line.py -q`",
-    "C9": "compositions and their refusals: slice 05",
-    "C10": "a self-description that names providers: slice 05",
     "C11": "two processes and the lease: slice 06",
     "C12": "chunked upload: slice 07",
     "C14": "the materialized directory: slice 08",
@@ -536,10 +955,16 @@ def main() -> int:
             per_composition("C2", root, commit_cost)
         if wanted("C3"):
             criterion("C3", lambda: slow_writes_do_not_hold_up_reads(root))
+        if wanted("C5"):
+            criterion("C5", lambda: same_answers_on_both(root))
         if wanted("C6"):
             per_composition("C6", root, killed_after_append)
         if wanted("C7"):
             criterion("C7", lambda: writes_at_once(root / "c7"))
+        if wanted("C9"):
+            criterion("C9", lambda: compositions_take_effect_or_stop(root))
+        if wanted("C10"):
+            per_composition("C10", root, describe_is_what_serves)
         if wanted("C13"):
             criterion("C13", lambda: old_directories_read_back(root))
     for name, reason in PENDING.items():

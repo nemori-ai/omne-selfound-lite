@@ -29,12 +29,34 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use async_trait::async_trait;
 use engram_contract::{Digest, OperationId, Position, TenantId};
+use engram_data::composition::{BackendDeclaration, Guarantee, Role};
 use engram_data::ports::{
     AcquireError, Applied, Direction, KeyRange, Lease, LogError, LogStore, StateError, StateStore,
     StateView, Write,
 };
 use engram_data::seal::SealedRecord;
 use rusqlite::{Connection, OptionalExtension, TransactionBehavior, params};
+
+/// What this backend says about itself. It takes the log and the state,
+/// and several processes on one host may share its file.
+pub const DECLARATION: BackendDeclaration = BackendDeclaration {
+    kind: "sqlite",
+    roles: &[Role::Log, Role::State],
+    guarantees: &[
+        Guarantee::AtomicAppend,
+        Guarantee::TotalOrder,
+        Guarantee::UniquePosition,
+        Guarantee::EpochLease,
+        Guarantee::RecordsVerbatim,
+        Guarantee::AtomicApply,
+        Guarantee::ConsistentView,
+        Guarantee::OrderedScan,
+        Guarantee::Resettable,
+    ],
+    capabilities: &[],
+    shared_across_processes: true,
+    conformance: &[Role::Log, Role::State],
+};
 
 /// How long a statement waits for another process's write lock.
 pub const BUSY_WAIT: Duration = Duration::from_secs(5);

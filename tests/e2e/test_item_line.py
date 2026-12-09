@@ -288,6 +288,7 @@ def _observe(client, item_id: str) -> tuple:
     return history["entries"], history["latest_version"], bodies
 
 
+@pytest.mark.data_files
 def test_the_version_list_survives_a_lost_or_outdated_snapshot(tmp_path):
     """C12: delete the snapshot, or hand the daemon an older format; nothing changes."""
     build_binary()
@@ -378,6 +379,7 @@ def _checksum(record: dict) -> str:
     return hashlib.sha256(text.encode()).hexdigest()
 
 
+@pytest.mark.data_files
 def test_a_past_value_that_cannot_be_vouched_for_is_refused(daemon, client, tmp_path):
     """V-7: the record at a version's position must sit there, match its
     checksum and carry that item's version. Otherwise the read is refused as
@@ -479,6 +481,7 @@ def _append_records(log, effects_by_record: list[tuple[str, str, dict, dict]]) -
     log.write_text("\n".join(lines) + "\n")
 
 
+@pytest.mark.data_files
 def test_move_and_delete_records_fold_read_and_search(tmp_path):
     """C1, C3, C5, C7, C8 and C11 on the read side, with crafted records."""
     build_binary()
@@ -574,6 +577,7 @@ def test_move_and_delete_records_fold_read_and_search(tmp_path):
         server.stop()
 
 
+@pytest.mark.data_files
 def test_media_tombstones_answer_by_kind_and_keep_their_bytes(tmp_path):
     """C8 and C10 after a delete: a media tombstone is deleted for the media
     reads and wrong_kind for the text read; its earlier version still names
@@ -659,6 +663,7 @@ def _last_record(tmp_path) -> dict:
     return json.loads(lines[-1])
 
 
+@pytest.mark.data_files
 def test_the_tools_write_the_spelling_the_log_tests_assume(client, tmp_path):
     """The records item_move and item_delete append have exactly the shape
     the crafted-record tests write, field for field."""
@@ -702,6 +707,7 @@ def test_the_tools_write_the_spelling_the_log_tests_assume(client, tmp_path):
     assert record["receipt"]["version"] == 3
 
 
+@pytest.mark.data_files
 def test_moving_onto_itself_is_unchanged_and_writes_nothing(client, tmp_path):
     """C4: the requested state already holds; the reply says so and the log
     does not grow."""
@@ -728,6 +734,7 @@ def test_a_read_grant_cannot_move_or_delete(daemon):
     assert writer.call("text_read", {"path": "notes/a.md"})["item"]["version"] == 1
 
 
+@pytest.mark.data_files
 def test_moves_and_deletes_replay_by_operation_id(client, tmp_path):
     """C15: the same operation id returns the original receipt and appends
     nothing; reused for another request it conflicts."""

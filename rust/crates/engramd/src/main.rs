@@ -7,18 +7,15 @@
 //! generated token, and nothing else ever does.
 
 use std::collections::BTreeMap;
-use std::path::Path;
 use std::process::ExitCode;
 use std::sync::Arc;
 
 use engram_boundary::{Tokens, content::ContentState, content_router};
-use engram_data::{
-    KeywordIndex, LogStore, Projector, Stores, UuidIds, Writer, WriterLimits, catch_up,
-};
-use engram_index_tantivy::TantivyIndex;
+use engram_data::composition::Composition;
+use engram_data::{Projector, Stores, UuidIds, Writer, WriterLimits, catch_up};
 use engram_kernel::{ActiveModel, History, Limits, Policy};
 use engram_mcp::{EngramMcp, Runtime, TenantRuntime};
-use engram_store_fs::{FileContent, FileLog, FileState};
+use engramd::assemble::{self, Assembled};
 use engramd::home::{self, ProcessEnv, Startup};
 use rmcp::transport::streamable_http_server::session::local::LocalSessionManager;
 use rmcp::transport::streamable_http_server::{StreamableHttpServerConfig, StreamableHttpService};
@@ -112,15 +109,31 @@ async fn serve(startup: &Startup, tokens: &Tokens, settings: &Settings) -> Resul
         .map_err(|error| format!("cannot read the bound address: {error}"))?;
     let content_base = format!("http://{address}");
 
-    let data_root = &startup.data_root;
-    let content = Arc::new(FileContent::new(data_root));
-    let tenants = tenants(data_root, tokens, settings, &content).await?;
-    let runtime = Arc::new(Runtime::new(tenants, content_base, settings.range_bytes));
-    let content_state = ContentState {
-        tokens: tokens.clone(),
-        content: Arc::<FileContent>::clone(&content),
-        max_bytes: settings.media_bytes,
+    // The keyword switch is an input of the minimal composition only: a
+    // composition that is given says for itself which side-bands it has.
+    let minimal = if settings.keyword_index {
+        Composition::minimal().with_keyword_index()
+    } else {
+        Composition::minimal()
     };
+    let composition = assemble::load(&assemble::source(&ProcessEnv, startup), minimal)?;
+    let assembled = assemble::assemble(assemble::plan(&composition)?, &startup.data_root)?;
+    let limits = WriterLimits::default();
+    let tenants = tenants(&assembled, tokens, settings, limits).await?;
+    let running: Vec<Arc<TenantRuntime>> = tenants.values().cloned().collect();
+    let mut runtime = Runtime::new(tenants, assembled.plan.clone());
+    runtime.range_limit = settings.range_bytes;
+    runtime.group_limit = limits.group;
+    // The content endpoint exists only when a backend holds the bytes.
+    let content_routes = assembled.content.as_ref().map(|content| {
+        runtime.content_base = Some(content_base.clone());
+        content_router(ContentState {
+            tokens: tokens.clone(),
+            content: Arc::clone(content),
+            max_bytes: settings.media_bytes,
+        })
+    });
+    let runtime = Arc::new(runtime);
     let tokens = tokens.clone();
 
     let service: StreamableHttpService<EngramMcp, LocalSessionManager> = StreamableHttpService::new(
@@ -128,35 +141,64 @@ async fn serve(startup: &Startup, tokens: &Tokens, settings: &Settings) -> Resul
         Arc::new(LocalSessionManager::default()),
         StreamableHttpServerConfig::default(),
     );
-    let router = axum::Router::new()
-        .nest_service("/mcp", service)
-        .merge(content_router(content_state))
-        .layer(axum::extract::DefaultBodyLimit::max(
-            usize::try_from(settings.media_bytes).unwrap_or(usize::MAX),
-        ));
+    let mut router = axum::Router::new().nest_service("/mcp", service);
+    if let Some(content_routes) = content_routes {
+        router = router.merge(content_routes);
+    }
+    let router = router.layer(axum::extract::DefaultBodyLimit::max(
+        usize::try_from(settings.media_bytes).unwrap_or(usize::MAX),
+    ));
     // Two lines, never a secret: where it listens, and where its
     // configuration came from.
     println!("LISTENING {address}");
     println!("{}", startup.origin());
-    axum::serve(listener, router)
-        .await
-        .map_err(|error| format!("the server stopped: {error}"))
+    tokio::select! {
+        served = axum::serve(listener, router) => {
+            served.map_err(|error| format!("the server stopped: {error}"))
+        }
+        () = asked_to_stop() => {
+            // Give every tenant up before going, so the next process can
+            // take over at once instead of waiting for a lease to run out.
+            for tenant in &running {
+                tenant.writer.shutdown().await;
+            }
+            Ok(())
+        }
+    }
+}
+
+/// Resolves when the process is asked to stop: an interrupt or a terminate
+/// signal.
+async fn asked_to_stop() {
+    use tokio::signal::unix::{SignalKind, signal};
+    let mut terminate = signal(SignalKind::terminate()).ok();
+    let terminated = async {
+        match terminate.as_mut() {
+            Some(terminate) => {
+                terminate.recv().await;
+            }
+            None => std::future::pending().await,
+        }
+    };
+    tokio::select! {
+        _ = tokio::signal::ctrl_c() => {}
+        () = terminated => {}
+    }
 }
 
 /// One runtime per tenant the token table names, its state caught up with
-/// its log and, with the keyword index on, the index too, before serving.
+/// its log and, when the plan has a keyword index, the index too, before
+/// serving.
 async fn tenants(
-    data_root: &Path,
+    assembled: &Assembled,
     tokens: &Tokens,
     settings: &Settings,
-    content: &Arc<FileContent>,
+    limits: WriterLimits,
 ) -> Result<BTreeMap<String, Arc<TenantRuntime>>, String> {
-    let log = Arc::new(FileLog::new(data_root));
-    let states = Arc::new(FileState::new(data_root));
-    let projector = settings.keyword_index.then(|| {
-        let index: Arc<dyn KeywordIndex> = Arc::new(TantivyIndex::new(data_root));
-        Arc::new(Projector::new(index))
-    });
+    let projector = assembled
+        .keyword
+        .as_ref()
+        .map(|index| Arc::new(Projector::new(Arc::clone(index))));
     let mut tenants = BTreeMap::new();
     for grant in tokens.grants() {
         let tenant = grant.tenant.clone();
@@ -169,37 +211,35 @@ async fn tenants(
         let writer = Writer::start(
             tenant.clone(),
             Stores {
-                log: Arc::<FileLog>::clone(&log),
-                states: Arc::<FileState>::clone(&states),
-                content: Arc::<FileContent>::clone(content),
+                log: Arc::clone(&assembled.log),
+                states: Arc::clone(&assembled.states),
+                content: assembled.content.clone(),
                 projector: projector.clone(),
             },
             settings.model.clone(),
             Arc::new(UuidIds),
-            WriterLimits::default(),
+            limits,
         )
         .await
         .map_err(|error| format!("cannot load tenant {tenant_id}: {error:?}"))?;
-        // Redo: bring the state up to the log, then leave a checkpoint the
-        // next start can begin from, before anything is served.
-        let head = catch_up(&tenant, log.as_ref(), states.as_ref())
+        // Redo: bring the state up to the log before anything is served.
+        let head = catch_up(&tenant, assembled.log.as_ref(), assembled.states.as_ref())
             .await
             .map_err(|error| format!("cannot load tenant {tenant_id}: {error:?}"))?;
-        states
-            .checkpoint(&tenant)
-            .await
-            .map_err(|error| format!("cannot checkpoint tenant {tenant_id}: {error:?}"))?;
+        assembled.settled(&tenant).await?;
         if let Some(projector) = &projector {
             // Startup catch-up: serve only after the side-band has folded the
             // whole log. A failure leaves it stale rather than blocking.
-            let _ = projector.project(&tenant, log.as_ref(), &head).await;
+            let _ = projector
+                .project(&tenant, assembled.log.as_ref(), &head)
+                .await;
         }
         tenants.insert(
             tenant_id,
             Arc::new(TenantRuntime {
                 writer,
-                states: Arc::<FileState>::clone(&states),
-                log: Arc::<FileLog>::clone(&log),
+                states: Arc::clone(&assembled.states),
+                log: Arc::clone(&assembled.log),
                 projector: projector.clone(),
             }),
         );
@@ -233,9 +273,17 @@ fn env_u64(name: &str, default: u64) -> Result<u64, String> {
 /// a second writer into the same directory.
 async fn rebuild_index(startup: &Startup) -> Result<(), String> {
     let tokens = home::load_tokens(&startup.tokens).map_err(|error| error.to_string())?;
-    let data_root = &startup.data_root;
-    let log = FileLog::new(data_root);
-    let index: Arc<dyn KeywordIndex> = Arc::new(TantivyIndex::new(data_root));
+    // The index this deployment's composition names, with the switch on:
+    // rebuilding is asked for, whatever the switch says for serving.
+    let composition = assemble::load(
+        &assemble::source(&ProcessEnv, startup),
+        Composition::minimal().with_keyword_index(),
+    )?;
+    let assembled = assemble::assemble(assemble::plan(&composition)?, &startup.data_root)?;
+    let Some(index) = assembled.keyword.clone() else {
+        return Err("the composition has no keyword index to rebuild".to_owned());
+    };
+    let log = Arc::clone(&assembled.log);
     let projector = Projector::new(index);
     let mut seen = std::collections::BTreeSet::new();
     for grant in tokens.grants() {
@@ -258,7 +306,7 @@ async fn rebuild_index(startup: &Startup) -> Result<(), String> {
             .await
             .map_err(|error| format!("cannot read the log head for {tenant:?}: {error:?}"))?;
         projector
-            .project(&tenant, &log, &head)
+            .project(&tenant, log.as_ref(), &head)
             .await
             .map_err(|error| format!("cannot rebuild the index for {tenant:?}: {error:?}"))?;
         let mark = projector

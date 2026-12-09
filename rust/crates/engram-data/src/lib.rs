@@ -4,6 +4,7 @@
 //! The kernel decides; this crate owns order and durability.
 
 pub mod commit;
+pub mod composition;
 #[cfg(debug_assertions)]
 mod crash;
 pub mod describe;

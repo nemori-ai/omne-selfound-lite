@@ -29,9 +29,9 @@ use std::sync::Arc;
 use std::sync::atomic::Ordering;
 use std::time::Duration;
 
-use common::mem::{MemLog, MemStates, Rig, applied, path, poll_once, version, wait};
+use common::mem::{Driver, MemLog, MemStates, Rig, applied, path, poll_once, version, wait};
 use engram_contract::{ErrorCode, ItemId, OperationId, Receipt, SubmitResult};
-use engram_data::WriterLimits;
+use engram_data::{Stores, WriterLimits};
 use engram_kernel::{
     Batch, CitationClaim, DerivationClaim, Envelope, MutationKind, Payload, RangeUnit, SourceRange,
 };
@@ -611,6 +611,33 @@ fn a_caller_that_stops_waiting_does_not_take_its_batch_back() {
     );
 }
 
+// --- no content role ----------------------------------------------------------
+
+/// A deployment without a content role takes no media: a batch that
+/// registers media is rejected by name and leaves nothing, and text in the
+/// same group lands as ever. Passing the media through unchecked turns
+/// this red.
+#[test]
+fn without_a_content_role_media_is_refused_by_name() {
+    let log = Arc::new(MemLog::default());
+    let states = Arc::new(MemStates::default());
+    let driver = Driver::start(
+        Stores {
+            log: Arc::<MemLog>::clone(&log),
+            states: Arc::<MemStates>::clone(&states),
+            content: None,
+            projector: None,
+        },
+        1024,
+        WriterLimits::default(),
+        0,
+    );
+    let media = driver.media_write("pictures/a.png", 0, None);
+    assert_eq!(rejection(&media), ErrorCode::Unsupported);
+    assert_eq!(log.len(), 0, "nothing landed");
+    assert_eq!(applied(driver.write("a.md", "text", None)).position.0, 1);
+}
+
 // --- the lease ----------------------------------------------------------------
 
 /// A second writer on a store whose lease is held refuses every batch as
@@ -633,6 +660,11 @@ fn a_writer_without_the_lease_refuses_as_not_writer() {
     for answer in &refused {
         assert_eq!(refusal(answer), ErrorCode::NotWriter);
     }
+    assert!(
+        first.writer.holds_lease(),
+        "the first says it is the writer"
+    );
+    assert!(!second.writer.holds_lease(), "the second says it is not");
     assert_eq!(positions(&first), [1]);
     assert_eq!(body(&second, "a.md").as_deref(), Some("one"), "reads go on");
     assert_eq!(applied(first.write("a.md", "two", Some(1))).position.0, 2);
@@ -685,6 +717,11 @@ fn a_writer_whose_lease_was_taken_over_cannot_append() {
             assert_eq!(refusal(answer), ErrorCode::NotWriter);
         }
     }
+    assert!(
+        !old.writer.holds_lease(),
+        "the old writer learnt it at its append"
+    );
+    assert!(new.writer.holds_lease());
     assert_eq!(
         positions(&new),
         [1, 2, 3],
@@ -722,6 +759,7 @@ fn a_writer_that_shuts_down_gives_the_lease_up() {
         1,
         "what was queued is committed"
     );
+    assert!(!first.writer.holds_lease(), "it gave the tenant up");
     assert_eq!(
         refusal(&first.write("b.md", "b", None)),
         ErrorCode::NotWriter

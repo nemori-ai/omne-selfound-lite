@@ -37,6 +37,7 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use async_trait::async_trait;
 use engram_contract::{Digest, OperationId, Position, TenantId};
+use engram_data::composition::{BackendDeclaration, Guarantee, Role};
 use engram_data::offset;
 use engram_data::ports::{
     AcquireError, Applied, ContentError, ContentStore, Direction, KeyRange, Lease, LogError,
@@ -46,6 +47,33 @@ use engram_data::seal::SealedRecord;
 use fs2::FileExt;
 use serde::{Deserialize, Serialize};
 use tokio::sync::{OwnedRwLockReadGuard, RwLock};
+
+/// What this backend says about itself. It takes the log, the state and the
+/// content of a deployment that lives in one directory and one process.
+pub const DECLARATION: BackendDeclaration = BackendDeclaration {
+    kind: "file",
+    roles: &[Role::Log, Role::State, Role::Content],
+    guarantees: &[
+        Guarantee::AtomicAppend,
+        Guarantee::TotalOrder,
+        Guarantee::UniquePosition,
+        Guarantee::EpochLease,
+        Guarantee::RecordsVerbatim,
+        Guarantee::AtomicApply,
+        Guarantee::ConsistentView,
+        Guarantee::OrderedScan,
+        Guarantee::Resettable,
+        Guarantee::WriteOnceByDigest,
+        Guarantee::VerifiedRead,
+        Guarantee::MissingAndCorruptDistinct,
+        Guarantee::RangeRead,
+    ],
+    capabilities: &[],
+    // The state is a table in this process's memory, and the lease is a
+    // lock a second process cannot take over.
+    shared_across_processes: false,
+    conformance: &[Role::Log, Role::State, Role::Content],
+};
 
 /// Run file work on the blocking pool. `lost` names the failure of a task
 /// that was cancelled or panicked, in the port's own error type.

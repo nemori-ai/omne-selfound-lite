@@ -806,7 +806,7 @@ impl Rig {
             Stores {
                 log: Arc::<MemLog>::clone(&log),
                 states: Arc::<MemStates>::clone(&states),
-                content: Arc::new(MemContent::with_fixtures(super::MEDIA_COUNT)),
+                content: Some(Arc::new(MemContent::with_fixtures(super::MEDIA_COUNT))),
                 projector,
             },
             sources_per_item,

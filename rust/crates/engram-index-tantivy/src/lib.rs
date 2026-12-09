@@ -12,6 +12,7 @@ use std::sync::{Arc, Mutex};
 use async_trait::async_trait;
 
 use engram_contract::{ItemId, Origin, Position, TenantId, Version};
+use engram_data::composition::{BackendDeclaration, Capability, Cost, Role};
 use engram_data::offset;
 use engram_data::{
     Candidate, CandidatePage, IndexError, IndexMark, IndexOp, KeywordIndex, KeywordQuery,
@@ -27,6 +28,17 @@ use tantivy::{Index, IndexReader, IndexWriter, ReloadPolicy, TantivyDocument, Te
 pub mod analysis;
 
 pub use analysis::ANALYSIS_ID;
+
+/// What this backend says about itself: a side-band that provides keyword
+/// search from an index it builds, one directory and one process at a time.
+pub const DECLARATION: BackendDeclaration = BackendDeclaration {
+    kind: "tantivy",
+    roles: &[Role::Sideband],
+    guarantees: &[],
+    capabilities: &[(Capability::KeywordSearch, Cost::Index)],
+    shared_across_processes: false,
+    conformance: &[Role::Sideband],
+};
 
 const WRITER_BUDGET_BYTES: usize = 20_000_000;
 

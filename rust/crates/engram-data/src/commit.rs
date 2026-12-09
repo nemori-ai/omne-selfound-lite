@@ -48,7 +48,8 @@ impl IdSource for UuidIds {
 pub(crate) struct Deciding<'a> {
     pub tenant: &'a TenantId,
     pub log: &'a dyn LogStore,
-    pub content: &'a dyn ContentStore,
+    /// The content role, when the composition has one.
+    pub content: Option<&'a dyn ContentStore>,
     pub model: &'a ActiveModel,
 }
 
@@ -225,7 +226,13 @@ impl Deciding<'_> {
                 message: message.to_owned(),
                 path: Some(envelope.path.clone()),
             };
-            match self.content.size(tenant, digest).await {
+            let Some(content) = self.content else {
+                return Some(violation(
+                    ErrorCode::Unsupported,
+                    "this deployment has no content role, so it takes no media",
+                ));
+            };
+            match content.size(tenant, digest).await {
                 Ok(None) => {
                     return Some(violation(
                         ErrorCode::ContentMissing,
@@ -241,7 +248,7 @@ impl Deciding<'_> {
                 Ok(Some(_)) => {}
                 Err(error) => return Some(io_violation(envelope, &error)),
             }
-            match self.content.verify(tenant, digest).await {
+            match content.verify(tenant, digest).await {
                 Ok(()) => {}
                 Err(ContentError::Corrupt(detail)) => {
                     return Some(violation(ErrorCode::ContentCorrupt, &detail));

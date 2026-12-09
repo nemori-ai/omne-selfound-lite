@@ -723,6 +723,7 @@ dependencies = [
  "async-trait",
  "engram-conformance",
  "engram-contract",
+ "engram-index-tantivy",
  "engram-kernel",
  "engram-store-fs",
  "engram-store-sqlite",
@@ -816,8 +817,10 @@ dependencies = [
  "engram-kernel",
  "engram-mcp",
  "engram-store-fs",
+ "engram-store-sqlite",
  "rmcp",
  "serde_json",
+ "tempfile",
  "tokio",
 ]
 

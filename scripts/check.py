@@ -187,6 +187,15 @@ def steps() -> list[Step]:
         pytest_step("t5", "contract"),
         pytest_step("t6", "integration"),
         pytest_step("t7", "e2e"),
+        # The same suite with every daemon started on the SQLite composition.
+        # The script prints how many file-backend tests it skips there.
+        Step(
+            "t7",
+            "e2e-sqlite",
+            ["env", "ENGRAM_E2E_COMPOSITION=sqlite", "uv", "run", "pytest", "tests/e2e", "-q"],
+        )
+        if (ROOT / "tests" / "e2e").exists()
+        else Step("t7", "e2e-sqlite", [], skip="tests/e2e/ does not exist"),
     ]
     return table
 
