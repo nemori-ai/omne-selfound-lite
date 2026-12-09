@@ -20,6 +20,7 @@
 | I-2、I-6、I-16 | 规格，由类型守：穷尽的和类型，envelope 的必填字段 | [`semantic-kernel`](../domains/semantic-kernel/README.md) |
 | I-21、I-25、I-26、I-35、I-36、I-37、I-41 | 规格，写在各自领域页；清除与策略的传播由契约测试核对 | [`product-shell`](../domains/product-shell/README.md)、[`commit-and-ledger`](../domains/commit-and-ledger/README.md)、[`access-boundary`](../domains/access-boundary/README.md) |
 | I-42、I-43、I-44、I-45、I-46、I-47、I-48、I-49 | 规格，写在各自领域页；区间编辑与区间换算由性质测试核对，其余由契约测试与端口符合性用例核对 | [`semantic-kernel`](../domains/semantic-kernel/README.md)、[`commit-and-ledger`](../domains/commit-and-ledger/README.md)、[`projection-and-read`](../domains/projection-and-read/README.md)、[`access-boundary`](../domains/access-boundary/README.md)、[`storage-backends`](../domains/storage-backends/README.md)、[`product-shell`](../domains/product-shell/README.md) |
+| I-50、I-51、I-52 | 规格，写在各自领域页；结构的地址与边由性质测试核对，状态视图与记录的原样存取由端口符合性用例核对，旧格式的记录由逐版读回的比对核对 | [`semantic-kernel`](../domains/semantic-kernel/README.md)、[`projection-and-read`](../domains/projection-and-read/README.md)、[`commit-and-ledger`](../domains/commit-and-ledger/README.md)、[`storage-backends`](../domains/storage-backends/README.md) |
 
 Alloy 的结构模型与 SHACL 形状补充其中几条：有界的反例实例见 [`structures/`](verification/structures/formal-mapping.md)，演化分类与约束合取的判定见 [`evolution/`](verification/evolution/formal-mapping.md)。
 
