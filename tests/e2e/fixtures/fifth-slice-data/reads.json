@@ -1,0 +1,4149 @@
+[
+ {
+  "token": "token-a",
+  "tool": "item_list",
+  "arguments": {
+   "limit": 200
+  },
+  "is_error": false,
+  "reply": {
+   "items": [
+    {
+     "item_id": "c823f2b2-02fb-43cc-9830-7f4264f8eda6",
+     "kind": "text",
+     "origin": "derived",
+     "path": "derived/from-old.md",
+     "version": 1
+    },
+    {
+     "item_id": "8b6d7019-ad54-48e6-b90f-24fa310e44ce",
+     "kind": "text",
+     "origin": "derived",
+     "path": "derived/harbor-transcript.md",
+     "version": 1
+    },
+    {
+     "item_id": "881b34d7-84e5-49d6-87b6-918a21250e4b",
+     "kind": "text",
+     "origin": "derived",
+     "path": "derived/summary.md",
+     "version": 2
+    },
+    {
+     "item_id": "a3231a02-4b18-4f2e-a762-1e526f8de839",
+     "kind": "text",
+     "origin": "original",
+     "path": "empty.md",
+     "version": 1
+    },
+    {
+     "item_id": "6157da77-c2b3-49f4-aba4-abb4fa6392f6",
+     "kind": "media",
+     "origin": "original",
+     "path": "media/archive/tides.pdf",
+     "version": 2
+    },
+    {
+     "item_id": "b85dac41-e3f5-429e-857e-eab3c3099065",
+     "kind": "media",
+     "origin": "original",
+     "path": "media/harbor.wav",
+     "version": 1
+    },
+    {
+     "item_id": "fc333ffa-ecb3-429a-8056-685c0638dbac",
+     "kind": "text",
+     "origin": "original",
+     "path": "notes/alpha.md",
+     "version": 3
+    },
+    {
+     "item_id": "8b6d9a7c-1770-4863-8250-93b7af19d633",
+     "kind": "text",
+     "origin": "original",
+     "path": "notes/beta.md",
+     "version": 3
+    },
+    {
+     "item_id": "569d5b12-bc3b-4941-b407-7d055b402455",
+     "kind": "text",
+     "origin": "original",
+     "path": "plans/2026/east-wall.md",
+     "version": 2
+    },
+    {
+     "item_id": "337aa848-634b-4694-99c0-9411f9dce1b7",
+     "kind": "text",
+     "origin": "original",
+     "path": "scratch/tmp.md",
+     "version": 1
+    }
+   ],
+   "outcome": "served",
+   "partial": false,
+   "position": 21,
+   "total": 10
+  }
+ },
+ {
+  "token": "token-a",
+  "tool": "item_list",
+  "arguments": {
+   "prefix": "notes/",
+   "limit": 2
+  },
+  "is_error": false,
+  "reply": {
+   "items": [
+    {
+     "item_id": "fc333ffa-ecb3-429a-8056-685c0638dbac",
+     "kind": "text",
+     "origin": "original",
+     "path": "notes/alpha.md",
+     "version": 3
+    },
+    {
+     "item_id": "8b6d9a7c-1770-4863-8250-93b7af19d633",
+     "kind": "text",
+     "origin": "original",
+     "path": "notes/beta.md",
+     "version": 3
+    }
+   ],
+   "outcome": "served",
+   "partial": false,
+   "position": 21,
+   "total": 2
+  }
+ },
+ {
+  "token": "token-a",
+  "tool": "item_list",
+  "arguments": {
+   "kind": "media"
+  },
+  "is_error": false,
+  "reply": {
+   "items": [
+    {
+     "item_id": "6157da77-c2b3-49f4-aba4-abb4fa6392f6",
+     "kind": "media",
+     "origin": "original",
+     "path": "media/archive/tides.pdf",
+     "version": 2
+    },
+    {
+     "item_id": "b85dac41-e3f5-429e-857e-eab3c3099065",
+     "kind": "media",
+     "origin": "original",
+     "path": "media/harbor.wav",
+     "version": 1
+    }
+   ],
+   "outcome": "served",
+   "partial": false,
+   "position": 21,
+   "total": 2
+  }
+ },
+ {
+  "token": "token-a",
+  "tool": "item_history",
+  "arguments": {
+   "item_id": "337aa848-634b-4694-99c0-9411f9dce1b7",
+   "limit": 200
+  },
+  "is_error": false,
+  "reply": {
+   "deleted": false,
+   "entries": [
+    {
+     "change": "created",
+     "initiated_by": "agent-a",
+     "intent": "tool:text_write",
+     "occurred_at": "unix:1796804828",
+     "path": "scratch/tmp.md",
+     "position": 16,
+     "version": 1
+    }
+   ],
+   "item_id": "337aa848-634b-4694-99c0-9411f9dce1b7",
+   "kind": "text",
+   "latest_version": 1,
+   "outcome": "served",
+   "partial": false,
+   "position": 21,
+   "total": 1
+  }
+ },
+ {
+  "token": "token-a",
+  "tool": "text_read",
+  "arguments": {
+   "item_id": "337aa848-634b-4694-99c0-9411f9dce1b7",
+   "version": 1
+  },
+  "is_error": false,
+  "reply": {
+   "deleted": false,
+   "item": {
+    "body": "A different item at the freed path.",
+    "item_id": "337aa848-634b-4694-99c0-9411f9dce1b7",
+    "path": "scratch/tmp.md",
+    "version": 1
+   },
+   "latest_version": 1,
+   "origin": "original",
+   "outcome": "served",
+   "position": 21,
+   "size": 35,
+   "sources_total": 0
+  }
+ },
+ {
+  "token": "token-a",
+  "tool": "item_lineage",
+  "arguments": {
+   "item_id": "337aa848-634b-4694-99c0-9411f9dce1b7",
+   "version": 1,
+   "direction": "sources"
+  },
+  "is_error": false,
+  "reply": {
+   "direction": "sources",
+   "item_id": "337aa848-634b-4694-99c0-9411f9dce1b7",
+   "origin": "original",
+   "outcome": "served",
+   "partial": false,
+   "position": 21,
+   "sources": [],
+   "total": 0,
+   "version": 1
+  }
+ },
+ {
+  "token": "token-a",
+  "tool": "item_lineage",
+  "arguments": {
+   "item_id": "337aa848-634b-4694-99c0-9411f9dce1b7",
+   "version": 1,
+   "direction": "derived"
+  },
+  "is_error": false,
+  "reply": {
+   "derived": [],
+   "direction": "derived",
+   "item_id": "337aa848-634b-4694-99c0-9411f9dce1b7",
+   "origin": "original",
+   "outcome": "served",
+   "partial": false,
+   "position": 21,
+   "total": 0,
+   "version": 1
+  }
+ },
+ {
+  "token": "token-a",
+  "tool": "item_lineage",
+  "arguments": {
+   "item_id": "337aa848-634b-4694-99c0-9411f9dce1b7",
+   "direction": "derived"
+  },
+  "is_error": false,
+  "reply": {
+   "derived": [],
+   "direction": "derived",
+   "item_id": "337aa848-634b-4694-99c0-9411f9dce1b7",
+   "origin": "original",
+   "outcome": "served",
+   "partial": false,
+   "position": 21,
+   "total": 0,
+   "version": 1
+  }
+ },
+ {
+  "token": "token-a",
+  "tool": "item_history",
+  "arguments": {
+   "item_id": "569d5b12-bc3b-4941-b407-7d055b402455",
+   "limit": 200
+  },
+  "is_error": false,
+  "reply": {
+   "deleted": false,
+   "entries": [
+    {
+     "change": "moved",
+     "initiated_by": "agent-a",
+     "intent": "tool:item_move",
+     "occurred_at": "unix:1796804828",
+     "path": "plans/2026/east-wall.md",
+     "position": 13,
+     "version": 2
+    },
+    {
+     "change": "created",
+     "initiated_by": "agent-a",
+     "intent": "tool:text_write",
+     "occurred_at": "unix:1796804828",
+     "path": "drafts/plan.md",
+     "position": 12,
+     "version": 1
+    }
+   ],
+   "item_id": "569d5b12-bc3b-4941-b407-7d055b402455",
+   "kind": "text",
+   "latest_version": 2,
+   "outcome": "served",
+   "partial": false,
+   "position": 21,
+   "total": 2
+  }
+ },
+ {
+  "token": "token-a",
+  "tool": "text_read",
+  "arguments": {
+   "item_id": "569d5b12-bc3b-4941-b407-7d055b402455",
+   "version": 2
+  },
+  "is_error": false,
+  "reply": {
+   "deleted": false,
+   "item": {
+    "body": "Plan: repaint the east wall before winter.",
+    "item_id": "569d5b12-bc3b-4941-b407-7d055b402455",
+    "path": "plans/2026/east-wall.md",
+    "version": 2
+   },
+   "latest_version": 2,
+   "origin": "original",
+   "outcome": "served",
+   "position": 21,
+   "size": 42,
+   "sources_total": 0
+  }
+ },
+ {
+  "token": "token-a",
+  "tool": "item_lineage",
+  "arguments": {
+   "item_id": "569d5b12-bc3b-4941-b407-7d055b402455",
+   "version": 2,
+   "direction": "sources"
+  },
+  "is_error": false,
+  "reply": {
+   "direction": "sources",
+   "item_id": "569d5b12-bc3b-4941-b407-7d055b402455",
+   "origin": "original",
+   "outcome": "served",
+   "partial": false,
+   "position": 21,
+   "sources": [],
+   "total": 0,
+   "version": 2
+  }
+ },
+ {
+  "token": "token-a",
+  "tool": "item_lineage",
+  "arguments": {
+   "item_id": "569d5b12-bc3b-4941-b407-7d055b402455",
+   "version": 2,
+   "direction": "derived"
+  },
+  "is_error": false,
+  "reply": {
+   "derived": [],
+   "direction": "derived",
+   "item_id": "569d5b12-bc3b-4941-b407-7d055b402455",
+   "origin": "original",
+   "outcome": "served",
+   "partial": false,
+   "position": 21,
+   "total": 0,
+   "version": 2
+  }
+ },
+ {
+  "token": "token-a",
+  "tool": "text_read",
+  "arguments": {
+   "item_id": "569d5b12-bc3b-4941-b407-7d055b402455",
+   "version": 1
+  },
+  "is_error": false,
+  "reply": {
+   "deleted": false,
+   "item": {
+    "body": "Plan: repaint the east wall before winter.",
+    "item_id": "569d5b12-bc3b-4941-b407-7d055b402455",
+    "path": "drafts/plan.md",
+    "version": 1
+   },
+   "latest_version": 2,
+   "origin": "original",
+   "outcome": "served",
+   "position": 21,
+   "size": 42,
+   "sources_total": 0
+  }
+ },
+ {
+  "token": "token-a",
+  "tool": "item_lineage",
+  "arguments": {
+   "item_id": "569d5b12-bc3b-4941-b407-7d055b402455",
+   "version": 1,
+   "direction": "sources"
+  },
+  "is_error": false,
+  "reply": {
+   "direction": "sources",
+   "item_id": "569d5b12-bc3b-4941-b407-7d055b402455",
+   "origin": "original",
+   "outcome": "served",
+   "partial": false,
+   "position": 21,
+   "sources": [],
+   "total": 0,
+   "version": 1
+  }
+ },
+ {
+  "token": "token-a",
+  "tool": "item_lineage",
+  "arguments": {
+   "item_id": "569d5b12-bc3b-4941-b407-7d055b402455",
+   "version": 1,
+   "direction": "derived"
+  },
+  "is_error": false,
+  "reply": {
+   "derived": [],
+   "direction": "derived",
+   "item_id": "569d5b12-bc3b-4941-b407-7d055b402455",
+   "origin": "original",
+   "outcome": "served",
+   "partial": false,
+   "position": 21,
+   "total": 0,
+   "version": 1
+  }
+ },
+ {
+  "token": "token-a",
+  "tool": "item_lineage",
+  "arguments": {
+   "item_id": "569d5b12-bc3b-4941-b407-7d055b402455",
+   "direction": "derived"
+  },
+  "is_error": false,
+  "reply": {
+   "derived": [],
+   "direction": "derived",
+   "item_id": "569d5b12-bc3b-4941-b407-7d055b402455",
+   "origin": "original",
+   "outcome": "served",
+   "partial": false,
+   "position": 21,
+   "total": 0,
+   "version": 2
+  }
+ },
+ {
+  "token": "token-a",
+  "tool": "item_history",
+  "arguments": {
+   "item_id": "6157da77-c2b3-49f4-aba4-abb4fa6392f6",
+   "limit": 200
+  },
+  "is_error": false,
+  "reply": {
+   "deleted": false,
+   "entries": [
+    {
+     "change": "moved",
+     "initiated_by": "agent-a",
+     "intent": "tool:item_move",
+     "occurred_at": "unix:1796804829",
+     "path": "media/archive/tides.pdf",
+     "position": 20,
+     "version": 2
+    },
+    {
+     "change": "created",
+     "initiated_by": "agent-a",
+     "intent": "tool:media_write",
+     "occurred_at": "unix:1796804828",
+     "path": "media/tides.pdf",
+     "position": 7,
+     "version": 1
+    }
+   ],
+   "item_id": "6157da77-c2b3-49f4-aba4-abb4fa6392f6",
+   "kind": "media",
+   "latest_version": 2,
+   "outcome": "served",
+   "partial": false,
+   "position": 21,
+   "total": 2
+  }
+ },
+ {
+  "token": "token-a",
+  "tool": "media_stat",
+  "arguments": {
+   "item_id": "6157da77-c2b3-49f4-aba4-abb4fa6392f6",
+   "version": 2
+  },
+  "is_error": false,
+  "reply": {
+   "deleted": false,
+   "item": {
+    "digest": "sha256:8155a7b340dbc7f16b9145375e6e2ac712d2748990aece409cb451d03007d9c2",
+    "item_id": "6157da77-c2b3-49f4-aba4-abb4fa6392f6",
+    "media_type": "application/pdf",
+    "path": "media/archive/tides.pdf",
+    "size": 900,
+    "version": 2
+   },
+   "latest_version": 2,
+   "outcome": "served",
+   "position": 21
+  }
+ },
+ {
+  "token": "token-a",
+  "tool": "item_lineage",
+  "arguments": {
+   "item_id": "6157da77-c2b3-49f4-aba4-abb4fa6392f6",
+   "version": 2,
+   "direction": "sources"
+  },
+  "is_error": false,
+  "reply": {
+   "direction": "sources",
+   "item_id": "6157da77-c2b3-49f4-aba4-abb4fa6392f6",
+   "origin": "original",
+   "outcome": "served",
+   "partial": false,
+   "position": 21,
+   "sources": [],
+   "total": 0,
+   "version": 2
+  }
+ },
+ {
+  "token": "token-a",
+  "tool": "item_lineage",
+  "arguments": {
+   "item_id": "6157da77-c2b3-49f4-aba4-abb4fa6392f6",
+   "version": 2,
+   "direction": "derived"
+  },
+  "is_error": false,
+  "reply": {
+   "derived": [],
+   "direction": "derived",
+   "item_id": "6157da77-c2b3-49f4-aba4-abb4fa6392f6",
+   "origin": "original",
+   "outcome": "served",
+   "partial": false,
+   "position": 21,
+   "total": 0,
+   "version": 2
+  }
+ },
+ {
+  "token": "token-a",
+  "tool": "media_stat",
+  "arguments": {
+   "item_id": "6157da77-c2b3-49f4-aba4-abb4fa6392f6",
+   "version": 1
+  },
+  "is_error": false,
+  "reply": {
+   "deleted": false,
+   "item": {
+    "digest": "sha256:8155a7b340dbc7f16b9145375e6e2ac712d2748990aece409cb451d03007d9c2",
+    "item_id": "6157da77-c2b3-49f4-aba4-abb4fa6392f6",
+    "media_type": "application/pdf",
+    "path": "media/tides.pdf",
+    "size": 900,
+    "version": 1
+   },
+   "latest_version": 2,
+   "outcome": "served",
+   "position": 21
+  }
+ },
+ {
+  "token": "token-a",
+  "tool": "item_lineage",
+  "arguments": {
+   "item_id": "6157da77-c2b3-49f4-aba4-abb4fa6392f6",
+   "version": 1,
+   "direction": "sources"
+  },
+  "is_error": false,
+  "reply": {
+   "direction": "sources",
+   "item_id": "6157da77-c2b3-49f4-aba4-abb4fa6392f6",
+   "origin": "original",
+   "outcome": "served",
+   "partial": false,
+   "position": 21,
+   "sources": [],
+   "total": 0,
+   "version": 1
+  }
+ },
+ {
+  "token": "token-a",
+  "tool": "item_lineage",
+  "arguments": {
+   "item_id": "6157da77-c2b3-49f4-aba4-abb4fa6392f6",
+   "version": 1,
+   "direction": "derived"
+  },
+  "is_error": false,
+  "reply": {
+   "derived": [],
+   "direction": "derived",
+   "item_id": "6157da77-c2b3-49f4-aba4-abb4fa6392f6",
+   "origin": "original",
+   "outcome": "served",
+   "partial": false,
+   "position": 21,
+   "total": 0,
+   "version": 1
+  }
+ },
+ {
+  "token": "token-a",
+  "tool": "item_lineage",
+  "arguments": {
+   "item_id": "6157da77-c2b3-49f4-aba4-abb4fa6392f6",
+   "direction": "derived"
+  },
+  "is_error": false,
+  "reply": {
+   "derived": [],
+   "direction": "derived",
+   "item_id": "6157da77-c2b3-49f4-aba4-abb4fa6392f6",
+   "origin": "original",
+   "outcome": "served",
+   "partial": false,
+   "position": 21,
+   "total": 0,
+   "version": 2
+  }
+ },
+ {
+  "token": "token-a",
+  "tool": "item_history",
+  "arguments": {
+   "item_id": "881b34d7-84e5-49d6-87b6-918a21250e4b",
+   "limit": 200
+  },
+  "is_error": false,
+  "reply": {
+   "deleted": false,
+   "entries": [
+    {
+     "change": "written",
+     "initiated_by": "agent-a",
+     "intent": "tool:text_append",
+     "occurred_at": "unix:1796804828",
+     "path": "derived/summary.md",
+     "position": 10,
+     "version": 2
+    },
+    {
+     "change": "created",
+     "initiated_by": "agent-a",
+     "intent": "tool:text_write",
+     "occurred_at": "unix:1796804828",
+     "path": "derived/summary.md",
+     "position": 9,
+     "version": 1
+    }
+   ],
+   "item_id": "881b34d7-84e5-49d6-87b6-918a21250e4b",
+   "kind": "text",
+   "latest_version": 2,
+   "outcome": "served",
+   "partial": false,
+   "position": 21,
+   "total": 2
+  }
+ },
+ {
+  "token": "token-a",
+  "tool": "text_read",
+  "arguments": {
+   "item_id": "881b34d7-84e5-49d6-87b6-918a21250e4b",
+   "version": 2
+  },
+  "is_error": false,
+  "reply": {
+   "deleted": false,
+   "item": {
+    "body": "Summary: the harbor note was revised and the keepers are three.\n\nThe transcript adds that the bell rang twice.",
+    "item_id": "881b34d7-84e5-49d6-87b6-918a21250e4b",
+    "path": "derived/summary.md",
+    "version": 2
+   },
+   "latest_version": 2,
+   "origin": "derived",
+   "outcome": "served",
+   "position": 21,
+   "size": 110,
+   "sources_total": 3
+  }
+ },
+ {
+  "token": "token-a",
+  "tool": "item_lineage",
+  "arguments": {
+   "item_id": "881b34d7-84e5-49d6-87b6-918a21250e4b",
+   "version": 2,
+   "direction": "sources"
+  },
+  "is_error": false,
+  "reply": {
+   "direction": "sources",
+   "item_id": "881b34d7-84e5-49d6-87b6-918a21250e4b",
+   "origin": "derived",
+   "outcome": "served",
+   "partial": false,
+   "position": 21,
+   "sources": [
+    {
+     "item_id": "fc333ffa-ecb3-429a-8056-685c0638dbac",
+     "kind": "summary",
+     "latest_version": 3,
+     "processor": "agent-a",
+     "range": {
+      "end": 36,
+      "start": 0,
+      "unit": "bytes"
+     },
+     "source_kind": "text",
+     "source_path": "notes/alpha.md",
+     "span": {
+      "end": 62,
+      "start": 0
+     },
+     "state": "stale",
+     "version": 2
+    },
+    {
+     "item_id": "8b6d9a7c-1770-4863-8250-93b7af19d633",
+     "kind": "summary",
+     "latest_version": 3,
+     "processor": "agent-a",
+     "source_kind": "text",
+     "source_path": "notes/beta.md",
+     "span": {
+      "end": 62,
+      "start": 0
+     },
+     "state": "stale",
+     "version": 1
+    },
+    {
+     "at": {
+      "end": 109,
+      "start": 65
+     },
+     "item_id": "8b6d7019-ad54-48e6-b90f-24fa310e44ce",
+     "kind": "summary",
+     "latest_version": 1,
+     "processor": "agent-a",
+     "source_kind": "text",
+     "source_path": "derived/harbor-transcript.md",
+     "span": {
+      "end": 109,
+      "start": 63
+     },
+     "state": "current",
+     "version": 1
+    }
+   ],
+   "total": 3,
+   "version": 2
+  }
+ },
+ {
+  "token": "token-a",
+  "tool": "item_lineage",
+  "arguments": {
+   "item_id": "881b34d7-84e5-49d6-87b6-918a21250e4b",
+   "version": 2,
+   "direction": "derived"
+  },
+  "is_error": false,
+  "reply": {
+   "derived": [],
+   "direction": "derived",
+   "item_id": "881b34d7-84e5-49d6-87b6-918a21250e4b",
+   "origin": "derived",
+   "outcome": "served",
+   "partial": false,
+   "position": 21,
+   "total": 0,
+   "version": 2
+  }
+ },
+ {
+  "token": "token-a",
+  "tool": "text_read",
+  "arguments": {
+   "item_id": "881b34d7-84e5-49d6-87b6-918a21250e4b",
+   "version": 1
+  },
+  "is_error": false,
+  "reply": {
+   "deleted": false,
+   "item": {
+    "body": "Summary: the harbor note was revised and the keepers are three.",
+    "item_id": "881b34d7-84e5-49d6-87b6-918a21250e4b",
+    "path": "derived/summary.md",
+    "version": 1
+   },
+   "latest_version": 2,
+   "origin": "derived",
+   "outcome": "served",
+   "position": 21,
+   "size": 63,
+   "sources_total": 2
+  }
+ },
+ {
+  "token": "token-a",
+  "tool": "item_lineage",
+  "arguments": {
+   "item_id": "881b34d7-84e5-49d6-87b6-918a21250e4b",
+   "version": 1,
+   "direction": "sources"
+  },
+  "is_error": false,
+  "reply": {
+   "direction": "sources",
+   "item_id": "881b34d7-84e5-49d6-87b6-918a21250e4b",
+   "origin": "derived",
+   "outcome": "served",
+   "partial": false,
+   "position": 21,
+   "sources": [
+    {
+     "item_id": "fc333ffa-ecb3-429a-8056-685c0638dbac",
+     "kind": "summary",
+     "latest_version": 3,
+     "processor": "agent-a",
+     "range": {
+      "end": 36,
+      "start": 0,
+      "unit": "bytes"
+     },
+     "source_kind": "text",
+     "source_path": "notes/alpha.md",
+     "span": {
+      "end": 62,
+      "start": 0
+     },
+     "state": "stale",
+     "version": 2
+    },
+    {
+     "item_id": "8b6d9a7c-1770-4863-8250-93b7af19d633",
+     "kind": "summary",
+     "latest_version": 3,
+     "processor": "agent-a",
+     "source_kind": "text",
+     "source_path": "notes/beta.md",
+     "span": {
+      "end": 62,
+      "start": 0
+     },
+     "state": "stale",
+     "version": 1
+    }
+   ],
+   "total": 2,
+   "version": 1
+  }
+ },
+ {
+  "token": "token-a",
+  "tool": "item_lineage",
+  "arguments": {
+   "item_id": "881b34d7-84e5-49d6-87b6-918a21250e4b",
+   "version": 1,
+   "direction": "derived"
+  },
+  "is_error": false,
+  "reply": {
+   "derived": [],
+   "direction": "derived",
+   "item_id": "881b34d7-84e5-49d6-87b6-918a21250e4b",
+   "origin": "derived",
+   "outcome": "served",
+   "partial": false,
+   "position": 21,
+   "total": 0,
+   "version": 1
+  }
+ },
+ {
+  "token": "token-a",
+  "tool": "item_lineage",
+  "arguments": {
+   "item_id": "881b34d7-84e5-49d6-87b6-918a21250e4b",
+   "direction": "derived"
+  },
+  "is_error": false,
+  "reply": {
+   "derived": [],
+   "direction": "derived",
+   "item_id": "881b34d7-84e5-49d6-87b6-918a21250e4b",
+   "origin": "derived",
+   "outcome": "served",
+   "partial": false,
+   "position": 21,
+   "total": 0,
+   "version": 2
+  }
+ },
+ {
+  "token": "token-a",
+  "tool": "item_history",
+  "arguments": {
+   "item_id": "8b6d7019-ad54-48e6-b90f-24fa310e44ce",
+   "limit": 200
+  },
+  "is_error": false,
+  "reply": {
+   "deleted": false,
+   "entries": [
+    {
+     "change": "created",
+     "initiated_by": "agent-a",
+     "intent": "tool:text_write",
+     "occurred_at": "unix:1796804828",
+     "path": "derived/harbor-transcript.md",
+     "position": 8,
+     "version": 1
+    }
+   ],
+   "item_id": "8b6d7019-ad54-48e6-b90f-24fa310e44ce",
+   "kind": "text",
+   "latest_version": 1,
+   "outcome": "served",
+   "partial": false,
+   "position": 21,
+   "total": 1
+  }
+ },
+ {
+  "token": "token-a",
+  "tool": "text_read",
+  "arguments": {
+   "item_id": "8b6d7019-ad54-48e6-b90f-24fa310e44ce",
+   "version": 1
+  },
+  "is_error": false,
+  "reply": {
+   "deleted": false,
+   "item": {
+    "body": "Keeper Lin reports calm water. The bell rang twice.",
+    "item_id": "8b6d7019-ad54-48e6-b90f-24fa310e44ce",
+    "path": "derived/harbor-transcript.md",
+    "version": 1
+   },
+   "latest_version": 1,
+   "origin": "derived",
+   "outcome": "served",
+   "position": 21,
+   "size": 51,
+   "sources_total": 2
+  }
+ },
+ {
+  "token": "token-a",
+  "tool": "item_lineage",
+  "arguments": {
+   "item_id": "8b6d7019-ad54-48e6-b90f-24fa310e44ce",
+   "version": 1,
+   "direction": "sources"
+  },
+  "is_error": false,
+  "reply": {
+   "direction": "sources",
+   "item_id": "8b6d7019-ad54-48e6-b90f-24fa310e44ce",
+   "origin": "derived",
+   "outcome": "served",
+   "partial": false,
+   "position": 21,
+   "sources": [
+    {
+     "at": {
+      "end": 30,
+      "start": 0
+     },
+     "item_id": "b85dac41-e3f5-429e-857e-eab3c3099065",
+     "kind": "transcript",
+     "latest_version": 1,
+     "processor": "whisper-large",
+     "range": {
+      "end": 4000,
+      "start": 0,
+      "unit": "ms"
+     },
+     "source_kind": "media",
+     "source_path": "media/harbor.wav",
+     "span": {
+      "end": 50,
+      "start": 0
+     },
+     "state": "current",
+     "version": 1
+    },
+    {
+     "at": {
+      "end": 50,
+      "start": 32
+     },
+     "item_id": "b85dac41-e3f5-429e-857e-eab3c3099065",
+     "kind": "transcript",
+     "latest_version": 1,
+     "processor": "whisper-large",
+     "range": {
+      "end": 9000,
+      "start": 4001,
+      "unit": "ms"
+     },
+     "source_kind": "media",
+     "source_path": "media/harbor.wav",
+     "span": {
+      "end": 50,
+      "start": 0
+     },
+     "state": "current",
+     "version": 1
+    }
+   ],
+   "total": 2,
+   "version": 1
+  }
+ },
+ {
+  "token": "token-a",
+  "tool": "item_lineage",
+  "arguments": {
+   "item_id": "8b6d7019-ad54-48e6-b90f-24fa310e44ce",
+   "version": 1,
+   "direction": "derived"
+  },
+  "is_error": false,
+  "reply": {
+   "derived": [
+    {
+     "cites": [
+      {
+       "version": 1
+      }
+     ],
+     "cites_total": 1,
+     "item_id": "881b34d7-84e5-49d6-87b6-918a21250e4b",
+     "kind": "summary",
+     "path": "derived/summary.md",
+     "processor": "agent-a",
+     "state": "current",
+     "version": 2
+    }
+   ],
+   "direction": "derived",
+   "item_id": "8b6d7019-ad54-48e6-b90f-24fa310e44ce",
+   "origin": "derived",
+   "outcome": "served",
+   "partial": false,
+   "position": 21,
+   "total": 1,
+   "version": 1
+  }
+ },
+ {
+  "token": "token-a",
+  "tool": "item_lineage",
+  "arguments": {
+   "item_id": "8b6d7019-ad54-48e6-b90f-24fa310e44ce",
+   "direction": "derived"
+  },
+  "is_error": false,
+  "reply": {
+   "derived": [
+    {
+     "cites": [
+      {
+       "version": 1
+      }
+     ],
+     "cites_total": 1,
+     "item_id": "881b34d7-84e5-49d6-87b6-918a21250e4b",
+     "kind": "summary",
+     "path": "derived/summary.md",
+     "processor": "agent-a",
+     "state": "current",
+     "version": 2
+    }
+   ],
+   "direction": "derived",
+   "item_id": "8b6d7019-ad54-48e6-b90f-24fa310e44ce",
+   "origin": "derived",
+   "outcome": "served",
+   "partial": false,
+   "position": 21,
+   "total": 1,
+   "version": 1
+  }
+ },
+ {
+  "token": "token-a",
+  "tool": "item_history",
+  "arguments": {
+   "item_id": "8b6d9a7c-1770-4863-8250-93b7af19d633",
+   "limit": 200
+  },
+  "is_error": false,
+  "reply": {
+   "deleted": false,
+   "entries": [
+    {
+     "change": "written",
+     "initiated_by": "agent-a",
+     "intent": "tool:text_write",
+     "occurred_at": "unix:1796804829",
+     "path": "notes/beta.md",
+     "position": 21,
+     "version": 3
+    },
+    {
+     "change": "written",
+     "initiated_by": "agent-a",
+     "intent": "tool:text_write",
+     "occurred_at": "unix:1796804828",
+     "path": "notes/beta.md",
+     "position": 11,
+     "version": 2
+    },
+    {
+     "change": "created",
+     "initiated_by": "agent-a",
+     "intent": "tool:text_write",
+     "occurred_at": "unix:1796804827",
+     "path": "notes/beta.md",
+     "position": 4,
+     "version": 1
+    }
+   ],
+   "item_id": "8b6d9a7c-1770-4863-8250-93b7af19d633",
+   "kind": "text",
+   "latest_version": 3,
+   "outcome": "served",
+   "partial": false,
+   "position": 21,
+   "total": 3
+  }
+ },
+ {
+  "token": "token-a",
+  "tool": "text_read",
+  "arguments": {
+   "item_id": "8b6d9a7c-1770-4863-8250-93b7af19d633",
+   "version": 3
+  },
+  "is_error": false,
+  "reply": {
+   "deleted": false,
+   "item": {
+    "body": "Beta lists the lighthouse keepers: Lin, Okafor, Marsh, and now Adeyemi.",
+    "item_id": "8b6d9a7c-1770-4863-8250-93b7af19d633",
+    "path": "notes/beta.md",
+    "version": 3
+   },
+   "latest_version": 3,
+   "origin": "original",
+   "outcome": "served",
+   "position": 21,
+   "size": 71,
+   "sources_total": 0
+  }
+ },
+ {
+  "token": "token-a",
+  "tool": "item_lineage",
+  "arguments": {
+   "item_id": "8b6d9a7c-1770-4863-8250-93b7af19d633",
+   "version": 3,
+   "direction": "sources"
+  },
+  "is_error": false,
+  "reply": {
+   "direction": "sources",
+   "item_id": "8b6d9a7c-1770-4863-8250-93b7af19d633",
+   "origin": "original",
+   "outcome": "served",
+   "partial": false,
+   "position": 21,
+   "sources": [],
+   "total": 0,
+   "version": 3
+  }
+ },
+ {
+  "token": "token-a",
+  "tool": "item_lineage",
+  "arguments": {
+   "item_id": "8b6d9a7c-1770-4863-8250-93b7af19d633",
+   "version": 3,
+   "direction": "derived"
+  },
+  "is_error": false,
+  "reply": {
+   "derived": [],
+   "direction": "derived",
+   "item_id": "8b6d9a7c-1770-4863-8250-93b7af19d633",
+   "origin": "original",
+   "outcome": "served",
+   "partial": false,
+   "position": 21,
+   "total": 0,
+   "version": 3
+  }
+ },
+ {
+  "token": "token-a",
+  "tool": "text_read",
+  "arguments": {
+   "item_id": "8b6d9a7c-1770-4863-8250-93b7af19d633",
+   "version": 2
+  },
+  "is_error": false,
+  "reply": {
+   "deleted": false,
+   "item": {
+    "body": "Beta lists the lighthouse keepers: Lin, Okafor, Marsh, and now Adeyemi.",
+    "item_id": "8b6d9a7c-1770-4863-8250-93b7af19d633",
+    "path": "notes/beta.md",
+    "version": 2
+   },
+   "latest_version": 3,
+   "origin": "original",
+   "outcome": "served",
+   "position": 21,
+   "size": 71,
+   "sources_total": 0
+  }
+ },
+ {
+  "token": "token-a",
+  "tool": "item_lineage",
+  "arguments": {
+   "item_id": "8b6d9a7c-1770-4863-8250-93b7af19d633",
+   "version": 2,
+   "direction": "sources"
+  },
+  "is_error": false,
+  "reply": {
+   "direction": "sources",
+   "item_id": "8b6d9a7c-1770-4863-8250-93b7af19d633",
+   "origin": "original",
+   "outcome": "served",
+   "partial": false,
+   "position": 21,
+   "sources": [],
+   "total": 0,
+   "version": 2
+  }
+ },
+ {
+  "token": "token-a",
+  "tool": "item_lineage",
+  "arguments": {
+   "item_id": "8b6d9a7c-1770-4863-8250-93b7af19d633",
+   "version": 2,
+   "direction": "derived"
+  },
+  "is_error": false,
+  "reply": {
+   "derived": [],
+   "direction": "derived",
+   "item_id": "8b6d9a7c-1770-4863-8250-93b7af19d633",
+   "origin": "original",
+   "outcome": "served",
+   "partial": false,
+   "position": 21,
+   "total": 0,
+   "version": 2
+  }
+ },
+ {
+  "token": "token-a",
+  "tool": "text_read",
+  "arguments": {
+   "item_id": "8b6d9a7c-1770-4863-8250-93b7af19d633",
+   "version": 1
+  },
+  "is_error": false,
+  "reply": {
+   "deleted": false,
+   "item": {
+    "body": "Beta lists the lighthouse keepers: Lin, Okafor, Marsh.",
+    "item_id": "8b6d9a7c-1770-4863-8250-93b7af19d633",
+    "path": "notes/beta.md",
+    "version": 1
+   },
+   "latest_version": 3,
+   "origin": "original",
+   "outcome": "served",
+   "position": 21,
+   "size": 54,
+   "sources_total": 0
+  }
+ },
+ {
+  "token": "token-a",
+  "tool": "item_lineage",
+  "arguments": {
+   "item_id": "8b6d9a7c-1770-4863-8250-93b7af19d633",
+   "version": 1,
+   "direction": "sources"
+  },
+  "is_error": false,
+  "reply": {
+   "direction": "sources",
+   "item_id": "8b6d9a7c-1770-4863-8250-93b7af19d633",
+   "origin": "original",
+   "outcome": "served",
+   "partial": false,
+   "position": 21,
+   "sources": [],
+   "total": 0,
+   "version": 1
+  }
+ },
+ {
+  "token": "token-a",
+  "tool": "item_lineage",
+  "arguments": {
+   "item_id": "8b6d9a7c-1770-4863-8250-93b7af19d633",
+   "version": 1,
+   "direction": "derived"
+  },
+  "is_error": false,
+  "reply": {
+   "derived": [
+    {
+     "cites": [
+      {
+       "version": 1
+      }
+     ],
+     "cites_total": 1,
+     "item_id": "881b34d7-84e5-49d6-87b6-918a21250e4b",
+     "kind": "summary",
+     "path": "derived/summary.md",
+     "processor": "agent-a",
+     "state": "stale",
+     "version": 2
+    }
+   ],
+   "direction": "derived",
+   "item_id": "8b6d9a7c-1770-4863-8250-93b7af19d633",
+   "origin": "original",
+   "outcome": "served",
+   "partial": false,
+   "position": 21,
+   "total": 1,
+   "version": 1
+  }
+ },
+ {
+  "token": "token-a",
+  "tool": "item_lineage",
+  "arguments": {
+   "item_id": "8b6d9a7c-1770-4863-8250-93b7af19d633",
+   "direction": "derived"
+  },
+  "is_error": false,
+  "reply": {
+   "derived": [
+    {
+     "cites": [
+      {
+       "version": 1
+      }
+     ],
+     "cites_total": 1,
+     "item_id": "881b34d7-84e5-49d6-87b6-918a21250e4b",
+     "kind": "summary",
+     "path": "derived/summary.md",
+     "processor": "agent-a",
+     "state": "stale",
+     "version": 2
+    }
+   ],
+   "direction": "derived",
+   "item_id": "8b6d9a7c-1770-4863-8250-93b7af19d633",
+   "origin": "original",
+   "outcome": "served",
+   "partial": false,
+   "position": 21,
+   "total": 1,
+   "version": 3
+  }
+ },
+ {
+  "token": "token-a",
+  "tool": "item_history",
+  "arguments": {
+   "item_id": "a3231a02-4b18-4f2e-a762-1e526f8de839",
+   "limit": 200
+  },
+  "is_error": false,
+  "reply": {
+   "deleted": false,
+   "entries": [
+    {
+     "change": "created",
+     "initiated_by": "agent-a",
+     "intent": "tool:text_write",
+     "occurred_at": "unix:1796804828",
+     "path": "empty.md",
+     "position": 5,
+     "version": 1
+    }
+   ],
+   "item_id": "a3231a02-4b18-4f2e-a762-1e526f8de839",
+   "kind": "text",
+   "latest_version": 1,
+   "outcome": "served",
+   "partial": false,
+   "position": 21,
+   "total": 1
+  }
+ },
+ {
+  "token": "token-a",
+  "tool": "text_read",
+  "arguments": {
+   "item_id": "a3231a02-4b18-4f2e-a762-1e526f8de839",
+   "version": 1
+  },
+  "is_error": false,
+  "reply": {
+   "deleted": false,
+   "item": {
+    "body": "",
+    "item_id": "a3231a02-4b18-4f2e-a762-1e526f8de839",
+    "path": "empty.md",
+    "version": 1
+   },
+   "latest_version": 1,
+   "origin": "original",
+   "outcome": "served",
+   "position": 21,
+   "size": 0,
+   "sources_total": 0
+  }
+ },
+ {
+  "token": "token-a",
+  "tool": "item_lineage",
+  "arguments": {
+   "item_id": "a3231a02-4b18-4f2e-a762-1e526f8de839",
+   "version": 1,
+   "direction": "sources"
+  },
+  "is_error": false,
+  "reply": {
+   "direction": "sources",
+   "item_id": "a3231a02-4b18-4f2e-a762-1e526f8de839",
+   "origin": "original",
+   "outcome": "served",
+   "partial": false,
+   "position": 21,
+   "sources": [],
+   "total": 0,
+   "version": 1
+  }
+ },
+ {
+  "token": "token-a",
+  "tool": "item_lineage",
+  "arguments": {
+   "item_id": "a3231a02-4b18-4f2e-a762-1e526f8de839",
+   "version": 1,
+   "direction": "derived"
+  },
+  "is_error": false,
+  "reply": {
+   "derived": [],
+   "direction": "derived",
+   "item_id": "a3231a02-4b18-4f2e-a762-1e526f8de839",
+   "origin": "original",
+   "outcome": "served",
+   "partial": false,
+   "position": 21,
+   "total": 0,
+   "version": 1
+  }
+ },
+ {
+  "token": "token-a",
+  "tool": "item_lineage",
+  "arguments": {
+   "item_id": "a3231a02-4b18-4f2e-a762-1e526f8de839",
+   "direction": "derived"
+  },
+  "is_error": false,
+  "reply": {
+   "derived": [],
+   "direction": "derived",
+   "item_id": "a3231a02-4b18-4f2e-a762-1e526f8de839",
+   "origin": "original",
+   "outcome": "served",
+   "partial": false,
+   "position": 21,
+   "total": 0,
+   "version": 1
+  }
+ },
+ {
+  "token": "token-a",
+  "tool": "item_history",
+  "arguments": {
+   "item_id": "a51f805d-0d03-4483-bb62-c86838856173",
+   "limit": 200
+  },
+  "is_error": false,
+  "reply": {
+   "deleted": true,
+   "entries": [
+    {
+     "change": "deleted",
+     "initiated_by": "agent-a",
+     "intent": "tool:item_delete",
+     "occurred_at": "unix:1796804829",
+     "path": "notes/old-source.md",
+     "position": 19,
+     "version": 2
+    },
+    {
+     "change": "created",
+     "initiated_by": "agent-a",
+     "intent": "tool:text_write",
+     "occurred_at": "unix:1796804828",
+     "path": "notes/old-source.md",
+     "position": 17,
+     "version": 1
+    }
+   ],
+   "item_id": "a51f805d-0d03-4483-bb62-c86838856173",
+   "kind": "text",
+   "latest_version": 2,
+   "outcome": "served",
+   "partial": false,
+   "position": 21,
+   "total": 2
+  }
+ },
+ {
+  "token": "token-a",
+  "tool": "text_read",
+  "arguments": {
+   "item_id": "a51f805d-0d03-4483-bb62-c86838856173",
+   "version": 2
+  },
+  "is_error": false,
+  "reply": {
+   "item_id": "a51f805d-0d03-4483-bb62-c86838856173",
+   "outcome": "deleted",
+   "path": "notes/old-source.md",
+   "position": 21,
+   "version": 2
+  }
+ },
+ {
+  "token": "token-a",
+  "tool": "item_lineage",
+  "arguments": {
+   "item_id": "a51f805d-0d03-4483-bb62-c86838856173",
+   "version": 2,
+   "direction": "sources"
+  },
+  "is_error": false,
+  "reply": {
+   "item_id": "a51f805d-0d03-4483-bb62-c86838856173",
+   "outcome": "deleted",
+   "path": "notes/old-source.md",
+   "position": 21,
+   "version": 2
+  }
+ },
+ {
+  "token": "token-a",
+  "tool": "item_lineage",
+  "arguments": {
+   "item_id": "a51f805d-0d03-4483-bb62-c86838856173",
+   "version": 2,
+   "direction": "derived"
+  },
+  "is_error": false,
+  "reply": {
+   "derived": [],
+   "direction": "derived",
+   "item_id": "a51f805d-0d03-4483-bb62-c86838856173",
+   "origin": "original",
+   "outcome": "served",
+   "partial": false,
+   "position": 21,
+   "total": 0,
+   "version": 2
+  }
+ },
+ {
+  "token": "token-a",
+  "tool": "text_read",
+  "arguments": {
+   "item_id": "a51f805d-0d03-4483-bb62-c86838856173",
+   "version": 1
+  },
+  "is_error": false,
+  "reply": {
+   "deleted": true,
+   "item": {
+    "body": "An old source that a note cites.",
+    "item_id": "a51f805d-0d03-4483-bb62-c86838856173",
+    "path": "notes/old-source.md",
+    "version": 1
+   },
+   "latest_version": 2,
+   "origin": "original",
+   "outcome": "served",
+   "position": 21,
+   "size": 32,
+   "sources_total": 0
+  }
+ },
+ {
+  "token": "token-a",
+  "tool": "item_lineage",
+  "arguments": {
+   "item_id": "a51f805d-0d03-4483-bb62-c86838856173",
+   "version": 1,
+   "direction": "sources"
+  },
+  "is_error": false,
+  "reply": {
+   "direction": "sources",
+   "item_id": "a51f805d-0d03-4483-bb62-c86838856173",
+   "origin": "original",
+   "outcome": "served",
+   "partial": false,
+   "position": 21,
+   "sources": [],
+   "total": 0,
+   "version": 1
+  }
+ },
+ {
+  "token": "token-a",
+  "tool": "item_lineage",
+  "arguments": {
+   "item_id": "a51f805d-0d03-4483-bb62-c86838856173",
+   "version": 1,
+   "direction": "derived"
+  },
+  "is_error": false,
+  "reply": {
+   "derived": [
+    {
+     "cites": [
+      {
+       "version": 1
+      }
+     ],
+     "cites_total": 1,
+     "item_id": "c823f2b2-02fb-43cc-9830-7f4264f8eda6",
+     "kind": "quote",
+     "path": "derived/from-old.md",
+     "processor": "agent-a",
+     "state": "source_deleted",
+     "version": 1
+    }
+   ],
+   "direction": "derived",
+   "item_id": "a51f805d-0d03-4483-bb62-c86838856173",
+   "origin": "original",
+   "outcome": "served",
+   "partial": false,
+   "position": 21,
+   "total": 1,
+   "version": 1
+  }
+ },
+ {
+  "token": "token-a",
+  "tool": "item_lineage",
+  "arguments": {
+   "item_id": "a51f805d-0d03-4483-bb62-c86838856173",
+   "direction": "derived"
+  },
+  "is_error": false,
+  "reply": {
+   "derived": [
+    {
+     "cites": [
+      {
+       "version": 1
+      }
+     ],
+     "cites_total": 1,
+     "item_id": "c823f2b2-02fb-43cc-9830-7f4264f8eda6",
+     "kind": "quote",
+     "path": "derived/from-old.md",
+     "processor": "agent-a",
+     "state": "source_deleted",
+     "version": 1
+    }
+   ],
+   "direction": "derived",
+   "item_id": "a51f805d-0d03-4483-bb62-c86838856173",
+   "origin": "original",
+   "outcome": "served",
+   "partial": false,
+   "position": 21,
+   "total": 1,
+   "version": 2
+  }
+ },
+ {
+  "token": "token-a",
+  "tool": "item_history",
+  "arguments": {
+   "item_id": "b2b21b6d-e78f-4fbb-a350-f8310d01bdff",
+   "limit": 200
+  },
+  "is_error": false,
+  "reply": {
+   "deleted": true,
+   "entries": [
+    {
+     "change": "deleted",
+     "initiated_by": "agent-a",
+     "intent": "tool:item_delete",
+     "occurred_at": "unix:1796804828",
+     "path": "scratch/tmp.md",
+     "position": 15,
+     "version": 2
+    },
+    {
+     "change": "created",
+     "initiated_by": "agent-a",
+     "intent": "tool:text_write",
+     "occurred_at": "unix:1796804828",
+     "path": "scratch/tmp.md",
+     "position": 14,
+     "version": 1
+    }
+   ],
+   "item_id": "b2b21b6d-e78f-4fbb-a350-f8310d01bdff",
+   "kind": "text",
+   "latest_version": 2,
+   "outcome": "served",
+   "partial": false,
+   "position": 21,
+   "total": 2
+  }
+ },
+ {
+  "token": "token-a",
+  "tool": "text_read",
+  "arguments": {
+   "item_id": "b2b21b6d-e78f-4fbb-a350-f8310d01bdff",
+   "version": 2
+  },
+  "is_error": false,
+  "reply": {
+   "item_id": "b2b21b6d-e78f-4fbb-a350-f8310d01bdff",
+   "outcome": "deleted",
+   "path": "scratch/tmp.md",
+   "position": 21,
+   "version": 2
+  }
+ },
+ {
+  "token": "token-a",
+  "tool": "item_lineage",
+  "arguments": {
+   "item_id": "b2b21b6d-e78f-4fbb-a350-f8310d01bdff",
+   "version": 2,
+   "direction": "sources"
+  },
+  "is_error": false,
+  "reply": {
+   "item_id": "b2b21b6d-e78f-4fbb-a350-f8310d01bdff",
+   "outcome": "deleted",
+   "path": "scratch/tmp.md",
+   "position": 21,
+   "version": 2
+  }
+ },
+ {
+  "token": "token-a",
+  "tool": "item_lineage",
+  "arguments": {
+   "item_id": "b2b21b6d-e78f-4fbb-a350-f8310d01bdff",
+   "version": 2,
+   "direction": "derived"
+  },
+  "is_error": false,
+  "reply": {
+   "derived": [],
+   "direction": "derived",
+   "item_id": "b2b21b6d-e78f-4fbb-a350-f8310d01bdff",
+   "origin": "original",
+   "outcome": "served",
+   "partial": false,
+   "position": 21,
+   "total": 0,
+   "version": 2
+  }
+ },
+ {
+  "token": "token-a",
+  "tool": "text_read",
+  "arguments": {
+   "item_id": "b2b21b6d-e78f-4fbb-a350-f8310d01bdff",
+   "version": 1
+  },
+  "is_error": false,
+  "reply": {
+   "deleted": true,
+   "item": {
+    "body": "Scratch that will be deleted.",
+    "item_id": "b2b21b6d-e78f-4fbb-a350-f8310d01bdff",
+    "path": "scratch/tmp.md",
+    "version": 1
+   },
+   "latest_version": 2,
+   "origin": "original",
+   "outcome": "served",
+   "position": 21,
+   "size": 29,
+   "sources_total": 0
+  }
+ },
+ {
+  "token": "token-a",
+  "tool": "item_lineage",
+  "arguments": {
+   "item_id": "b2b21b6d-e78f-4fbb-a350-f8310d01bdff",
+   "version": 1,
+   "direction": "sources"
+  },
+  "is_error": false,
+  "reply": {
+   "direction": "sources",
+   "item_id": "b2b21b6d-e78f-4fbb-a350-f8310d01bdff",
+   "origin": "original",
+   "outcome": "served",
+   "partial": false,
+   "position": 21,
+   "sources": [],
+   "total": 0,
+   "version": 1
+  }
+ },
+ {
+  "token": "token-a",
+  "tool": "item_lineage",
+  "arguments": {
+   "item_id": "b2b21b6d-e78f-4fbb-a350-f8310d01bdff",
+   "version": 1,
+   "direction": "derived"
+  },
+  "is_error": false,
+  "reply": {
+   "derived": [],
+   "direction": "derived",
+   "item_id": "b2b21b6d-e78f-4fbb-a350-f8310d01bdff",
+   "origin": "original",
+   "outcome": "served",
+   "partial": false,
+   "position": 21,
+   "total": 0,
+   "version": 1
+  }
+ },
+ {
+  "token": "token-a",
+  "tool": "item_lineage",
+  "arguments": {
+   "item_id": "b2b21b6d-e78f-4fbb-a350-f8310d01bdff",
+   "direction": "derived"
+  },
+  "is_error": false,
+  "reply": {
+   "derived": [],
+   "direction": "derived",
+   "item_id": "b2b21b6d-e78f-4fbb-a350-f8310d01bdff",
+   "origin": "original",
+   "outcome": "served",
+   "partial": false,
+   "position": 21,
+   "total": 0,
+   "version": 2
+  }
+ },
+ {
+  "token": "token-a",
+  "tool": "item_history",
+  "arguments": {
+   "item_id": "b85dac41-e3f5-429e-857e-eab3c3099065",
+   "limit": 200
+  },
+  "is_error": false,
+  "reply": {
+   "deleted": false,
+   "entries": [
+    {
+     "change": "created",
+     "initiated_by": "agent-a",
+     "intent": "tool:media_write",
+     "occurred_at": "unix:1796804828",
+     "path": "media/harbor.wav",
+     "position": 6,
+     "version": 1
+    }
+   ],
+   "item_id": "b85dac41-e3f5-429e-857e-eab3c3099065",
+   "kind": "media",
+   "latest_version": 1,
+   "outcome": "served",
+   "partial": false,
+   "position": 21,
+   "total": 1
+  }
+ },
+ {
+  "token": "token-a",
+  "tool": "media_stat",
+  "arguments": {
+   "item_id": "b85dac41-e3f5-429e-857e-eab3c3099065",
+   "version": 1
+  },
+  "is_error": false,
+  "reply": {
+   "deleted": false,
+   "item": {
+    "digest": "sha256:e96760a87768717bcebcfd25ddc7d46b4dbc95a4b0014def080c08539f7d90d0",
+    "item_id": "b85dac41-e3f5-429e-857e-eab3c3099065",
+    "media_type": "audio/wav",
+    "path": "media/harbor.wav",
+    "size": 10240,
+    "title": "Harbor recording",
+    "version": 1
+   },
+   "latest_version": 1,
+   "outcome": "served",
+   "position": 21
+  }
+ },
+ {
+  "token": "token-a",
+  "tool": "item_lineage",
+  "arguments": {
+   "item_id": "b85dac41-e3f5-429e-857e-eab3c3099065",
+   "version": 1,
+   "direction": "sources"
+  },
+  "is_error": false,
+  "reply": {
+   "direction": "sources",
+   "item_id": "b85dac41-e3f5-429e-857e-eab3c3099065",
+   "origin": "original",
+   "outcome": "served",
+   "partial": false,
+   "position": 21,
+   "sources": [],
+   "total": 0,
+   "version": 1
+  }
+ },
+ {
+  "token": "token-a",
+  "tool": "item_lineage",
+  "arguments": {
+   "item_id": "b85dac41-e3f5-429e-857e-eab3c3099065",
+   "version": 1,
+   "direction": "derived"
+  },
+  "is_error": false,
+  "reply": {
+   "derived": [
+    {
+     "cites": [
+      {
+       "range": {
+        "end": 4000,
+        "start": 0,
+        "unit": "ms"
+       },
+       "version": 1
+      },
+      {
+       "range": {
+        "end": 9000,
+        "start": 4001,
+        "unit": "ms"
+       },
+       "version": 1
+      }
+     ],
+     "cites_total": 2,
+     "item_id": "8b6d7019-ad54-48e6-b90f-24fa310e44ce",
+     "kind": "transcript",
+     "path": "derived/harbor-transcript.md",
+     "processor": "whisper-large",
+     "state": "current",
+     "version": 1
+    }
+   ],
+   "direction": "derived",
+   "item_id": "b85dac41-e3f5-429e-857e-eab3c3099065",
+   "origin": "original",
+   "outcome": "served",
+   "partial": false,
+   "position": 21,
+   "total": 1,
+   "version": 1
+  }
+ },
+ {
+  "token": "token-a",
+  "tool": "item_lineage",
+  "arguments": {
+   "item_id": "b85dac41-e3f5-429e-857e-eab3c3099065",
+   "direction": "derived"
+  },
+  "is_error": false,
+  "reply": {
+   "derived": [
+    {
+     "cites": [
+      {
+       "range": {
+        "end": 4000,
+        "start": 0,
+        "unit": "ms"
+       },
+       "version": 1
+      },
+      {
+       "range": {
+        "end": 9000,
+        "start": 4001,
+        "unit": "ms"
+       },
+       "version": 1
+      }
+     ],
+     "cites_total": 2,
+     "item_id": "8b6d7019-ad54-48e6-b90f-24fa310e44ce",
+     "kind": "transcript",
+     "path": "derived/harbor-transcript.md",
+     "processor": "whisper-large",
+     "state": "current",
+     "version": 1
+    }
+   ],
+   "direction": "derived",
+   "item_id": "b85dac41-e3f5-429e-857e-eab3c3099065",
+   "origin": "original",
+   "outcome": "served",
+   "partial": false,
+   "position": 21,
+   "total": 1,
+   "version": 1
+  }
+ },
+ {
+  "token": "token-a",
+  "tool": "item_history",
+  "arguments": {
+   "item_id": "c823f2b2-02fb-43cc-9830-7f4264f8eda6",
+   "limit": 200
+  },
+  "is_error": false,
+  "reply": {
+   "deleted": false,
+   "entries": [
+    {
+     "change": "created",
+     "initiated_by": "agent-a",
+     "intent": "tool:text_write",
+     "occurred_at": "unix:1796804828",
+     "path": "derived/from-old.md",
+     "position": 18,
+     "version": 1
+    }
+   ],
+   "item_id": "c823f2b2-02fb-43cc-9830-7f4264f8eda6",
+   "kind": "text",
+   "latest_version": 1,
+   "outcome": "served",
+   "partial": false,
+   "position": 21,
+   "total": 1
+  }
+ },
+ {
+  "token": "token-a",
+  "tool": "text_read",
+  "arguments": {
+   "item_id": "c823f2b2-02fb-43cc-9830-7f4264f8eda6",
+   "version": 1
+  },
+  "is_error": false,
+  "reply": {
+   "deleted": false,
+   "item": {
+    "body": "Quoted from the old source.",
+    "item_id": "c823f2b2-02fb-43cc-9830-7f4264f8eda6",
+    "path": "derived/from-old.md",
+    "version": 1
+   },
+   "latest_version": 1,
+   "origin": "derived",
+   "outcome": "served",
+   "position": 21,
+   "size": 27,
+   "sources_total": 1
+  }
+ },
+ {
+  "token": "token-a",
+  "tool": "item_lineage",
+  "arguments": {
+   "item_id": "c823f2b2-02fb-43cc-9830-7f4264f8eda6",
+   "version": 1,
+   "direction": "sources"
+  },
+  "is_error": false,
+  "reply": {
+   "direction": "sources",
+   "item_id": "c823f2b2-02fb-43cc-9830-7f4264f8eda6",
+   "origin": "derived",
+   "outcome": "served",
+   "partial": false,
+   "position": 21,
+   "sources": [
+    {
+     "item_id": "a51f805d-0d03-4483-bb62-c86838856173",
+     "kind": "quote",
+     "latest_version": 2,
+     "processor": "agent-a",
+     "source_kind": "text",
+     "span": {
+      "end": 26,
+      "start": 0
+     },
+     "state": "source_deleted",
+     "version": 1
+    }
+   ],
+   "total": 1,
+   "version": 1
+  }
+ },
+ {
+  "token": "token-a",
+  "tool": "item_lineage",
+  "arguments": {
+   "item_id": "c823f2b2-02fb-43cc-9830-7f4264f8eda6",
+   "version": 1,
+   "direction": "derived"
+  },
+  "is_error": false,
+  "reply": {
+   "derived": [],
+   "direction": "derived",
+   "item_id": "c823f2b2-02fb-43cc-9830-7f4264f8eda6",
+   "origin": "derived",
+   "outcome": "served",
+   "partial": false,
+   "position": 21,
+   "total": 0,
+   "version": 1
+  }
+ },
+ {
+  "token": "token-a",
+  "tool": "item_lineage",
+  "arguments": {
+   "item_id": "c823f2b2-02fb-43cc-9830-7f4264f8eda6",
+   "direction": "derived"
+  },
+  "is_error": false,
+  "reply": {
+   "derived": [],
+   "direction": "derived",
+   "item_id": "c823f2b2-02fb-43cc-9830-7f4264f8eda6",
+   "origin": "derived",
+   "outcome": "served",
+   "partial": false,
+   "position": 21,
+   "total": 0,
+   "version": 1
+  }
+ },
+ {
+  "token": "token-a",
+  "tool": "item_history",
+  "arguments": {
+   "item_id": "fc333ffa-ecb3-429a-8056-685c0638dbac",
+   "limit": 200
+  },
+  "is_error": false,
+  "reply": {
+   "deleted": false,
+   "entries": [
+    {
+     "change": "written",
+     "initiated_by": "agent-a",
+     "intent": "tool:text_append",
+     "occurred_at": "unix:1796804825",
+     "path": "notes/alpha.md",
+     "position": 3,
+     "version": 3
+    },
+    {
+     "change": "written",
+     "initiated_by": "agent-a",
+     "intent": "tool:text_write",
+     "occurred_at": "unix:1796804825",
+     "path": "notes/alpha.md",
+     "position": 2,
+     "version": 2
+    },
+    {
+     "change": "created",
+     "initiated_by": "agent-a",
+     "intent": "tool:text_write",
+     "occurred_at": "unix:1796804825",
+     "path": "notes/alpha.md",
+     "position": 1,
+     "version": 1
+    }
+   ],
+   "item_id": "fc333ffa-ecb3-429a-8056-685c0638dbac",
+   "kind": "text",
+   "latest_version": 3,
+   "outcome": "served",
+   "partial": false,
+   "position": 21,
+   "total": 3
+  }
+ },
+ {
+  "token": "token-a",
+  "tool": "text_read",
+  "arguments": {
+   "item_id": "fc333ffa-ecb3-429a-8056-685c0638dbac",
+   "version": 3
+  },
+  "is_error": false,
+  "reply": {
+   "deleted": false,
+   "item": {
+    "body": "Alpha note about the harbor, revised.\n\nThe tide table hangs by the door.\n\nA third paragraph: 潮汐表在门边。",
+    "item_id": "fc333ffa-ecb3-429a-8056-685c0638dbac",
+    "path": "notes/alpha.md",
+    "version": 3
+   },
+   "latest_version": 3,
+   "origin": "original",
+   "outcome": "served",
+   "position": 21,
+   "size": 114,
+   "sources_total": 0
+  }
+ },
+ {
+  "token": "token-a",
+  "tool": "item_lineage",
+  "arguments": {
+   "item_id": "fc333ffa-ecb3-429a-8056-685c0638dbac",
+   "version": 3,
+   "direction": "sources"
+  },
+  "is_error": false,
+  "reply": {
+   "direction": "sources",
+   "item_id": "fc333ffa-ecb3-429a-8056-685c0638dbac",
+   "origin": "original",
+   "outcome": "served",
+   "partial": false,
+   "position": 21,
+   "sources": [],
+   "total": 0,
+   "version": 3
+  }
+ },
+ {
+  "token": "token-a",
+  "tool": "item_lineage",
+  "arguments": {
+   "item_id": "fc333ffa-ecb3-429a-8056-685c0638dbac",
+   "version": 3,
+   "direction": "derived"
+  },
+  "is_error": false,
+  "reply": {
+   "derived": [],
+   "direction": "derived",
+   "item_id": "fc333ffa-ecb3-429a-8056-685c0638dbac",
+   "origin": "original",
+   "outcome": "served",
+   "partial": false,
+   "position": 21,
+   "total": 0,
+   "version": 3
+  }
+ },
+ {
+  "token": "token-a",
+  "tool": "text_read",
+  "arguments": {
+   "item_id": "fc333ffa-ecb3-429a-8056-685c0638dbac",
+   "version": 2
+  },
+  "is_error": false,
+  "reply": {
+   "deleted": false,
+   "item": {
+    "body": "Alpha note about the harbor, revised.\n\nThe tide table hangs by the door.",
+    "item_id": "fc333ffa-ecb3-429a-8056-685c0638dbac",
+    "path": "notes/alpha.md",
+    "version": 2
+   },
+   "latest_version": 3,
+   "origin": "original",
+   "outcome": "served",
+   "position": 21,
+   "size": 72,
+   "sources_total": 0
+  }
+ },
+ {
+  "token": "token-a",
+  "tool": "item_lineage",
+  "arguments": {
+   "item_id": "fc333ffa-ecb3-429a-8056-685c0638dbac",
+   "version": 2,
+   "direction": "sources"
+  },
+  "is_error": false,
+  "reply": {
+   "direction": "sources",
+   "item_id": "fc333ffa-ecb3-429a-8056-685c0638dbac",
+   "origin": "original",
+   "outcome": "served",
+   "partial": false,
+   "position": 21,
+   "sources": [],
+   "total": 0,
+   "version": 2
+  }
+ },
+ {
+  "token": "token-a",
+  "tool": "item_lineage",
+  "arguments": {
+   "item_id": "fc333ffa-ecb3-429a-8056-685c0638dbac",
+   "version": 2,
+   "direction": "derived"
+  },
+  "is_error": false,
+  "reply": {
+   "derived": [
+    {
+     "cites": [
+      {
+       "range": {
+        "end": 36,
+        "start": 0,
+        "unit": "bytes"
+       },
+       "version": 2
+      }
+     ],
+     "cites_total": 1,
+     "item_id": "881b34d7-84e5-49d6-87b6-918a21250e4b",
+     "kind": "summary",
+     "path": "derived/summary.md",
+     "processor": "agent-a",
+     "state": "stale",
+     "version": 2
+    }
+   ],
+   "direction": "derived",
+   "item_id": "fc333ffa-ecb3-429a-8056-685c0638dbac",
+   "origin": "original",
+   "outcome": "served",
+   "partial": false,
+   "position": 21,
+   "total": 1,
+   "version": 2
+  }
+ },
+ {
+  "token": "token-a",
+  "tool": "text_read",
+  "arguments": {
+   "item_id": "fc333ffa-ecb3-429a-8056-685c0638dbac",
+   "version": 1
+  },
+  "is_error": false,
+  "reply": {
+   "deleted": false,
+   "item": {
+    "body": "Alpha note about the harbor.\n\nThe tide table hangs by the door.",
+    "item_id": "fc333ffa-ecb3-429a-8056-685c0638dbac",
+    "path": "notes/alpha.md",
+    "version": 1
+   },
+   "latest_version": 3,
+   "origin": "original",
+   "outcome": "served",
+   "position": 21,
+   "size": 63,
+   "sources_total": 0
+  }
+ },
+ {
+  "token": "token-a",
+  "tool": "item_lineage",
+  "arguments": {
+   "item_id": "fc333ffa-ecb3-429a-8056-685c0638dbac",
+   "version": 1,
+   "direction": "sources"
+  },
+  "is_error": false,
+  "reply": {
+   "direction": "sources",
+   "item_id": "fc333ffa-ecb3-429a-8056-685c0638dbac",
+   "origin": "original",
+   "outcome": "served",
+   "partial": false,
+   "position": 21,
+   "sources": [],
+   "total": 0,
+   "version": 1
+  }
+ },
+ {
+  "token": "token-a",
+  "tool": "item_lineage",
+  "arguments": {
+   "item_id": "fc333ffa-ecb3-429a-8056-685c0638dbac",
+   "version": 1,
+   "direction": "derived"
+  },
+  "is_error": false,
+  "reply": {
+   "derived": [],
+   "direction": "derived",
+   "item_id": "fc333ffa-ecb3-429a-8056-685c0638dbac",
+   "origin": "original",
+   "outcome": "served",
+   "partial": false,
+   "position": 21,
+   "total": 0,
+   "version": 1
+  }
+ },
+ {
+  "token": "token-a",
+  "tool": "item_lineage",
+  "arguments": {
+   "item_id": "fc333ffa-ecb3-429a-8056-685c0638dbac",
+   "direction": "derived"
+  },
+  "is_error": false,
+  "reply": {
+   "derived": [
+    {
+     "cites": [
+      {
+       "range": {
+        "end": 36,
+        "start": 0,
+        "unit": "bytes"
+       },
+       "version": 2
+      }
+     ],
+     "cites_total": 1,
+     "item_id": "881b34d7-84e5-49d6-87b6-918a21250e4b",
+     "kind": "summary",
+     "path": "derived/summary.md",
+     "processor": "agent-a",
+     "state": "stale",
+     "version": 2
+    }
+   ],
+   "direction": "derived",
+   "item_id": "fc333ffa-ecb3-429a-8056-685c0638dbac",
+   "origin": "original",
+   "outcome": "served",
+   "partial": false,
+   "position": 21,
+   "total": 1,
+   "version": 3
+  }
+ },
+ {
+  "token": "token-a",
+  "tool": "text_read",
+  "arguments": {
+   "path": "derived/from-old.md"
+  },
+  "is_error": false,
+  "reply": {
+   "item": {
+    "body": "Quoted from the old source.",
+    "item_id": "c823f2b2-02fb-43cc-9830-7f4264f8eda6",
+    "path": "derived/from-old.md",
+    "version": 1
+   },
+   "origin": "derived",
+   "outcome": "served",
+   "position": 21,
+   "size": 27,
+   "sources_total": 1
+  }
+ },
+ {
+  "token": "token-a",
+  "tool": "text_read",
+  "arguments": {
+   "path": "derived/harbor-transcript.md"
+  },
+  "is_error": false,
+  "reply": {
+   "item": {
+    "body": "Keeper Lin reports calm water. The bell rang twice.",
+    "item_id": "8b6d7019-ad54-48e6-b90f-24fa310e44ce",
+    "path": "derived/harbor-transcript.md",
+    "version": 1
+   },
+   "origin": "derived",
+   "outcome": "served",
+   "position": 21,
+   "size": 51,
+   "sources_total": 2
+  }
+ },
+ {
+  "token": "token-a",
+  "tool": "text_read",
+  "arguments": {
+   "path": "derived/summary.md"
+  },
+  "is_error": false,
+  "reply": {
+   "item": {
+    "body": "Summary: the harbor note was revised and the keepers are three.\n\nThe transcript adds that the bell rang twice.",
+    "item_id": "881b34d7-84e5-49d6-87b6-918a21250e4b",
+    "path": "derived/summary.md",
+    "version": 2
+   },
+   "origin": "derived",
+   "outcome": "served",
+   "position": 21,
+   "size": 110,
+   "sources_total": 3
+  }
+ },
+ {
+  "token": "token-a",
+  "tool": "text_read",
+  "arguments": {
+   "path": "empty.md"
+  },
+  "is_error": false,
+  "reply": {
+   "item": {
+    "body": "",
+    "item_id": "a3231a02-4b18-4f2e-a762-1e526f8de839",
+    "path": "empty.md",
+    "version": 1
+   },
+   "origin": "original",
+   "outcome": "served",
+   "position": 21,
+   "size": 0,
+   "sources_total": 0
+  }
+ },
+ {
+  "token": "token-a",
+  "tool": "media_stat",
+  "arguments": {
+   "path": "media/archive/tides.pdf"
+  },
+  "is_error": false,
+  "reply": {
+   "item": {
+    "digest": "sha256:8155a7b340dbc7f16b9145375e6e2ac712d2748990aece409cb451d03007d9c2",
+    "item_id": "6157da77-c2b3-49f4-aba4-abb4fa6392f6",
+    "media_type": "application/pdf",
+    "path": "media/archive/tides.pdf",
+    "size": 900,
+    "version": 2
+   },
+   "outcome": "served",
+   "position": 21
+  }
+ },
+ {
+  "token": "token-a",
+  "tool": "media_stat",
+  "arguments": {
+   "path": "media/harbor.wav"
+  },
+  "is_error": false,
+  "reply": {
+   "item": {
+    "digest": "sha256:e96760a87768717bcebcfd25ddc7d46b4dbc95a4b0014def080c08539f7d90d0",
+    "item_id": "b85dac41-e3f5-429e-857e-eab3c3099065",
+    "media_type": "audio/wav",
+    "path": "media/harbor.wav",
+    "size": 10240,
+    "title": "Harbor recording",
+    "version": 1
+   },
+   "outcome": "served",
+   "position": 21
+  }
+ },
+ {
+  "token": "token-a",
+  "tool": "text_read",
+  "arguments": {
+   "path": "notes/alpha.md"
+  },
+  "is_error": false,
+  "reply": {
+   "item": {
+    "body": "Alpha note about the harbor, revised.\n\nThe tide table hangs by the door.\n\nA third paragraph: 潮汐表在门边。",
+    "item_id": "fc333ffa-ecb3-429a-8056-685c0638dbac",
+    "path": "notes/alpha.md",
+    "version": 3
+   },
+   "origin": "original",
+   "outcome": "served",
+   "position": 21,
+   "size": 114,
+   "sources_total": 0
+  }
+ },
+ {
+  "token": "token-a",
+  "tool": "text_read",
+  "arguments": {
+   "path": "notes/beta.md"
+  },
+  "is_error": false,
+  "reply": {
+   "item": {
+    "body": "Beta lists the lighthouse keepers: Lin, Okafor, Marsh, and now Adeyemi.",
+    "item_id": "8b6d9a7c-1770-4863-8250-93b7af19d633",
+    "path": "notes/beta.md",
+    "version": 3
+   },
+   "origin": "original",
+   "outcome": "served",
+   "position": 21,
+   "size": 71,
+   "sources_total": 0
+  }
+ },
+ {
+  "token": "token-a",
+  "tool": "text_read",
+  "arguments": {
+   "path": "plans/2026/east-wall.md"
+  },
+  "is_error": false,
+  "reply": {
+   "item": {
+    "body": "Plan: repaint the east wall before winter.",
+    "item_id": "569d5b12-bc3b-4941-b407-7d055b402455",
+    "path": "plans/2026/east-wall.md",
+    "version": 2
+   },
+   "origin": "original",
+   "outcome": "served",
+   "position": 21,
+   "size": 42,
+   "sources_total": 0
+  }
+ },
+ {
+  "token": "token-a",
+  "tool": "text_read",
+  "arguments": {
+   "path": "scratch/tmp.md"
+  },
+  "is_error": false,
+  "reply": {
+   "item": {
+    "body": "A different item at the freed path.",
+    "item_id": "337aa848-634b-4694-99c0-9411f9dce1b7",
+    "path": "scratch/tmp.md",
+    "version": 1
+   },
+   "origin": "original",
+   "outcome": "served",
+   "position": 21,
+   "size": 35,
+   "sources_total": 0
+  }
+ },
+ {
+  "token": "token-a",
+  "tool": "search",
+  "arguments": {
+   "query": "harbor",
+   "mode": "literal"
+  },
+  "is_error": false,
+  "reply": {
+   "coverage": {
+    "head": 21,
+    "readiness": "ready"
+   },
+   "hits": [
+    {
+     "derived_from": {
+      "sources": [
+       {
+        "item_id": "fc333ffa-ecb3-429a-8056-685c0638dbac",
+        "range": {
+         "end": 36,
+         "start": 0,
+         "unit": "bytes"
+        },
+        "state": "stale",
+        "version": 2
+       },
+       {
+        "item_id": "8b6d9a7c-1770-4863-8250-93b7af19d633",
+        "state": "stale",
+        "version": 1
+       }
+      ],
+      "total": 2
+     },
+     "item_id": "881b34d7-84e5-49d6-87b6-918a21250e4b",
+     "match_ranges": [
+      {
+       "end": 18,
+       "start": 13
+      }
+     ],
+     "path": "derived/summary.md",
+     "range": {
+      "end": 62,
+      "start": 0
+     },
+     "snippet": {
+      "range": {
+       "end": 62,
+       "start": 0
+      },
+      "text": "Summary: the harbor note was revised and the keepers are three."
+     },
+     "version": 2
+    },
+    {
+     "item_id": "fc333ffa-ecb3-429a-8056-685c0638dbac",
+     "match_ranges": [
+      {
+       "end": 26,
+       "start": 21
+      }
+     ],
+     "path": "notes/alpha.md",
+     "range": {
+      "end": 36,
+      "start": 0
+     },
+     "snippet": {
+      "range": {
+       "end": 36,
+       "start": 0
+      },
+      "text": "Alpha note about the harbor, revised."
+     },
+     "version": 3
+    }
+   ],
+   "mode": "literal",
+   "outcome": "served",
+   "partial": false,
+   "position": 21,
+   "total": 2
+  }
+ },
+ {
+  "token": "token-a",
+  "tool": "search",
+  "arguments": {
+   "query": "harbor"
+  },
+  "is_error": false,
+  "reply": {
+   "coverage": {
+    "head": 21,
+    "readiness": "ready"
+   },
+   "hits": [
+    {
+     "item_id": "fc333ffa-ecb3-429a-8056-685c0638dbac",
+     "match_ranges": [
+      {
+       "end": 26,
+       "start": 21
+      }
+     ],
+     "path": "notes/alpha.md",
+     "range": {
+      "end": 36,
+      "start": 0
+     },
+     "score": 1.707201600074768,
+     "snippet": {
+      "range": {
+       "end": 36,
+       "start": 0
+      },
+      "text": "Alpha note about the harbor, revised."
+     },
+     "version": 3
+    },
+    {
+     "derived_from": {
+      "sources": [
+       {
+        "item_id": "fc333ffa-ecb3-429a-8056-685c0638dbac",
+        "range": {
+         "end": 36,
+         "start": 0,
+         "unit": "bytes"
+        },
+        "state": "stale",
+        "version": 2
+       },
+       {
+        "item_id": "8b6d9a7c-1770-4863-8250-93b7af19d633",
+        "state": "stale",
+        "version": 1
+       }
+      ],
+      "total": 2
+     },
+     "item_id": "881b34d7-84e5-49d6-87b6-918a21250e4b",
+     "match_ranges": [
+      {
+       "end": 18,
+       "start": 13
+      }
+     ],
+     "path": "derived/summary.md",
+     "range": {
+      "end": 62,
+      "start": 0
+     },
+     "score": 1.3335436582565308,
+     "snippet": {
+      "range": {
+       "end": 62,
+       "start": 0
+      },
+      "text": "Summary: the harbor note was revised and the keepers are three."
+     },
+     "version": 2
+    }
+   ],
+   "mode": "keyword",
+   "outcome": "served",
+   "partial": false,
+   "position": 21,
+   "total": 2
+  }
+ },
+ {
+  "token": "token-a",
+  "tool": "search",
+  "arguments": {
+   "query": "keepers",
+   "mode": "literal"
+  },
+  "is_error": false,
+  "reply": {
+   "coverage": {
+    "head": 21,
+    "readiness": "ready"
+   },
+   "hits": [
+    {
+     "derived_from": {
+      "sources": [
+       {
+        "item_id": "fc333ffa-ecb3-429a-8056-685c0638dbac",
+        "range": {
+         "end": 36,
+         "start": 0,
+         "unit": "bytes"
+        },
+        "state": "stale",
+        "version": 2
+       },
+       {
+        "item_id": "8b6d9a7c-1770-4863-8250-93b7af19d633",
+        "state": "stale",
+        "version": 1
+       }
+      ],
+      "total": 2
+     },
+     "item_id": "881b34d7-84e5-49d6-87b6-918a21250e4b",
+     "match_ranges": [
+      {
+       "end": 51,
+       "start": 45
+      }
+     ],
+     "path": "derived/summary.md",
+     "range": {
+      "end": 62,
+      "start": 0
+     },
+     "snippet": {
+      "range": {
+       "end": 62,
+       "start": 0
+      },
+      "text": "Summary: the harbor note was revised and the keepers are three."
+     },
+     "version": 2
+    },
+    {
+     "item_id": "8b6d9a7c-1770-4863-8250-93b7af19d633",
+     "match_ranges": [
+      {
+       "end": 32,
+       "start": 26
+      }
+     ],
+     "path": "notes/beta.md",
+     "range": {
+      "end": 70,
+      "start": 0
+     },
+     "snippet": {
+      "range": {
+       "end": 70,
+       "start": 0
+      },
+      "text": "Beta lists the lighthouse keepers: Lin, Okafor, Marsh, and now Adeyemi."
+     },
+     "version": 3
+    }
+   ],
+   "mode": "literal",
+   "outcome": "served",
+   "partial": false,
+   "position": 21,
+   "total": 2
+  }
+ },
+ {
+  "token": "token-a",
+  "tool": "search",
+  "arguments": {
+   "query": "keepers"
+  },
+  "is_error": false,
+  "reply": {
+   "coverage": {
+    "head": 21,
+    "readiness": "ready"
+   },
+   "hits": [
+    {
+     "derived_from": {
+      "sources": [
+       {
+        "item_id": "fc333ffa-ecb3-429a-8056-685c0638dbac",
+        "range": {
+         "end": 36,
+         "start": 0,
+         "unit": "bytes"
+        },
+        "state": "stale",
+        "version": 2
+       },
+       {
+        "item_id": "8b6d9a7c-1770-4863-8250-93b7af19d633",
+        "state": "stale",
+        "version": 1
+       }
+      ],
+      "total": 2
+     },
+     "item_id": "881b34d7-84e5-49d6-87b6-918a21250e4b",
+     "match_ranges": [
+      {
+       "end": 51,
+       "start": 45
+      }
+     ],
+     "path": "derived/summary.md",
+     "range": {
+      "end": 62,
+      "start": 0
+     },
+     "score": 0.9369575381278992,
+     "snippet": {
+      "range": {
+       "end": 62,
+       "start": 0
+      },
+      "text": "Summary: the harbor note was revised and the keepers are three."
+     },
+     "version": 2
+    },
+    {
+     "item_id": "8b6d9a7c-1770-4863-8250-93b7af19d633",
+     "match_ranges": [
+      {
+       "end": 32,
+       "start": 26
+      }
+     ],
+     "path": "notes/beta.md",
+     "range": {
+      "end": 70,
+      "start": 0
+     },
+     "score": 0.9369575381278992,
+     "snippet": {
+      "range": {
+       "end": 70,
+       "start": 0
+      },
+      "text": "Beta lists the lighthouse keepers: Lin, Okafor, Marsh, and now Adeyemi."
+     },
+     "version": 3
+    }
+   ],
+   "mode": "keyword",
+   "outcome": "served",
+   "partial": false,
+   "position": 21,
+   "total": 2
+  }
+ },
+ {
+  "token": "token-a",
+  "tool": "search",
+  "arguments": {
+   "query": "潮汐表",
+   "mode": "literal"
+  },
+  "is_error": false,
+  "reply": {
+   "coverage": {
+    "head": 21,
+    "readiness": "ready"
+   },
+   "hits": [
+    {
+     "item_id": "fc333ffa-ecb3-429a-8056-685c0638dbac",
+     "match_ranges": [
+      {
+       "end": 101,
+       "start": 93
+      }
+     ],
+     "path": "notes/alpha.md",
+     "range": {
+      "end": 113,
+      "start": 74
+     },
+     "snippet": {
+      "range": {
+       "end": 113,
+       "start": 74
+      },
+      "text": "A third paragraph: 潮汐表在门边。"
+     },
+     "version": 3
+    }
+   ],
+   "mode": "literal",
+   "outcome": "served",
+   "partial": false,
+   "position": 21,
+   "total": 1
+  }
+ },
+ {
+  "token": "token-a",
+  "tool": "search",
+  "arguments": {
+   "query": "潮汐表"
+  },
+  "is_error": false,
+  "reply": {
+   "coverage": {
+    "head": 21,
+    "readiness": "ready"
+   },
+   "hits": [
+    {
+     "item_id": "fc333ffa-ecb3-429a-8056-685c0638dbac",
+     "match_ranges": [
+      {
+       "end": 101,
+       "start": 93
+      }
+     ],
+     "path": "notes/alpha.md",
+     "range": {
+      "end": 113,
+      "start": 74
+     },
+     "score": 2.1720707416534424,
+     "snippet": {
+      "range": {
+       "end": 113,
+       "start": 74
+      },
+      "text": "A third paragraph: 潮汐表在门边。"
+     },
+     "version": 3
+    }
+   ],
+   "mode": "keyword",
+   "outcome": "served",
+   "partial": false,
+   "position": 21,
+   "total": 1
+  }
+ },
+ {
+  "token": "token-a",
+  "tool": "search",
+  "arguments": {
+   "query": "bell rang",
+   "mode": "literal"
+  },
+  "is_error": false,
+  "reply": {
+   "coverage": {
+    "head": 21,
+    "readiness": "ready"
+   },
+   "hits": [
+    {
+     "derived_from": {
+      "sources": [
+       {
+        "item_id": "b85dac41-e3f5-429e-857e-eab3c3099065",
+        "range": {
+         "end": 4000,
+         "start": 0,
+         "unit": "ms"
+        },
+        "state": "current",
+        "version": 1
+       },
+       {
+        "item_id": "b85dac41-e3f5-429e-857e-eab3c3099065",
+        "range": {
+         "end": 9000,
+         "start": 4001,
+         "unit": "ms"
+        },
+        "state": "current",
+        "version": 1
+       }
+      ],
+      "total": 2
+     },
+     "item_id": "8b6d7019-ad54-48e6-b90f-24fa310e44ce",
+     "match_ranges": [
+      {
+       "end": 43,
+       "start": 35
+      }
+     ],
+     "path": "derived/harbor-transcript.md",
+     "range": {
+      "end": 50,
+      "start": 0
+     },
+     "snippet": {
+      "range": {
+       "end": 50,
+       "start": 0
+      },
+      "text": "Keeper Lin reports calm water. The bell rang twice."
+     },
+     "version": 1
+    },
+    {
+     "derived_from": {
+      "sources": [
+       {
+        "item_id": "8b6d7019-ad54-48e6-b90f-24fa310e44ce",
+        "state": "current",
+        "version": 1
+       }
+      ],
+      "total": 1
+     },
+     "item_id": "881b34d7-84e5-49d6-87b6-918a21250e4b",
+     "match_ranges": [
+      {
+       "end": 102,
+       "start": 94
+      }
+     ],
+     "path": "derived/summary.md",
+     "range": {
+      "end": 109,
+      "start": 65
+     },
+     "snippet": {
+      "range": {
+       "end": 109,
+       "start": 65
+      },
+      "text": "The transcript adds that the bell rang twice."
+     },
+     "version": 2
+    }
+   ],
+   "mode": "literal",
+   "outcome": "served",
+   "partial": false,
+   "position": 21,
+   "total": 2
+  }
+ },
+ {
+  "token": "token-a",
+  "tool": "search",
+  "arguments": {
+   "query": "bell rang"
+  },
+  "is_error": false,
+  "reply": {
+   "coverage": {
+    "head": 21,
+    "readiness": "ready"
+   },
+   "hits": [
+    {
+     "derived_from": {
+      "sources": [
+       {
+        "item_id": "8b6d7019-ad54-48e6-b90f-24fa310e44ce",
+        "state": "current",
+        "version": 1
+       }
+      ],
+      "total": 1
+     },
+     "item_id": "881b34d7-84e5-49d6-87b6-918a21250e4b",
+     "match_ranges": [
+      {
+       "end": 97,
+       "start": 94
+      },
+      {
+       "end": 102,
+       "start": 99
+      }
+     ],
+     "path": "derived/summary.md",
+     "range": {
+      "end": 109,
+      "start": 65
+     },
+     "score": 3.7500128746032715,
+     "snippet": {
+      "range": {
+       "end": 109,
+       "start": 65
+      },
+      "text": "The transcript adds that the bell rang twice."
+     },
+     "version": 2
+    },
+    {
+     "derived_from": {
+      "sources": [
+       {
+        "item_id": "b85dac41-e3f5-429e-857e-eab3c3099065",
+        "range": {
+         "end": 4000,
+         "start": 0,
+         "unit": "ms"
+        },
+        "state": "current",
+        "version": 1
+       },
+       {
+        "item_id": "b85dac41-e3f5-429e-857e-eab3c3099065",
+        "range": {
+         "end": 9000,
+         "start": 4001,
+         "unit": "ms"
+        },
+        "state": "current",
+        "version": 1
+       }
+      ],
+      "total": 2
+     },
+     "item_id": "8b6d7019-ad54-48e6-b90f-24fa310e44ce",
+     "match_ranges": [
+      {
+       "end": 38,
+       "start": 35
+      },
+      {
+       "end": 43,
+       "start": 40
+      }
+     ],
+     "path": "derived/harbor-transcript.md",
+     "range": {
+      "end": 50,
+      "start": 0
+     },
+     "score": 3.570108413696289,
+     "snippet": {
+      "range": {
+       "end": 50,
+       "start": 0
+      },
+      "text": "Keeper Lin reports calm water. The bell rang twice."
+     },
+     "version": 1
+    }
+   ],
+   "mode": "keyword",
+   "outcome": "served",
+   "partial": false,
+   "position": 21,
+   "total": 2
+  }
+ },
+ {
+  "token": "token-a",
+  "tool": "search",
+  "arguments": {
+   "query": "absent-term",
+   "mode": "literal"
+  },
+  "is_error": false,
+  "reply": {
+   "coverage": {
+    "head": 21,
+    "readiness": "ready"
+   },
+   "hits": [],
+   "mode": "literal",
+   "outcome": "served",
+   "partial": false,
+   "position": 21,
+   "total": 0
+  }
+ },
+ {
+  "token": "token-a",
+  "tool": "search",
+  "arguments": {
+   "query": "absent-term"
+  },
+  "is_error": false,
+  "reply": {
+   "coverage": {
+    "head": 21,
+    "readiness": "ready"
+   },
+   "hits": [],
+   "mode": "keyword",
+   "outcome": "served",
+   "partial": false,
+   "position": 21,
+   "total": 0
+  }
+ },
+ {
+  "token": "token-a",
+  "tool": "search",
+  "arguments": {
+   "query": "harbor",
+   "origin": "derived"
+  },
+  "is_error": false,
+  "reply": {
+   "coverage": {
+    "head": 21,
+    "readiness": "ready"
+   },
+   "hits": [
+    {
+     "derived_from": {
+      "sources": [
+       {
+        "item_id": "fc333ffa-ecb3-429a-8056-685c0638dbac",
+        "range": {
+         "end": 36,
+         "start": 0,
+         "unit": "bytes"
+        },
+        "state": "stale",
+        "version": 2
+       },
+       {
+        "item_id": "8b6d9a7c-1770-4863-8250-93b7af19d633",
+        "state": "stale",
+        "version": 1
+       }
+      ],
+      "total": 2
+     },
+     "item_id": "881b34d7-84e5-49d6-87b6-918a21250e4b",
+     "match_ranges": [
+      {
+       "end": 18,
+       "start": 13
+      }
+     ],
+     "path": "derived/summary.md",
+     "range": {
+      "end": 62,
+      "start": 0
+     },
+     "score": 2.4013843536376953,
+     "snippet": {
+      "range": {
+       "end": 62,
+       "start": 0
+      },
+      "text": "Summary: the harbor note was revised and the keepers are three."
+     },
+     "version": 2
+    }
+   ],
+   "mode": "keyword",
+   "outcome": "served",
+   "partial": false,
+   "position": 21,
+   "total": 1
+  }
+ },
+ {
+  "token": "token-a",
+  "tool": "search",
+  "arguments": {
+   "query": "harbor",
+   "mode": "literal",
+   "prefix": "notes/"
+  },
+  "is_error": false,
+  "reply": {
+   "coverage": {
+    "head": 21,
+    "readiness": "ready"
+   },
+   "hits": [
+    {
+     "item_id": "fc333ffa-ecb3-429a-8056-685c0638dbac",
+     "match_ranges": [
+      {
+       "end": 26,
+       "start": 21
+      }
+     ],
+     "path": "notes/alpha.md",
+     "range": {
+      "end": 36,
+      "start": 0
+     },
+     "snippet": {
+      "range": {
+       "end": 36,
+       "start": 0
+      },
+      "text": "Alpha note about the harbor, revised."
+     },
+     "version": 3
+    }
+   ],
+   "mode": "literal",
+   "outcome": "served",
+   "partial": false,
+   "position": 21,
+   "total": 1
+  }
+ },
+ {
+  "token": "token-b",
+  "tool": "item_list",
+  "arguments": {
+   "limit": 200
+  },
+  "is_error": false,
+  "reply": {
+   "items": [
+    {
+     "item_id": "c73e2d09-5f70-4c6c-8d43-766e5bda99e9",
+     "kind": "text",
+     "origin": "original",
+     "path": "notes/alpha.md",
+     "version": 2
+    }
+   ],
+   "outcome": "served",
+   "partial": false,
+   "position": 2,
+   "total": 1
+  }
+ },
+ {
+  "token": "token-b",
+  "tool": "item_list",
+  "arguments": {
+   "prefix": "notes/",
+   "limit": 2
+  },
+  "is_error": false,
+  "reply": {
+   "items": [
+    {
+     "item_id": "c73e2d09-5f70-4c6c-8d43-766e5bda99e9",
+     "kind": "text",
+     "origin": "original",
+     "path": "notes/alpha.md",
+     "version": 2
+    }
+   ],
+   "outcome": "served",
+   "partial": false,
+   "position": 2,
+   "total": 1
+  }
+ },
+ {
+  "token": "token-b",
+  "tool": "item_list",
+  "arguments": {
+   "kind": "media"
+  },
+  "is_error": false,
+  "reply": {
+   "items": [],
+   "outcome": "served",
+   "partial": false,
+   "position": 2,
+   "total": 0
+  }
+ },
+ {
+  "token": "token-b",
+  "tool": "item_history",
+  "arguments": {
+   "item_id": "c73e2d09-5f70-4c6c-8d43-766e5bda99e9",
+   "limit": 200
+  },
+  "is_error": false,
+  "reply": {
+   "deleted": false,
+   "entries": [
+    {
+     "change": "written",
+     "initiated_by": "agent-b",
+     "intent": "tool:text_append",
+     "occurred_at": "unix:1796804829",
+     "path": "notes/alpha.md",
+     "position": 2,
+     "version": 2
+    },
+    {
+     "change": "created",
+     "initiated_by": "agent-b",
+     "intent": "tool:text_write",
+     "occurred_at": "unix:1796804829",
+     "path": "notes/alpha.md",
+     "position": 1,
+     "version": 1
+    }
+   ],
+   "item_id": "c73e2d09-5f70-4c6c-8d43-766e5bda99e9",
+   "kind": "text",
+   "latest_version": 2,
+   "outcome": "served",
+   "partial": false,
+   "position": 2,
+   "total": 2
+  }
+ },
+ {
+  "token": "token-b",
+  "tool": "text_read",
+  "arguments": {
+   "item_id": "c73e2d09-5f70-4c6c-8d43-766e5bda99e9",
+   "version": 2
+  },
+  "is_error": false,
+  "reply": {
+   "deleted": false,
+   "item": {
+    "body": "Tenant B keeps its own alpha. And appends to it.",
+    "item_id": "c73e2d09-5f70-4c6c-8d43-766e5bda99e9",
+    "path": "notes/alpha.md",
+    "version": 2
+   },
+   "latest_version": 2,
+   "origin": "original",
+   "outcome": "served",
+   "position": 2,
+   "size": 48,
+   "sources_total": 0
+  }
+ },
+ {
+  "token": "token-b",
+  "tool": "item_lineage",
+  "arguments": {
+   "item_id": "c73e2d09-5f70-4c6c-8d43-766e5bda99e9",
+   "version": 2,
+   "direction": "sources"
+  },
+  "is_error": false,
+  "reply": {
+   "direction": "sources",
+   "item_id": "c73e2d09-5f70-4c6c-8d43-766e5bda99e9",
+   "origin": "original",
+   "outcome": "served",
+   "partial": false,
+   "position": 2,
+   "sources": [],
+   "total": 0,
+   "version": 2
+  }
+ },
+ {
+  "token": "token-b",
+  "tool": "item_lineage",
+  "arguments": {
+   "item_id": "c73e2d09-5f70-4c6c-8d43-766e5bda99e9",
+   "version": 2,
+   "direction": "derived"
+  },
+  "is_error": false,
+  "reply": {
+   "derived": [],
+   "direction": "derived",
+   "item_id": "c73e2d09-5f70-4c6c-8d43-766e5bda99e9",
+   "origin": "original",
+   "outcome": "served",
+   "partial": false,
+   "position": 2,
+   "total": 0,
+   "version": 2
+  }
+ },
+ {
+  "token": "token-b",
+  "tool": "text_read",
+  "arguments": {
+   "item_id": "c73e2d09-5f70-4c6c-8d43-766e5bda99e9",
+   "version": 1
+  },
+  "is_error": false,
+  "reply": {
+   "deleted": false,
+   "item": {
+    "body": "Tenant B keeps its own alpha.",
+    "item_id": "c73e2d09-5f70-4c6c-8d43-766e5bda99e9",
+    "path": "notes/alpha.md",
+    "version": 1
+   },
+   "latest_version": 2,
+   "origin": "original",
+   "outcome": "served",
+   "position": 2,
+   "size": 29,
+   "sources_total": 0
+  }
+ },
+ {
+  "token": "token-b",
+  "tool": "item_lineage",
+  "arguments": {
+   "item_id": "c73e2d09-5f70-4c6c-8d43-766e5bda99e9",
+   "version": 1,
+   "direction": "sources"
+  },
+  "is_error": false,
+  "reply": {
+   "direction": "sources",
+   "item_id": "c73e2d09-5f70-4c6c-8d43-766e5bda99e9",
+   "origin": "original",
+   "outcome": "served",
+   "partial": false,
+   "position": 2,
+   "sources": [],
+   "total": 0,
+   "version": 1
+  }
+ },
+ {
+  "token": "token-b",
+  "tool": "item_lineage",
+  "arguments": {
+   "item_id": "c73e2d09-5f70-4c6c-8d43-766e5bda99e9",
+   "version": 1,
+   "direction": "derived"
+  },
+  "is_error": false,
+  "reply": {
+   "derived": [],
+   "direction": "derived",
+   "item_id": "c73e2d09-5f70-4c6c-8d43-766e5bda99e9",
+   "origin": "original",
+   "outcome": "served",
+   "partial": false,
+   "position": 2,
+   "total": 0,
+   "version": 1
+  }
+ },
+ {
+  "token": "token-b",
+  "tool": "item_lineage",
+  "arguments": {
+   "item_id": "c73e2d09-5f70-4c6c-8d43-766e5bda99e9",
+   "direction": "derived"
+  },
+  "is_error": false,
+  "reply": {
+   "derived": [],
+   "direction": "derived",
+   "item_id": "c73e2d09-5f70-4c6c-8d43-766e5bda99e9",
+   "origin": "original",
+   "outcome": "served",
+   "partial": false,
+   "position": 2,
+   "total": 0,
+   "version": 2
+  }
+ },
+ {
+  "token": "token-b",
+  "tool": "text_read",
+  "arguments": {
+   "path": "notes/alpha.md"
+  },
+  "is_error": false,
+  "reply": {
+   "item": {
+    "body": "Tenant B keeps its own alpha. And appends to it.",
+    "item_id": "c73e2d09-5f70-4c6c-8d43-766e5bda99e9",
+    "path": "notes/alpha.md",
+    "version": 2
+   },
+   "origin": "original",
+   "outcome": "served",
+   "position": 2,
+   "size": 48,
+   "sources_total": 0
+  }
+ },
+ {
+  "token": "token-b",
+  "tool": "search",
+  "arguments": {
+   "query": "harbor",
+   "mode": "literal"
+  },
+  "is_error": false,
+  "reply": {
+   "coverage": {
+    "head": 2,
+    "readiness": "ready"
+   },
+   "hits": [],
+   "mode": "literal",
+   "outcome": "served",
+   "partial": false,
+   "position": 2,
+   "total": 0
+  }
+ },
+ {
+  "token": "token-b",
+  "tool": "search",
+  "arguments": {
+   "query": "harbor"
+  },
+  "is_error": false,
+  "reply": {
+   "coverage": {
+    "head": 2,
+    "readiness": "ready"
+   },
+   "hits": [],
+   "mode": "keyword",
+   "outcome": "served",
+   "partial": false,
+   "position": 2,
+   "total": 0
+  }
+ },
+ {
+  "token": "token-b",
+  "tool": "search",
+  "arguments": {
+   "query": "keepers",
+   "mode": "literal"
+  },
+  "is_error": false,
+  "reply": {
+   "coverage": {
+    "head": 2,
+    "readiness": "ready"
+   },
+   "hits": [],
+   "mode": "literal",
+   "outcome": "served",
+   "partial": false,
+   "position": 2,
+   "total": 0
+  }
+ },
+ {
+  "token": "token-b",
+  "tool": "search",
+  "arguments": {
+   "query": "keepers"
+  },
+  "is_error": false,
+  "reply": {
+   "coverage": {
+    "head": 2,
+    "readiness": "ready"
+   },
+   "hits": [],
+   "mode": "keyword",
+   "outcome": "served",
+   "partial": false,
+   "position": 2,
+   "total": 0
+  }
+ },
+ {
+  "token": "token-b",
+  "tool": "search",
+  "arguments": {
+   "query": "潮汐表",
+   "mode": "literal"
+  },
+  "is_error": false,
+  "reply": {
+   "coverage": {
+    "head": 2,
+    "readiness": "ready"
+   },
+   "hits": [],
+   "mode": "literal",
+   "outcome": "served",
+   "partial": false,
+   "position": 2,
+   "total": 0
+  }
+ },
+ {
+  "token": "token-b",
+  "tool": "search",
+  "arguments": {
+   "query": "潮汐表"
+  },
+  "is_error": false,
+  "reply": {
+   "coverage": {
+    "head": 2,
+    "readiness": "ready"
+   },
+   "hits": [],
+   "mode": "keyword",
+   "outcome": "served",
+   "partial": false,
+   "position": 2,
+   "total": 0
+  }
+ },
+ {
+  "token": "token-b",
+  "tool": "search",
+  "arguments": {
+   "query": "bell rang",
+   "mode": "literal"
+  },
+  "is_error": false,
+  "reply": {
+   "coverage": {
+    "head": 2,
+    "readiness": "ready"
+   },
+   "hits": [],
+   "mode": "literal",
+   "outcome": "served",
+   "partial": false,
+   "position": 2,
+   "total": 0
+  }
+ },
+ {
+  "token": "token-b",
+  "tool": "search",
+  "arguments": {
+   "query": "bell rang"
+  },
+  "is_error": false,
+  "reply": {
+   "coverage": {
+    "head": 2,
+    "readiness": "ready"
+   },
+   "hits": [],
+   "mode": "keyword",
+   "outcome": "served",
+   "partial": false,
+   "position": 2,
+   "total": 0
+  }
+ },
+ {
+  "token": "token-b",
+  "tool": "search",
+  "arguments": {
+   "query": "absent-term",
+   "mode": "literal"
+  },
+  "is_error": false,
+  "reply": {
+   "coverage": {
+    "head": 2,
+    "readiness": "ready"
+   },
+   "hits": [],
+   "mode": "literal",
+   "outcome": "served",
+   "partial": false,
+   "position": 2,
+   "total": 0
+  }
+ },
+ {
+  "token": "token-b",
+  "tool": "search",
+  "arguments": {
+   "query": "absent-term"
+  },
+  "is_error": false,
+  "reply": {
+   "coverage": {
+    "head": 2,
+    "readiness": "ready"
+   },
+   "hits": [],
+   "mode": "keyword",
+   "outcome": "served",
+   "partial": false,
+   "position": 2,
+   "total": 0
+  }
+ },
+ {
+  "token": "token-b",
+  "tool": "search",
+  "arguments": {
+   "query": "harbor",
+   "origin": "derived"
+  },
+  "is_error": false,
+  "reply": {
+   "coverage": {
+    "head": 2,
+    "readiness": "ready"
+   },
+   "hits": [],
+   "mode": "keyword",
+   "outcome": "served",
+   "partial": false,
+   "position": 2,
+   "total": 0
+  }
+ },
+ {
+  "token": "token-b",
+  "tool": "search",
+  "arguments": {
+   "query": "harbor",
+   "mode": "literal",
+   "prefix": "notes/"
+  },
+  "is_error": false,
+  "reply": {
+   "coverage": {
+    "head": 2,
+    "readiness": "ready"
+   },
+   "hits": [],
+   "mode": "literal",
+   "outcome": "served",
+   "partial": false,
+   "position": 2,
+   "total": 0
+  }
+ },
+ {
+  "token": "token-a",
+  "tool": "text_read",
+  "arguments": {
+   "path": "notes/alpha.md",
+   "start": 0,
+   "end": 4
+  },
+  "is_error": false,
+  "reply": {
+   "item": {
+    "body": "Alpha",
+    "item_id": "fc333ffa-ecb3-429a-8056-685c0638dbac",
+    "path": "notes/alpha.md",
+    "version": 3
+   },
+   "origin": "original",
+   "outcome": "served",
+   "position": 21,
+   "range": {
+    "end": 4,
+    "start": 0
+   },
+   "size": 114,
+   "sources_total": 0
+  }
+ },
+ {
+  "token": "token-a",
+  "tool": "text_read",
+  "arguments": {
+   "path": "scratch/gone.md"
+  },
+  "is_error": false,
+  "reply": {
+   "outcome": "not_found",
+   "path": "scratch/gone.md"
+  }
+ },
+ {
+  "token": "token-a",
+  "tool": "media_read",
+  "arguments": {
+   "path": "media/harbor.wav",
+   "start": 0,
+   "end": 99
+  },
+  "is_error": false,
+  "reply": {
+   "digest": "sha256:e96760a87768717bcebcfd25ddc7d46b4dbc95a4b0014def080c08539f7d90d0",
+   "end": 99,
+   "media_type": "audio/wav",
+   "outcome": "served",
+   "position": 21,
+   "size": 10240,
+   "start": 0,
+   "url": "http://127.0.0.1:60605/content/sha256:e96760a87768717bcebcfd25ddc7d46b4dbc95a4b0014def080c08539f7d90d0"
+  }
+ },
+ {
+  "token": "token-a",
+  "tool": "item_history",
+  "arguments": {
+   "path": "notes/alpha.md",
+   "limit": 2
+  },
+  "is_error": false,
+  "reply": {
+   "deleted": false,
+   "entries": [
+    {
+     "change": "written",
+     "initiated_by": "agent-a",
+     "intent": "tool:text_append",
+     "occurred_at": "unix:1796804825",
+     "path": "notes/alpha.md",
+     "position": 3,
+     "version": 3
+    },
+    {
+     "change": "written",
+     "initiated_by": "agent-a",
+     "intent": "tool:text_write",
+     "occurred_at": "unix:1796804825",
+     "path": "notes/alpha.md",
+     "position": 2,
+     "version": 2
+    }
+   ],
+   "item_id": "fc333ffa-ecb3-429a-8056-685c0638dbac",
+   "kind": "text",
+   "latest_version": 3,
+   "next": 2,
+   "outcome": "served",
+   "partial": true,
+   "position": 21,
+   "total": 3
+  }
+ }
+]

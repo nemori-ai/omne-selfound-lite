@@ -1,0 +1,144 @@
+{
+  "index_settings": {
+    "docstore_compression": "lz4",
+    "docstore_blocksize": 16384
+  },
+  "segments": [
+    {
+      "segment_id": "cdd753df-7a4d-4940-9f1a-44c8e0874c64",
+      "max_doc": 4,
+      "deletes": {
+        "num_deleted_docs": 1,
+        "opstamp": 40
+      }
+    },
+    {
+      "segment_id": "240badfa-eda7-4239-9a3e-767c15f45ebd",
+      "max_doc": 3,
+      "deletes": {
+        "num_deleted_docs": 1,
+        "opstamp": 80
+      }
+    },
+    {
+      "segment_id": "fae4601e-612c-4a2b-b64c-744628cb09d3",
+      "max_doc": 2,
+      "deletes": {
+        "num_deleted_docs": 1,
+        "opstamp": 100
+      }
+    },
+    {
+      "segment_id": "56be6168-fdf4-461b-b537-b3fcfb1f44f4",
+      "max_doc": 2,
+      "deletes": {
+        "num_deleted_docs": 1,
+        "opstamp": 120
+      }
+    },
+    {
+      "segment_id": "c39e5552-ee74-40f2-a25b-5d4fac3fc70d",
+      "max_doc": 2,
+      "deletes": {
+        "num_deleted_docs": 1,
+        "opstamp": 65
+      }
+    },
+    {
+      "segment_id": "0d887f97-d89f-4935-97e5-ff720058fe98",
+      "max_doc": 1,
+      "deletes": null
+    },
+    {
+      "segment_id": "527c7dc6-032a-4eab-8603-4fc7d577b157",
+      "max_doc": 1,
+      "deletes": null
+    }
+  ],
+  "schema": [
+    {
+      "name": "item_id",
+      "type": "text",
+      "options": {
+        "indexing": {
+          "record": "basic",
+          "fieldnorms": true,
+          "tokenizer": "raw"
+        },
+        "stored": true,
+        "fast": false
+      }
+    },
+    {
+      "name": "path",
+      "type": "text",
+      "options": {
+        "indexing": {
+          "record": "basic",
+          "fieldnorms": true,
+          "tokenizer": "raw"
+        },
+        "stored": true,
+        "fast": false
+      }
+    },
+    {
+      "name": "version",
+      "type": "u64",
+      "options": {
+        "indexed": false,
+        "fieldnorms": false,
+        "fast": true,
+        "stored": true
+      }
+    },
+    {
+      "name": "start",
+      "type": "u64",
+      "options": {
+        "indexed": false,
+        "fieldnorms": false,
+        "fast": false,
+        "stored": true
+      }
+    },
+    {
+      "name": "end",
+      "type": "u64",
+      "options": {
+        "indexed": false,
+        "fieldnorms": false,
+        "fast": false,
+        "stored": true
+      }
+    },
+    {
+      "name": "origin",
+      "type": "text",
+      "options": {
+        "indexing": {
+          "record": "basic",
+          "fieldnorms": true,
+          "tokenizer": "raw"
+        },
+        "stored": false,
+        "fast": false
+      }
+    },
+    {
+      "name": "terms",
+      "type": "text",
+      "options": {
+        "indexing": {
+          "record": "freq",
+          "fieldnorms": true,
+          "tokenizer": "engram"
+        },
+        "stored": false,
+        "fast": false
+      }
+    }
+  ],
+  "opstamp": 134,
+  "payload": "{\"fingerprint\":\"passages-v2:charabia-0.10/zhconv-0.4/nfkc-lower/grams-v1\",\"indexed_through\":21}"
+}

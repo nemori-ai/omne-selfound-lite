@@ -1,0 +1,604 @@
+[
+ {
+  "token": "token-a",
+  "tool": "text_write",
+  "arguments": {
+   "path": "notes/alpha.md",
+   "body": "Alpha note about the harbor.\n\nThe tide table hangs by the door.",
+   "operation_id": "op-alpha-1"
+  },
+  "is_error": false,
+  "reply": {
+   "outcome": "applied",
+   "receipt": {
+    "item_id": "fc333ffa-ecb3-429a-8056-685c0638dbac",
+    "operation_id": "op-alpha-1",
+    "position": 1,
+    "version": 1,
+    "warnings": []
+   }
+  }
+ },
+ {
+  "token": "token-a",
+  "tool": "text_write",
+  "arguments": {
+   "path": "notes/alpha.md",
+   "body": "Alpha note about the harbor, revised.\n\nThe tide table hangs by the door.",
+   "based_on": 1,
+   "operation_id": "op-alpha-2"
+  },
+  "is_error": false,
+  "reply": {
+   "outcome": "applied",
+   "receipt": {
+    "item_id": "fc333ffa-ecb3-429a-8056-685c0638dbac",
+    "operation_id": "op-alpha-2",
+    "position": 2,
+    "version": 2,
+    "warnings": []
+   }
+  }
+ },
+ {
+  "token": "token-a",
+  "tool": "text_append",
+  "arguments": {
+   "path": "notes/alpha.md",
+   "addition": "\n\nA third paragraph: 潮汐表在门边。",
+   "operation_id": "op-alpha-3"
+  },
+  "is_error": false,
+  "reply": {
+   "outcome": "applied",
+   "receipt": {
+    "item_id": "fc333ffa-ecb3-429a-8056-685c0638dbac",
+    "operation_id": "op-alpha-3",
+    "position": 3,
+    "version": 3,
+    "warnings": []
+   }
+  }
+ },
+ {
+  "token": "token-a",
+  "tool": "text_write",
+  "arguments": {
+   "path": "notes/beta.md",
+   "body": "Beta lists the lighthouse keepers: Lin, Okafor, Marsh."
+  },
+  "is_error": false,
+  "reply": {
+   "outcome": "applied",
+   "receipt": {
+    "item_id": "8b6d9a7c-1770-4863-8250-93b7af19d633",
+    "position": 4,
+    "version": 1,
+    "warnings": []
+   }
+  }
+ },
+ {
+  "token": "token-a",
+  "tool": "text_write",
+  "arguments": {
+   "path": "empty.md",
+   "body": ""
+  },
+  "is_error": false,
+  "reply": {
+   "outcome": "applied",
+   "receipt": {
+    "item_id": "a3231a02-4b18-4f2e-a762-1e526f8de839",
+    "position": 5,
+    "version": 1,
+    "warnings": []
+   }
+  }
+ },
+ {
+  "token": "token-a",
+  "tool": "media_write",
+  "arguments": {
+   "path": "media/harbor.wav",
+   "media_type": "audio/wav",
+   "size": 10240,
+   "digest": "sha256:e96760a87768717bcebcfd25ddc7d46b4dbc95a4b0014def080c08539f7d90d0",
+   "title": "Harbor recording",
+   "operation_id": "op-media-1"
+  },
+  "is_error": false,
+  "reply": {
+   "outcome": "applied",
+   "receipt": {
+    "item_id": "b85dac41-e3f5-429e-857e-eab3c3099065",
+    "operation_id": "op-media-1",
+    "position": 6,
+    "version": 1,
+    "warnings": []
+   }
+  }
+ },
+ {
+  "token": "token-a",
+  "tool": "media_write",
+  "arguments": {
+   "path": "media/tides.pdf",
+   "media_type": "application/pdf",
+   "size": 900,
+   "digest": "sha256:8155a7b340dbc7f16b9145375e6e2ac712d2748990aece409cb451d03007d9c2"
+  },
+  "is_error": false,
+  "reply": {
+   "outcome": "applied",
+   "receipt": {
+    "item_id": "6157da77-c2b3-49f4-aba4-abb4fa6392f6",
+    "position": 7,
+    "version": 1,
+    "warnings": []
+   }
+  }
+ },
+ {
+  "token": "token-a",
+  "tool": "text_write",
+  "arguments": {
+   "path": "derived/harbor-transcript.md",
+   "body": "Keeper Lin reports calm water. The bell rang twice.",
+   "derived_from": {
+    "kind": "transcript",
+    "processor": "whisper-large",
+    "sources": [
+     {
+      "item_id": "b85dac41-e3f5-429e-857e-eab3c3099065",
+      "version": 1,
+      "range": {
+       "unit": "ms",
+       "start": 0,
+       "end": 4000
+      },
+      "at": {
+       "start": 0,
+       "end": 30
+      }
+     },
+     {
+      "item_id": "b85dac41-e3f5-429e-857e-eab3c3099065",
+      "version": 1,
+      "range": {
+       "unit": "ms",
+       "start": 4001,
+       "end": 9000
+      },
+      "at": {
+       "start": 32,
+       "end": 50
+      }
+     }
+    ]
+   },
+   "operation_id": "op-derived-1"
+  },
+  "is_error": false,
+  "reply": {
+   "outcome": "applied",
+   "receipt": {
+    "item_id": "8b6d7019-ad54-48e6-b90f-24fa310e44ce",
+    "operation_id": "op-derived-1",
+    "position": 8,
+    "version": 1,
+    "warnings": []
+   }
+  }
+ },
+ {
+  "token": "token-a",
+  "tool": "text_write",
+  "arguments": {
+   "path": "derived/summary.md",
+   "body": "Summary: the harbor note was revised and the keepers are three.",
+   "derived_from": {
+    "kind": "summary",
+    "processor": "agent-a",
+    "sources": [
+     {
+      "item_id": "fc333ffa-ecb3-429a-8056-685c0638dbac",
+      "version": 2,
+      "range": {
+       "unit": "bytes",
+       "start": 0,
+       "end": 36
+      }
+     },
+     {
+      "item_id": "8b6d9a7c-1770-4863-8250-93b7af19d633",
+      "version": 1
+     }
+    ]
+   }
+  },
+  "is_error": false,
+  "reply": {
+   "outcome": "applied",
+   "receipt": {
+    "item_id": "881b34d7-84e5-49d6-87b6-918a21250e4b",
+    "position": 9,
+    "version": 1,
+    "warnings": []
+   }
+  }
+ },
+ {
+  "token": "token-a",
+  "tool": "text_append",
+  "arguments": {
+   "path": "derived/summary.md",
+   "addition": "\n\nThe transcript adds that the bell rang twice.",
+   "derived_from": {
+    "kind": "summary",
+    "processor": "agent-a",
+    "sources": [
+     {
+      "item_id": "8b6d7019-ad54-48e6-b90f-24fa310e44ce",
+      "version": 1,
+      "at": {
+       "start": 2,
+       "end": 46
+      }
+     }
+    ]
+   }
+  },
+  "is_error": false,
+  "reply": {
+   "outcome": "applied",
+   "receipt": {
+    "item_id": "881b34d7-84e5-49d6-87b6-918a21250e4b",
+    "position": 10,
+    "version": 2,
+    "warnings": []
+   }
+  }
+ },
+ {
+  "token": "token-a",
+  "tool": "text_write",
+  "arguments": {
+   "path": "notes/beta.md",
+   "body": "Beta lists the lighthouse keepers: Lin, Okafor, Marsh, and now Adeyemi.",
+   "based_on": 1
+  },
+  "is_error": false,
+  "reply": {
+   "outcome": "applied",
+   "receipt": {
+    "item_id": "8b6d9a7c-1770-4863-8250-93b7af19d633",
+    "position": 11,
+    "version": 2,
+    "warnings": []
+   }
+  }
+ },
+ {
+  "token": "token-a",
+  "tool": "text_write",
+  "arguments": {
+   "path": "drafts/plan.md",
+   "body": "Plan: repaint the east wall before winter."
+  },
+  "is_error": false,
+  "reply": {
+   "outcome": "applied",
+   "receipt": {
+    "item_id": "569d5b12-bc3b-4941-b407-7d055b402455",
+    "position": 12,
+    "version": 1,
+    "warnings": []
+   }
+  }
+ },
+ {
+  "token": "token-a",
+  "tool": "item_move",
+  "arguments": {
+   "from": "drafts/plan.md",
+   "to": "plans/2026/east-wall.md",
+   "operation_id": "op-move-1"
+  },
+  "is_error": false,
+  "reply": {
+   "outcome": "applied",
+   "receipt": {
+    "item_id": "569d5b12-bc3b-4941-b407-7d055b402455",
+    "operation_id": "op-move-1",
+    "position": 13,
+    "version": 2,
+    "warnings": []
+   }
+  }
+ },
+ {
+  "token": "token-a",
+  "tool": "text_write",
+  "arguments": {
+   "path": "scratch/tmp.md",
+   "body": "Scratch that will be deleted."
+  },
+  "is_error": false,
+  "reply": {
+   "outcome": "applied",
+   "receipt": {
+    "item_id": "b2b21b6d-e78f-4fbb-a350-f8310d01bdff",
+    "position": 14,
+    "version": 1,
+    "warnings": []
+   }
+  }
+ },
+ {
+  "token": "token-a",
+  "tool": "item_delete",
+  "arguments": {
+   "path": "scratch/tmp.md",
+   "operation_id": "op-delete-1"
+  },
+  "is_error": false,
+  "reply": {
+   "outcome": "applied",
+   "receipt": {
+    "item_id": "b2b21b6d-e78f-4fbb-a350-f8310d01bdff",
+    "operation_id": "op-delete-1",
+    "position": 15,
+    "version": 2,
+    "warnings": []
+   }
+  }
+ },
+ {
+  "token": "token-a",
+  "tool": "text_write",
+  "arguments": {
+   "path": "scratch/tmp.md",
+   "body": "A different item at the freed path."
+  },
+  "is_error": false,
+  "reply": {
+   "outcome": "applied",
+   "receipt": {
+    "item_id": "337aa848-634b-4694-99c0-9411f9dce1b7",
+    "position": 16,
+    "version": 1,
+    "warnings": []
+   }
+  }
+ },
+ {
+  "token": "token-a",
+  "tool": "text_write",
+  "arguments": {
+   "path": "notes/old-source.md",
+   "body": "An old source that a note cites."
+  },
+  "is_error": false,
+  "reply": {
+   "outcome": "applied",
+   "receipt": {
+    "item_id": "a51f805d-0d03-4483-bb62-c86838856173",
+    "position": 17,
+    "version": 1,
+    "warnings": []
+   }
+  }
+ },
+ {
+  "token": "token-a",
+  "tool": "text_write",
+  "arguments": {
+   "path": "derived/from-old.md",
+   "body": "Quoted from the old source.",
+   "derived_from": {
+    "kind": "quote",
+    "processor": "agent-a",
+    "sources": [
+     {
+      "item_id": "a51f805d-0d03-4483-bb62-c86838856173",
+      "version": 1
+     }
+    ]
+   }
+  },
+  "is_error": false,
+  "reply": {
+   "outcome": "applied",
+   "receipt": {
+    "item_id": "c823f2b2-02fb-43cc-9830-7f4264f8eda6",
+    "position": 18,
+    "version": 1,
+    "warnings": []
+   }
+  }
+ },
+ {
+  "token": "token-a",
+  "tool": "item_delete",
+  "arguments": {
+   "path": "notes/old-source.md"
+  },
+  "is_error": false,
+  "reply": {
+   "outcome": "applied",
+   "receipt": {
+    "item_id": "a51f805d-0d03-4483-bb62-c86838856173",
+    "position": 19,
+    "version": 2,
+    "warnings": []
+   }
+  }
+ },
+ {
+  "token": "token-a",
+  "tool": "item_move",
+  "arguments": {
+   "from": "media/tides.pdf",
+   "to": "media/archive/tides.pdf"
+  },
+  "is_error": false,
+  "reply": {
+   "outcome": "applied",
+   "receipt": {
+    "item_id": "6157da77-c2b3-49f4-aba4-abb4fa6392f6",
+    "position": 20,
+    "version": 2,
+    "warnings": []
+   }
+  }
+ },
+ {
+  "token": "token-a",
+  "tool": "text_write",
+  "arguments": {
+   "path": "notes/alpha.md",
+   "body": "Alpha note about the harbor.\n\nThe tide table hangs by the door.",
+   "operation_id": "op-alpha-1"
+  },
+  "is_error": false,
+  "reply": {
+   "outcome": "replayed",
+   "receipt": {
+    "item_id": "fc333ffa-ecb3-429a-8056-685c0638dbac",
+    "operation_id": "op-alpha-1",
+    "position": 1,
+    "version": 1,
+    "warnings": []
+   }
+  }
+ },
+ {
+  "token": "token-a",
+  "tool": "text_write",
+  "arguments": {
+   "path": "notes/beta.md",
+   "body": "Beta lists the lighthouse keepers: Lin, Okafor, Marsh, and now Adeyemi."
+  },
+  "is_error": false,
+  "reply": {
+   "outcome": "applied",
+   "receipt": {
+    "item_id": "8b6d9a7c-1770-4863-8250-93b7af19d633",
+    "position": 21,
+    "version": 3,
+    "warnings": []
+   }
+  }
+ },
+ {
+  "token": "token-a",
+  "tool": "item_move",
+  "arguments": {
+   "from": "plans/2026/east-wall.md",
+   "to": "plans/2026/east-wall.md"
+  },
+  "is_error": false,
+  "reply": {
+   "item_id": "569d5b12-bc3b-4941-b407-7d055b402455",
+   "outcome": "unchanged",
+   "position": 21,
+   "version": 2
+  }
+ },
+ {
+  "token": "token-a",
+  "tool": "text_write",
+  "arguments": {
+   "path": "notes/alpha.md",
+   "body": "stale write",
+   "based_on": 1
+  },
+  "is_error": false,
+  "reply": {
+   "outcome": "rejected",
+   "violations": [
+    {
+     "code": "version_conflict",
+     "message": "based on version 1; the current version is 3",
+     "path": "notes/alpha.md"
+    }
+   ]
+  }
+ },
+ {
+  "token": "token-a",
+  "tool": "text_write",
+  "arguments": {
+   "path": "notes/alpha.md",
+   "body": "another request under a used id",
+   "operation_id": "op-alpha-2"
+  },
+  "is_error": false,
+  "reply": {
+   "code": "invalid_request",
+   "details": {
+    "operation_id": "op-alpha-2"
+   },
+   "message": "the operation id already names another request",
+   "outcome": "conflict"
+  }
+ },
+ {
+  "token": "token-a",
+  "tool": "text_write",
+  "arguments": {
+   "path": "media/harbor.wav",
+   "body": "text over media"
+  },
+  "is_error": false,
+  "reply": {
+   "outcome": "rejected",
+   "violations": [
+    {
+     "code": "path_occupied",
+     "message": "the path holds media",
+     "path": "media/harbor.wav"
+    }
+   ]
+  }
+ },
+ {
+  "token": "token-b",
+  "tool": "text_write",
+  "arguments": {
+   "path": "notes/alpha.md",
+   "body": "Tenant B keeps its own alpha.",
+   "operation_id": "op-alpha-1"
+  },
+  "is_error": false,
+  "reply": {
+   "outcome": "applied",
+   "receipt": {
+    "item_id": "c73e2d09-5f70-4c6c-8d43-766e5bda99e9",
+    "operation_id": "op-alpha-1",
+    "position": 1,
+    "version": 1,
+    "warnings": []
+   }
+  }
+ },
+ {
+  "token": "token-b",
+  "tool": "text_append",
+  "arguments": {
+   "path": "notes/alpha.md",
+   "addition": " And appends to it."
+  },
+  "is_error": false,
+  "reply": {
+   "outcome": "applied",
+   "receipt": {
+    "item_id": "c73e2d09-5f70-4c6c-8d43-766e5bda99e9",
+    "position": 2,
+    "version": 2,
+    "warnings": []
+   }
+  }
+ }
+]

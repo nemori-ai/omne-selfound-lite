@@ -1,0 +1,1479 @@
+[
+ {
+  "token": "token-a",
+  "tool": "item_list",
+  "arguments": {
+   "limit": 200
+  },
+  "is_error": false,
+  "reply": {
+   "items": [
+    {
+     "item_id": "6ec3f456-7660-4048-a216-3020598c9ac7",
+     "kind": "text",
+     "origin": "original",
+     "path": "archive/beta.md",
+     "version": 2
+    },
+    {
+     "item_id": "2d68a84b-3ca2-41ae-b0b9-ebba4fd40ec3",
+     "kind": "media",
+     "origin": "original",
+     "path": "media/clip.bin",
+     "version": 1
+    },
+    {
+     "item_id": "c78163c3-f483-4666-a7e2-106a4732f2bb",
+     "kind": "text",
+     "origin": "original",
+     "path": "notes/alpha.md",
+     "version": 3
+    }
+   ],
+   "outcome": "served",
+   "partial": false,
+   "position": 8,
+   "total": 3
+  }
+ },
+ {
+  "token": "token-a",
+  "tool": "item_list",
+  "arguments": {
+   "prefix": "notes/",
+   "limit": 2
+  },
+  "is_error": false,
+  "reply": {
+   "items": [
+    {
+     "item_id": "c78163c3-f483-4666-a7e2-106a4732f2bb",
+     "kind": "text",
+     "origin": "original",
+     "path": "notes/alpha.md",
+     "version": 3
+    }
+   ],
+   "outcome": "served",
+   "partial": false,
+   "position": 8,
+   "total": 1
+  }
+ },
+ {
+  "token": "token-a",
+  "tool": "item_history",
+  "arguments": {
+   "item_id": "2d68a84b-3ca2-41ae-b0b9-ebba4fd40ec3",
+   "limit": 200
+  },
+  "is_error": false,
+  "reply": {
+   "deleted": false,
+   "entries": [
+    {
+     "change": "created",
+     "initiated_by": "agent-a",
+     "intent": "tool:media_write",
+     "occurred_at": "unix:1796728670",
+     "path": "media/clip.bin",
+     "position": 8,
+     "version": 1
+    }
+   ],
+   "item_id": "2d68a84b-3ca2-41ae-b0b9-ebba4fd40ec3",
+   "kind": "media",
+   "latest_version": 1,
+   "outcome": "served",
+   "partial": false,
+   "position": 8,
+   "total": 1
+  }
+ },
+ {
+  "token": "token-a",
+  "tool": "media_stat",
+  "arguments": {
+   "item_id": "2d68a84b-3ca2-41ae-b0b9-ebba4fd40ec3",
+   "version": 1
+  },
+  "is_error": false,
+  "reply": {
+   "deleted": false,
+   "item": {
+    "digest": "sha256:002d4c3ee2d49f3ec8726df354d42c930a8db59d06bdb664e0edcc794f5550ec",
+    "item_id": "2d68a84b-3ca2-41ae-b0b9-ebba4fd40ec3",
+    "media_type": "application/octet-stream",
+    "path": "media/clip.bin",
+    "size": 27,
+    "version": 1
+   },
+   "latest_version": 1,
+   "outcome": "served",
+   "position": 8
+  }
+ },
+ {
+  "token": "token-a",
+  "tool": "item_lineage",
+  "arguments": {
+   "item_id": "2d68a84b-3ca2-41ae-b0b9-ebba4fd40ec3",
+   "version": 1,
+   "direction": "sources"
+  },
+  "is_error": false,
+  "reply": {
+   "direction": "sources",
+   "item_id": "2d68a84b-3ca2-41ae-b0b9-ebba4fd40ec3",
+   "origin": "original",
+   "outcome": "served",
+   "partial": false,
+   "position": 8,
+   "sources": [],
+   "total": 0,
+   "version": 1
+  }
+ },
+ {
+  "token": "token-a",
+  "tool": "item_lineage",
+  "arguments": {
+   "item_id": "2d68a84b-3ca2-41ae-b0b9-ebba4fd40ec3",
+   "direction": "derived"
+  },
+  "is_error": false,
+  "reply": {
+   "derived": [],
+   "direction": "derived",
+   "item_id": "2d68a84b-3ca2-41ae-b0b9-ebba4fd40ec3",
+   "origin": "original",
+   "outcome": "served",
+   "partial": false,
+   "position": 8,
+   "total": 0,
+   "version": 1
+  }
+ },
+ {
+  "token": "token-a",
+  "tool": "item_history",
+  "arguments": {
+   "item_id": "4f443186-8f7d-4e34-a61b-c37c61100503",
+   "limit": 200
+  },
+  "is_error": false,
+  "reply": {
+   "deleted": true,
+   "entries": [
+    {
+     "change": "deleted",
+     "initiated_by": "agent-a",
+     "intent": "tool:item_delete",
+     "occurred_at": "unix:1796728670",
+     "path": "notes/gamma.md",
+     "position": 7,
+     "version": 2
+    },
+    {
+     "change": "created",
+     "initiated_by": "agent-a",
+     "intent": "tool:text_write",
+     "occurred_at": "unix:1796728670",
+     "path": "notes/gamma.md",
+     "position": 6,
+     "version": 1
+    }
+   ],
+   "item_id": "4f443186-8f7d-4e34-a61b-c37c61100503",
+   "kind": "text",
+   "latest_version": 2,
+   "outcome": "served",
+   "partial": false,
+   "position": 8,
+   "total": 2
+  }
+ },
+ {
+  "token": "token-a",
+  "tool": "text_read",
+  "arguments": {
+   "item_id": "4f443186-8f7d-4e34-a61b-c37c61100503",
+   "version": 2
+  },
+  "is_error": false,
+  "reply": {
+   "item_id": "4f443186-8f7d-4e34-a61b-c37c61100503",
+   "outcome": "deleted",
+   "path": "notes/gamma.md",
+   "position": 8,
+   "version": 2
+  }
+ },
+ {
+  "token": "token-a",
+  "tool": "item_lineage",
+  "arguments": {
+   "item_id": "4f443186-8f7d-4e34-a61b-c37c61100503",
+   "version": 2,
+   "direction": "sources"
+  },
+  "is_error": false,
+  "reply": {
+   "item_id": "4f443186-8f7d-4e34-a61b-c37c61100503",
+   "outcome": "deleted",
+   "path": "notes/gamma.md",
+   "position": 8,
+   "version": 2
+  }
+ },
+ {
+  "token": "token-a",
+  "tool": "text_read",
+  "arguments": {
+   "item_id": "4f443186-8f7d-4e34-a61b-c37c61100503",
+   "version": 1
+  },
+  "is_error": false,
+  "reply": {
+   "deleted": true,
+   "item": {
+    "body": "Gamma note to be deleted.",
+    "item_id": "4f443186-8f7d-4e34-a61b-c37c61100503",
+    "path": "notes/gamma.md",
+    "version": 1
+   },
+   "latest_version": 2,
+   "origin": "original",
+   "outcome": "served",
+   "position": 8,
+   "size": 25,
+   "sources_total": 0
+  }
+ },
+ {
+  "token": "token-a",
+  "tool": "item_lineage",
+  "arguments": {
+   "item_id": "4f443186-8f7d-4e34-a61b-c37c61100503",
+   "version": 1,
+   "direction": "sources"
+  },
+  "is_error": false,
+  "reply": {
+   "direction": "sources",
+   "item_id": "4f443186-8f7d-4e34-a61b-c37c61100503",
+   "origin": "original",
+   "outcome": "served",
+   "partial": false,
+   "position": 8,
+   "sources": [],
+   "total": 0,
+   "version": 1
+  }
+ },
+ {
+  "token": "token-a",
+  "tool": "item_lineage",
+  "arguments": {
+   "item_id": "4f443186-8f7d-4e34-a61b-c37c61100503",
+   "direction": "derived"
+  },
+  "is_error": false,
+  "reply": {
+   "derived": [],
+   "direction": "derived",
+   "item_id": "4f443186-8f7d-4e34-a61b-c37c61100503",
+   "origin": "original",
+   "outcome": "served",
+   "partial": false,
+   "position": 8,
+   "total": 0,
+   "version": 2
+  }
+ },
+ {
+  "token": "token-a",
+  "tool": "item_history",
+  "arguments": {
+   "item_id": "6ec3f456-7660-4048-a216-3020598c9ac7",
+   "limit": 200
+  },
+  "is_error": false,
+  "reply": {
+   "deleted": false,
+   "entries": [
+    {
+     "change": "moved",
+     "initiated_by": "agent-a",
+     "intent": "tool:item_move",
+     "occurred_at": "unix:1796728670",
+     "path": "archive/beta.md",
+     "position": 5,
+     "version": 2
+    },
+    {
+     "change": "created",
+     "initiated_by": "agent-a",
+     "intent": "tool:text_write",
+     "occurred_at": "unix:1796728669",
+     "path": "notes/beta.md",
+     "position": 4,
+     "version": 1
+    }
+   ],
+   "item_id": "6ec3f456-7660-4048-a216-3020598c9ac7",
+   "kind": "text",
+   "latest_version": 2,
+   "outcome": "served",
+   "partial": false,
+   "position": 8,
+   "total": 2
+  }
+ },
+ {
+  "token": "token-a",
+  "tool": "text_read",
+  "arguments": {
+   "item_id": "6ec3f456-7660-4048-a216-3020598c9ac7",
+   "version": 2
+  },
+  "is_error": false,
+  "reply": {
+   "deleted": false,
+   "item": {
+    "body": "Beta note: 灯塔在港口的北面。",
+    "item_id": "6ec3f456-7660-4048-a216-3020598c9ac7",
+    "path": "archive/beta.md",
+    "version": 2
+   },
+   "latest_version": 2,
+   "origin": "original",
+   "outcome": "served",
+   "position": 8,
+   "size": 38,
+   "sources_total": 0
+  }
+ },
+ {
+  "token": "token-a",
+  "tool": "item_lineage",
+  "arguments": {
+   "item_id": "6ec3f456-7660-4048-a216-3020598c9ac7",
+   "version": 2,
+   "direction": "sources"
+  },
+  "is_error": false,
+  "reply": {
+   "direction": "sources",
+   "item_id": "6ec3f456-7660-4048-a216-3020598c9ac7",
+   "origin": "original",
+   "outcome": "served",
+   "partial": false,
+   "position": 8,
+   "sources": [],
+   "total": 0,
+   "version": 2
+  }
+ },
+ {
+  "token": "token-a",
+  "tool": "text_read",
+  "arguments": {
+   "item_id": "6ec3f456-7660-4048-a216-3020598c9ac7",
+   "version": 1
+  },
+  "is_error": false,
+  "reply": {
+   "deleted": false,
+   "item": {
+    "body": "Beta note: 灯塔在港口的北面。",
+    "item_id": "6ec3f456-7660-4048-a216-3020598c9ac7",
+    "path": "notes/beta.md",
+    "version": 1
+   },
+   "latest_version": 2,
+   "origin": "original",
+   "outcome": "served",
+   "position": 8,
+   "size": 38,
+   "sources_total": 0
+  }
+ },
+ {
+  "token": "token-a",
+  "tool": "item_lineage",
+  "arguments": {
+   "item_id": "6ec3f456-7660-4048-a216-3020598c9ac7",
+   "version": 1,
+   "direction": "sources"
+  },
+  "is_error": false,
+  "reply": {
+   "direction": "sources",
+   "item_id": "6ec3f456-7660-4048-a216-3020598c9ac7",
+   "origin": "original",
+   "outcome": "served",
+   "partial": false,
+   "position": 8,
+   "sources": [],
+   "total": 0,
+   "version": 1
+  }
+ },
+ {
+  "token": "token-a",
+  "tool": "item_lineage",
+  "arguments": {
+   "item_id": "6ec3f456-7660-4048-a216-3020598c9ac7",
+   "direction": "derived"
+  },
+  "is_error": false,
+  "reply": {
+   "derived": [],
+   "direction": "derived",
+   "item_id": "6ec3f456-7660-4048-a216-3020598c9ac7",
+   "origin": "original",
+   "outcome": "served",
+   "partial": false,
+   "position": 8,
+   "total": 0,
+   "version": 2
+  }
+ },
+ {
+  "token": "token-a",
+  "tool": "item_history",
+  "arguments": {
+   "item_id": "c78163c3-f483-4666-a7e2-106a4732f2bb",
+   "limit": 200
+  },
+  "is_error": false,
+  "reply": {
+   "deleted": false,
+   "entries": [
+    {
+     "change": "written",
+     "initiated_by": "agent-a",
+     "intent": "tool:text_append",
+     "occurred_at": "unix:1796728669",
+     "path": "notes/alpha.md",
+     "position": 3,
+     "version": 3
+    },
+    {
+     "change": "written",
+     "initiated_by": "agent-a",
+     "intent": "tool:text_write",
+     "occurred_at": "unix:1796728669",
+     "path": "notes/alpha.md",
+     "position": 2,
+     "version": 2
+    },
+    {
+     "change": "created",
+     "initiated_by": "agent-a",
+     "intent": "tool:text_write",
+     "occurred_at": "unix:1796728669",
+     "path": "notes/alpha.md",
+     "position": 1,
+     "version": 1
+    }
+   ],
+   "item_id": "c78163c3-f483-4666-a7e2-106a4732f2bb",
+   "kind": "text",
+   "latest_version": 3,
+   "outcome": "served",
+   "partial": false,
+   "position": 8,
+   "total": 3
+  }
+ },
+ {
+  "token": "token-a",
+  "tool": "text_read",
+  "arguments": {
+   "item_id": "c78163c3-f483-4666-a7e2-106a4732f2bb",
+   "version": 3
+  },
+  "is_error": false,
+  "reply": {
+   "deleted": false,
+   "item": {
+    "body": "Alpha note about the harbor, revised. The tide table is attached.",
+    "item_id": "c78163c3-f483-4666-a7e2-106a4732f2bb",
+    "path": "notes/alpha.md",
+    "version": 3
+   },
+   "latest_version": 3,
+   "origin": "original",
+   "outcome": "served",
+   "position": 8,
+   "size": 65,
+   "sources_total": 0
+  }
+ },
+ {
+  "token": "token-a",
+  "tool": "item_lineage",
+  "arguments": {
+   "item_id": "c78163c3-f483-4666-a7e2-106a4732f2bb",
+   "version": 3,
+   "direction": "sources"
+  },
+  "is_error": false,
+  "reply": {
+   "direction": "sources",
+   "item_id": "c78163c3-f483-4666-a7e2-106a4732f2bb",
+   "origin": "original",
+   "outcome": "served",
+   "partial": false,
+   "position": 8,
+   "sources": [],
+   "total": 0,
+   "version": 3
+  }
+ },
+ {
+  "token": "token-a",
+  "tool": "text_read",
+  "arguments": {
+   "item_id": "c78163c3-f483-4666-a7e2-106a4732f2bb",
+   "version": 2
+  },
+  "is_error": false,
+  "reply": {
+   "deleted": false,
+   "item": {
+    "body": "Alpha note about the harbor, revised.",
+    "item_id": "c78163c3-f483-4666-a7e2-106a4732f2bb",
+    "path": "notes/alpha.md",
+    "version": 2
+   },
+   "latest_version": 3,
+   "origin": "original",
+   "outcome": "served",
+   "position": 8,
+   "size": 37,
+   "sources_total": 0
+  }
+ },
+ {
+  "token": "token-a",
+  "tool": "item_lineage",
+  "arguments": {
+   "item_id": "c78163c3-f483-4666-a7e2-106a4732f2bb",
+   "version": 2,
+   "direction": "sources"
+  },
+  "is_error": false,
+  "reply": {
+   "direction": "sources",
+   "item_id": "c78163c3-f483-4666-a7e2-106a4732f2bb",
+   "origin": "original",
+   "outcome": "served",
+   "partial": false,
+   "position": 8,
+   "sources": [],
+   "total": 0,
+   "version": 2
+  }
+ },
+ {
+  "token": "token-a",
+  "tool": "text_read",
+  "arguments": {
+   "item_id": "c78163c3-f483-4666-a7e2-106a4732f2bb",
+   "version": 1
+  },
+  "is_error": false,
+  "reply": {
+   "deleted": false,
+   "item": {
+    "body": "Alpha note about the harbor.",
+    "item_id": "c78163c3-f483-4666-a7e2-106a4732f2bb",
+    "path": "notes/alpha.md",
+    "version": 1
+   },
+   "latest_version": 3,
+   "origin": "original",
+   "outcome": "served",
+   "position": 8,
+   "size": 28,
+   "sources_total": 0
+  }
+ },
+ {
+  "token": "token-a",
+  "tool": "item_lineage",
+  "arguments": {
+   "item_id": "c78163c3-f483-4666-a7e2-106a4732f2bb",
+   "version": 1,
+   "direction": "sources"
+  },
+  "is_error": false,
+  "reply": {
+   "direction": "sources",
+   "item_id": "c78163c3-f483-4666-a7e2-106a4732f2bb",
+   "origin": "original",
+   "outcome": "served",
+   "partial": false,
+   "position": 8,
+   "sources": [],
+   "total": 0,
+   "version": 1
+  }
+ },
+ {
+  "token": "token-a",
+  "tool": "item_lineage",
+  "arguments": {
+   "item_id": "c78163c3-f483-4666-a7e2-106a4732f2bb",
+   "direction": "derived"
+  },
+  "is_error": false,
+  "reply": {
+   "derived": [],
+   "direction": "derived",
+   "item_id": "c78163c3-f483-4666-a7e2-106a4732f2bb",
+   "origin": "original",
+   "outcome": "served",
+   "partial": false,
+   "position": 8,
+   "total": 0,
+   "version": 3
+  }
+ },
+ {
+  "token": "token-a",
+  "tool": "text_read",
+  "arguments": {
+   "path": "archive/beta.md"
+  },
+  "is_error": false,
+  "reply": {
+   "item": {
+    "body": "Beta note: 灯塔在港口的北面。",
+    "item_id": "6ec3f456-7660-4048-a216-3020598c9ac7",
+    "path": "archive/beta.md",
+    "version": 2
+   },
+   "origin": "original",
+   "outcome": "served",
+   "position": 8,
+   "size": 38,
+   "sources_total": 0
+  }
+ },
+ {
+  "token": "token-a",
+  "tool": "media_stat",
+  "arguments": {
+   "path": "media/clip.bin"
+  },
+  "is_error": false,
+  "reply": {
+   "item": {
+    "digest": "sha256:002d4c3ee2d49f3ec8726df354d42c930a8db59d06bdb664e0edcc794f5550ec",
+    "item_id": "2d68a84b-3ca2-41ae-b0b9-ebba4fd40ec3",
+    "media_type": "application/octet-stream",
+    "path": "media/clip.bin",
+    "size": 27,
+    "version": 1
+   },
+   "outcome": "served",
+   "position": 8
+  }
+ },
+ {
+  "token": "token-a",
+  "tool": "text_read",
+  "arguments": {
+   "path": "notes/alpha.md"
+  },
+  "is_error": false,
+  "reply": {
+   "item": {
+    "body": "Alpha note about the harbor, revised. The tide table is attached.",
+    "item_id": "c78163c3-f483-4666-a7e2-106a4732f2bb",
+    "path": "notes/alpha.md",
+    "version": 3
+   },
+   "origin": "original",
+   "outcome": "served",
+   "position": 8,
+   "size": 65,
+   "sources_total": 0
+  }
+ },
+ {
+  "token": "token-a",
+  "tool": "search",
+  "arguments": {
+   "query": "harbor",
+   "mode": "literal"
+  },
+  "is_error": false,
+  "reply": {
+   "coverage": {
+    "head": 8,
+    "readiness": "ready"
+   },
+   "hits": [
+    {
+     "item_id": "c78163c3-f483-4666-a7e2-106a4732f2bb",
+     "match_ranges": [
+      {
+       "end": 26,
+       "start": 21
+      }
+     ],
+     "path": "notes/alpha.md",
+     "range": {
+      "end": 64,
+      "start": 0
+     },
+     "snippet": {
+      "range": {
+       "end": 64,
+       "start": 0
+      },
+      "text": "Alpha note about the harbor, revised. The tide table is attached."
+     },
+     "version": 3
+    }
+   ],
+   "mode": "literal",
+   "outcome": "served",
+   "partial": false,
+   "position": 8,
+   "total": 1
+  }
+ },
+ {
+  "token": "token-a",
+  "tool": "search",
+  "arguments": {
+   "query": "harbor"
+  },
+  "is_error": false,
+  "reply": {
+   "coverage": {
+    "head": 8,
+    "readiness": "ready"
+   },
+   "hits": [
+    {
+     "item_id": "c78163c3-f483-4666-a7e2-106a4732f2bb",
+     "match_ranges": [
+      {
+       "end": 26,
+       "start": 21
+      }
+     ],
+     "path": "notes/alpha.md",
+     "range": {
+      "end": 64,
+      "start": 0
+     },
+     "score": 0.606996476650238,
+     "snippet": {
+      "range": {
+       "end": 64,
+       "start": 0
+      },
+      "text": "Alpha note about the harbor, revised. The tide table is attached."
+     },
+     "version": 3
+    }
+   ],
+   "mode": "keyword",
+   "outcome": "served",
+   "partial": false,
+   "position": 8,
+   "total": 1
+  }
+ },
+ {
+  "token": "token-a",
+  "tool": "search",
+  "arguments": {
+   "query": "note",
+   "mode": "literal"
+  },
+  "is_error": false,
+  "reply": {
+   "coverage": {
+    "head": 8,
+    "readiness": "ready"
+   },
+   "hits": [
+    {
+     "item_id": "6ec3f456-7660-4048-a216-3020598c9ac7",
+     "match_ranges": [
+      {
+       "end": 8,
+       "start": 5
+      }
+     ],
+     "path": "archive/beta.md",
+     "range": {
+      "end": 37,
+      "start": 0
+     },
+     "snippet": {
+      "range": {
+       "end": 37,
+       "start": 0
+      },
+      "text": "Beta note: 灯塔在港口的北面。"
+     },
+     "version": 2
+    },
+    {
+     "item_id": "c78163c3-f483-4666-a7e2-106a4732f2bb",
+     "match_ranges": [
+      {
+       "end": 9,
+       "start": 6
+      }
+     ],
+     "path": "notes/alpha.md",
+     "range": {
+      "end": 64,
+      "start": 0
+     },
+     "snippet": {
+      "range": {
+       "end": 64,
+       "start": 0
+      },
+      "text": "Alpha note about the harbor, revised. The tide table is attached."
+     },
+     "version": 3
+    }
+   ],
+   "mode": "literal",
+   "outcome": "served",
+   "partial": false,
+   "position": 8,
+   "total": 2
+  }
+ },
+ {
+  "token": "token-a",
+  "tool": "search",
+  "arguments": {
+   "query": "note"
+  },
+  "is_error": false,
+  "reply": {
+   "coverage": {
+    "head": 8,
+    "readiness": "ready"
+   },
+   "hits": [
+    {
+     "item_id": "c78163c3-f483-4666-a7e2-106a4732f2bb",
+     "match_ranges": [
+      {
+       "end": 9,
+       "start": 6
+      }
+     ],
+     "path": "notes/alpha.md",
+     "range": {
+      "end": 64,
+      "start": 0
+     },
+     "score": 0.06489720195531845,
+     "snippet": {
+      "range": {
+       "end": 64,
+       "start": 0
+      },
+      "text": "Alpha note about the harbor, revised. The tide table is attached."
+     },
+     "version": 3
+    },
+    {
+     "item_id": "6ec3f456-7660-4048-a216-3020598c9ac7",
+     "match_ranges": [
+      {
+       "end": 8,
+       "start": 5
+      }
+     ],
+     "path": "archive/beta.md",
+     "range": {
+      "end": 37,
+      "start": 0
+     },
+     "score": 0.06489720195531845,
+     "snippet": {
+      "range": {
+       "end": 37,
+       "start": 0
+      },
+      "text": "Beta note: 灯塔在港口的北面。"
+     },
+     "version": 2
+    }
+   ],
+   "mode": "keyword",
+   "outcome": "served",
+   "partial": false,
+   "position": 8,
+   "total": 2
+  }
+ },
+ {
+  "token": "token-a",
+  "tool": "search",
+  "arguments": {
+   "query": "revised",
+   "mode": "literal"
+  },
+  "is_error": false,
+  "reply": {
+   "coverage": {
+    "head": 8,
+    "readiness": "ready"
+   },
+   "hits": [
+    {
+     "item_id": "c78163c3-f483-4666-a7e2-106a4732f2bb",
+     "match_ranges": [
+      {
+       "end": 35,
+       "start": 29
+      }
+     ],
+     "path": "notes/alpha.md",
+     "range": {
+      "end": 64,
+      "start": 0
+     },
+     "snippet": {
+      "range": {
+       "end": 64,
+       "start": 0
+      },
+      "text": "Alpha note about the harbor, revised. The tide table is attached."
+     },
+     "version": 3
+    }
+   ],
+   "mode": "literal",
+   "outcome": "served",
+   "partial": false,
+   "position": 8,
+   "total": 1
+  }
+ },
+ {
+  "token": "token-a",
+  "tool": "search",
+  "arguments": {
+   "query": "revised"
+  },
+  "is_error": false,
+  "reply": {
+   "coverage": {
+    "head": 8,
+    "readiness": "ready"
+   },
+   "hits": [
+    {
+     "item_id": "c78163c3-f483-4666-a7e2-106a4732f2bb",
+     "match_ranges": [
+      {
+       "end": 35,
+       "start": 29
+      }
+     ],
+     "path": "notes/alpha.md",
+     "range": {
+      "end": 64,
+      "start": 0
+     },
+     "score": 0.9016489386558533,
+     "snippet": {
+      "range": {
+       "end": 64,
+       "start": 0
+      },
+      "text": "Alpha note about the harbor, revised. The tide table is attached."
+     },
+     "version": 3
+    }
+   ],
+   "mode": "keyword",
+   "outcome": "served",
+   "partial": false,
+   "position": 8,
+   "total": 1
+  }
+ },
+ {
+  "token": "token-a",
+  "tool": "search",
+  "arguments": {
+   "query": "absent-term",
+   "mode": "literal"
+  },
+  "is_error": false,
+  "reply": {
+   "coverage": {
+    "head": 8,
+    "readiness": "ready"
+   },
+   "hits": [],
+   "mode": "literal",
+   "outcome": "served",
+   "partial": false,
+   "position": 8,
+   "total": 0
+  }
+ },
+ {
+  "token": "token-a",
+  "tool": "search",
+  "arguments": {
+   "query": "absent-term"
+  },
+  "is_error": false,
+  "reply": {
+   "coverage": {
+    "head": 8,
+    "readiness": "ready"
+   },
+   "hits": [],
+   "mode": "keyword",
+   "outcome": "served",
+   "partial": false,
+   "position": 8,
+   "total": 0
+  }
+ },
+ {
+  "token": "token-b",
+  "tool": "item_list",
+  "arguments": {
+   "limit": 200
+  },
+  "is_error": false,
+  "reply": {
+   "items": [
+    {
+     "item_id": "da648c33-0e98-4ced-a088-14e4e8359f3e",
+     "kind": "text",
+     "origin": "original",
+     "path": "notes/other.md",
+     "version": 1
+    }
+   ],
+   "outcome": "served",
+   "partial": false,
+   "position": 1,
+   "total": 1
+  }
+ },
+ {
+  "token": "token-b",
+  "tool": "item_list",
+  "arguments": {
+   "prefix": "notes/",
+   "limit": 2
+  },
+  "is_error": false,
+  "reply": {
+   "items": [
+    {
+     "item_id": "da648c33-0e98-4ced-a088-14e4e8359f3e",
+     "kind": "text",
+     "origin": "original",
+     "path": "notes/other.md",
+     "version": 1
+    }
+   ],
+   "outcome": "served",
+   "partial": false,
+   "position": 1,
+   "total": 1
+  }
+ },
+ {
+  "token": "token-b",
+  "tool": "item_history",
+  "arguments": {
+   "item_id": "da648c33-0e98-4ced-a088-14e4e8359f3e",
+   "limit": 200
+  },
+  "is_error": false,
+  "reply": {
+   "deleted": false,
+   "entries": [
+    {
+     "change": "created",
+     "initiated_by": "agent-b",
+     "intent": "tool:text_write",
+     "occurred_at": "unix:1796728670",
+     "path": "notes/other.md",
+     "position": 1,
+     "version": 1
+    }
+   ],
+   "item_id": "da648c33-0e98-4ced-a088-14e4e8359f3e",
+   "kind": "text",
+   "latest_version": 1,
+   "outcome": "served",
+   "partial": false,
+   "position": 1,
+   "total": 1
+  }
+ },
+ {
+  "token": "token-b",
+  "tool": "text_read",
+  "arguments": {
+   "item_id": "da648c33-0e98-4ced-a088-14e4e8359f3e",
+   "version": 1
+  },
+  "is_error": false,
+  "reply": {
+   "deleted": false,
+   "item": {
+    "body": "Tenant B keeps its own harbor note.",
+    "item_id": "da648c33-0e98-4ced-a088-14e4e8359f3e",
+    "path": "notes/other.md",
+    "version": 1
+   },
+   "latest_version": 1,
+   "origin": "original",
+   "outcome": "served",
+   "position": 1,
+   "size": 35,
+   "sources_total": 0
+  }
+ },
+ {
+  "token": "token-b",
+  "tool": "item_lineage",
+  "arguments": {
+   "item_id": "da648c33-0e98-4ced-a088-14e4e8359f3e",
+   "version": 1,
+   "direction": "sources"
+  },
+  "is_error": false,
+  "reply": {
+   "direction": "sources",
+   "item_id": "da648c33-0e98-4ced-a088-14e4e8359f3e",
+   "origin": "original",
+   "outcome": "served",
+   "partial": false,
+   "position": 1,
+   "sources": [],
+   "total": 0,
+   "version": 1
+  }
+ },
+ {
+  "token": "token-b",
+  "tool": "item_lineage",
+  "arguments": {
+   "item_id": "da648c33-0e98-4ced-a088-14e4e8359f3e",
+   "direction": "derived"
+  },
+  "is_error": false,
+  "reply": {
+   "derived": [],
+   "direction": "derived",
+   "item_id": "da648c33-0e98-4ced-a088-14e4e8359f3e",
+   "origin": "original",
+   "outcome": "served",
+   "partial": false,
+   "position": 1,
+   "total": 0,
+   "version": 1
+  }
+ },
+ {
+  "token": "token-b",
+  "tool": "text_read",
+  "arguments": {
+   "path": "notes/other.md"
+  },
+  "is_error": false,
+  "reply": {
+   "item": {
+    "body": "Tenant B keeps its own harbor note.",
+    "item_id": "da648c33-0e98-4ced-a088-14e4e8359f3e",
+    "path": "notes/other.md",
+    "version": 1
+   },
+   "origin": "original",
+   "outcome": "served",
+   "position": 1,
+   "size": 35,
+   "sources_total": 0
+  }
+ },
+ {
+  "token": "token-b",
+  "tool": "search",
+  "arguments": {
+   "query": "harbor",
+   "mode": "literal"
+  },
+  "is_error": false,
+  "reply": {
+   "coverage": {
+    "head": 1,
+    "readiness": "ready"
+   },
+   "hits": [
+    {
+     "item_id": "da648c33-0e98-4ced-a088-14e4e8359f3e",
+     "match_ranges": [
+      {
+       "end": 28,
+       "start": 23
+      }
+     ],
+     "path": "notes/other.md",
+     "range": {
+      "end": 34,
+      "start": 0
+     },
+     "snippet": {
+      "range": {
+       "end": 34,
+       "start": 0
+      },
+      "text": "Tenant B keeps its own harbor note."
+     },
+     "version": 1
+    }
+   ],
+   "mode": "literal",
+   "outcome": "served",
+   "partial": false,
+   "position": 1,
+   "total": 1
+  }
+ },
+ {
+  "token": "token-b",
+  "tool": "search",
+  "arguments": {
+   "query": "harbor"
+  },
+  "is_error": false,
+  "reply": {
+   "coverage": {
+    "head": 1,
+    "readiness": "ready"
+   },
+   "hits": [
+    {
+     "item_id": "da648c33-0e98-4ced-a088-14e4e8359f3e",
+     "match_ranges": [
+      {
+       "end": 28,
+       "start": 23
+      }
+     ],
+     "path": "notes/other.md",
+     "range": {
+      "end": 34,
+      "start": 0
+     },
+     "score": 0.28768211603164673,
+     "snippet": {
+      "range": {
+       "end": 34,
+       "start": 0
+      },
+      "text": "Tenant B keeps its own harbor note."
+     },
+     "version": 1
+    }
+   ],
+   "mode": "keyword",
+   "outcome": "served",
+   "partial": false,
+   "position": 1,
+   "total": 1
+  }
+ },
+ {
+  "token": "token-b",
+  "tool": "search",
+  "arguments": {
+   "query": "note",
+   "mode": "literal"
+  },
+  "is_error": false,
+  "reply": {
+   "coverage": {
+    "head": 1,
+    "readiness": "ready"
+   },
+   "hits": [
+    {
+     "item_id": "da648c33-0e98-4ced-a088-14e4e8359f3e",
+     "match_ranges": [
+      {
+       "end": 33,
+       "start": 30
+      }
+     ],
+     "path": "notes/other.md",
+     "range": {
+      "end": 34,
+      "start": 0
+     },
+     "snippet": {
+      "range": {
+       "end": 34,
+       "start": 0
+      },
+      "text": "Tenant B keeps its own harbor note."
+     },
+     "version": 1
+    }
+   ],
+   "mode": "literal",
+   "outcome": "served",
+   "partial": false,
+   "position": 1,
+   "total": 1
+  }
+ },
+ {
+  "token": "token-b",
+  "tool": "search",
+  "arguments": {
+   "query": "note"
+  },
+  "is_error": false,
+  "reply": {
+   "coverage": {
+    "head": 1,
+    "readiness": "ready"
+   },
+   "hits": [
+    {
+     "item_id": "da648c33-0e98-4ced-a088-14e4e8359f3e",
+     "match_ranges": [
+      {
+       "end": 33,
+       "start": 30
+      }
+     ],
+     "path": "notes/other.md",
+     "range": {
+      "end": 34,
+      "start": 0
+     },
+     "score": 0.28768211603164673,
+     "snippet": {
+      "range": {
+       "end": 34,
+       "start": 0
+      },
+      "text": "Tenant B keeps its own harbor note."
+     },
+     "version": 1
+    }
+   ],
+   "mode": "keyword",
+   "outcome": "served",
+   "partial": false,
+   "position": 1,
+   "total": 1
+  }
+ },
+ {
+  "token": "token-b",
+  "tool": "search",
+  "arguments": {
+   "query": "revised",
+   "mode": "literal"
+  },
+  "is_error": false,
+  "reply": {
+   "coverage": {
+    "head": 1,
+    "readiness": "ready"
+   },
+   "hits": [],
+   "mode": "literal",
+   "outcome": "served",
+   "partial": false,
+   "position": 1,
+   "total": 0
+  }
+ },
+ {
+  "token": "token-b",
+  "tool": "search",
+  "arguments": {
+   "query": "revised"
+  },
+  "is_error": false,
+  "reply": {
+   "coverage": {
+    "head": 1,
+    "readiness": "ready"
+   },
+   "hits": [],
+   "mode": "keyword",
+   "outcome": "served",
+   "partial": false,
+   "position": 1,
+   "total": 0
+  }
+ },
+ {
+  "token": "token-b",
+  "tool": "search",
+  "arguments": {
+   "query": "absent-term",
+   "mode": "literal"
+  },
+  "is_error": false,
+  "reply": {
+   "coverage": {
+    "head": 1,
+    "readiness": "ready"
+   },
+   "hits": [],
+   "mode": "literal",
+   "outcome": "served",
+   "partial": false,
+   "position": 1,
+   "total": 0
+  }
+ },
+ {
+  "token": "token-b",
+  "tool": "search",
+  "arguments": {
+   "query": "absent-term"
+  },
+  "is_error": false,
+  "reply": {
+   "coverage": {
+    "head": 1,
+    "readiness": "ready"
+   },
+   "hits": [],
+   "mode": "keyword",
+   "outcome": "served",
+   "partial": false,
+   "position": 1,
+   "total": 0
+  }
+ }
+]
