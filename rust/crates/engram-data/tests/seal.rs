@@ -56,7 +56,7 @@ fn with(
         Position::from(position),
         operation,
         bytes,
-        sealed.checksum().clone(),
+        sealed.checksum(),
     )
 }
 

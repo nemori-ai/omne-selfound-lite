@@ -1,14 +1,18 @@
-//! Commit coordination, current state and the read face.
+//! Commit coordination, the fold into current state and the read face.
 //!
 //! Every port takes the tenant first: there is no tenant-less read or write.
 //! The kernel decides; this crate owns order and durability.
 
 pub mod commit;
-pub mod current;
+#[cfg(debug_assertions)]
+mod crash;
 pub mod describe;
+pub mod fold;
+pub mod keys;
 pub mod lineage;
 pub mod locate;
 pub mod offset;
+pub mod overlay;
 pub mod passage;
 pub mod ports;
 pub mod project;
@@ -16,17 +20,17 @@ pub mod read;
 pub mod record;
 pub mod seal;
 pub mod search;
+pub mod state;
 
 pub use commit::{Committer, IdSource, UuidIds};
-pub use current::{
-    Change, CurrentState, ItemHistory, ItemKind, ItemRef, StoredItem, StoredMedia, StoredReceipt,
-    VersionRow, load,
-};
+pub use fold::{FoldError, catch_up, fold};
 pub use locate::{Address, Located, locate};
+pub use overlay::Overlay;
 pub use passage::{MAX_PASSAGE_BYTES, Passage, passages};
 pub use ports::{
     Candidate, CandidatePage, Fingerprint, IndexError, IndexMark, IndexOp, KeywordIndex,
-    KeywordQuery, LoadError, LogError, LogStore, PassageDoc, StateError, StateStore, WriteLock,
+    KeywordQuery, LoadError, LogError, LogStore, PassageDoc, StateError, StateStore, StateView,
+    Write, WriteLock,
 };
 pub use project::{PROJECT_BATCH, Projector, Readiness, readiness};
 pub use read::{
@@ -38,3 +42,4 @@ pub use seal::{SealError, SealedRecord, seal};
 pub use search::{
     KeywordRequest, LiteralQuery, MAX_BACKFILL_ROUNDS, search_keyword, search_literal,
 };
+pub use state::{Change, ItemEntry, ItemKind, PathEntry, StoredMedia, VersionRow};

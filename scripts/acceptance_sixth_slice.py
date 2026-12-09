@@ -8,7 +8,10 @@ counted as passing.
 
     C1   behaviour is unchanged: the five earlier acceptance scripts, not a
          character changed, reach the verdicts they reached on the start commit
+    C2   a commit costs the same however much is stored
     C3   a slow write does not hold up a read on another connection
+    C6   a process killed between the log append and the state apply comes
+         back with that write readable
     C13  a data directory an earlier program wrote reads back as recorded
 
 Usage:
@@ -24,10 +27,12 @@ from __future__ import annotations
 
 import argparse
 import contextlib
+import http.client
 import json
 import pathlib
 import re
 import shutil
+import statistics
 import subprocess
 import sys
 import tempfile
@@ -85,6 +90,15 @@ FIFTH_WITHOUT_HOST = f"{FIFTH_PASSES} C24:NOT RUN C26:NOT RUN C27"
 FIFTH_WITH_HOST = f"{FIFTH_PASSES} C24 C24:NOT RUN C26:NOT RUN C27"
 
 # C3: the two loads the baseline could not serve reads under.
+# Compositions this script runs the per-composition criteria on, by name and
+# the environment that selects them, and the ones not built yet.
+COMPOSITIONS: list[tuple[str, dict[str, str]]] = [("file", {})]
+UNBUILT_COMPOSITIONS = ["sqlite"]
+
+SCALES = (250, 1000, 2500)
+TIMED_WRITES = 50
+COST_LIMIT = 2.0
+CRASH_SEED = 20
 SEEDED_ITEMS = 1000
 READ_SECONDS = 6.0
 IDLE_SECONDS = 2.0
@@ -263,6 +277,138 @@ def slow_writes_do_not_hold_up_reads(root: pathlib.Path) -> tuple[bool, str]:
     ) + f"; limit x{SLOWDOWN_LIMIT:g}"
 
 
+# --- C2: commit cost against what is stored -----------------------------------
+
+
+def resident_mb(pid: int) -> float:
+    listed = subprocess.run(
+        ["ps", "-o", "rss=", "-p", str(pid)], capture_output=True, text=True, check=True
+    )
+    return int(listed.stdout.strip()) / 1024
+
+
+def commit_cost(root: pathlib.Path, env: dict[str, str]) -> tuple[bool, str]:
+    """The median time of one write once 250, 1,000 and 2,500 texts are stored.
+
+    The keyword index is off, as it was when the start commit was measured
+    (52, 230 and 601 ms): it adds the same cost to every commit at any size,
+    which would hide the growth this criterion is about.
+    """
+    body = ("The ingestion service moved to the new queue this week. " * 18)[:1000] + "\n"
+    daemon = Daemon(root, extra_env={**env, "ENGRAM_KEYWORD_INDEX": "off"})
+    medians: list[float] = []
+    said = []
+    try:
+        client = Mcp(daemon.address)
+        written = 0
+        for scale in SCALES:
+            while written < scale:
+                client.call("text_write", {"path": f"notes/{written:06d}.md", "body": body})
+                written += 1
+            samples = []
+            for _ in range(TIMED_WRITES):
+                started = time.perf_counter()
+                client.call("text_write", {"path": f"notes/{written:06d}.md", "body": body})
+                samples.append((time.perf_counter() - started) * 1000)
+                written += 1
+            medians.append(statistics.median(samples))
+            said.append(
+                f"{scale} stored: {medians[-1]:.1f} ms, {resident_mb(daemon.process.pid):.0f} MB"
+            )
+    finally:
+        daemon.stop()
+    ratio = medians[-1] / medians[0]
+    return ratio <= COST_LIMIT, (
+        f"keyword index off; median of {TIMED_WRITES} writes of 1 KB and resident memory at "
+        + "; ".join(said)
+        + f"; {SCALES[-1]} against {SCALES[0]}: x{ratio:.2f}, limit x{COST_LIMIT:g}"
+    )
+
+
+# --- C6: killed between the append and the apply ------------------------------
+
+
+def log_positions(root: pathlib.Path) -> list[int]:
+    log = root / "tenant-a" / "log.jsonl"
+    return [json.loads(line)["position"] for line in log.read_text().splitlines()]
+
+
+def killed_after_append(root: pathlib.Path, env: dict[str, str]) -> tuple[bool, str]:
+    """Kill the process while a write is in the log and not in the state."""
+    daemon = Daemon(root, extra_env=env)
+    try:
+        client = Mcp(daemon.address)
+        for index in range(CRASH_SEED):
+            client.call("text_write", {"path": f"seed/{index:02d}.md", "body": f"seed {index}"})
+    finally:
+        daemon.stop()
+
+    # A debug build stops for good right after the append when told to.
+    held = Daemon(root, extra_env={**env, "ENGRAM_CRASH_AT": "after_append"})
+    try:
+        lost = {"path": "crash/written.md", "body": "in the log when the process died"}
+
+        def write_and_never_hear() -> None:
+            with contextlib.suppress(OSError, http.client.HTTPException, RuntimeError):
+                Mcp(held.address).call("text_write", lost)
+
+        writer = threading.Thread(target=write_and_never_hear)
+        writer.start()
+        deadline = time.monotonic() + 10
+        while len(log_positions(root)) <= CRASH_SEED and time.monotonic() < deadline:
+            time.sleep(0.01)
+        appended = len(log_positions(root)) == CRASH_SEED + 1
+        # The state has not taken the record: a read does not find the text.
+        unseen = Mcp(held.address).call("text_read", {"path": lost["path"]})
+        held.process.kill()
+        held.process.wait()
+        writer.join()
+    finally:
+        held.stop()
+
+    daemon = Daemon(root, extra_env=env)
+    try:
+        client = Mcp(daemon.address)
+        read = client.call("text_read", {"path": lost["path"]})
+        after = client.call("text_write", {"path": "crash/after.md", "body": "the next write"})
+    finally:
+        daemon.stop()
+    positions = log_positions(root)
+    holds = (
+        appended
+        and unseen.get("outcome") == "not_found"
+        and read.get("outcome") == "served"
+        and read["item"]["body"] == lost["body"]
+        and read["position"] == CRASH_SEED + 1
+        and after.get("outcome") == "applied"
+        and after["receipt"]["position"] == CRASH_SEED + 2
+        and positions == list(range(1, CRASH_SEED + 3))
+    )
+    return holds, (
+        f"after {CRASH_SEED} writes, one more reached the log (appended {appended}) and the "
+        f"process was killed before the state took it (read then: {unseen.get('outcome')}); "
+        f"restarted, it reads {read.get('outcome')} at position {read.get('position')}; the "
+        f"next write is {after.get('outcome')} at position "
+        f"{after.get('receipt', {}).get('position')}; log positions 1..{len(positions)} "
+        f"contiguous {positions == list(range(1, len(positions) + 1))}"
+    )
+
+
+def per_composition(
+    name: str, root: pathlib.Path, body: Callable[[pathlib.Path, dict[str, str]], tuple[bool, str]]
+) -> None:
+    """Run a criterion on each composition that exists; the rest are not run."""
+    for composition, env in COMPOSITIONS:
+
+        def on_this(composition: str = composition, env: dict[str, str] = env) -> tuple[bool, str]:
+            holds, detail = body(root / f"{name.lower()}-{composition}", env)
+            return holds, f"{composition} composition: {detail}"
+
+        criterion(name, on_this)
+    for composition in UNBUILT_COMPOSITIONS:
+        not_run(name, f"the {composition} composition is not built yet")
+
+
 # --- C13: old data directories ------------------------------------------------
 
 
@@ -291,10 +437,8 @@ def old_directories_read_back(root: pathlib.Path) -> tuple[bool, str]:
 
 
 PENDING = {
-    "C2": "commit cost against stored items: slice 02 for the file composition, 04 for SQLite",
     "C4": "port conformance on both backends: slice 04",
     "C5": "the same answers on both compositions: slice 04",
-    "C6": "a crash between append and apply: slices 02 and 06",
     "C7": "group commit: slice 03",
     "C8": "a request that hangs up: slice 03",
     "C9": "compositions and their refusals: slice 05",
@@ -322,8 +466,12 @@ def main() -> int:
         root = pathlib.Path(directory)
         if wanted("C1"):
             criterion("C1", lambda: earlier_scripts(host))
+        if wanted("C2"):
+            per_composition("C2", root, commit_cost)
         if wanted("C3"):
             criterion("C3", lambda: slow_writes_do_not_hold_up_reads(root))
+        if wanted("C6"):
+            per_composition("C6", root, killed_after_append)
         if wanted("C13"):
             criterion("C13", lambda: old_directories_read_back(root))
     for name, reason in PENDING.items():

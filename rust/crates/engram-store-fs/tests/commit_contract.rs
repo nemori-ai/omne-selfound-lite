@@ -15,17 +15,21 @@ use std::sync::Arc;
 use engram_contract::{
     ErrorCode, OperationId, Path, Position, SubmitResult, TenantId, TextReadResult,
 };
-use engram_data::ports::LogStore;
+use engram_data::ports::{LogStore, StateStore};
 use engram_data::record::LogRecord;
 use engram_data::seal::{SealedRecord, read_opened};
-use engram_data::{Address, Committer, CurrentState, ItemKind, Source, UuidIds, load, read_text};
+use engram_data::{Address, Committer, ItemKind, Source, UuidIds, catch_up, read_text};
 use engram_kernel::{
     ActiveModel, Attribution, Batch, CitationClaim, DerivationClaim, Envelope, History, Limits,
     MutationKind, Payload, Policy, RangeUnit, SourceRange,
 };
 use engram_store_fs::{FileContent, FileLog, FileState};
 use tempfile::TempDir;
-use tokio::sync::RwLock;
+
+#[path = "../../engram-data/tests/common/picture.rs"]
+mod picture;
+
+use picture::{Picture, picture};
 
 const TENANT: &str = "tenant-a";
 
@@ -44,7 +48,6 @@ struct Harness {
     dir: TempDir,
     log: Arc<FileLog>,
     states: Arc<FileState>,
-    state: Arc<RwLock<CurrentState>>,
     committer: Committer,
 }
 
@@ -67,21 +70,18 @@ fn harness_with(text_bytes: u64) -> Harness {
     let dir = tempfile::tempdir().unwrap();
     let log = Arc::new(FileLog::new(dir.path()));
     let states = Arc::new(FileState::new(dir.path()));
-    let current = wait(load(&tenant(TENANT), log.as_ref(), states.as_ref())).unwrap();
-    let state = Arc::new(RwLock::new(current));
+    wait(catch_up(&tenant(TENANT), log.as_ref(), states.as_ref())).unwrap();
     let committer = Committer::new(
         Arc::<FileLog>::clone(&log),
         Arc::<FileState>::clone(&states),
         Arc::new(FileContent::new(dir.path())),
         model(text_bytes),
-        Arc::clone(&state),
         Arc::new(UuidIds),
     );
     Harness {
         dir,
         log,
         states,
-        state,
         committer,
     }
 }
@@ -91,21 +91,45 @@ fn harness() -> Harness {
 }
 
 /// Reopen the tenant exactly as a restarted process would: same directory,
-/// a fresh log handle, state rebuilt from snapshot and log.
-fn reopen(harness: &Harness) -> (Committer, Arc<RwLock<CurrentState>>) {
+/// a fresh log handle, state rebuilt from the checkpoint and the log.
+fn reopen(harness: &Harness) -> (Committer, Arc<FileState>) {
     let log = Arc::new(FileLog::new(harness.dir.path()));
     let states = Arc::new(FileState::new(harness.dir.path()));
-    let current = wait(load(&tenant(TENANT), log.as_ref(), states.as_ref())).unwrap();
-    let state = Arc::new(RwLock::new(current));
+    wait(catch_up(&tenant(TENANT), log.as_ref(), states.as_ref())).unwrap();
     let committer = Committer::new(
         log,
-        states,
+        Arc::<FileState>::clone(&states),
         Arc::new(FileContent::new(harness.dir.path())),
         model(1024),
-        Arc::clone(&state),
         Arc::new(UuidIds),
     );
-    (committer, state)
+    (committer, states)
+}
+
+/// The log position the tenant's current state stands at.
+fn watermark_of(states: &FileState, tenant_name: &str) -> u64 {
+    wait(states.view(&tenant(tenant_name)))
+        .unwrap()
+        .watermark()
+        .0
+}
+
+fn watermark(harness: &Harness) -> u64 {
+    watermark_of(&harness.states, TENANT)
+}
+
+/// The tenant's whole current state, as any reader would see it.
+fn whole(states: &FileState) -> Picture {
+    let view = wait(states.view(&tenant(TENANT))).unwrap();
+    wait(picture(view.as_ref()))
+}
+
+/// Write the checkpoint now, the way a start does before it serves.
+fn checkpoint(harness: &Harness) -> std::path::PathBuf {
+    wait(harness.states.checkpoint(&tenant(TENANT))).unwrap();
+    let file = harness.dir.path().join(TENANT).join("state.json");
+    assert!(file.is_file(), "the checkpoint is on disk");
+    file
 }
 
 fn tenant(value: &str) -> TenantId {
@@ -192,15 +216,16 @@ fn receipt(result: &SubmitResult) -> &engram_contract::Receipt {
 fn read_in(
     harness: &Harness,
     tenant_name: &str,
-    state: &RwLock<CurrentState>,
+    states: &FileState,
     path_value: &str,
     at_least: Option<&Position>,
 ) -> TextReadResult {
     let log = FileLog::new(harness.dir.path());
     let tenant = tenant(tenant_name);
+    let view = wait(states.view(&tenant)).unwrap();
     let source = Source {
         tenant: &tenant,
-        state,
+        view: view.as_ref(),
         log: &log,
     };
     wait(read_text(
@@ -212,7 +237,7 @@ fn read_in(
 }
 
 fn read(harness: &Harness, path_value: &str) -> TextReadResult {
-    read_in(harness, TENANT, &harness.state, path_value, None)
+    read_in(harness, TENANT, &harness.states, path_value, None)
 }
 
 fn served_body(result: &TextReadResult) -> (String, u64) {
@@ -300,7 +325,7 @@ fn a_position_token_from_a_receipt_reads_your_own_write() {
     match read_in(
         &harness,
         TENANT,
-        &harness.state,
+        &harness.states,
         "notes/a.md",
         Some(&received.position),
     ) {
@@ -319,7 +344,7 @@ fn a_future_token_is_not_caught_up() {
     match read_in(
         &harness,
         TENANT,
-        &harness.state,
+        &harness.states,
         "notes/a.md",
         Some(&future),
     ) {
@@ -340,8 +365,17 @@ fn listing_pages_with_total_partial_and_next() {
     for name in ["a", "b", "c", "d", "e"] {
         put(&harness, &format!("notes/{name}.md"), name, None);
     }
-    let state = harness.state.blocking_read();
-    let first = engram_data::list_items(&state, "notes/", None, None, Some(2), None).unwrap();
+    let view = wait(harness.states.view(&tenant(TENANT))).unwrap();
+    let state = view.as_ref();
+    let first = wait(engram_data::list_items(
+        state,
+        "notes/",
+        None,
+        None,
+        Some(2),
+        None,
+    ))
+    .unwrap();
     let (items, total, partial, next) = match first {
         engram_contract::ItemListResult::Served {
             items,
@@ -360,8 +394,15 @@ fn listing_pages_with_total_partial_and_next() {
     let cursor = next.unwrap();
     assert_eq!(cursor.to_string(), "notes/b.md");
 
-    let second =
-        engram_data::list_items(&state, "notes/", None, Some(&cursor), Some(2), None).unwrap();
+    let second = wait(engram_data::list_items(
+        state,
+        "notes/",
+        None,
+        Some(&cursor),
+        Some(2),
+        None,
+    ))
+    .unwrap();
     match second {
         engram_contract::ItemListResult::Served {
             items,
@@ -385,8 +426,17 @@ fn listing_pages_with_total_partial_and_next() {
 fn a_limit_over_the_ceiling_is_refused_not_truncated() {
     let harness = harness();
     put(&harness, "notes/a.md", "x", None);
-    let state = harness.state.blocking_read();
-    let error = engram_data::list_items(&state, "notes/", None, None, Some(201), None).unwrap_err();
+    let view = wait(harness.states.view(&tenant(TENANT))).unwrap();
+    let state = view.as_ref();
+    let error = wait(engram_data::list_items(
+        state,
+        "notes/",
+        None,
+        None,
+        Some(201),
+        None,
+    ))
+    .unwrap_err();
     assert_eq!(error.code, ErrorCode::LimitTooLarge);
 }
 
@@ -394,9 +444,17 @@ fn a_limit_over_the_ceiling_is_refused_not_truncated() {
 fn listing_filters_by_kind() {
     let harness = harness();
     put(&harness, "notes/a.md", "x", None);
-    let state = harness.state.blocking_read();
-    match engram_data::list_items(&state, "notes/", Some(ItemKind::Media), None, None, None)
-        .unwrap()
+    let view = wait(harness.states.view(&tenant(TENANT))).unwrap();
+    let state = view.as_ref();
+    match wait(engram_data::list_items(
+        state,
+        "notes/",
+        Some(ItemKind::Media),
+        None,
+        None,
+        None,
+    ))
+    .unwrap()
     {
         engram_contract::ItemListResult::Served { items, total, .. } => {
             assert!(items.is_empty());
@@ -414,7 +472,7 @@ fn restart_reads_the_same_text_back() {
     put(&harness, "notes/a.md", "persisted", None);
     put(&harness, "notes/b.md", "second", None);
     let (restarted, state) = reopen(&harness);
-    assert_eq!(state.blocking_read().watermark.0, 2);
+    assert_eq!(watermark_of(&state, TENANT), 2);
     let read_back = read_in(&harness, TENANT, &state, "notes/a.md", None);
     assert_eq!(served_body(&read_back).0, "persisted");
     // The restarted coordinator keeps writing at the right position.
@@ -441,7 +499,7 @@ fn a_torn_tail_is_truncated_and_the_earlier_records_survive() {
     std::fs::write(&log_path, &torn).unwrap();
 
     let (_, state) = reopen(&harness);
-    assert_eq!(state.blocking_read().watermark.0, 2);
+    assert_eq!(watermark_of(&state, TENANT), 2);
     assert_eq!(
         served_body(&read_in(&harness, TENANT, &state, "notes/b.md", None)).0,
         "two"
@@ -469,7 +527,7 @@ fn corruption_before_the_tail_is_maintenance_not_a_guess() {
 
     let log = FileLog::new(harness.dir.path());
     let states = FileState::new(harness.dir.path());
-    let result = wait(load(&tenant(TENANT), &log, &states));
+    let result = wait(catch_up(&tenant(TENANT), &log, &states));
     assert!(
         result.is_err(),
         "a non-tail corrupt record must not be skipped"
@@ -494,7 +552,7 @@ fn the_same_operation_id_and_request_replays_the_original_receipt() {
         }
         other => panic!("expected replayed, got {other:?}"),
     }
-    assert_eq!(harness.state.blocking_read().watermark.0, 1);
+    assert_eq!(watermark(&harness), 1);
     assert_eq!(served_body(&read(&harness, "notes/a.md")).0, "hello");
 }
 
@@ -507,7 +565,7 @@ fn the_same_operation_id_with_another_request_conflicts() {
         SubmitResult::Conflict { code, .. } => assert_eq!(code, ErrorCode::InvalidRequest),
         other => panic!("expected conflict, got {other:?}"),
     }
-    assert_eq!(harness.state.blocking_read().watermark.0, 1);
+    assert_eq!(watermark(&harness), 1);
     assert_eq!(served_body(&read(&harness, "notes/a.md")).0, "hello");
 }
 
@@ -534,18 +592,19 @@ fn two_tenants_cannot_see_or_overwrite_each_other() {
     let harness = harness();
     put(&harness, "notes/a.md", "tenant-a text", None);
 
-    // A committer is tenant-scoped: a second tenant gets its own coordinator
-    // and its own in-memory state.
+    // A second tenant through the same ports: its own log, its own state.
     let other = tenant("tenant-b");
-    let other_state = Arc::new(RwLock::new(
-        wait(load(&other, harness.log.as_ref(), harness.states.as_ref())).unwrap(),
-    ));
+    wait(catch_up(
+        &other,
+        harness.log.as_ref(),
+        harness.states.as_ref(),
+    ))
+    .unwrap();
     let other_committer = Committer::new(
         Arc::<FileLog>::clone(&harness.log),
         Arc::<FileState>::clone(&harness.states),
         Arc::new(FileContent::new(harness.dir.path())),
         model(1024),
-        Arc::clone(&other_state),
         Arc::new(UuidIds),
     );
     let result = wait(other_committer.submit(
@@ -561,7 +620,7 @@ fn two_tenants_cannot_see_or_overwrite_each_other() {
         served_body(&read_in(
             &harness,
             "tenant-b",
-            &other_state,
+            &harness.states,
             "notes/a.md",
             None
         ))
@@ -574,7 +633,7 @@ fn two_tenants_cannot_see_or_overwrite_each_other() {
         "tenant-a text",
         "one tenant's write must not reach another tenant"
     );
-    assert_eq!(harness.state.blocking_read().watermark.0, 1);
+    assert_eq!(watermark(&harness), 1);
 }
 
 #[test]
@@ -586,7 +645,7 @@ fn a_body_over_the_limit_is_named_and_nothing_lands() {
         }
         other => panic!("expected rejected, got {other:?}"),
     }
-    assert_eq!(harness.state.blocking_read().watermark.0, 0);
+    assert_eq!(watermark(&harness), 0);
     match read(&harness, "notes/a.md") {
         TextReadResult::NotFound { .. } => {}
         other => panic!("expected not_found, got {other:?}"),
@@ -594,12 +653,12 @@ fn a_body_over_the_limit_is_named_and_nothing_lands() {
 }
 
 #[test]
-fn the_log_is_the_commit_point_so_the_snapshot_is_only_a_cache() {
+fn the_log_is_the_commit_point_so_the_checkpoint_is_only_a_cache() {
     let harness = harness();
     put(&harness, "notes/a.md", "one", None);
     put(&harness, "notes/a.md", "two", None);
-    // Delete the snapshot: the log alone must rebuild the same state.
-    std::fs::remove_file(harness.dir.path().join(TENANT).join("state.json")).unwrap();
+    // Delete the checkpoint: the log alone must rebuild the same state.
+    std::fs::remove_file(checkpoint(&harness)).unwrap();
     let (_, state) = reopen(&harness);
     assert_eq!(
         served_body(&read_in(&harness, TENANT, &state, "notes/a.md", None)),
@@ -635,7 +694,7 @@ fn positions_are_contiguous_across_writers() {
 // --- move, delete and the already-in-target-state outcome --------------------
 //
 // V-9: a request whose state already holds is answered as unchanged and
-// leaves no trace: no record, no snapshot write, no version. V-3, V-2: a
+// leaves no trace: no record, no checkpoint write, no version. V-3, V-2: a
 // move and a delete land in the log and in the fold of a restarted tenant.
 
 fn item_envelope(
@@ -674,16 +733,16 @@ fn move_to(harness: &Harness, from: &str, to: &str, operation: Option<&str>) -> 
 }
 
 /// Moving an item onto its own path is unchanged: the log, its head and the
-/// snapshot on disk stay byte for byte, and the reply names the item, its
+/// checkpoint on disk stay byte for byte, and the reply names the item, its
 /// version and the position the state stands at. Appending the empty
-/// verdict as a record, or saving the snapshot anyway, turns this red.
+/// verdict as a record, or applying it to the state, turns this red.
 #[test]
 fn already_in_the_target_state_writes_nothing() {
     let harness = harness();
     let written = receipt(&put(&harness, "notes/a.md", "body", None)).clone();
     let tenant_dir = harness.dir.path().join(TENANT);
     let log_before = std::fs::read(tenant_dir.join("log.jsonl")).unwrap();
-    let state_before = std::fs::read(tenant_dir.join("state.json")).unwrap();
+    let state_before = std::fs::read(checkpoint(&harness)).unwrap();
     let modified_before = std::fs::metadata(tenant_dir.join("state.json"))
         .unwrap()
         .modified()
@@ -719,6 +778,7 @@ fn already_in_the_target_state_writes_nothing() {
         modified_before
     );
     assert_eq!(wait(harness.log.head(&tenant(TENANT))).unwrap().0, 1);
+    assert_eq!(watermark(&harness), 1);
     // The operation id of an unchanged request is not on the books.
     assert!(
         wait(harness.log.position_of(&tenant(TENANT), &op("same-place")))
@@ -772,8 +832,8 @@ fn a_move_and_a_delete_land_and_survive_a_restart() {
         [engram_data::RecordedEffect::DeleteNode { .. }]
     ));
 
-    for state in [Arc::clone(&harness.state), reopen(&harness).1] {
-        let current = state.blocking_read();
+    for states in [Arc::clone(&harness.states), reopen(&harness).1] {
+        let current = whole(&states);
         assert!(current.item_at(&path("notes/a.md")).is_none());
         assert!(current.item_at(&path("notes/b.md")).is_none());
         let (reference, _) = current.item_at(&path("archive/a.md")).unwrap();
@@ -883,7 +943,7 @@ fn a_claim_citing_a_past_version_is_grounded_in_the_log() {
 }
 
 // Property guarded: P-2 and P-6 across a restart. The provenance and the
-// index of citers come back from snapshot and log alike.
+// index of citers come back from checkpoint and log alike.
 #[test]
 fn provenance_and_its_index_survive_a_restart() {
     let harness = harness();
@@ -896,21 +956,19 @@ fn provenance_and_its_index_survive_a_restart() {
         None,
     );
     let derived_id = receipt(&derived).item_id.clone();
-    let before = serde_json::to_value(&*harness.state.blocking_read()).unwrap();
+    let before = whole(&harness.states).raw;
+    let saved = checkpoint(&harness);
 
     let (_, restarted) = reopen(&harness);
-    let after = restarted.blocking_read();
-    assert_eq!(serde_json::to_value(&*after).unwrap(), before);
+    let after = whole(&restarted);
+    assert_eq!(after.raw, before);
     assert_eq!(after.items[&derived_id].derivations.len(), 1);
     assert!(after.derived_by[&source].contains(&derived_id));
 
-    // Without the snapshot, the log alone folds to the same state.
-    std::fs::remove_file(harness.dir.path().join(TENANT).join("state.json")).unwrap();
+    // Without the checkpoint, the log alone folds to the same state.
+    std::fs::remove_file(saved).unwrap();
     let (_, refolded) = reopen(&harness);
-    assert_eq!(
-        serde_json::to_value(&*refolded.blocking_read()).unwrap(),
-        before
-    );
+    assert_eq!(whole(&refolded).raw, before);
 }
 
 // Property guarded: P-12 with provenance. The claim is part of the request:
@@ -951,10 +1009,7 @@ fn a_claimed_write_replays_and_a_changed_citation_conflicts() {
         matches!(changed, SubmitResult::Conflict { .. }),
         "{changed:?}"
     );
-    assert_eq!(
-        harness.state.blocking_read().watermark.0,
-        original.position.0
-    );
+    assert_eq!(watermark(&harness), original.position.0);
 }
 
 // Property guarded: table one's last row, on the file backend. A record

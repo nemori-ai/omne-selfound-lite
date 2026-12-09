@@ -31,6 +31,16 @@ pub enum ContentError {
 pub enum StateError {
     Io(String),
     Corrupt(String),
+    /// An apply that starts past the position after the watermark: applying
+    /// it would leave a hole. Nothing was applied.
+    Gap {
+        watermark: Position,
+    },
+    /// An apply that starts at or before the watermark and ends past it.
+    /// Nothing was applied; the caller regroups from the watermark.
+    Straddles {
+        watermark: Position,
+    },
 }
 
 #[derive(Debug)]
@@ -113,19 +123,74 @@ pub trait ContentStore: Send + Sync {
     ) -> Result<Vec<u8>, ContentError>;
 }
 
-/// The current-state snapshot. It is a cache of the log's fold, never the
-/// authority.
+/// One change to current state: a key gets a value, or stops existing.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Write {
+    Put(Vec<u8>, Vec<u8>),
+    Delete(Vec<u8>),
+}
+
+/// The keys from `start` up to but not including `end`, in byte order.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct KeyRange {
+    pub start: Vec<u8>,
+    pub end: Vec<u8>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Direction {
+    Ascending,
+    Descending,
+}
+
+/// What an apply did.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Applied {
+    /// The writes and the new watermark took effect together.
+    Now,
+    /// The whole interval was at or below the watermark already; nothing
+    /// changed. A redo meets this.
+    Before,
+}
+
+/// Current state: an ordered map of keys to values with a watermark, the
+/// log position it has been folded through. It is a fold of the log, never
+/// the authority. What a key means is the data plane's business; a backend
+/// stores bytes.
 #[async_trait]
 pub trait StateStore: Send + Sync {
-    async fn load(
+    /// A consistent read at one watermark. Applies made after the view was
+    /// opened are not visible through it. A view is for one read: it may
+    /// hold the backend's read lock until it is dropped.
+    async fn view(&self, tenant: &TenantId) -> Result<Box<dyn StateView>, StateError>;
+    /// Apply the writes of positions `from..=through` and move the watermark
+    /// to `through`, together or not at all. `from` must be the position
+    /// after the watermark; an interval wholly at or below the watermark is
+    /// answered as applied before.
+    async fn apply(
         &self,
         tenant: &TenantId,
-    ) -> Result<Option<crate::current::CurrentState>, StateError>;
-    async fn save(
+        from: Position,
+        through: Position,
+        writes: &[Write],
+    ) -> Result<Applied, StateError>;
+    /// Leave an empty state at watermark 0, to be folded again from the log.
+    async fn reset(&self, tenant: &TenantId) -> Result<(), StateError>;
+}
+
+/// Current state as one read sees it.
+#[async_trait]
+pub trait StateView: Send + Sync {
+    /// The log position this view reflects.
+    fn watermark(&self) -> Position;
+    async fn get(&self, key: &[u8]) -> Result<Option<Vec<u8>>, StateError>;
+    /// At most `limit` entries of `range`, from its low end or its high end.
+    async fn scan(
         &self,
-        tenant: &TenantId,
-        snapshot: &crate::current::CurrentState,
-    ) -> Result<(), StateError>;
+        range: &KeyRange,
+        direction: Direction,
+        limit: usize,
+    ) -> Result<Vec<(Vec<u8>, Vec<u8>)>, StateError>;
 }
 
 /// One passage as the keyword side-band stores it: the body is the passage's

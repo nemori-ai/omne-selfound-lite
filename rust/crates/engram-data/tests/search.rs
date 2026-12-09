@@ -10,46 +10,42 @@
     reason = "in a test helper a failed unwrap is the failing assertion"
 )]
 
-use engram_contract::{ErrorCode, ItemId, Path, Position, Version};
-use engram_data::current::{CurrentState, ItemKind, ItemRef, StoredItem};
-use engram_data::search::{LiteralQuery, search_literal};
+mod common;
 
-fn path(path: &str) -> Path {
-    Path::try_from(path).unwrap()
+use common::mem::{Rig, applied, path, wait};
+use engram_contract::{ErrorCode, Position, SearchResult};
+use engram_data::read::ReadError;
+use engram_data::search::LiteralQuery;
+
+/// A literal search over one view of the store.
+fn search_literal(
+    state: &Rig,
+    query: &LiteralQuery,
+    at_least: Option<&Position>,
+) -> Result<SearchResult, ReadError> {
+    wait(engram_data::search::search_literal(
+        state.view().as_ref(),
+        query,
+        at_least,
+    ))
 }
 
-fn item(state: &mut CurrentState, name: &str, body: &str, version: u64) {
-    let path = path(name);
-    let item_id = ItemId::try_from(format!("id-{name}")).unwrap();
-    let version = Version::from(std::num::NonZeroU64::new(version).unwrap());
-    state.items_by_path.insert(
-        path.clone(),
-        ItemRef {
-            item_id: item_id.clone(),
-            version: version.clone(),
-            kind: ItemKind::Text,
-        },
-    );
-    state.items.insert(
-        item_id.clone(),
-        StoredItem {
-            item_id,
-            path,
-            kind: ItemKind::Text,
-            version,
-            body: Some(body.to_owned()),
-            media: None,
-            derivations: Vec::new(),
-        },
-    );
+/// A store holding the given texts, written in this order.
+fn store(texts: &[(&str, &str)]) -> Rig {
+    let rig = Rig::new();
+    for (path, body) in texts {
+        applied(rig.write(path, body, None));
+    }
+    rig
 }
 
-fn state() -> CurrentState {
-    let mut state = CurrentState::default();
-    item(&mut state, "b.md", "alpha beta\n\ngamma alpha", 1);
-    item(&mut state, "a.md", "alpha one\n\nbeta two", 2);
-    state.watermark = Position::from(4u64);
-    state
+/// Two texts, written out of path order; `a.md` is at its second version.
+fn state() -> Rig {
+    store(&[
+        ("b.md", "alpha beta\n\ngamma alpha"),
+        ("a.md", "an earlier body"),
+        ("a.md", "alpha one\n\nbeta two"),
+    ])
 }
 
 fn query(text: &str) -> LiteralQuery {
@@ -64,8 +60,7 @@ fn query(text: &str) -> LiteralQuery {
 
 #[test]
 fn literal_is_byte_exact_and_case_sensitive() {
-    let mut state = CurrentState::default();
-    item(&mut state, "a.md", "Hello hello", 1);
+    let state = store(&[("a.md", "Hello hello")]);
     let result = search_literal(&state, &query("hello"), None).unwrap();
     let engram_contract::SearchResult::Served {
         hits, total, mode, ..

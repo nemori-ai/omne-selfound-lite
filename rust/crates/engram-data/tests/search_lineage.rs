@@ -15,15 +15,14 @@
 
 mod common;
 
-use common::mem::{Rig, applied, version};
+use common::mem::{Rig, applied, version, wait};
 use engram_contract::{CitationState, Origin, SearchHit, SearchResult};
 use engram_data::{LiteralQuery, search_literal};
 use engram_kernel::{ByteSpan, CitationClaim, DerivationClaim, RangeUnit, SourceRange};
 
 fn literal(rig: &Rig, text: &str, origin: Option<Origin>) -> (Vec<SearchHit>, u64) {
-    let state = rig.snapshot();
-    let result = search_literal(
-        &state,
+    let result = wait(search_literal(
+        rig.view().as_ref(),
         &LiteralQuery {
             text: text.to_owned(),
             prefix: None,
@@ -32,7 +31,7 @@ fn literal(rig: &Rig, text: &str, origin: Option<Origin>) -> (Vec<SearchHit>, u6
             limit: 50,
         },
         None,
-    )
+    ))
     .unwrap();
     let SearchResult::Served { hits, total, .. } = result else {
         panic!("served: {result:?}");

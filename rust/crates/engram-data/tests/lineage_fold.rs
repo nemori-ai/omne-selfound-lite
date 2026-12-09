@@ -21,9 +21,9 @@ use std::collections::BTreeSet;
 
 use common::lineage::{Citation, Provenance, Span, Unit};
 use common::mem::{Rig, item_id};
+use common::picture::Picture;
 use common::{Model, Outcome, SEEDS, STEPS, Vocabulary, generate};
 use engram_contract::SubmitResult;
-use engram_data::current::CurrentState;
 use engram_data::record::{RecordedDerivation, RecordedUnit};
 
 /// The model's view of a stored provenance record, citations translated
@@ -81,7 +81,7 @@ fn agree(result: &SubmitResult, expected: &Outcome, ids: &mut Vec<String>, conte
 
 /// The state's provenance, index of citers and citation order, all against
 /// the model.
-fn check_state(state: &CurrentState, model: &Model, ids: &[String], context: &str) {
+fn check_state(state: &Picture, model: &Model, ids: &[String], context: &str) {
     for (item, versions) in model.items.iter().enumerate() {
         let id = item_id(&ids[item]);
         // P-2 on the current value: the provenance it was committed with.
@@ -200,11 +200,8 @@ fn refolding_a_lineage_log_reproduces_the_running_state() {
         let (rig, _) = run(seed, 1024);
         let running = rig.snapshot();
         let refolded = rig.refold();
-        assert_eq!(
-            serde_json::to_value(&refolded).unwrap(),
-            serde_json::to_value(&running).unwrap(),
-            "seed {seed}"
-        );
+        assert!(refolded.raw == running.raw, "seed {seed}");
+        assert_eq!(refolded.watermark, running.watermark, "seed {seed}");
         assert!(
             seed > 0 || !running.items.is_empty(),
             "the first seed writes something"

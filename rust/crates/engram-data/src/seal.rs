@@ -9,7 +9,9 @@
 //! Format 1 is the line the first five runs wrote: the record as compact
 //! JSON, carrying its own position, operation id and a checksum over its own
 //! re-serialization. A file that keeps such lines keeps no header beside
-//! them, so [`SealedRecord::headerless`] frames one from its bytes alone.
+//! them, so [`SealedRecord::headerless`] frames one from its bytes alone; no
+//! checksum was stored beside those bytes, and the record's own vouches for
+//! them.
 
 use engram_contract::{Digest, OperationId, Position, TenantId};
 use serde::Deserialize;
@@ -50,7 +52,9 @@ pub struct SealedRecord {
     position: Position,
     operation: Option<OperationId>,
     bytes: Vec<u8>,
-    checksum: Digest,
+    /// The checksum stored beside the bytes; `None` for a headerless line,
+    /// which was stored with none.
+    checksum: Option<Digest>,
 }
 
 impl SealedRecord {
@@ -67,14 +71,14 @@ impl SealedRecord {
             position,
             operation,
             bytes,
-            checksum,
+            checksum: Some(checksum),
         }
     }
 
     /// A format-1 record from its bytes alone, for a backend that kept the
     /// bytes and nothing beside them. The position and operation id are the
-    /// ones the record carries; the outer checksum is taken over the bytes as
-    /// they are now, so only [`SealedRecord::open`] vouches for them.
+    /// ones the record carries. Nothing vouches for the bytes until
+    /// [`SealedRecord::open`] checks the record's own checksum.
     pub fn headerless(bytes: Vec<u8>) -> Result<Self, SealError> {
         #[derive(Deserialize)]
         struct Frame {
@@ -83,13 +87,12 @@ impl SealedRecord {
         }
         let frame: Frame = serde_json::from_slice(&bytes)
             .map_err(|error| SealError::Corrupt(format!("a log line does not parse: {error}")))?;
-        let checksum = digest_of(&bytes);
         Ok(Self {
             format: 1,
             position: Position::from(frame.position),
             operation: frame.operation_id,
             bytes,
-            checksum,
+            checksum: None,
         })
     }
 
@@ -109,16 +112,25 @@ impl SealedRecord {
         &self.bytes
     }
 
-    pub fn checksum(&self) -> &Digest {
-        &self.checksum
+    /// The checksum over the bytes: the one stored beside them, or for a
+    /// headerless line the one they have now.
+    pub fn checksum(&self) -> Digest {
+        self.checksum
+            .clone()
+            .unwrap_or_else(|| digest_of(&self.bytes))
     }
 
     /// The record these bytes hold, after every check its format has: the
-    /// outer checksum over the bytes, and for format 1 the record's own
-    /// checksum, position and operation id against the envelope's.
+    /// checksum stored beside the bytes when there is one, and for format 1
+    /// the record's own checksum, position and operation id against the
+    /// envelope's.
     pub fn open(&self) -> Result<LogRecord, SealError> {
         let at = self.position.0;
-        if digest_of(&self.bytes) != self.checksum {
+        if self
+            .checksum
+            .as_ref()
+            .is_some_and(|stored| &digest_of(&self.bytes) != stored)
+        {
             return Err(SealError::Corrupt(format!(
                 "record {at} fails its checksum"
             )));
@@ -161,7 +173,7 @@ pub fn seal(record: &LogRecord) -> SealedRecord {
         position: Position::from(record.position),
         operation: record.operation_id.clone(),
         bytes,
-        checksum,
+        checksum: Some(checksum),
     }
 }
 

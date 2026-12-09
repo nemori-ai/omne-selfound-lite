@@ -1,8 +1,8 @@
 //! In-memory ports and a rig that runs the real commit path on them.
 //!
 //! The property tests commit thousands of records per run. The file backend
-//! syncs every append and every snapshot, which would turn seconds into
-//! minutes, so these tests use ports that keep the same contract in memory.
+//! syncs every append, which would turn seconds into minutes, so these tests
+//! use ports that keep the same contract in memory.
 //! The file backend's own contract tests and the end-to-end suite cover the
 //! real directories.
 
@@ -17,24 +17,26 @@
 
 use std::collections::BTreeMap;
 use std::num::NonZeroU64;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::ops::Bound;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 
 use async_trait::async_trait;
-use tokio::sync::RwLock;
+use tokio::sync::{OwnedRwLockReadGuard, RwLock};
 
 use super::lineage::{Claim, Unit};
+use super::picture::{Picture, picture};
 use super::{Model, Op, PATHS, wire};
 use engram_contract::{
     Digest, ItemId, OperationId, Path, Position, Receipt, SubmitResult, TenantId, Version,
 };
-use engram_data::current::CurrentState;
 use engram_data::ports::{
-    ContentError, ContentStore, LogError, LogStore, StateError, StateStore, WriteLock,
+    Applied, ContentError, ContentStore, Direction, KeyRange, LogError, LogStore, StateError,
+    StateStore, StateView, Write, WriteLock,
 };
 use engram_data::record::LogRecord;
 use engram_data::seal::SealedRecord;
-use engram_data::{Committer, IdSource, load};
+use engram_data::{Committer, IdSource, Source, catch_up};
 use engram_kernel::{
     ActiveModel, Attribution, Batch, ByteSpan, CitationClaim, DerivationClaim, Envelope, History,
     Limits, MutationKind, Payload, Policy, RangeUnit, SourceRange,
@@ -169,36 +171,174 @@ impl LogStore for MemLog {
     }
 }
 
-/// What a snapshot store answers on load.
+/// A deliberate defect of the state backend, used to show that a check
+/// notices a backend that breaks the port's contract.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum StateFault {
+    /// An apply leaves the keys it was told to delete.
+    DeleteSkipped,
+    /// A scan leaves out the greatest key of its range.
+    ScanDropsLast,
+    /// A descending scan answers in ascending order.
+    ScanIgnoresDirection,
+    /// A scan takes the end of its range in.
+    ScanIncludesEnd,
+    /// A put of a key that has a value keeps the old one.
+    PutKeepsOld,
+    /// An apply writes its keys and leaves the watermark where it was.
+    WatermarkNotWritten,
+}
+
+/// The reference state backend: one ordered map and its watermark per
+/// tenant, with the port's contract and nothing else. A view holds the read
+/// lock, so an apply waits for the views opened before it.
 #[derive(Default)]
-pub(crate) enum Stored {
-    #[default]
-    Nothing,
-    Snapshot(Box<CurrentState>),
-    /// A file that is there but does not parse as the current shape.
-    Unparseable,
+pub(crate) struct MemStates {
+    tables: Mutex<BTreeMap<String, Arc<RwLock<MemTable>>>>,
+    fault: Option<StateFault>,
+    /// How many applies took effect.
+    pub applies: AtomicU64,
+    /// While set, every apply fails as a store would.
+    pub failing: AtomicBool,
 }
 
 #[derive(Default)]
-pub(crate) struct MemStates {
-    pub stored: Mutex<Stored>,
-    pub saves: AtomicU64,
+struct MemTable {
+    watermark: u64,
+    entries: BTreeMap<Vec<u8>, Vec<u8>>,
+}
+
+impl MemStates {
+    /// A backend with one defect.
+    pub(crate) fn faulty(fault: StateFault) -> Self {
+        Self {
+            fault: Some(fault),
+            ..Self::default()
+        }
+    }
+
+    fn table(&self, tenant: &TenantId) -> Arc<RwLock<MemTable>> {
+        Arc::clone(
+            self.tables
+                .lock()
+                .unwrap()
+                .entry(tenant.to_string())
+                .or_default(),
+        )
+    }
+
+    /// Claim a watermark the entries were never folded to.
+    pub(crate) fn set_watermark(&self, watermark: u64) {
+        self.table(&tenant()).blocking_write().watermark = watermark;
+    }
+
+    /// Change the value under `key` in place, as a damaged store would.
+    pub(crate) fn rewrite(&self, key: &[u8], change: impl FnOnce(&[u8]) -> Vec<u8>) {
+        let table = self.table(&tenant());
+        let mut table = table.blocking_write();
+        let changed = change(table.entries.get(key).unwrap());
+        table.entries.insert(key.to_vec(), changed);
+    }
+}
+
+struct MemView {
+    table: OwnedRwLockReadGuard<MemTable>,
+    fault: Option<StateFault>,
+}
+
+#[async_trait]
+impl StateView for MemView {
+    fn watermark(&self) -> Position {
+        Position::from(self.table.watermark)
+    }
+    async fn get(&self, key: &[u8]) -> Result<Option<Vec<u8>>, StateError> {
+        Ok(self.table.entries.get(key).cloned())
+    }
+    async fn scan(
+        &self,
+        range: &KeyRange,
+        direction: Direction,
+        limit: usize,
+    ) -> Result<Vec<(Vec<u8>, Vec<u8>)>, StateError> {
+        if range.start >= range.end {
+            return Ok(Vec::new());
+        }
+        let end = match self.fault {
+            Some(StateFault::ScanIncludesEnd) => Bound::Included(range.end.as_slice()),
+            _ => Bound::Excluded(range.end.as_slice()),
+        };
+        let mut within: Vec<(Vec<u8>, Vec<u8>)> = self
+            .table
+            .entries
+            .range::<[u8], _>((Bound::Included(range.start.as_slice()), end))
+            .map(|(key, value)| (key.clone(), value.clone()))
+            .collect();
+        if self.fault == Some(StateFault::ScanDropsLast) {
+            within.pop();
+        }
+        if direction == Direction::Descending
+            && self.fault != Some(StateFault::ScanIgnoresDirection)
+        {
+            within.reverse();
+        }
+        within.truncate(limit);
+        Ok(within)
+    }
 }
 
 #[async_trait]
 impl StateStore for MemStates {
-    async fn load(&self, _tenant: &TenantId) -> Result<Option<CurrentState>, StateError> {
-        match &*self.stored.lock().unwrap() {
-            Stored::Nothing => Ok(None),
-            Stored::Snapshot(snapshot) => Ok(Some((**snapshot).clone())),
-            Stored::Unparseable => Err(StateError::Corrupt(
-                "the snapshot does not parse".to_owned(),
-            )),
-        }
+    async fn view(&self, tenant: &TenantId) -> Result<Box<dyn StateView>, StateError> {
+        let table = self.table(tenant).read_owned().await;
+        Ok(Box::new(MemView {
+            table,
+            fault: self.fault,
+        }))
     }
-    async fn save(&self, _tenant: &TenantId, snapshot: &CurrentState) -> Result<(), StateError> {
-        *self.stored.lock().unwrap() = Stored::Snapshot(Box::new(snapshot.clone()));
-        self.saves.fetch_add(1, Ordering::SeqCst);
+    async fn apply(
+        &self,
+        tenant: &TenantId,
+        from: Position,
+        through: Position,
+        writes: &[Write],
+    ) -> Result<Applied, StateError> {
+        if self.failing.load(Ordering::SeqCst) {
+            return Err(StateError::Io("injected".to_owned()));
+        }
+        let table = self.table(tenant);
+        let mut table = table.write().await;
+        let watermark = Position::from(table.watermark);
+        if through.0 <= watermark.0 {
+            return Ok(Applied::Before);
+        }
+        if from.0 > watermark.0 + 1 {
+            return Err(StateError::Gap { watermark });
+        }
+        if from.0 <= watermark.0 {
+            return Err(StateError::Straddles { watermark });
+        }
+        for write in writes {
+            match (write, self.fault) {
+                (Write::Put(key, value), Some(StateFault::PutKeepsOld)) => {
+                    table.entries.entry(key.clone()).or_insert(value.clone());
+                }
+                (Write::Put(key, value), _) => {
+                    table.entries.insert(key.clone(), value.clone());
+                }
+                (Write::Delete(_), Some(StateFault::DeleteSkipped)) => {}
+                (Write::Delete(key), _) => {
+                    table.entries.remove(key);
+                }
+            }
+        }
+        if self.fault != Some(StateFault::WatermarkNotWritten) {
+            table.watermark = through.0;
+        }
+        self.applies.fetch_add(1, Ordering::SeqCst);
+        Ok(Applied::Now)
+    }
+    async fn reset(&self, tenant: &TenantId) -> Result<(), StateError> {
+        *self.table(tenant).write().await = MemTable::default();
         Ok(())
     }
 }
@@ -313,11 +453,27 @@ pub(crate) fn attribution(who: &str, intent: &str) -> Attribution {
     }
 }
 
+/// What one read holds: a view of the state, opened once, and the log.
+pub(crate) struct Reader {
+    tenant: TenantId,
+    view: Box<dyn StateView>,
+    log: Arc<MemLog>,
+}
+
+impl Reader {
+    pub(crate) fn source(&self) -> Source<'_> {
+        Source {
+            tenant: &self.tenant,
+            view: self.view.as_ref(),
+            log: self.log.as_ref(),
+        }
+    }
+}
+
 /// The real commit path over in-memory ports.
 pub(crate) struct Rig {
     pub log: Arc<MemLog>,
     pub states: Arc<MemStates>,
-    pub state: Arc<RwLock<CurrentState>>,
     pub committer: Committer,
 }
 
@@ -334,22 +490,24 @@ impl Rig {
 
     /// A rig whose items may carry at most `sources_per_item` citations.
     pub(crate) fn with_limit(sources_per_item: u64) -> Self {
+        Self::on(MemStates::default(), sources_per_item)
+    }
+
+    /// A rig whose current state is kept by `states`.
+    pub(crate) fn on(states: MemStates, sources_per_item: u64) -> Self {
         let log = Arc::new(MemLog::default());
-        let states = Arc::new(MemStates::default());
-        let current = wait(load(&tenant(), log.as_ref(), states.as_ref())).unwrap();
-        let state = Arc::new(RwLock::new(current));
+        let states = Arc::new(states);
+        wait(catch_up(&tenant(), log.as_ref(), states.as_ref())).unwrap();
         let committer = Committer::new(
             Arc::<MemLog>::clone(&log),
             Arc::<MemStates>::clone(&states),
             Arc::new(MemContent::with_fixtures(super::MEDIA_COUNT)),
             model_with_limit(sources_per_item),
-            Arc::clone(&state),
             Arc::new(SeqIds::default()),
         );
         Self {
             log,
             states,
-            state,
             committer,
         }
     }
@@ -505,13 +663,32 @@ impl Rig {
         ))
     }
 
-    /// The state a restarted process would fold from this log alone.
-    pub(crate) fn refold(&self) -> CurrentState {
-        wait(load(&tenant(), self.log.as_ref(), &MemStates::default())).unwrap()
+    /// What a read of the rig's state reads from. It holds a view, so it is
+    /// dropped before the next write.
+    pub(crate) fn reader(&self) -> Reader {
+        Reader {
+            tenant: tenant(),
+            view: self.view(),
+            log: Arc::clone(&self.log),
+        }
     }
 
-    pub(crate) fn snapshot(&self) -> CurrentState {
-        self.state.blocking_read().clone()
+    /// One view of the rig's current state, as a read opens it.
+    pub(crate) fn view(&self) -> Box<dyn StateView> {
+        wait(self.states.view(&tenant())).unwrap()
+    }
+
+    /// The state a restarted process would fold from this log alone.
+    pub(crate) fn refold(&self) -> Picture {
+        let fresh = MemStates::default();
+        wait(catch_up(&tenant(), self.log.as_ref(), &fresh)).unwrap();
+        let view = wait(fresh.view(&tenant())).unwrap();
+        wait(picture(view.as_ref()))
+    }
+
+    /// The rig's current state, read back whole.
+    pub(crate) fn snapshot(&self) -> Picture {
+        wait(picture(self.view().as_ref()))
     }
 }
 

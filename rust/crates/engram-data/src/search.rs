@@ -1,8 +1,9 @@
 //! The search face: admission, candidate review and a bounded page.
 //!
-//! Literal search scans the current state directly; its hits are already
-//! authoritative, so no review step is needed. Keyword search arrives in the
-//! next slice and reuses the same page shape.
+//! Literal search scans the current state itself, so its hits are already
+//! authoritative and need no review. Keyword search asks the side-band and
+//! reviews every candidate against the current state. Both leave through the
+//! same page shape.
 
 use engram_contract::{
     ByteRange, Coverage, CoverageReadiness, ErrorCode, Origin, Path, Position, SearchHit,
@@ -10,13 +11,13 @@ use engram_contract::{
 };
 use serde::{Deserialize, Serialize};
 
-use crate::current::{CurrentState, ItemKind};
 use crate::lineage;
 use crate::offset;
 use crate::passage::passages;
-use crate::ports::{IndexError, KeywordQuery};
+use crate::ports::{IndexError, KeywordQuery, StateView};
 use crate::project::{Projector, Readiness, readiness};
-use crate::read::{ReadError, not_caught_up, not_reached};
+use crate::read::{ReadError, not_reached};
+use crate::state::{self, ItemKind, PathEntry, SCAN_PAGE};
 
 /// The default page size when the caller does not name one.
 pub const DEFAULT_LIMIT: u64 = 10;
@@ -68,15 +69,16 @@ fn decode_cursor(raw: &str) -> Result<(String, u64), ReadError> {
 ///
 /// Admission order is position, query, limit, cursor. A page is taken from
 /// the ordered hits; `total` counts every matching passage, not the rest.
-pub fn search_literal(
-    state: &CurrentState,
+pub async fn search_literal(
+    view: &dyn StateView,
     query: &LiteralQuery,
     at_least: Option<&Position>,
 ) -> Result<SearchResult, ReadError> {
-    if let Some(requested) = not_caught_up(state, at_least) {
+    let position = view.watermark();
+    if let Some(requested) = not_reached(&position, at_least) {
         return Ok(SearchResult::NotCaughtUp {
             requested,
-            watermark: state.watermark.clone(),
+            watermark: position,
         });
     }
     if query.text.is_empty() {
@@ -113,22 +115,28 @@ pub fn search_literal(
         .map_or_default(|prefix| prefix.to_string());
 
     let mut hits = Vec::new();
-    for (path, reference) in &state.items_by_path {
-        if reference.kind != ItemKind::Text || !path.starts_with(&prefix) {
-            continue;
+    let mut scanned: Option<Path> = None;
+    loop {
+        let page = state::path_page(view, &prefix, scanned.as_ref()).await?;
+        let last = page.len() < SCAN_PAGE;
+        for (path, reference) in page {
+            scanned = Some(path.clone());
+            // The filters come before counting, so `total` is of this origin.
+            let wanted = reference.kind == ItemKind::Text
+                && query
+                    .origin
+                    .is_none_or(|origin| origin == origin_of(&reference));
+            if !wanted {
+                continue;
+            }
+            let Some(body) = state::body(view, &reference.item_id).await? else {
+                continue;
+            };
+            collect_hits(&path, &reference, &body, &query.text, &mut hits);
         }
-        let Some(item) = state.items.get(&reference.item_id) else {
-            continue;
-        };
-        // The filter comes before counting, so `total` is of this origin.
-        if query
-            .origin
-            .is_some_and(|wanted| wanted != lineage::origin(&item.derivations))
-        {
-            continue;
+        if last {
+            break;
         }
-        let body = item.body.as_deref().unwrap_or_default();
-        collect_hits(path, reference, body, &query.text, &mut hits);
     }
     let total = offset::wire(hits.len());
     if let Some((after_path, after_start)) = &after {
@@ -140,7 +148,7 @@ pub fn search_literal(
     }
     let partial = offset::wire(hits.len()) > query.limit;
     hits.truncate(offset::bound(query.limit));
-    let hits = with_sources(state, hits)?;
+    let hits = with_sources(view, hits).await?;
     let next = partial
         .then(|| {
             hits.last()
@@ -154,17 +162,26 @@ pub fn search_literal(
         total,
         partial,
         next,
-        position: state.watermark.clone(),
+        position: position.clone(),
         coverage: Coverage {
-            head: state.watermark.clone(),
+            head: position,
             readiness: CoverageReadiness::Ready,
         },
     })
 }
 
+/// The origin a path entry says its item's current value has.
+fn origin_of(reference: &PathEntry) -> Origin {
+    if reference.derived {
+        Origin::Derived
+    } else {
+        Origin::Original
+    }
+}
+
 fn collect_hits(
     path: &Path,
-    reference: &crate::current::ItemRef,
+    reference: &PathEntry,
     body: &str,
     text: &str,
     hits: &mut Vec<SearchHit>,
@@ -221,20 +238,23 @@ fn collect_hits(
 
 /// Hits as served: each on a derived text carries the citations that meet
 /// its range. Both search modes finish their page here.
-fn with_sources(state: &CurrentState, hits: Vec<SearchHit>) -> Result<Vec<SearchHit>, ReadError> {
-    hits.into_iter()
-        .map(|mut hit| {
-            let item = state.items.get(&hit.item_id).ok_or_else(|| {
-                ReadError::new(
-                    ErrorCode::Maintenance,
-                    "a hit names an item the current state does not hold",
-                )
-            })?;
-            hit.derived_from =
-                lineage::hit_sources(state, &item.derivations, hit.range.start, hit.range.end)?;
-            Ok(hit)
-        })
-        .collect()
+async fn with_sources(
+    view: &dyn StateView,
+    hits: Vec<SearchHit>,
+) -> Result<Vec<SearchHit>, ReadError> {
+    let mut served = Vec::with_capacity(hits.len());
+    for mut hit in hits {
+        let item = state::item(view, &hit.item_id).await?.ok_or_else(|| {
+            ReadError::new(
+                ErrorCode::Maintenance,
+                "a hit names an item the current state does not hold",
+            )
+        })?;
+        hit.derived_from =
+            lineage::hit_sources(view, &item.derivations, hit.range.start, hit.range.end).await?;
+        served.push(hit);
+    }
+    Ok(served)
 }
 
 /// A window of at most [`MAX_SNIPPET_BYTES`] around the first match, clamped
@@ -301,14 +321,15 @@ fn decode_offset(raw: &str) -> Result<u64, ReadError> {
 /// is short after review is back-filled, at most [`MAX_BACKFILL_ROUNDS`]
 /// times. `total` is the index's match count at its watermark.
 pub async fn search_keyword(
-    state: &CurrentState,
+    view: &dyn StateView,
     projector: &Projector,
     tenant: &TenantId,
     query: &KeywordRequest,
     at_least: Option<&Position>,
 ) -> Result<SearchResult, ReadError> {
     admit(&query.text, query.limit)?;
-    let readiness = readiness(projector, state, tenant)
+    let head = view.watermark();
+    let readiness = readiness(projector, &head, tenant)
         .await
         .map_err(|error| match error {
             IndexError::Corrupt(detail) => ReadError::new(ErrorCode::Degraded, detail),
@@ -366,7 +387,7 @@ pub async fn search_keyword(
         let mut consumed = 0u64;
         for candidate in &page.candidates {
             consumed += 1;
-            if let Some(hit) = review(state, projector, query, candidate) {
+            if let Some(hit) = review(view, projector, query, candidate).await? {
                 hits.push(hit);
                 if offset::wire(hits.len()) == query.limit {
                     break;
@@ -383,7 +404,7 @@ pub async fn search_keyword(
             break;
         }
     }
-    let hits = with_sources(state, hits)?;
+    let hits = with_sources(view, hits).await?;
     let partial = offset < total;
     let next = partial.then(|| encode_offset(offset));
     Ok(SearchResult::Served {
@@ -394,7 +415,7 @@ pub async fn search_keyword(
         next,
         position: indexed_through,
         coverage: Coverage {
-            head: state.watermark.clone(),
+            head,
             readiness: CoverageReadiness::from(match readiness {
                 Readiness::Ready => Readiness::Ready,
                 Readiness::Stale => Readiness::Stale,
@@ -434,18 +455,25 @@ fn admit(text: &str, limit: u64) -> Result<(), ReadError> {
 /// Review one candidate against current state. A stale version, a non-text
 /// item, or a range that no longer fits is dropped silently: the candidate
 /// page is not authority.
-fn review(
-    state: &CurrentState,
+async fn review(
+    view: &dyn StateView,
     projector: &Projector,
     query: &KeywordRequest,
     candidate: &crate::ports::Candidate,
-) -> Option<SearchHit> {
-    let item = state.items.get(&candidate.item_id)?;
-    if item.kind != ItemKind::Text || item.version != candidate.version {
-        return None;
+) -> Result<Option<SearchHit>, ReadError> {
+    let Some(item) = state::item(view, &candidate.item_id).await? else {
+        return Ok(None);
+    };
+    if item.deleted || item.kind != ItemKind::Text || item.version != candidate.version {
+        return Ok(None);
     }
-    let body = item.body.as_deref()?;
-    let passage = offset::closed_slice(body, candidate.start, candidate.end)?;
+    let Some(body) = state::body(view, &candidate.item_id).await? else {
+        return Ok(None);
+    };
+    let body = body.as_str();
+    let Some(passage) = offset::closed_slice(body, candidate.start, candidate.end) else {
+        return Ok(None);
+    };
     let spans: Vec<(u64, u64)> = projector
         .index()
         .spans(&query.text, passage)
@@ -457,7 +485,7 @@ fn review(
         .copied()
         .unwrap_or((candidate.start, candidate.end));
     let (snippet_text, snippet_range) = snippet(body, candidate.start, candidate.end, first);
-    Some(SearchHit {
+    Ok(Some(SearchHit {
         item_id: candidate.item_id.clone(),
         path: item.path.clone(),
         version: item.version.clone(),
@@ -479,5 +507,5 @@ fn review(
             .collect(),
         score: Some(f64::from(candidate.score)),
         derived_from: None,
-    })
+    }))
 }

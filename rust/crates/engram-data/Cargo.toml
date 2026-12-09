@@ -13,10 +13,9 @@ serde_json.workspace = true
 sha2.workspace = true
 uuid.workspace = true
 async-trait.workspace = true
-tokio = { workspace = true, features = ["sync"] }
 
 [dev-dependencies]
-tokio = { workspace = true, features = ["rt"] }
+tokio = { workspace = true, features = ["rt", "sync"] }
 
 [lints]
 workspace = true

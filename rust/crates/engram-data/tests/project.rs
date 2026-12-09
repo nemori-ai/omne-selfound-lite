@@ -15,7 +15,6 @@ use std::sync::{Arc, Mutex};
 
 use common::mem::wait;
 use engram_contract::{ItemId, OperationId, Position, Receipt, TenantId, Version};
-use engram_data::current::CurrentState;
 use engram_data::ports::{
     CandidatePage, IndexError, IndexMark, IndexOp, KeywordIndex, KeywordQuery, LogError, LogStore,
     WriteLock,
@@ -163,7 +162,7 @@ fn a_failed_advance_is_a_warning_and_three_in_a_row_are_degraded() {
     let log = FakeLog {
         records: vec![record(1)],
     };
-    let state = CurrentState::default();
+    let state = Position::from(0u64);
 
     *index.failing.lock().unwrap() = true;
     let warning = wait(projector.after_commit(&tenant(), &log, &Position::from(1u64)))
@@ -303,10 +302,7 @@ fn a_text_record_becomes_passages_at_the_new_watermark() {
 fn readiness_is_stale_exactly_when_the_mark_lags_or_a_strike_stands() {
     let index = Arc::new(FakeIndex::default());
     let projector = Projector::new(Arc::<FakeIndex>::clone(&index));
-    let state = CurrentState {
-        watermark: Position::from(3u64),
-        ..CurrentState::default()
-    };
+    let state = Position::from(3u64);
 
     assert_eq!(
         wait(readiness(&projector, &state, &tenant())).unwrap(),
@@ -364,7 +360,7 @@ fn readiness_is_stale_exactly_when_the_mark_lags_or_a_strike_stands() {
     assert_eq!(
         wait(readiness(
             &empty_projector,
-            &CurrentState::default(),
+            &Position::from(0u64),
             &tenant()
         ))
         .unwrap(),

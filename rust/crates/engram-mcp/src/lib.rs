@@ -19,9 +19,9 @@ use engram_contract::{
 use engram_data::describe::{Wiring, describe};
 use engram_data::lineage::item_lineage;
 use engram_data::{
-    Address, Committer, CurrentState, KeywordRequest, LiteralQuery, LogStore, Projector, ReadError,
-    Source, list_items, list_versions, read_media_range, read_text_range, search_keyword,
-    search_literal, stat_media,
+    Address, Committer, KeywordRequest, LiteralQuery, LogStore, Projector, ReadError, Source,
+    StateStore, StateView, list_items, list_versions, read_media_range, read_text_range,
+    search_keyword, search_literal, stat_media,
 };
 use engram_kernel::{
     Attribution, Batch, ByteSpan, DerivationClaim, Envelope, MutationKind, Payload, RangeUnit,
@@ -34,18 +34,18 @@ use rmcp::model::{
 };
 use rmcp::{RoleServer, ServerHandler};
 use serde_json::{Value, json};
-use tokio::sync::RwLock;
 
 /// One tenant's services. A committer is tenant-scoped by construction.
 pub struct TenantRuntime {
     pub committer: Committer,
-    pub state: Arc<RwLock<CurrentState>>,
+    /// The tenant's current state. Every read opens one view of it.
+    pub states: Arc<dyn StateStore>,
     /// The tenant's log, for reading the values of past versions.
     pub log: Arc<dyn LogStore>,
     pub projector: Option<Arc<Projector>>,
 }
 
-// The log is a trait object with no Debug of its own.
+// The state and the log are trait objects with no Debug of their own.
 impl std::fmt::Debug for TenantRuntime {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("TenantRuntime")
@@ -110,6 +110,38 @@ const EXPOSED_TOOLS: [&str; 13] = [
 pub struct EngramMcp {
     runtime: Arc<Runtime>,
     tokens: Tokens,
+}
+
+/// One view of the tenant's current state, for one read.
+async fn open_view(
+    runtime: &TenantRuntime,
+    tenant: &engram_contract::TenantId,
+) -> Result<Box<dyn StateView>, BoundaryError> {
+    runtime.states.view(tenant).await.map_err(|error| {
+        BoundaryError::Named(
+            ErrorCode::Maintenance,
+            format!("the current state cannot be read: {error:?}"),
+        )
+    })
+}
+
+async fn listing(
+    view: &dyn StateView,
+    request: &ItemListRequest,
+) -> Result<engram_contract::ItemListResult, ReadError> {
+    let prefix = request
+        .prefix
+        .as_ref()
+        .map_or_default(|prefix| String::from(prefix.clone()));
+    list_items(
+        view,
+        &prefix,
+        request.kind.map(kind_filter),
+        request.cursor.as_ref(),
+        request.limit.map(std::num::NonZero::get),
+        request.at_least.as_ref(),
+    )
+    .await
 }
 
 impl EngramMcp {
@@ -190,9 +222,13 @@ impl EngramMcp {
         arguments: Value,
     ) -> Result<Value, BoundaryError> {
         let tenant = &principal.tenant;
+        // One view for the whole read: everything it takes from current
+        // state is the state at this view's watermark.
+        let view = open_view(runtime, tenant).await?;
+        let view = view.as_ref();
         let source = Source {
             tenant,
-            state: &runtime.state,
+            view,
             log: runtime.log.as_ref(),
         };
         match tool {
@@ -209,7 +245,7 @@ impl EngramMcp {
                     .await,
                 )
             }
-            "search" => search(runtime, tenant, &parse(arguments)?).await,
+            "search" => search(runtime, view, tenant, &parse(arguments)?).await,
             "media_stat" => {
                 let request: MediaStatRequest = parse(arguments)?;
                 answered(
@@ -236,32 +272,19 @@ impl EngramMcp {
                     .await,
                 )
             }
-            "item_list" => {
-                let request: ItemListRequest = parse(arguments)?;
-                let state = runtime.state.read().await;
-                answered(list_items(
-                    &state,
-                    request
-                        .prefix
-                        .as_ref()
-                        .map_or_default(|prefix| String::from(prefix.clone()))
-                        .as_str(),
-                    request.kind.map(kind_filter),
-                    request.cursor.as_ref(),
-                    request.limit.map(std::num::NonZero::get),
-                    request.at_least.as_ref(),
-                ))
-            }
+            "item_list" => answered(listing(view, &parse(arguments)?).await),
             "item_history" => {
                 let request: ItemHistoryRequest = parse(arguments)?;
-                let state = runtime.state.read().await;
-                answered(list_versions(
-                    &state,
-                    &address(request.path, request.item_id, None)?,
-                    request.cursor.as_ref(),
-                    request.limit.map(std::num::NonZero::get),
-                    request.at_least.as_ref(),
-                ))
+                answered(
+                    list_versions(
+                        view,
+                        &address(request.path, request.item_id, None)?,
+                        request.cursor.as_ref(),
+                        request.limit.map(std::num::NonZero::get),
+                        request.at_least.as_ref(),
+                    )
+                    .await,
+                )
             }
             "item_lineage" => {
                 let request: ItemLineageRequest = parse(arguments)?;
@@ -486,6 +509,7 @@ fn write_of(tool: &str, arguments: Value) -> Result<Write, BoundaryError> {
 /// Run one search in the mode the request names; keyword is the default.
 async fn search(
     runtime: &TenantRuntime,
+    view: &dyn StateView,
     tenant: &engram_contract::TenantId,
     request: &SearchRequest,
 ) -> Result<Value, BoundaryError> {
@@ -496,19 +520,21 @@ async fn search(
         ));
     }
     let limit = request.limit.map_or(10, std::num::NonZero::get);
-    let state = runtime.state.read().await;
     let result = match mode {
-        SearchRequestMode::Literal => search_literal(
-            &state,
-            &LiteralQuery {
-                text: request.query.to_string(),
-                prefix: request.prefix.clone(),
-                origin: request.origin,
-                cursor: request.cursor.clone(),
-                limit,
-            },
-            request.at_least.as_ref(),
-        ),
+        SearchRequestMode::Literal => {
+            search_literal(
+                view,
+                &LiteralQuery {
+                    text: request.query.to_string(),
+                    prefix: request.prefix.clone(),
+                    origin: request.origin,
+                    cursor: request.cursor.clone(),
+                    limit,
+                },
+                request.at_least.as_ref(),
+            )
+            .await
+        }
         SearchRequestMode::Keyword => {
             let Some(projector) = &runtime.projector else {
                 return Err(BoundaryError::Named(
@@ -517,7 +543,7 @@ async fn search(
                 ));
             };
             search_keyword(
-                &state,
+                view,
                 projector,
                 tenant,
                 &KeywordRequest {

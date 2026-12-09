@@ -11,7 +11,6 @@ use std::sync::atomic::{AtomicU32, Ordering};
 
 use engram_contract::{Position, TenantId, Warning, WarningCode};
 
-use crate::current::CurrentState;
 use crate::lineage;
 use crate::offset;
 use crate::passage::passages;
@@ -200,10 +199,12 @@ impl From<Readiness> for engram_contract::CoverageReadiness {
     }
 }
 
-/// The admission decision for a keyword search, before any candidate is read.
+/// The admission decision for a keyword search, before any candidate is
+/// read: whether the index has folded the log through `head`, the watermark
+/// of the current state the search will review candidates against.
 pub async fn readiness(
     projector: &Projector,
-    state: &CurrentState,
+    head: &Position,
     tenant: &TenantId,
 ) -> Result<Readiness, IndexError> {
     if projector.failures() >= 3 {
@@ -212,8 +213,8 @@ pub async fn readiness(
         ));
     }
     let caught_up = match projector.mark(tenant).await? {
-        Some(mark) => mark.watermark.0 >= state.watermark.0 && projector.failures() == 0,
-        None => state.watermark.0 == 0 && projector.failures() == 0,
+        Some(mark) => mark.watermark.0 >= head.0 && projector.failures() == 0,
+        None => head.0 == 0 && projector.failures() == 0,
     };
     Ok(if caught_up {
         Readiness::Ready

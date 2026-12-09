@@ -11,7 +11,6 @@ use engram_contract::{
     ServiceInfo, ServiceLimits, TenantId, ToolSummary,
 };
 
-use crate::current::CurrentState;
 use crate::project::{Projector, Readiness, readiness};
 use crate::read::{ReadError, Source, not_reached};
 
@@ -48,9 +47,6 @@ pub struct Wiring<'a> {
 
 /// Describe the store to `caller` from `source`.
 ///
-/// # Errors
-/// `maintenance` when the current state cannot be read: the description
-/// fails whole rather than listing every path as broken.
 pub async fn describe(
     source: &Source<'_>,
     caller: &CallerInfo,
@@ -58,8 +54,7 @@ pub async fn describe(
     tools: &[ToolSummary],
     at_least: Option<&Position>,
 ) -> Result<DescribeResult, ReadError> {
-    let state = source.state.read().await;
-    let position = state.watermark.clone();
+    let position = source.view.watermark();
     if let Some(requested) = not_reached(&position, at_least) {
         return Ok(DescribeResult::NotCaughtUp {
             requested,
@@ -68,7 +63,7 @@ pub async fn describe(
     }
     let mut access_paths = Vec::with_capacity(ACCESS_PATHS.len());
     for name in ACCESS_PATHS {
-        access_paths.push(access_path(name, wiring, &state, source.tenant).await);
+        access_paths.push(access_path(name, wiring, &position, source.tenant).await);
     }
     Ok(DescribeResult::Served {
         service: wiring.service.clone(),
@@ -85,7 +80,7 @@ pub async fn describe(
 async fn access_path(
     name: AccessPathName,
     wiring: &Wiring<'_>,
-    state: &CurrentState,
+    head: &Position,
     tenant: &TenantId,
 ) -> AccessPath {
     match name {
@@ -114,23 +109,23 @@ async fn access_path(
                 AccessPathStatus::Unsupported,
                 "no keyword index provider is installed; literal search is available",
             ),
-            Some(projector) => keyword(projector, state, tenant).await,
+            Some(projector) => keyword(projector, head, tenant).await,
         },
     }
 }
 
 /// The keyword row: the admission decision a keyword search would get now.
-async fn keyword(projector: &Projector, state: &CurrentState, tenant: &TenantId) -> AccessPath {
+async fn keyword(projector: &Projector, head: &Position, tenant: &TenantId) -> AccessPath {
     let name = AccessPathName::KeywordSearch;
     let degraded = |detail: String| noted(name, AccessPathStatus::Degraded, &detail);
-    match readiness(projector, state, tenant).await {
+    match readiness(projector, head, tenant).await {
         Ok(Readiness::Ready) => answered(name, AccessPathStatus::Ready),
         Ok(Readiness::Stale) => match projector.mark(tenant).await {
             Ok(mark) => AccessPath {
                 name,
                 status: AccessPathStatus::Stale,
                 watermark: Some(mark.map_or_else(|| Position::from(0u64), |mark| mark.watermark)),
-                head: Some(state.watermark.clone()),
+                head: Some(head.clone()),
                 note: None,
             },
             Err(error) => degraded(format!("the keyword index mark is unreadable: {error:?}")),

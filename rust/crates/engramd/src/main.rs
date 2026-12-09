@@ -12,7 +12,7 @@ use std::process::ExitCode;
 use std::sync::Arc;
 
 use engram_boundary::{Tokens, content::ContentState, content_router};
-use engram_data::{Committer, KeywordIndex, LogStore, Projector, UuidIds, load};
+use engram_data::{Committer, KeywordIndex, LogStore, Projector, UuidIds, catch_up};
 use engram_index_tantivy::TantivyIndex;
 use engram_kernel::{ActiveModel, History, Limits, Policy};
 use engram_mcp::{EngramMcp, Runtime, TenantRuntime};
@@ -21,7 +21,6 @@ use engramd::home::{self, ProcessEnv, Startup};
 use rmcp::transport::streamable_http_server::session::local::LocalSessionManager;
 use rmcp::transport::streamable_http_server::{StreamableHttpServerConfig, StreamableHttpService};
 use tokio::net::TcpListener;
-use tokio::sync::RwLock;
 
 const DEFAULT_BIND: &str = "127.0.0.1:8787";
 const DEFAULT_TEXT_BODY_BYTES: u64 = 1_048_576;
@@ -142,8 +141,8 @@ async fn serve(startup: &Startup, tokens: &Tokens, settings: &Settings) -> Resul
         .map_err(|error| format!("the server stopped: {error}"))
 }
 
-/// One runtime per tenant the token table names, each folded from its log
-/// and, with the keyword index on, caught up before serving.
+/// One runtime per tenant the token table names, its state caught up with
+/// its log and, with the keyword index on, the index too, before serving.
 async fn tenants(
     data_root: &Path,
     tokens: &Tokens,
@@ -163,30 +162,33 @@ async fn tenants(
         if tenants.contains_key(&tenant_id) {
             continue;
         }
-        let current = load(&tenant, log.as_ref(), states.as_ref())
+        // Redo: bring the state up to the log, then leave a checkpoint the
+        // next start can begin from, before anything is served.
+        let head = catch_up(&tenant, log.as_ref(), states.as_ref())
             .await
             .map_err(|error| format!("cannot load tenant {tenant_id}: {error:?}"))?;
-        let state = Arc::new(RwLock::new(current));
+        states
+            .checkpoint(&tenant)
+            .await
+            .map_err(|error| format!("cannot checkpoint tenant {tenant_id}: {error:?}"))?;
         let mut committer = Committer::new(
             Arc::<FileLog>::clone(&log),
             Arc::<FileState>::clone(&states),
             Arc::<FileContent>::clone(content),
             settings.model.clone(),
-            Arc::clone(&state),
             Arc::new(UuidIds),
         );
         if let Some(projector) = &projector {
             committer.set_projector(Arc::clone(projector));
             // Startup catch-up: serve only after the side-band has folded the
             // whole log. A failure leaves it stale rather than blocking.
-            let head = state.read().await.watermark.clone();
             let _ = projector.project(&tenant, log.as_ref(), &head).await;
         }
         tenants.insert(
             tenant_id,
             Arc::new(TenantRuntime {
                 committer,
-                state,
+                states: Arc::<FileState>::clone(&states),
                 log: Arc::<FileLog>::clone(&log),
                 projector: projector.clone(),
             }),

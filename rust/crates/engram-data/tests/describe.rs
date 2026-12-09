@@ -23,12 +23,12 @@ use engram_contract::{
     AccessPath, AccessPathName, AccessPathStatus, CallerInfo, CallerVerb, DescribeResult, Position,
     ServiceInfo, ServiceLimits, TenantId, ToolSummary,
 };
+use engram_data::ReadError;
 use engram_data::describe::{TOOLS_NOTE, Wiring, describe};
 use engram_data::ports::{
     CandidatePage, IndexError, IndexMark, IndexOp, KeywordIndex, KeywordQuery,
 };
 use engram_data::project::{Projector, Readiness, readiness};
-use engram_data::{ReadError, Source};
 
 const CONTENT: &str = "http://127.0.0.1:9";
 
@@ -141,12 +141,8 @@ fn ask(
     content_base: Option<&str>,
     at_least: Option<&Position>,
 ) -> Result<DescribeResult, ReadError> {
-    let tenant = tenant();
-    let source = Source {
-        tenant: &tenant,
-        state: &rig.state,
-        log: rig.log.as_ref(),
-    };
+    let reader = rig.reader();
+    let source = reader.source();
     let service = service();
     let limits = limits();
     let wiring = Wiring {
@@ -385,7 +381,7 @@ fn the_keyword_status_is_the_answer_readiness_gives_a_search() {
     let projector = Projector::new(Arc::<FakeIndex>::clone(&index));
     let mut seen = Vec::new();
     let mut check = |label: &str| {
-        let decided = wait(readiness(&projector, &store.snapshot(), &tenant()));
+        let decided = wait(readiness(&projector, &store.view().watermark(), &tenant()));
         let expected = match decided {
             Ok(Readiness::Ready) => AccessPathStatus::Ready,
             Ok(Readiness::Stale) => AccessPathStatus::Stale,

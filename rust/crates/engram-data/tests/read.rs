@@ -10,31 +10,22 @@
 
 mod common;
 
-use common::mem::{MemLog, tenant, wait};
-use engram_contract::{ErrorCode, ItemId, Path, Position, TextReadResult, Version};
-use engram_data::current::{CurrentState, ItemKind, ItemRef, StoredItem};
-use engram_data::read::{ReadError, Source};
+use common::mem::{Rig, applied, wait};
+use engram_contract::{ErrorCode, Path, Position, TextReadResult};
+use engram_data::read::ReadError;
 use engram_data::{Address, read};
-use tokio::sync::RwLock;
 
-/// Read by path. These tests only read current versions, so the log stays
-/// empty and is never consulted.
+/// Read by path. These tests only read current versions, so the log is
+/// never consulted.
 fn read_text_range(
-    state: &CurrentState,
+    state: &Rig,
     path: &Path,
     start: Option<u64>,
     end: Option<u64>,
     at_least: Option<&Position>,
 ) -> Result<TextReadResult, ReadError> {
-    let state = RwLock::new(state.clone());
-    let tenant = tenant();
-    let source = Source {
-        tenant: &tenant,
-        state: &state,
-        log: &MemLog::default(),
-    };
     wait(read::read_text_range(
-        &source,
+        &state.reader().source(),
         &Address::Path(path.clone()),
         start,
         end,
@@ -42,32 +33,11 @@ fn read_text_range(
     ))
 }
 
-fn state(body: &str) -> CurrentState {
-    let mut state = CurrentState::default();
-    let path = Path::try_from("a.md").unwrap();
-    let item_id = ItemId::try_from("i1").unwrap();
-    let version = Version::from(std::num::NonZeroU64::new(1).unwrap());
-    state.items_by_path.insert(
-        path.clone(),
-        ItemRef {
-            item_id: item_id.clone(),
-            version: version.clone(),
-            kind: ItemKind::Text,
-        },
-    );
-    state.items.insert(
-        item_id.clone(),
-        StoredItem {
-            item_id,
-            path,
-            kind: ItemKind::Text,
-            version,
-            body: Some(body.to_owned()),
-            media: None,
-            derivations: Vec::new(),
-        },
-    );
-    state
+/// A store holding one text, `body`, at `a.md`.
+fn state(body: &str) -> Rig {
+    let rig = Rig::new();
+    applied(rig.write("a.md", body, None));
+    rig
 }
 
 fn path() -> Path {
