@@ -15,6 +15,17 @@ use engram_contract::{ItemId, Path, Position, TenantId, Version};
 use engram_data::{IndexMark, IndexOp, KeywordIndex, KeywordQuery, PassageDoc};
 use engram_index_tantivy::TantivyIndex;
 
+/// Run a future to its end on this thread. The tests stay synchronous; only
+/// the ports are awaited.
+fn wait<F: Future>(future: F) -> F::Output {
+    thread_local! {
+        static RUNTIME: tokio::runtime::Runtime = tokio::runtime::Builder::new_current_thread()
+            .build()
+            .expect("a current-thread runtime builds");
+    }
+    RUNTIME.with(|runtime| runtime.block_on(future))
+}
+
 fn tenant(name: &str) -> TenantId {
     TenantId::try_from(name).unwrap()
 }
@@ -66,22 +77,19 @@ fn two_tenants_do_not_see_each_other() {
     let index = TantivyIndex::new(directory.path());
     let a = tenant("tenant-a");
     let b = tenant("tenant-b");
-    index
-        .apply(
-            &a,
-            &[op("i1", "a.md", "shared secret alpha")],
-            &index_mark(1),
-        )
-        .unwrap();
-    index
-        .apply(&b, &[op("i2", "b.md", "other beta")], &index_mark(1))
-        .unwrap();
+    wait(index.apply(
+        &a,
+        &[op("i1", "a.md", "shared secret alpha")],
+        &index_mark(1),
+    ))
+    .unwrap();
+    wait(index.apply(&b, &[op("i2", "b.md", "other beta")], &index_mark(1))).unwrap();
 
-    let found = index.search(&a, &query("alpha")).unwrap();
+    let found = wait(index.search(&a, &query("alpha"))).unwrap();
     assert_eq!(found.total, 1);
     assert_eq!(found.candidates[0].item_id.to_string(), "i1");
-    assert_eq!(index.search(&b, &query("alpha")).unwrap().total, 0);
-    assert_eq!(index.mark(&a).unwrap().unwrap().watermark.0, 1);
+    assert_eq!(wait(index.search(&b, &query("alpha"))).unwrap().total, 0);
+    assert_eq!(wait(index.mark(&a)).unwrap().unwrap().watermark.0, 1);
 }
 
 #[test]
@@ -91,7 +99,7 @@ fn a_corrupt_directory_is_a_named_error() {
     std::fs::create_dir_all(&keywords).unwrap();
     std::fs::write(keywords.join("meta.json"), b"not a tantivy meta").unwrap();
     let index = TantivyIndex::new(directory.path());
-    let result = index.mark(&tenant("tenant-a"));
+    let result = wait(index.mark(&tenant("tenant-a")));
     assert!(
         matches!(result, Err(engram_data::IndexError::Corrupt(_))),
         "corrupt meta must be a named error, got {result:?}"
@@ -108,11 +116,11 @@ fn a_read_only_directory_is_an_error_not_a_panic() {
     std::fs::set_permissions(&keywords, permissions.clone()).unwrap();
 
     let index = TantivyIndex::new(directory.path());
-    let result = index.apply(
+    let result = wait(index.apply(
         &tenant("tenant-a"),
         &[op("i1", "a.md", "alpha")],
         &index_mark(1),
-    );
+    ));
     // Restore before the tempdir drops, so cleanup can remove it.
     let mut restored = permissions;
     restored.set_mode(0o755);
@@ -129,15 +137,11 @@ fn replacing_an_item_drops_its_old_terms() {
     let directory = tempfile::tempdir().unwrap();
     let index = TantivyIndex::new(directory.path());
     let a = tenant("tenant-a");
-    index
-        .apply(&a, &[op("i1", "a.md", "old alpha")], &index_mark(1))
-        .unwrap();
-    index
-        .apply(&a, &[op("i1", "a.md", "new beta")], &index_mark(2))
-        .unwrap();
-    assert_eq!(index.search(&a, &query("alpha")).unwrap().total, 0);
-    assert_eq!(index.search(&a, &query("beta")).unwrap().total, 1);
-    assert_eq!(index.mark(&a).unwrap().unwrap().watermark.0, 2);
+    wait(index.apply(&a, &[op("i1", "a.md", "old alpha")], &index_mark(1))).unwrap();
+    wait(index.apply(&a, &[op("i1", "a.md", "new beta")], &index_mark(2))).unwrap();
+    assert_eq!(wait(index.search(&a, &query("alpha"))).unwrap().total, 0);
+    assert_eq!(wait(index.search(&a, &query("beta"))).unwrap().total, 1);
+    assert_eq!(wait(index.mark(&a)).unwrap().unwrap().watermark.0, 2);
 }
 
 #[test]
@@ -145,12 +149,10 @@ fn reset_leaves_an_empty_index_at_zero() {
     let directory = tempfile::tempdir().unwrap();
     let index = TantivyIndex::new(directory.path());
     let a = tenant("tenant-a");
-    index
-        .apply(&a, &[op("i1", "a.md", "alpha")], &index_mark(1))
-        .unwrap();
-    index.reset(&a, "other").unwrap();
-    assert_eq!(index.search(&a, &query("alpha")).unwrap().total, 0);
-    let mark = index.mark(&a).unwrap().unwrap();
+    wait(index.apply(&a, &[op("i1", "a.md", "alpha")], &index_mark(1))).unwrap();
+    wait(index.reset(&a, "other")).unwrap();
+    assert_eq!(wait(index.search(&a, &query("alpha"))).unwrap().total, 0);
+    let mark = wait(index.mark(&a)).unwrap().unwrap();
     assert_eq!(mark.watermark.0, 0);
     assert_eq!(mark.fingerprint, "other");
 }
@@ -159,9 +161,7 @@ fn reset_leaves_an_empty_index_at_zero() {
 fn a_query_without_terms_is_refused() {
     let directory = tempfile::tempdir().unwrap();
     let index = TantivyIndex::new(directory.path());
-    let error = index
-        .search(&tenant("tenant-a"), &query("   "))
-        .unwrap_err();
+    let error = wait(index.search(&tenant("tenant-a"), &query("   "))).unwrap_err();
     assert!(matches!(error, engram_data::IndexError::NoTerms));
 }
 
@@ -173,27 +173,26 @@ fn an_empty_passage_list_only_drops_the_item() {
     let directory = tempfile::tempdir().unwrap();
     let index = TantivyIndex::new(directory.path());
     let a = tenant("tenant-a");
-    index
-        .apply(
-            &a,
-            &[
-                op("i1", "a.md", "needle in the first"),
-                op("i2", "b.md", "needle in the second"),
-            ],
-            &index_mark(2),
-        )
-        .unwrap();
-    assert_eq!(index.search(&a, &query("needle")).unwrap().total, 2);
+    wait(index.apply(
+        &a,
+        &[
+            op("i1", "a.md", "needle in the first"),
+            op("i2", "b.md", "needle in the second"),
+        ],
+        &index_mark(2),
+    ))
+    .unwrap();
+    assert_eq!(wait(index.search(&a, &query("needle"))).unwrap().total, 2);
 
     let drop_first = IndexOp::ReplaceItem {
         item_id: ItemId::try_from("i1").unwrap(),
         passages: Vec::new(),
     };
-    index.apply(&a, &[drop_first], &index_mark(3)).unwrap();
+    wait(index.apply(&a, &[drop_first], &index_mark(3))).unwrap();
 
-    let found = index.search(&a, &query("needle")).unwrap();
+    let found = wait(index.search(&a, &query("needle"))).unwrap();
     assert_eq!(found.total, 1);
     assert_eq!(found.candidates[0].item_id.to_string(), "i2");
-    assert_eq!(index.search(&a, &query("first")).unwrap().total, 0);
-    assert_eq!(index.mark(&a).unwrap().unwrap().watermark.0, 3);
+    assert_eq!(wait(index.search(&a, &query("first"))).unwrap().total, 0);
+    assert_eq!(wait(index.mark(&a)).unwrap().unwrap().watermark.0, 3);
 }

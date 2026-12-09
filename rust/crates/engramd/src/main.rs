@@ -9,7 +9,7 @@
 use std::collections::BTreeMap;
 use std::path::Path;
 use std::process::ExitCode;
-use std::sync::{Arc, RwLock};
+use std::sync::Arc;
 
 use engram_boundary::{Tokens, content::ContentState, content_router};
 use engram_data::{Committer, KeywordIndex, LogStore, Projector, UuidIds, load};
@@ -21,6 +21,7 @@ use engramd::home::{self, ProcessEnv, Startup};
 use rmcp::transport::streamable_http_server::session::local::LocalSessionManager;
 use rmcp::transport::streamable_http_server::{StreamableHttpServerConfig, StreamableHttpService};
 use tokio::net::TcpListener;
+use tokio::sync::RwLock;
 
 const DEFAULT_BIND: &str = "127.0.0.1:8787";
 const DEFAULT_TEXT_BODY_BYTES: u64 = 1_048_576;
@@ -43,7 +44,7 @@ async fn run() -> Result<(), String> {
     let startup = home::resolve(&ProcessEnv).map_err(|error| error.to_string())?;
     match std::env::args().nth(1).as_deref() {
         Some("token") => return print_token(&startup),
-        Some("rebuild-index") => return rebuild_index(&startup),
+        Some("rebuild-index") => return rebuild_index(&startup).await,
         Some(other) => {
             return Err(format!(
                 "unknown subcommand {other:?}; known: token, rebuild-index"
@@ -112,7 +113,7 @@ async fn serve(startup: &Startup, tokens: &Tokens, settings: &Settings) -> Resul
 
     let data_root = &startup.data_root;
     let content = Arc::new(FileContent::new(data_root));
-    let tenants = tenants(data_root, tokens, settings, &content)?;
+    let tenants = tenants(data_root, tokens, settings, &content).await?;
     let runtime = Arc::new(Runtime::new(tenants, content_base, settings.range_bytes));
     let content_state = ContentState {
         tokens: tokens.clone(),
@@ -143,7 +144,7 @@ async fn serve(startup: &Startup, tokens: &Tokens, settings: &Settings) -> Resul
 
 /// One runtime per tenant the token table names, each folded from its log
 /// and, with the keyword index on, caught up before serving.
-fn tenants(
+async fn tenants(
     data_root: &Path,
     tokens: &Tokens,
     settings: &Settings,
@@ -163,6 +164,7 @@ fn tenants(
             continue;
         }
         let current = load(&tenant, log.as_ref(), states.as_ref())
+            .await
             .map_err(|error| format!("cannot load tenant {tenant_id}: {error:?}"))?;
         let state = Arc::new(RwLock::new(current));
         let mut committer = Committer::new(
@@ -177,7 +179,8 @@ fn tenants(
             committer.set_projector(Arc::clone(projector));
             // Startup catch-up: serve only after the side-band has folded the
             // whole log. A failure leaves it stale rather than blocking.
-            let _ = projector.project(&tenant, log.as_ref(), &current_head(&state));
+            let head = state.read().await.watermark.clone();
+            let _ = projector.project(&tenant, log.as_ref(), &head).await;
         }
         tenants.insert(
             tenant_id,
@@ -190,13 +193,6 @@ fn tenants(
         );
     }
     Ok(tenants)
-}
-
-fn current_head(state: &Arc<RwLock<engram_data::CurrentState>>) -> engram_contract::Position {
-    match state.read() {
-        Ok(state) => state.watermark.clone(),
-        Err(_) => engram_contract::Position::from(0u64),
-    }
 }
 
 /// An `on` or `off` variable; `None` when it is not set.
@@ -223,7 +219,7 @@ fn env_u64(name: &str, default: u64) -> Result<u64, String> {
 /// Reset every tenant's keyword index and fold the log again. A running
 /// daemon holds the index writer, so this fails by name rather than forcing
 /// a second writer into the same directory.
-fn rebuild_index(startup: &Startup) -> Result<(), String> {
+async fn rebuild_index(startup: &Startup) -> Result<(), String> {
     let tokens = home::load_tokens(&startup.tokens).map_err(|error| error.to_string())?;
     let data_root = &startup.data_root;
     let log = FileLog::new(data_root);
@@ -237,18 +233,23 @@ fn rebuild_index(startup: &Startup) -> Result<(), String> {
         }
         let lock = log
             .write_lock(&tenant)
+            .await
             .map_err(|error| format!("cannot take the writer lock for {tenant:?}: {error:?}"))?;
         projector
             .reset(&tenant)
+            .await
             .map_err(|error| format!("cannot reset the index for {tenant:?}: {error:?}"))?;
         let head = log
             .head(&tenant)
+            .await
             .map_err(|error| format!("cannot read the log head for {tenant:?}: {error:?}"))?;
         projector
             .project(&tenant, &log, &head)
+            .await
             .map_err(|error| format!("cannot rebuild the index for {tenant:?}: {error:?}"))?;
         let mark = projector
             .mark(&tenant)
+            .await
             .map_err(|error| format!("cannot read the mark for {tenant:?}: {error:?}"))?;
         let watermark = mark.map_or(0, |mark| mark.watermark.0);
         println!("{tenant:?} indexed through {watermark} of {}", head.0);

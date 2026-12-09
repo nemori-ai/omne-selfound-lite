@@ -711,11 +711,13 @@ dependencies = [
 name = "engram-data"
 version = "0.1.0"
 dependencies = [
+ "async-trait",
  "engram-contract",
  "engram-kernel",
  "serde",
  "serde_json",
  "sha2 0.10.9",
+ "tokio",
  "uuid",
 ]
 
@@ -723,6 +725,7 @@ dependencies = [
 name = "engram-index-tantivy"
 version = "0.1.0"
 dependencies = [
+ "async-trait",
  "charabia",
  "engram-contract",
  "engram-data",
@@ -730,6 +733,7 @@ dependencies = [
  "serde_json",
  "tantivy",
  "tempfile",
+ "tokio",
  "unicode-normalization",
  "zhconv",
 ]
@@ -760,12 +764,14 @@ dependencies = [
 name = "engram-store-fs"
 version = "0.1.0"
 dependencies = [
+ "async-trait",
  "engram-contract",
  "engram-data",
  "engram-kernel",
  "fs2",
  "serde_json",
  "tempfile",
+ "tokio",
  "uuid",
 ]
 

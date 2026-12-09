@@ -10,13 +10,12 @@
 
 mod common;
 
-use std::sync::RwLock;
-
-use common::mem::{MemLog, tenant};
+use common::mem::{MemLog, tenant, wait};
 use engram_contract::{ErrorCode, ItemId, Path, Position, TextReadResult, Version};
 use engram_data::current::{CurrentState, ItemKind, ItemRef, StoredItem};
 use engram_data::read::{ReadError, Source};
 use engram_data::{Address, read};
+use tokio::sync::RwLock;
 
 /// Read by path. These tests only read current versions, so the log stays
 /// empty and is never consulted.
@@ -34,7 +33,13 @@ fn read_text_range(
         state: &state,
         log: &MemLog::default(),
     };
-    read::read_text_range(&source, &Address::Path(path.clone()), start, end, at_least)
+    wait(read::read_text_range(
+        &source,
+        &Address::Path(path.clone()),
+        start,
+        end,
+        at_least,
+    ))
 }
 
 fn state(body: &str) -> CurrentState {

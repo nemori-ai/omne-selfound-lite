@@ -1,11 +1,13 @@
-//! The three storage roles this slice uses, as ports.
+//! The storage roles, as ports.
 //!
-//! The commit coordinator owns a log port, a state port and (from the media
-//! slice) a content port. Every method takes the tenant first.
+//! Every method takes the tenant first and is awaited: a backend decides how
+//! its own I/O stays off the caller's thread. The log role stores sealed
+//! records and does not look inside them.
 
-use engram_contract::{OperationId, Path, Position, Receipt, TenantId};
+use async_trait::async_trait;
+use engram_contract::{OperationId, Path, Position, TenantId};
 
-use crate::record::LogRecord;
+use crate::seal::SealedRecord;
 
 /// SHA-256 over the canonical batch, as lowercase hex.
 pub type Fingerprint = String;
@@ -43,59 +45,66 @@ pub enum LoadError {
 pub trait WriteLock: Send {}
 
 /// The append-only log. Appending is the commit point.
+#[async_trait]
 pub trait LogStore: Send + Sync {
-    fn head(&self, tenant: &TenantId) -> Result<Position, LogError>;
-    fn append(
+    async fn head(&self, tenant: &TenantId) -> Result<Position, LogError>;
+    /// Append the records after `expected`, all of them or none. Their
+    /// positions follow `expected` without a gap. Returns the new head.
+    async fn append(
         &self,
         tenant: &TenantId,
         expected: Position,
-        record: &LogRecord,
+        records: &[SealedRecord],
     ) -> Result<Position, LogError>;
-    fn read(
+    /// The records at positions `from..`, at most `limit`, in order, as
+    /// they were stored.
+    async fn read(
         &self,
         tenant: &TenantId,
         from: Position,
         limit: usize,
-    ) -> Result<Vec<LogRecord>, LogError>;
-    fn receipt(
+    ) -> Result<Vec<SealedRecord>, LogError>;
+    /// Where the record of an operation id sits, if one was appended.
+    async fn position_of(
         &self,
         tenant: &TenantId,
         operation: &OperationId,
-    ) -> Result<Option<(Fingerprint, Receipt)>, LogError>;
-    fn repair_tail(&self, tenant: &TenantId) -> Result<Position, LogError>;
+    ) -> Result<Option<Position>, LogError>;
+    async fn repair_tail(&self, tenant: &TenantId) -> Result<Position, LogError>;
     /// Take the per-tenant writer lock. Held across the whole submit.
-    fn write_lock(&self, tenant: &TenantId) -> Result<Box<dyn WriteLock>, LogError>;
+    async fn write_lock(&self, tenant: &TenantId) -> Result<Box<dyn WriteLock>, LogError>;
 }
 
 /// The content role: bytes addressed by digest, written once, read back and
 /// checked. Every method is tenant-scoped.
+#[async_trait]
 pub trait ContentStore: Send + Sync {
     /// Whether the digest has bytes of exactly this size.
-    fn has(
+    async fn has(
         &self,
         tenant: &TenantId,
         digest: &engram_contract::Digest,
         size: u64,
     ) -> Result<bool, ContentError>;
-    fn put(
+    async fn put(
         &self,
         tenant: &TenantId,
         digest: &engram_contract::Digest,
         bytes: &[u8],
     ) -> Result<(), ContentError>;
     /// The stored byte size, if the digest is present.
-    fn size(
+    async fn size(
         &self,
         tenant: &TenantId,
         digest: &engram_contract::Digest,
     ) -> Result<Option<u64>, ContentError>;
-    fn verify(
+    async fn verify(
         &self,
         tenant: &TenantId,
         digest: &engram_contract::Digest,
     ) -> Result<(), ContentError>;
     /// Bytes `start..=end`, both inclusive.
-    fn read_range(
+    async fn read_range(
         &self,
         tenant: &TenantId,
         digest: &engram_contract::Digest,
@@ -106,9 +115,13 @@ pub trait ContentStore: Send + Sync {
 
 /// The current-state snapshot. It is a cache of the log's fold, never the
 /// authority.
+#[async_trait]
 pub trait StateStore: Send + Sync {
-    fn load(&self, tenant: &TenantId) -> Result<Option<crate::current::CurrentState>, StateError>;
-    fn save(
+    async fn load(
+        &self,
+        tenant: &TenantId,
+    ) -> Result<Option<crate::current::CurrentState>, StateError>;
+    async fn save(
         &self,
         tenant: &TenantId,
         snapshot: &crate::current::CurrentState,
@@ -183,16 +196,25 @@ pub enum IndexError {
 
 /// The keyword side-band. It is a fold of the log, never the authority: a
 /// discarded index is rebuilt from the same position stream.
+#[async_trait]
 pub trait KeywordIndex: Send + Sync {
     /// The analysis this backend applies, as a stable identifier.
     fn analysis(&self) -> String;
-    fn mark(&self, tenant: &TenantId) -> Result<Option<IndexMark>, IndexError>;
+    async fn mark(&self, tenant: &TenantId) -> Result<Option<IndexMark>, IndexError>;
     /// Apply the operations in order and record the mark atomically.
-    fn apply(&self, tenant: &TenantId, ops: &[IndexOp], mark: &IndexMark)
-    -> Result<(), IndexError>;
+    async fn apply(
+        &self,
+        tenant: &TenantId,
+        ops: &[IndexOp],
+        mark: &IndexMark,
+    ) -> Result<(), IndexError>;
     /// Leave an empty index at watermark 0 under this fingerprint.
-    fn reset(&self, tenant: &TenantId, fingerprint: &str) -> Result<(), IndexError>;
-    fn search(&self, tenant: &TenantId, query: &KeywordQuery) -> Result<CandidatePage, IndexError>;
+    async fn reset(&self, tenant: &TenantId, fingerprint: &str) -> Result<(), IndexError>;
+    async fn search(
+        &self,
+        tenant: &TenantId,
+        query: &KeywordQuery,
+    ) -> Result<CandidatePage, IndexError>;
     /// Byte ranges inside `passage` that match the query's terms.
     fn spans(&self, query: &str, passage: &str) -> Vec<(u64, u64)>;
 }

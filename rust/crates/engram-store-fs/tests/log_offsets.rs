@@ -18,7 +18,19 @@ use std::path::Path as FsPath;
 use engram_contract::{Position, Receipt, TenantId};
 use engram_data::ports::LogStore;
 use engram_data::record::LogRecord;
+use engram_data::seal::seal;
 use engram_store_fs::FileLog;
+
+/// Run a future to its end on this thread. The tests stay synchronous; only
+/// the ports are awaited.
+fn wait<F: Future>(future: F) -> F::Output {
+    thread_local! {
+        static RUNTIME: tokio::runtime::Runtime = tokio::runtime::Builder::new_current_thread()
+            .build()
+            .expect("a current-thread runtime builds");
+    }
+    RUNTIME.with(|runtime| runtime.block_on(future))
+}
 
 fn tenant() -> TenantId {
     TenantId::try_from("tenant-a").unwrap()
@@ -51,22 +63,25 @@ fn record(position: u64, padding: usize) -> LogRecord {
 
 fn append(log: &FileLog, count: u64) {
     for _ in 0..count {
-        let head = log.head(&tenant()).unwrap();
+        let head = wait(log.head(&tenant())).unwrap();
         let position = head.0 + 1;
-        log.append(
+        wait(log.append(
             &tenant(),
             head,
-            &record(position, usize::try_from(position % 7).unwrap() * 13),
-        )
+            &[seal(&record(
+                position,
+                usize::try_from(position % 7).unwrap() * 13,
+            ))],
+        ))
         .unwrap();
     }
 }
 
 fn positions(log: &FileLog, from: u64, limit: usize) -> Vec<u64> {
-    log.read(&tenant(), Position::from(from), limit)
+    wait(log.read(&tenant(), Position::from(from), limit))
         .unwrap()
         .into_iter()
-        .map(|record| record.position)
+        .map(|record| record.position().0)
         .collect()
 }
 
@@ -194,11 +209,11 @@ fn lines_reordered_in_a_file_of_the_same_length_are_not_read_by_old_offsets() {
     let dir = tempfile::tempdir().unwrap();
     let log = FileLog::new(dir.path());
     for position in 1..=6 {
-        log.append(
+        wait(log.append(
             &tenant(),
             Position::from(position - 1),
-            &record(position, 10),
-        )
+            &[seal(&record(position, 10))],
+        ))
         .unwrap();
     }
     assert_every_window(&log, 6);
@@ -247,7 +262,7 @@ fn a_record_reads_by_its_offset_past_a_damaged_earlier_line() {
     assert_eq!(positions(&fresh, 5, 10), [5, 6]);
     assert_eq!(positions(&fresh, 2, 2), [2, 3]);
     assert!(
-        fresh.read(&tenant(), Position::from(1), 10).is_err(),
+        wait(fresh.read(&tenant(), Position::from(1), 10)).is_err(),
         "the damaged line itself is not served"
     );
 }
@@ -266,11 +281,76 @@ fn an_append_behind_a_torn_line_is_refused() {
         .unwrap();
     std::io::Write::write_all(&mut file, b"{\"position\":3,\"oper").unwrap();
     let before = std::fs::read(log_file(dir.path())).unwrap();
-    let head = log.head(&tenant()).unwrap();
-    assert!(log.append(&tenant(), head, &record(3, 0)).is_err());
+    let head = wait(log.head(&tenant())).unwrap();
+    assert!(wait(log.append(&tenant(), head, &[seal(&record(3, 0))])).is_err());
     assert_eq!(
         std::fs::read(log_file(dir.path())).unwrap(),
         before,
         "nothing is written"
     );
+}
+
+/// The log role answers where an operation id was appended, from any handle
+/// and for records another handle appended later. Answering only for what
+/// this handle wrote, or from a table that never follows the file, turns
+/// this red.
+#[test]
+fn an_operation_id_is_found_at_its_position_by_any_handle() {
+    let dir = tempfile::tempdir().unwrap();
+    let log = FileLog::new(dir.path());
+    append(&log, 5);
+    let at = |log: &FileLog, name: &str| {
+        let operation = engram_contract::OperationId::try_from(name).unwrap();
+        wait(log.position_of(&tenant(), &operation))
+            .unwrap()
+            .map(|position| position.0)
+    };
+    assert_eq!(at(&log, "op-3"), Some(3));
+    assert_eq!(at(&log, "op-9"), None);
+
+    let other = FileLog::new(dir.path());
+    assert_eq!(at(&other, "op-5"), Some(5), "a fresh handle scans the file");
+    append(&other, 2);
+    assert_eq!(
+        at(&log, "op-7"),
+        Some(7),
+        "the first handle follows the file"
+    );
+    assert_eq!(at(&log, "op-1"), Some(1));
+}
+
+/// A group of records lands whole or not at all, and its positions follow
+/// the head without a gap. Writing the records before checking them all
+/// turns this red.
+#[test]
+fn a_group_lands_whole_or_not_at_all() {
+    let dir = tempfile::tempdir().unwrap();
+    let log = FileLog::new(dir.path());
+    let group = |positions: &[u64]| -> Vec<_> {
+        positions
+            .iter()
+            .map(|position| seal(&record(*position, 5)))
+            .collect()
+    };
+    let head = wait(log.append(&tenant(), Position::from(0), &group(&[1, 2, 3]))).unwrap();
+    assert_eq!(head.0, 3);
+    assert_eq!(positions(&log, 1, 10), [1, 2, 3]);
+    let before = std::fs::read(log_file(dir.path())).unwrap();
+
+    for (expected, refused) in [(3u64, vec![4u64, 6]), (3, vec![5, 6]), (2, vec![3, 4])] {
+        assert!(
+            wait(log.append(&tenant(), Position::from(expected), &group(&refused))).is_err(),
+            "expected {expected}, positions {refused:?}"
+        );
+        assert_eq!(
+            std::fs::read(log_file(dir.path())).unwrap(),
+            before,
+            "nothing of the group is written"
+        );
+    }
+    assert_eq!(wait(log.head(&tenant())).unwrap().0, 3);
+
+    let head = wait(log.append(&tenant(), Position::from(3), &group(&[4, 5]))).unwrap();
+    assert_eq!(head.0, 5);
+    assert_eq!(positions(&FileLog::new(dir.path()), 1, 10), [1, 2, 3, 4, 5]);
 }

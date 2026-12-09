@@ -10,7 +10,7 @@ engram-contract.workspace = true
 http = "1"
 axum = { workspace = true }
 engram-data.workspace = true
-tokio = { version = "1", features = ["rt-multi-thread", "macros", "net"] }
+tokio = { workspace = true, features = ["rt-multi-thread", "macros", "net"] }
 serde = { workspace = true }
 serde_json.workspace = true
 

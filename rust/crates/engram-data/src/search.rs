@@ -300,7 +300,7 @@ fn decode_offset(raw: &str) -> Result<u64, ReadError> {
 /// are reviewed against current state before they become hits; a page that
 /// is short after review is back-filled, at most [`MAX_BACKFILL_ROUNDS`]
 /// times. `total` is the index's match count at its watermark.
-pub fn search_keyword(
+pub async fn search_keyword(
     state: &CurrentState,
     projector: &Projector,
     tenant: &TenantId,
@@ -308,17 +308,20 @@ pub fn search_keyword(
     at_least: Option<&Position>,
 ) -> Result<SearchResult, ReadError> {
     admit(&query.text, query.limit)?;
-    let readiness = readiness(projector, state, tenant).map_err(|error| match error {
-        IndexError::Corrupt(detail) => ReadError::new(ErrorCode::Degraded, detail),
-        other => ReadError::new(
-            ErrorCode::Degraded,
-            format!("the keyword index is unusable: {other:?}"),
-        ),
-    })?;
+    let readiness = readiness(projector, state, tenant)
+        .await
+        .map_err(|error| match error {
+            IndexError::Corrupt(detail) => ReadError::new(ErrorCode::Degraded, detail),
+            other => ReadError::new(
+                ErrorCode::Degraded,
+                format!("the keyword index is unusable: {other:?}"),
+            ),
+        })?;
     // A keyword result reflects the index watermark, not the materialized
     // head: that is what makes "stale" observable and `at_least` honest.
     let indexed_through = projector
         .mark(tenant)
+        .await
         .map_err(|error| ReadError::new(ErrorCode::Degraded, format!("{error:?}")))?
         .map_or_else(|| Position::from(0u64), |mark| mark.watermark);
     if let Some(requested) = not_reached(&indexed_through, at_least) {
@@ -348,6 +351,7 @@ pub fn search_keyword(
                     limit: want,
                 },
             )
+            .await
             .map_err(|error| match error {
                 IndexError::NoTerms => ReadError::new(
                     ErrorCode::InvalidRequest,

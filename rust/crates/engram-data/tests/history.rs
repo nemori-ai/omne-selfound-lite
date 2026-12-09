@@ -4,16 +4,11 @@
 //! change, numbered 1 to n) and V-6 (the list is rebuilt from the log alone;
 //! a snapshot is a cache). Each test names what turns it red.
 
-#![expect(
-    clippy::unwrap_used,
-    reason = "in a test helper a failed unwrap is the failing assertion"
-)]
-
 mod common;
 
 use std::sync::atomic::Ordering;
 
-use common::mem::{Rig, Stored, applied, attribution, item_id, path, tenant, version};
+use common::mem::{Rig, Stored, applied, attribution, item_id, path, tenant, version, wait};
 use common::{Change as ModelChange, Model, Outcome, SEEDS, STEPS, Vocabulary, generate, wire};
 use engram_contract::{Position, SubmitResult};
 use engram_data::current::{Change, CurrentState, STATE_FORMAT, VersionRow};
@@ -93,13 +88,13 @@ fn two_envelopes_in_one_record_keep_their_own_attribution() {
         based_on: None,
         attribution: attribution(who, &format!("intent of {who}")),
     };
-    let result = rig.committer.submit(
+    let result = wait(rig.committer.submit(
         &tenant(),
         None,
         &Batch {
             envelopes: vec![envelope("a.md", "alice"), envelope("b.md", "bob")],
         },
-    );
+    ));
     applied(result);
 
     let state = rig.snapshot();
@@ -229,7 +224,7 @@ fn a_snapshot_of_another_format_is_discarded_and_refolded() {
     old.history.clear();
     *rig.states.stored.lock().unwrap() = Stored::Snapshot(Box::new(old));
 
-    let loaded = load(&tenant(), rig.log.as_ref(), rig.states.as_ref()).unwrap();
+    let loaded = wait(load(&tenant(), rig.log.as_ref(), rig.states.as_ref())).unwrap();
     assert_eq!(
         serde_json::to_value(&loaded).unwrap(),
         serde_json::to_value(&expected).unwrap()
@@ -249,7 +244,7 @@ fn an_unparseable_snapshot_is_discarded_and_refolded() {
     *rig.states.stored.lock().unwrap() = Stored::Unparseable;
     let saves = rig.states.saves.load(Ordering::SeqCst);
 
-    let loaded = load(&tenant(), rig.log.as_ref(), rig.states.as_ref()).unwrap();
+    let loaded = wait(load(&tenant(), rig.log.as_ref(), rig.states.as_ref())).unwrap();
     assert_eq!(
         serde_json::to_value(&loaded).unwrap(),
         serde_json::to_value(&expected).unwrap()
@@ -266,7 +261,7 @@ fn a_snapshot_ahead_of_the_log_is_still_refused() {
     ahead.watermark = Position::from(99u64);
     *rig.states.stored.lock().unwrap() = Stored::Snapshot(Box::new(ahead));
     assert!(matches!(
-        load(&tenant(), rig.log.as_ref(), rig.states.as_ref()),
+        wait(load(&tenant(), rig.log.as_ref(), rig.states.as_ref())),
         Err(LoadError::Maintenance(_))
     ));
 }
@@ -277,9 +272,7 @@ fn a_snapshot_ahead_of_the_log_is_still_refused() {
 #[test]
 fn a_record_that_skips_a_version_stops_the_fold() {
     let (rig, _) = written_rig();
-    {
-        let mut records = rig.log.records.lock().unwrap();
-        let record = &mut records[1];
+    rig.log.tamper(1, |record| {
         for effect in &mut record.effects {
             if let engram_data::RecordedEffect::PutNode {
                 version: stored, ..
@@ -289,12 +282,12 @@ fn a_record_that_skips_a_version_stops_the_fold() {
             }
         }
         record.checksum = record.computed_checksum();
-    }
-    let error = load(
+    });
+    let error = wait(load(
         &tenant(),
         rig.log.as_ref(),
         &common::mem::MemStates::default(),
-    )
+    ))
     .unwrap_err();
     match error {
         LoadError::Maintenance(message) => assert!(message.contains("version"), "{message}"),
@@ -329,13 +322,13 @@ fn one_record_can_carry_two_versions_of_one_item() {
         None,
         "tool:text_append",
     );
-    let receipt = applied(rig.committer.submit(
+    let receipt = applied(wait(rig.committer.submit(
         &tenant(),
         None,
         &Batch {
             envelopes: vec![write, append],
         },
-    ));
+    )));
 
     let refolded = rig.refold();
     let rows = rows(&refolded, &receipt.item_id.to_string());
@@ -362,8 +355,7 @@ fn one_record_can_carry_two_versions_of_one_item() {
 // folded again: what is pinned is how the fold reads them.
 
 fn push(rig: &Rig, effect: engram_data::RecordedEffect, intent: &str) {
-    let mut records = rig.log.records.lock().unwrap();
-    let position = wire(records.len()) + 1;
+    let position = wire(rig.log.len()) + 1;
     let (item, version) = match &effect {
         engram_data::RecordedEffect::PutNode {
             item_id, version, ..
@@ -394,7 +386,7 @@ fn push(rig: &Rig, effect: engram_data::RecordedEffect, intent: &str) {
         checksum: String::new(),
     };
     record.checksum = record.computed_checksum();
-    records.push(record);
+    rig.log.push(&record);
 }
 
 fn moved(id: &str, to: &str, at: u64, body: &str) -> engram_data::RecordedEffect {
@@ -512,11 +504,11 @@ fn records_that_break_the_version_list_stop_the_fold() {
         for (effect, intent) in records(&id) {
             push(&rig, effect, intent);
         }
-        let error = load(
+        let error = wait(load(
             &tenant(),
             rig.log.as_ref(),
             &common::mem::MemStates::default(),
-        );
+        ));
         assert!(
             matches!(error, Err(LoadError::Maintenance(_))),
             "{name}: {error:?}"

@@ -19,7 +19,7 @@ mod common;
 use std::collections::BTreeSet;
 
 use common::lineage::CitationState as ModelState;
-use common::mem::{Rig, applied, item_id, path, tenant, version};
+use common::mem::{Rig, applied, item_id, path, tenant, version, wait};
 use common::{Model, Outcome, SEEDS, STEPS, Vocabulary, generate};
 use engram_contract::{
     CitationState, ItemLineageResult, LineageDirection, Origin, Position, TextReadResult,
@@ -165,7 +165,15 @@ fn lineage(
     cursor: Option<&str>,
     limit: Option<u64>,
 ) -> ItemLineageResult {
-    item_lineage(&source(rig), address, direction, cursor, limit, None).unwrap()
+    wait(item_lineage(
+        &source(rig),
+        address,
+        direction,
+        cursor,
+        limit,
+        None,
+    ))
+    .unwrap()
 }
 
 fn source_states(result: &ItemLineageResult) -> Vec<(String, u64, CitationState)> {
@@ -644,14 +652,14 @@ fn a_limit_over_the_ceiling_and_a_foreign_cursor_are_refused() {
         (None, Some("sx"), engram_contract::ErrorCode::InvalidRequest),
     ] {
         for direction in [LineageDirection::Sources, LineageDirection::Derived] {
-            let error = item_lineage(
+            let error = wait(item_lineage(
                 &source(&rig),
                 &by_item(&s, None),
                 direction,
                 cursor,
                 limit,
                 None,
-            )
+            ))
             .unwrap_err();
             assert_eq!(error.code, code, "{limit:?} {cursor:?} {direction:?}");
         }
@@ -667,14 +675,14 @@ fn a_cursor_from_the_other_direction_is_refused() {
         ("s0", LineageDirection::Derived),
         ("d0/item-1", LineageDirection::Sources),
     ] {
-        let error = item_lineage(
+        let error = wait(item_lineage(
             &source(&rig),
             &by_item(&s, None),
             direction,
             Some(cursor),
             None,
             None,
-        )
+        ))
         .unwrap_err();
         assert_eq!(
             error.code,
@@ -688,27 +696,27 @@ fn a_cursor_from_the_other_direction_is_refused() {
 fn a_position_ahead_of_the_watermark_is_not_caught_up() {
     let rig = Rig::new();
     let (s, _) = derived_from_version_one(&rig);
-    let result = item_lineage(
+    let result = wait(item_lineage(
         &source(&rig),
         &by_item(&s, None),
         LineageDirection::Derived,
         None,
         None,
         Some(&Position::from(99u64)),
-    )
+    ))
     .unwrap();
     assert!(matches!(result, ItemLineageResult::NotCaughtUp { .. }));
 
     // A token equal to the watermark has been reached.
-    let reached = rig.state.read().unwrap().watermark.clone();
-    let result = item_lineage(
+    let reached = rig.state.blocking_read().watermark.clone();
+    let result = wait(item_lineage(
         &source(&rig),
         &by_item(&s, None),
         LineageDirection::Derived,
         None,
         None,
         Some(&reached),
-    )
+    ))
     .unwrap();
     assert!(
         matches!(result, ItemLineageResult::Served { .. }),
@@ -727,7 +735,7 @@ fn a_text_read_says_whether_it_is_derived_and_how_many_sources_it_cites() {
         "+",
         Some(claim("note", vec![cite(&d, 1), cite(&d, 1)])),
     ));
-    let read = read_text(&source(&rig), &Address::Path(path("d.md")), None).unwrap();
+    let read = wait(read_text(&source(&rig), &Address::Path(path("d.md")), None)).unwrap();
     let TextReadResult::Served {
         origin,
         sources_total,
@@ -739,7 +747,7 @@ fn a_text_read_says_whether_it_is_derived_and_how_many_sources_it_cites() {
     assert_eq!((origin, sources_total), (Origin::Derived, 3));
 
     applied(rig.write("d.md", "plain", None));
-    let first = read_text(&source(&rig), &by_item(&d, Some(1)), None).unwrap();
+    let first = wait(read_text(&source(&rig), &by_item(&d, Some(1)), None)).unwrap();
     let TextReadResult::Served {
         origin,
         sources_total,
@@ -753,7 +761,7 @@ fn a_text_read_says_whether_it_is_derived_and_how_many_sources_it_cites() {
         (Origin::Derived, 1),
         "version 1 keeps its provenance"
     );
-    let now = read_text(&source(&rig), &Address::Path(path("d.md")), None).unwrap();
+    let now = wait(read_text(&source(&rig), &Address::Path(path("d.md")), None)).unwrap();
     let TextReadResult::Served {
         origin,
         sources_total,
@@ -838,12 +846,20 @@ fn a_citation_whose_source_has_no_history_is_a_maintenance_error() {
     let rig = Rig::new();
     let (s, _) = derived_from_version_one(&rig);
     // The cited version 1 becomes a tombstone in the middle of the list.
-    rig.state.write().unwrap().history.get_mut(&s).unwrap().rows[0].change = Change::Deleted;
+    rig.state.blocking_write().history.get_mut(&s).unwrap().rows[0].change = Change::Deleted;
     for (address, direction) in [
         (Address::Path(path("d.md")), LineageDirection::Sources),
         (by_item(&s, None), LineageDirection::Derived),
     ] {
-        let error = item_lineage(&source(&rig), &address, direction, None, None, None).unwrap_err();
+        let error = wait(item_lineage(
+            &source(&rig),
+            &address,
+            direction,
+            None,
+            None,
+            None,
+        ))
+        .unwrap_err();
         assert_eq!(
             error.code,
             engram_contract::ErrorCode::Maintenance,
@@ -891,7 +907,7 @@ fn a_write_between_pages_neither_repeats_nor_skips_the_remaining_rows() {
     assert_eq!(seen, all[..3]);
 
     // The first citer drops out: it is overwritten without provenance.
-    let gone = rig.state.read().unwrap().items[&item_id(&seen[0].0)]
+    let gone = rig.state.blocking_read().items[&item_id(&seen[0].0)]
         .path
         .to_string();
     applied(rig.write(&gone, "plain", None));

@@ -7,7 +7,9 @@
 
 use std::collections::HashMap;
 use std::path::PathBuf;
-use std::sync::Mutex;
+use std::sync::{Arc, Mutex};
+
+use async_trait::async_trait;
 
 use engram_contract::{ItemId, Origin, Position, TenantId, Version};
 use engram_data::offset;
@@ -28,7 +30,12 @@ pub use analysis::ANALYSIS_ID;
 
 const WRITER_BUDGET_BYTES: usize = 20_000_000;
 
+#[derive(Clone)]
 pub struct TantivyIndex {
+    indexes: Arc<Indexes>,
+}
+
+struct Indexes {
     root: PathBuf,
     tenants: Mutex<HashMap<String, TenantHandle>>,
 }
@@ -43,7 +50,7 @@ struct TenantHandle {
 impl std::fmt::Debug for TantivyIndex {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("TantivyIndex")
-            .field("root", &self.root)
+            .field("root", &self.indexes.root)
             .finish_non_exhaustive()
     }
 }
@@ -51,11 +58,32 @@ impl std::fmt::Debug for TantivyIndex {
 impl TantivyIndex {
     pub fn new(root: impl Into<PathBuf>) -> Self {
         Self {
-            root: root.into(),
-            tenants: Mutex::new(HashMap::new()),
+            indexes: Arc::new(Indexes {
+                root: root.into(),
+                tenants: Mutex::new(HashMap::new()),
+            }),
         }
     }
 
+    /// Run index work on the blocking pool: tantivy reads and commits block.
+    async fn run<T: Send + 'static>(
+        &self,
+        tenant: &TenantId,
+        work: impl FnOnce(&Indexes, &TenantId) -> Result<T, IndexError> + Send + 'static,
+    ) -> Result<T, IndexError> {
+        let indexes = Arc::clone(&self.indexes);
+        let tenant = tenant.clone();
+        tokio::task::spawn_blocking(move || work(&indexes, &tenant))
+            .await
+            .unwrap_or_else(|error| {
+                Err(IndexError::Io(format!(
+                    "the index task did not finish: {error}"
+                )))
+            })
+    }
+}
+
+impl Indexes {
     fn with_tenant<T>(
         &self,
         tenant: &TenantId,
@@ -214,11 +242,64 @@ fn payload(mark: &IndexMark) -> String {
     .to_string()
 }
 
+#[async_trait]
 impl KeywordIndex for TantivyIndex {
     fn analysis(&self) -> String {
         ANALYSIS_ID.to_owned()
     }
 
+    async fn mark(&self, tenant: &TenantId) -> Result<Option<IndexMark>, IndexError> {
+        self.run(tenant, Indexes::mark).await
+    }
+
+    async fn apply(
+        &self,
+        tenant: &TenantId,
+        ops: &[IndexOp],
+        mark: &IndexMark,
+    ) -> Result<(), IndexError> {
+        let ops = ops.to_vec();
+        let mark = mark.clone();
+        self.run(tenant, move |indexes, tenant| {
+            indexes.apply(tenant, &ops, &mark)
+        })
+        .await
+    }
+
+    async fn reset(&self, tenant: &TenantId, fingerprint: &str) -> Result<(), IndexError> {
+        let fingerprint = fingerprint.to_owned();
+        self.run(tenant, move |indexes, tenant| {
+            indexes.reset(tenant, &fingerprint)
+        })
+        .await
+    }
+
+    async fn search(
+        &self,
+        tenant: &TenantId,
+        query: &KeywordQuery,
+    ) -> Result<CandidatePage, IndexError> {
+        let query = query.clone();
+        self.run(tenant, move |indexes, tenant| {
+            indexes.search(tenant, &query)
+        })
+        .await
+    }
+
+    fn spans(&self, query: &str, passage: &str) -> Vec<(u64, u64)> {
+        let wanted: Vec<String> = analysis::query_terms(query);
+        let mut found: Vec<(u64, u64)> = analysis::grams(passage)
+            .into_iter()
+            .filter(|(term, _, _)| wanted.iter().any(|want| want == term))
+            .map(|(_, start, end)| (offset::wire(start), offset::wire(end) - 1))
+            .collect();
+        found.sort_unstable();
+        found.dedup();
+        found
+    }
+}
+
+impl Indexes {
     fn mark(&self, tenant: &TenantId) -> Result<Option<IndexMark>, IndexError> {
         self.with_tenant(tenant, |handle| mark_of(&handle.index))
     }
@@ -406,18 +487,6 @@ impl KeywordIndex for TantivyIndex {
                 total: offset::wire(total),
             })
         })
-    }
-
-    fn spans(&self, query: &str, passage: &str) -> Vec<(u64, u64)> {
-        let wanted: Vec<String> = analysis::query_terms(query);
-        let mut found: Vec<(u64, u64)> = analysis::grams(passage)
-            .into_iter()
-            .filter(|(term, _, _)| wanted.iter().any(|want| want == term))
-            .map(|(_, start, end)| (offset::wire(start), offset::wire(end) - 1))
-            .collect();
-        found.sort_unstable();
-        found.dedup();
-        found
     }
 }
 

@@ -18,7 +18,10 @@
 use std::collections::BTreeMap;
 use std::num::NonZeroU64;
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Arc, Mutex, RwLock};
+use std::sync::{Arc, Mutex};
+
+use async_trait::async_trait;
+use tokio::sync::RwLock;
 
 use super::lineage::{Claim, Unit};
 use super::{Model, Op, PATHS, wire};
@@ -27,9 +30,10 @@ use engram_contract::{
 };
 use engram_data::current::CurrentState;
 use engram_data::ports::{
-    ContentError, ContentStore, Fingerprint, LogError, LogStore, StateError, StateStore, WriteLock,
+    ContentError, ContentStore, LogError, LogStore, StateError, StateStore, WriteLock,
 };
 use engram_data::record::LogRecord;
+use engram_data::seal::SealedRecord;
 use engram_data::{Committer, IdSource, load};
 use engram_kernel::{
     ActiveModel, Attribution, Batch, ByteSpan, CitationClaim, DerivationClaim, Envelope, History,
@@ -55,64 +59,112 @@ pub(crate) fn version(value: u64) -> Version {
 struct NoLock;
 impl WriteLock for NoLock {}
 
-#[derive(Default)]
-pub(crate) struct MemLog {
-    pub records: Mutex<Vec<LogRecord>>,
+/// Run a future to its end on this thread. The tests stay synchronous; only
+/// the ports are awaited.
+pub(crate) fn wait<F: Future>(future: F) -> F::Output {
+    thread_local! {
+        static RUNTIME: tokio::runtime::Runtime = tokio::runtime::Builder::new_current_thread()
+            .build()
+            .expect("a current-thread runtime builds");
+    }
+    RUNTIME.with(|runtime| runtime.block_on(future))
 }
 
-impl LogStore for MemLog {
-    fn head(&self, _tenant: &TenantId) -> Result<Position, LogError> {
-        Ok(Position::from(wire(self.records.lock().unwrap().len())))
+/// A log that keeps sealed records as it was given them.
+#[derive(Default)]
+pub(crate) struct MemLog {
+    pub sealed: Mutex<Vec<SealedRecord>>,
+}
+
+impl MemLog {
+    /// Every record, opened. A test that damaged one sees the failure here.
+    pub(crate) fn records(&self) -> Vec<LogRecord> {
+        self.sealed
+            .lock()
+            .unwrap()
+            .iter()
+            .map(|sealed| sealed.open().unwrap())
+            .collect()
     }
-    fn append(
+
+    pub(crate) fn len(&self) -> usize {
+        self.sealed.lock().unwrap().len()
+    }
+
+    /// Change the record at `index` in place, as someone editing the stored
+    /// bytes would: the record's own checksum is left as `change` leaves it.
+    pub(crate) fn tamper(&self, index: usize, change: impl FnOnce(&mut LogRecord)) {
+        let mut sealed = self.sealed.lock().unwrap();
+        let mut record: LogRecord = serde_json::from_slice(sealed[index].bytes()).unwrap();
+        change(&mut record);
+        sealed[index] = SealedRecord::headerless(serde_json::to_vec(&record).unwrap()).unwrap();
+    }
+
+    /// Append a record a test crafted, sealed as a writer would seal it.
+    pub(crate) fn push(&self, record: &LogRecord) {
+        self.sealed.lock().unwrap().push(engram_data::seal(record));
+    }
+}
+
+#[async_trait]
+impl LogStore for MemLog {
+    async fn head(&self, _tenant: &TenantId) -> Result<Position, LogError> {
+        Ok(Position::from(wire(self.sealed.lock().unwrap().len())))
+    }
+    async fn append(
         &self,
-        tenant: &TenantId,
+        _tenant: &TenantId,
         expected: Position,
-        record: &LogRecord,
+        records: &[SealedRecord],
     ) -> Result<Position, LogError> {
-        let head = self.head(tenant)?;
-        if expected.0 != head.0 || record.position != head.0 + 1 {
+        let mut sealed = self.sealed.lock().unwrap();
+        let head = wire(sealed.len());
+        let follows = records
+            .iter()
+            .zip(head + 1..)
+            .all(|(record, position)| record.position().0 == position);
+        if expected.0 != head || !follows {
             return Err(LogError::Maintenance(format!(
-                "append at {} expecting {} on a log at {}",
-                record.position, expected.0, head.0
+                "append expecting {} on a log at {head}",
+                expected.0
             )));
         }
-        self.records.lock().unwrap().push(record.clone());
-        Ok(Position::from(record.position))
+        sealed.extend_from_slice(records);
+        Ok(Position::from(wire(sealed.len())))
     }
-    fn read(
+    async fn read(
         &self,
         _tenant: &TenantId,
         from: Position,
         limit: usize,
-    ) -> Result<Vec<LogRecord>, LogError> {
+    ) -> Result<Vec<SealedRecord>, LogError> {
         Ok(self
-            .records
+            .sealed
             .lock()
             .unwrap()
             .iter()
-            .filter(|record| record.position >= from.0)
+            .filter(|record| record.position().0 >= from.0)
             .take(limit)
             .cloned()
             .collect())
     }
-    fn receipt(
+    async fn position_of(
         &self,
         _tenant: &TenantId,
         operation: &OperationId,
-    ) -> Result<Option<(Fingerprint, Receipt)>, LogError> {
+    ) -> Result<Option<Position>, LogError> {
         Ok(self
-            .records
+            .sealed
             .lock()
             .unwrap()
             .iter()
-            .find(|record| record.operation_id.as_ref() == Some(operation))
-            .map(|record| (record.fingerprint.clone(), record.receipt.clone())))
+            .find(|record| record.operation() == Some(operation))
+            .map(|record| record.position().clone()))
     }
-    fn repair_tail(&self, tenant: &TenantId) -> Result<Position, LogError> {
-        self.head(tenant)
+    async fn repair_tail(&self, tenant: &TenantId) -> Result<Position, LogError> {
+        self.head(tenant).await
     }
-    fn write_lock(&self, _tenant: &TenantId) -> Result<Box<dyn WriteLock>, LogError> {
+    async fn write_lock(&self, _tenant: &TenantId) -> Result<Box<dyn WriteLock>, LogError> {
         Ok(Box::new(NoLock))
     }
 }
@@ -133,8 +185,9 @@ pub(crate) struct MemStates {
     pub saves: AtomicU64,
 }
 
+#[async_trait]
 impl StateStore for MemStates {
-    fn load(&self, _tenant: &TenantId) -> Result<Option<CurrentState>, StateError> {
+    async fn load(&self, _tenant: &TenantId) -> Result<Option<CurrentState>, StateError> {
         match &*self.stored.lock().unwrap() {
             Stored::Nothing => Ok(None),
             Stored::Snapshot(snapshot) => Ok(Some((**snapshot).clone())),
@@ -143,7 +196,7 @@ impl StateStore for MemStates {
             )),
         }
     }
-    fn save(&self, _tenant: &TenantId, snapshot: &CurrentState) -> Result<(), StateError> {
+    async fn save(&self, _tenant: &TenantId, snapshot: &CurrentState) -> Result<(), StateError> {
         *self.stored.lock().unwrap() = Stored::Snapshot(Box::new(snapshot.clone()));
         self.saves.fetch_add(1, Ordering::SeqCst);
         Ok(())
@@ -179,27 +232,38 @@ impl MemContent {
     }
 }
 
+#[async_trait]
 impl ContentStore for MemContent {
-    fn has(&self, tenant: &TenantId, digest: &Digest, size: u64) -> Result<bool, ContentError> {
-        Ok(self.size(tenant, digest)? == Some(size))
+    async fn has(
+        &self,
+        tenant: &TenantId,
+        digest: &Digest,
+        size: u64,
+    ) -> Result<bool, ContentError> {
+        Ok(self.size(tenant, digest).await? == Some(size))
     }
-    fn put(&self, _tenant: &TenantId, digest: &Digest, bytes: &[u8]) -> Result<(), ContentError> {
+    async fn put(
+        &self,
+        _tenant: &TenantId,
+        digest: &Digest,
+        bytes: &[u8],
+    ) -> Result<(), ContentError> {
         self.sizes
             .lock()
             .unwrap()
             .insert(digest.to_string(), wire(bytes.len()));
         Ok(())
     }
-    fn size(&self, _tenant: &TenantId, digest: &Digest) -> Result<Option<u64>, ContentError> {
+    async fn size(&self, _tenant: &TenantId, digest: &Digest) -> Result<Option<u64>, ContentError> {
         Ok(self.sizes.lock().unwrap().get(digest.as_str()).copied())
     }
-    fn verify(&self, tenant: &TenantId, digest: &Digest) -> Result<(), ContentError> {
-        match self.size(tenant, digest)? {
+    async fn verify(&self, tenant: &TenantId, digest: &Digest) -> Result<(), ContentError> {
+        match self.size(tenant, digest).await? {
             Some(_) => Ok(()),
             None => Err(ContentError::Missing),
         }
     }
-    fn read_range(
+    async fn read_range(
         &self,
         _tenant: &TenantId,
         _digest: &Digest,
@@ -272,7 +336,7 @@ impl Rig {
     pub(crate) fn with_limit(sources_per_item: u64) -> Self {
         let log = Arc::new(MemLog::default());
         let states = Arc::new(MemStates::default());
-        let current = load(&tenant(), log.as_ref(), states.as_ref()).unwrap();
+        let current = wait(load(&tenant(), log.as_ref(), states.as_ref())).unwrap();
         let state = Arc::new(RwLock::new(current));
         let committer = Committer::new(
             Arc::<MemLog>::clone(&log),
@@ -309,13 +373,13 @@ impl Rig {
     }
 
     pub(crate) fn submit(&self, envelope: Envelope) -> SubmitResult {
-        self.committer.submit(
+        wait(self.committer.submit(
             &tenant(),
             None,
             &Batch {
                 envelopes: vec![envelope],
             },
-        )
+        ))
     }
 
     pub(crate) fn write(&self, at: &str, body: &str, based_on: Option<u64>) -> SubmitResult {
@@ -443,11 +507,11 @@ impl Rig {
 
     /// The state a restarted process would fold from this log alone.
     pub(crate) fn refold(&self) -> CurrentState {
-        load(&tenant(), self.log.as_ref(), &MemStates::default()).unwrap()
+        wait(load(&tenant(), self.log.as_ref(), &MemStates::default())).unwrap()
     }
 
     pub(crate) fn snapshot(&self) -> CurrentState {
-        self.state.read().unwrap().clone()
+        self.state.blocking_read().clone()
     }
 }
 

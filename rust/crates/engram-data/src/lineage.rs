@@ -131,7 +131,7 @@ enum Held {
 /// (at the address's version when one is given), the citing item and the
 /// record's aggregate state. Both pages are bounded by `limit` and resume
 /// after `cursor`.
-pub fn item_lineage(
+pub async fn item_lineage(
     source: &Source<'_>,
     address: &Address,
     direction: LineageDirection,
@@ -156,13 +156,13 @@ pub fn item_lineage(
             })
         })
         .transpose()?;
-    let located = match find(source, address, direction, at_least)? {
+    let located = match find(source, address, direction, at_least).await? {
         Ok(located) => located,
         Err(answer) => return Ok(answer),
     };
-    let derivations = provenance_of(source, &located)?;
+    let derivations = provenance_of(source, &located).await?;
 
-    let state = read_state(source)?;
+    let state = source.state.read().await;
     let rows = match direction {
         LineageDirection::Sources => Rows::Sources(source_rows(&state, &derivations)?),
         LineageDirection::Derived => Rows::Derived(derived_rows(&state, &located)?),
@@ -180,13 +180,13 @@ pub fn item_lineage(
 
 /// The version a lineage read is about, or the answer that ends the read
 /// there: not caught up, not found, or (for `sources`) deleted.
-fn find(
+async fn find(
     source: &Source<'_>,
     address: &Address,
     direction: LineageDirection,
     at_least: Option<&Position>,
 ) -> Result<Result<Target, ItemLineageResult>, ReadError> {
-    let state = read_state(source)?;
+    let state = source.state.read().await;
     if let Some(requested) = not_caught_up(&state, at_least) {
         return Ok(Err(ItemLineageResult::NotCaughtUp {
             requested,
@@ -211,27 +211,20 @@ fn find(
 /// The provenance of the located version. A past version's is in the log
 /// and is fetched without holding the state lock: committed provenance never
 /// changes.
-fn provenance_of(
+async fn provenance_of(
     source: &Source<'_>,
     located: &Target,
 ) -> Result<Vec<RecordedDerivation>, ReadError> {
     Ok(match &located.held {
         Held::Now(derivations) => derivations.clone(),
         Held::Nothing => Vec::new(),
-        Held::At(row) => match past_value(source.log, source.tenant, &located.item_id, row)? {
-            RecordedValue::Text { derivations, .. } => derivations,
-            RecordedValue::Media { .. } => Vec::new(),
-        },
+        Held::At(row) => {
+            match past_value(source.log, source.tenant, &located.item_id, row).await? {
+                RecordedValue::Text { derivations, .. } => derivations,
+                RecordedValue::Media { .. } => Vec::new(),
+            }
+        }
     })
-}
-
-fn read_state<'a>(
-    source: &'a Source<'_>,
-) -> Result<std::sync::RwLockReadGuard<'a, CurrentState>, ReadError> {
-    source
-        .state
-        .read()
-        .map_err(|_| ReadError::new(ErrorCode::Internal, "the current state lock is poisoned"))
 }
 
 struct Tombstoned {

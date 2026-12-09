@@ -14,6 +14,7 @@ pub mod ports;
 pub mod project;
 pub mod read;
 pub mod record;
+pub mod seal;
 pub mod search;
 
 pub use commit::{Committer, IdSource, UuidIds};
@@ -33,6 +34,7 @@ pub use read::{
     read_text_range, stat_media,
 };
 pub use record::{CanonicalEnvelope, CanonicalPayload, LogRecord, RecordedEffect, RecordedValue};
+pub use seal::{SealError, SealedRecord, seal};
 pub use search::{
     KeywordRequest, LiteralQuery, MAX_BACKFILL_ROUNDS, search_keyword, search_literal,
 };

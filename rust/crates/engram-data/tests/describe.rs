@@ -16,14 +16,13 @@
 
 mod common;
 
-use std::sync::{Arc, Mutex, RwLock};
+use std::sync::{Arc, Mutex};
 
-use common::mem::{MemLog, Rig, applied, tenant};
+use common::mem::{MemLog, Rig, applied, tenant, wait};
 use engram_contract::{
     AccessPath, AccessPathName, AccessPathStatus, CallerInfo, CallerVerb, DescribeResult, Position,
     ServiceInfo, ServiceLimits, TenantId, ToolSummary,
 };
-use engram_data::current::CurrentState;
 use engram_data::describe::{TOOLS_NOTE, Wiring, describe};
 use engram_data::ports::{
     CandidatePage, IndexError, IndexMark, IndexOp, KeywordIndex, KeywordQuery,
@@ -48,14 +47,15 @@ impl FakeIndex {
     }
 }
 
+#[async_trait::async_trait]
 impl KeywordIndex for FakeIndex {
     fn analysis(&self) -> String {
         "fake".to_owned()
     }
-    fn mark(&self, _tenant: &TenantId) -> Result<Option<IndexMark>, IndexError> {
+    async fn mark(&self, _tenant: &TenantId) -> Result<Option<IndexMark>, IndexError> {
         Ok(self.mark.lock().unwrap().clone())
     }
-    fn apply(
+    async fn apply(
         &self,
         _tenant: &TenantId,
         _ops: &[IndexOp],
@@ -67,14 +67,14 @@ impl KeywordIndex for FakeIndex {
         *self.mark.lock().unwrap() = Some(mark.clone());
         Ok(())
     }
-    fn reset(&self, _tenant: &TenantId, fingerprint: &str) -> Result<(), IndexError> {
+    async fn reset(&self, _tenant: &TenantId, fingerprint: &str) -> Result<(), IndexError> {
         *self.mark.lock().unwrap() = Some(IndexMark {
             watermark: Position::from(0u64),
             fingerprint: fingerprint.to_owned(),
         });
         Ok(())
     }
-    fn search(
+    async fn search(
         &self,
         _tenant: &TenantId,
         _query: &KeywordQuery,
@@ -155,7 +155,7 @@ fn ask(
         keyword,
         content_base,
     };
-    describe(&source, &caller(), &wiring, &tools(), at_least)
+    wait(describe(&source, &caller(), &wiring, &tools(), at_least))
 }
 
 fn paths(result: DescribeResult) -> Vec<AccessPath> {
@@ -182,10 +182,10 @@ fn keyword_of(rig: &Rig, projector: &Projector) -> AccessPath {
 /// Three failed advances in a row: the projector's degraded line.
 fn strike(projector: &Projector, index: &FakeIndex, log: &MemLog, times: usize) {
     *index.failing.lock().unwrap() = true;
-    let head = Position::from(u64::try_from(log.records.lock().unwrap().len()).unwrap());
+    let head = Position::from(u64::try_from(log.len()).unwrap());
     for _ in 0..times {
         assert!(
-            projector.after_commit(&tenant(), log, &head).is_some(),
+            wait(projector.after_commit(&tenant(), log, &head)).is_some(),
             "a failed advance is a warning"
         );
     }
@@ -385,7 +385,7 @@ fn the_keyword_status_is_the_answer_readiness_gives_a_search() {
     let projector = Projector::new(Arc::<FakeIndex>::clone(&index));
     let mut seen = Vec::new();
     let mut check = |label: &str| {
-        let decided = readiness(&projector, &store.snapshot(), &tenant());
+        let decided = wait(readiness(&projector, &store.snapshot(), &tenant()));
         let expected = match decided {
             Ok(Readiness::Ready) => AccessPathStatus::Ready,
             Ok(Readiness::Stale) => AccessPathStatus::Stale,
@@ -411,7 +411,7 @@ fn the_keyword_status_is_the_answer_readiness_gives_a_search() {
     );
 }
 
-// --- the position gate and a broken state ----------------------------------
+// --- the position gate -------------------------------------------------------
 
 #[test]
 fn a_view_not_reached_yet_is_not_caught_up() {
@@ -429,31 +429,4 @@ fn a_view_not_reached_yet_is_not_caught_up() {
         ask(&store, None, Some(CONTENT), Some(&Position::from(2u64))).unwrap(),
         DescribeResult::Served { .. }
     ));
-}
-
-#[test]
-fn an_unreadable_state_fails_whole_as_maintenance() {
-    let state = Arc::new(RwLock::new(CurrentState::default()));
-    let poisoned = Arc::clone(&state);
-    let _ = std::thread::spawn(move || {
-        let _guard = poisoned.write().unwrap();
-        panic!("poison the lock");
-    })
-    .join();
-    let tenant = tenant();
-    let log = MemLog::default();
-    let source = Source {
-        tenant: &tenant,
-        state: &state,
-        log: &log,
-    };
-    let (service, limits) = (service(), limits());
-    let wiring = Wiring {
-        service: &service,
-        limits: &limits,
-        keyword: None,
-        content_base: Some(CONTENT),
-    };
-    let error = describe(&source, &caller(), &wiring, &tools(), None).unwrap_err();
-    assert_eq!(error.code.to_string(), "maintenance");
 }

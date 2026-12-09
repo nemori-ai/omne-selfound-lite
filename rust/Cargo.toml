@@ -34,6 +34,8 @@ engram-boundary = { path = "crates/engram-boundary" }
 engram-mcp = { path = "crates/engram-mcp" }
 rmcp = { version = "3.12.1", features = ["transport-streamable-http-server"] }
 axum = "0.8.9"
+async-trait = "0.1"
+tokio = "1"
 
 # The lint table is BeautifulRust's, in its application profile: the six entries
 # that only fit a library with outside users are left out (missing_docs,

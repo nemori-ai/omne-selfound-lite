@@ -7,7 +7,7 @@
 //! already held: it is answered as unchanged before anything is written.
 
 use std::collections::HashMap;
-use std::sync::{Arc, RwLock};
+use std::sync::Arc;
 
 use engram_contract::{
     ItemId, OperationId, Path, Position, Receipt, SubmitResult, TenantId, Version,
@@ -19,13 +19,15 @@ use engram_kernel::{
 };
 
 use crate::current::{Change, CurrentState};
-use crate::ports::{ContentError, ContentStore, LogStore, StateStore};
+use crate::ports::{ContentError, ContentStore, LogError, LogStore, StateStore};
 use crate::project::Projector;
 use crate::read::{current_value, past_value};
 use crate::record::{
     AttributionRecord, LogRecord, RecordedDerivation, RecordedEffect, RecordedValue,
     canonical_batch, fingerprint,
 };
+use crate::seal::{read_opened, seal};
+use tokio::sync::RwLock;
 
 /// Mints the item ids the kernel refuses to invent.
 pub trait IdSource: Send + Sync {
@@ -91,7 +93,7 @@ impl Committer {
         self.ids.item_id()
     }
 
-    pub fn submit(
+    pub async fn submit(
         &self,
         tenant: &TenantId,
         operation: Option<OperationId>,
@@ -105,7 +107,7 @@ impl Committer {
         }
 
         let request = fingerprint(&batch.envelopes);
-        let guard = match self.log.write_lock(tenant) {
+        let guard = match self.log.write_lock(tenant).await {
             Ok(guard) => guard,
             Err(error) => {
                 return SubmitResult::NotServable {
@@ -115,7 +117,7 @@ impl Committer {
             }
         };
 
-        let head = match self.log.repair_tail(tenant) {
+        let head = match self.log.repair_tail(tenant).await {
             Ok(head) => head,
             Err(error) => {
                 return SubmitResult::NotServable {
@@ -126,25 +128,21 @@ impl Committer {
         };
 
         if let Some(operation) = &operation
-            && let Some(answered) = self.answered_before(tenant, operation, &request)
+            && let Some(answered) = self.answered_before(tenant, operation, &request).await
         {
             return answered;
         }
 
-        if let Some(violation) = self.verify_content(tenant, batch) {
+        if let Some(violation) = self.verify_content(tenant, batch).await {
             return SubmitResult::Rejected {
                 violations: vec![violation],
             };
         }
 
-        let Ok(state) = self.state.read() else {
-            return SubmitResult::NotServable {
-                code: engram_contract::ErrorCode::Internal,
-                message: "the current state lock is poisoned".to_owned(),
-            };
+        let verdict = {
+            let state = self.state.read().await;
+            self.decide(tenant, batch, &state).await
         };
-        let verdict = self.decide(tenant, batch, &state);
-        drop(state);
 
         let (effects, settled, violations) = match verdict {
             Verdict::Accept {
@@ -183,26 +181,18 @@ impl Committer {
             warnings: Vec::new(),
         };
 
-        let record = sealed_record(request, batch, &effects, &receipt);
+        let record = record_of(request, batch, &effects, &receipt);
 
-        if let Err(error) = self.log.append(tenant, head, &record) {
+        if let Err(error) = self.log.append(tenant, head, &[seal(&record)]).await {
             return SubmitResult::NotServable {
                 code: engram_contract::ErrorCode::Maintenance,
                 message: format!("cannot append the record: {error:?}"),
             };
         }
 
-        {
-            let Ok(mut state) = self.state.write() else {
-                return SubmitResult::NotServable {
-                    code: engram_contract::ErrorCode::Internal,
-                    message: "the current state lock is poisoned".to_owned(),
-                };
-            };
-            state.apply(&record);
-        }
+        self.state.write().await.apply(&record);
 
-        receipt.warnings = self.derive_after_commit(tenant, &position);
+        receipt.warnings = self.derive_after_commit(tenant, &position).await;
 
         let _ = &guard;
         SubmitResult::Applied { receipt }
@@ -210,7 +200,7 @@ impl Committer {
 
     /// The kernel's verdict on a batch, every need answered from committed
     /// state: the current state, and the log for older versions.
-    fn decide(&self, tenant: &TenantId, batch: &Batch, state: &CurrentState) -> Verdict {
+    async fn decide(&self, tenant: &TenantId, batch: &Batch, state: &CurrentState) -> Verdict {
         let committed = Committed {
             state,
             log: self.log.as_ref(),
@@ -224,7 +214,7 @@ impl Committer {
                     let supplied = match needs.first() {
                         Some(Need::ItemByPath { path, .. }) => committed.at_path(path),
                         Some(Need::ItemVersion { item_id, version }) => {
-                            committed.at_version(item_id, version)
+                            committed.at_version(item_id, version).await
                         }
                         None => Supplied::Missing,
                     };
@@ -238,16 +228,18 @@ impl Committer {
     /// What an operation id that is already on the books answers: the recorded
     /// receipt for the same request, a conflict for another. `None` when the
     /// id is new.
-    fn answered_before(
+    async fn answered_before(
         &self,
         tenant: &TenantId,
         operation: &OperationId,
         request: &str,
     ) -> Option<SubmitResult> {
-        match self.log.receipt(tenant, operation) {
-            Ok(Some((recorded, receipt))) => {
-                if recorded == request {
-                    return Some(SubmitResult::Replayed { receipt });
+        match self.recorded(tenant, operation).await {
+            Ok(Some(record)) => {
+                if record.fingerprint == request {
+                    return Some(SubmitResult::Replayed {
+                        receipt: record.receipt,
+                    });
                 }
                 let mut details = HashMap::new();
                 details.insert("operation_id".to_owned(), operation.to_string());
@@ -265,19 +257,46 @@ impl Committer {
         }
     }
 
+    /// The record an operation id is on the books under: the log says where
+    /// it sits, and the record there must carry this id.
+    async fn recorded(
+        &self,
+        tenant: &TenantId,
+        operation: &OperationId,
+    ) -> Result<Option<LogRecord>, LogError> {
+        let Some(position) = self.log.position_of(tenant, operation).await? else {
+            return Ok(None);
+        };
+        let at = position.0;
+        let record = read_opened(self.log.as_ref(), tenant, position, 1)
+            .await?
+            .into_iter()
+            .next()
+            .filter(|record| record.operation_id.as_ref() == Some(operation))
+            .ok_or_else(|| {
+                LogError::Maintenance(format!(
+                    "the record at {at} does not carry the operation id it is indexed under"
+                ))
+            })?;
+        Ok(Some(record))
+    }
+
     /// Bring the derived stores up to a record that is already durable: save
     /// the snapshot and advance the index. A failure is a warning on the
     /// receipt, never a failed write.
-    fn derive_after_commit(&self, tenant: &TenantId, position: &Position) -> Vec<Warning> {
+    async fn derive_after_commit(&self, tenant: &TenantId, position: &Position) -> Vec<Warning> {
         let mut warnings = Vec::new();
-        if let Err(error) = self.states.save(tenant, &self.snapshot()) {
+        let snapshot = self.state.read().await.clone();
+        if let Err(error) = self.states.save(tenant, &snapshot).await {
             warnings.push(Warning {
                 code: WarningCode::try_from("snapshot_stale").expect("the code is non-empty"),
                 message: format!("the current state was not saved: {error:?}"),
             });
         }
         if let Some(projector) = &self.projector
-            && let Some(warning) = projector.after_commit(tenant, self.log.as_ref(), position)
+            && let Some(warning) = projector
+                .after_commit(tenant, self.log.as_ref(), position)
+                .await
         {
             warnings.push(warning);
         }
@@ -286,7 +305,7 @@ impl Committer {
 
     /// Media bytes must already be stored and must match their digest before
     /// the decision runs.
-    fn verify_content(&self, tenant: &TenantId, batch: &Batch) -> Option<WireViolation> {
+    async fn verify_content(&self, tenant: &TenantId, batch: &Batch) -> Option<WireViolation> {
         for envelope in &batch.envelopes {
             let engram_kernel::Payload::Media { digest, size, .. } = &envelope.payload else {
                 continue;
@@ -296,7 +315,7 @@ impl Committer {
                 message: message.to_owned(),
                 path: Some(envelope.path.clone()),
             };
-            match self.content.size(tenant, digest) {
+            match self.content.size(tenant, digest).await {
                 Ok(None) => {
                     return Some(violation(
                         engram_contract::ErrorCode::ContentMissing,
@@ -312,7 +331,7 @@ impl Committer {
                 Ok(Some(_)) => {}
                 Err(error) => return Some(io_violation(envelope, &error)),
             }
-            match self.content.verify(tenant, digest) {
+            match self.content.verify(tenant, digest).await {
                 Ok(()) => {}
                 Err(ContentError::Corrupt(detail)) => {
                     return Some(violation(
@@ -325,23 +344,11 @@ impl Committer {
         }
         None
     }
-
-    fn snapshot(&self) -> CurrentState {
-        match self.state.read() {
-            Ok(state) => state.clone(),
-            Err(_) => CurrentState::default(),
-        }
-    }
 }
 
 /// The log record of an accepted batch, with its checksum filled in. The
 /// receipt inside it is the one issued before any warning could be known.
-fn sealed_record(
-    request: String,
-    batch: &Batch,
-    effects: &[AtomicOp],
-    receipt: &Receipt,
-) -> LogRecord {
+fn record_of(request: String, batch: &Batch, effects: &[AtomicOp], receipt: &Receipt) -> LogRecord {
     let mut record = LogRecord {
         position: receipt.position.0,
         operation_id: receipt.operation_id.clone(),
@@ -410,7 +417,7 @@ impl Committed<'_> {
     /// version and a tombstone are all "no value". The current version comes
     /// from the current state; an older one from the log at the position its
     /// row names, and a log that cannot produce it is a store failure.
-    fn at_version(&self, item_id: &ItemId, version: &Version) -> Supplied {
+    async fn at_version(&self, item_id: &ItemId, version: &Version) -> Supplied {
         let row = self.state.history.get(item_id).and_then(|history| {
             history
                 .rows
@@ -425,7 +432,7 @@ impl Committed<'_> {
         }
         let value = match self.state.items.get(item_id) {
             Some(item) if item.version.get() == version.get() => current_value(item),
-            _ => past_value(self.log, self.tenant, item_id, row),
+            _ => past_value(self.log, self.tenant, item_id, row).await,
         };
         match value {
             Ok(value) => match kernel_value(&value) {

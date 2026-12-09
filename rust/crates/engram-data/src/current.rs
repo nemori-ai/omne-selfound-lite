@@ -15,10 +15,11 @@ use engram_contract::{ItemId, OperationId, Path, Position, Receipt, Version};
 use serde::{Deserialize, Serialize};
 
 use crate::offset;
-use crate::ports::{LoadError, LogStore, StateError, StateStore};
+use crate::ports::{LoadError, LogError, LogStore, StateError, StateStore};
 use crate::record::{
     AttributionRecord, LogRecord, RecordedDerivation, RecordedEffect, RecordedValue,
 };
+use crate::seal::read_opened;
 
 /// The snapshot format. 2 added the version list, 3 the provenance of each
 /// current text and the index of who cites whom; a snapshot of any other
@@ -402,13 +403,13 @@ fn version_row(
 /// written in another format or does not parse, is discarded and the state
 /// is folded again from position 1. Only a snapshot that claims to be ahead
 /// of the log stops the load: that is a lost log tail, not a stale cache.
-pub fn load(
+pub async fn load(
     tenant: &engram_contract::TenantId,
     log: &dyn LogStore,
     states: &dyn StateStore,
 ) -> Result<CurrentState, LoadError> {
-    let head = log.repair_tail(tenant).map_err(LoadError::Log)?;
-    let mut state = match states.load(tenant) {
+    let head = log.repair_tail(tenant).await.map_err(LoadError::Log)?;
+    let mut state = match states.load(tenant).await {
         Ok(Some(snapshot)) if snapshot.format == STATE_FORMAT => snapshot,
         Ok(_) | Err(StateError::Corrupt(_)) => CurrentState::default(),
         Err(error @ StateError::Io(_)) => return Err(LoadError::State(error)),
@@ -421,26 +422,20 @@ pub fn load(
     }
     let mut from = state.watermark.0 + 1;
     while from <= head.0 {
-        let records = log
-            .read(tenant, Position::from(from), CATCH_UP_PAGE)
-            .map_err(LoadError::Log)?;
+        let records = read_opened(log, tenant, Position::from(from), CATCH_UP_PAGE)
+            .await
+            .map_err(|error| match error {
+                LogError::Corrupt(detail) | LogError::Maintenance(detail) => {
+                    LoadError::Maintenance(detail)
+                }
+                io @ LogError::Io(_) => LoadError::Log(io),
+            })?;
         if records.is_empty() {
             return Err(LoadError::Maintenance(format!(
                 "the log has a hole at position {from}"
             )));
         }
         for record in records {
-            if record.position != from {
-                return Err(LoadError::Maintenance(format!(
-                    "expected position {from}, found {}",
-                    record.position
-                )));
-            }
-            if !record.checksum_matches() {
-                return Err(LoadError::Maintenance(format!(
-                    "record {from} fails its checksum"
-                )));
-            }
             if let Some(reason) = state.refuses(&record) {
                 return Err(LoadError::Maintenance(reason));
             }
@@ -448,6 +443,9 @@ pub fn load(
             from += 1;
         }
     }
-    states.save(tenant, &state).map_err(LoadError::State)?;
+    states
+        .save(tenant, &state)
+        .await
+        .map_err(LoadError::State)?;
     Ok(state)
 }

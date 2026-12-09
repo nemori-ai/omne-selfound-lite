@@ -17,6 +17,7 @@ use crate::offset;
 use crate::passage::passages;
 use crate::ports::{IndexError, IndexMark, IndexOp, KeywordIndex, LogStore, PassageDoc};
 use crate::record::{RecordedEffect, RecordedValue};
+use crate::seal::read_opened;
 
 /// The prefix of the fingerprint the projector writes; the analysis id comes
 /// from the backend.
@@ -60,8 +61,8 @@ impl Projector {
         self.failures.load(Ordering::SeqCst)
     }
 
-    pub fn mark(&self, tenant: &TenantId) -> Result<Option<IndexMark>, IndexError> {
-        self.index.mark(tenant)
+    pub async fn mark(&self, tenant: &TenantId) -> Result<Option<IndexMark>, IndexError> {
+        self.index.mark(tenant).await
     }
 
     pub fn index(&self) -> &Arc<dyn KeywordIndex> {
@@ -69,30 +70,30 @@ impl Projector {
     }
 
     /// Leave an empty index under this projector's fingerprint.
-    pub fn reset(&self, tenant: &TenantId) -> Result<(), IndexError> {
-        self.index.reset(tenant, &self.fingerprint)
+    pub async fn reset(&self, tenant: &TenantId) -> Result<(), IndexError> {
+        self.index.reset(tenant, &self.fingerprint).await
     }
 
     /// Advance the index to `head`. Rebuilds it when the mark does not belong
     /// to this fingerprint, is ahead of the log, or cannot be read.
-    pub fn project(
+    pub async fn project(
         &self,
         tenant: &TenantId,
         log: &dyn LogStore,
         head: &Position,
     ) -> Result<(), IndexError> {
-        let mut mark = self.index.mark(tenant)?;
+        let mut mark = self.index.mark(tenant).await?;
         let usable = mark
             .as_ref()
             .is_some_and(|mark| mark.fingerprint == self.fingerprint && mark.watermark.0 <= head.0);
         if !usable {
-            self.index.reset(tenant, &self.fingerprint)?;
+            self.index.reset(tenant, &self.fingerprint).await?;
             mark = None;
         }
         let mut from = mark.map_or(0, |mark| mark.watermark.0);
         while from < head.0 {
-            let records = log
-                .read(tenant, Position::from(from), PROJECT_BATCH)
+            let records = read_opened(log, tenant, Position::from(from), PROJECT_BATCH)
+                .await
                 .map_err(|error| IndexError::Io(format!("{error:?}")))?;
             if records.is_empty() {
                 break;
@@ -107,7 +108,7 @@ impl Projector {
                 watermark: Position::from(last),
                 fingerprint: self.fingerprint.clone(),
             };
-            self.index.apply(tenant, &ops, &mark)?;
+            self.index.apply(tenant, &ops, &mark).await?;
             from = last;
         }
         Ok(())
@@ -115,13 +116,13 @@ impl Projector {
 
     /// Advance after a committed write. A failure becomes a warning and a
     /// counted strike; it never undoes the write.
-    pub fn after_commit(
+    pub async fn after_commit(
         &self,
         tenant: &TenantId,
         log: &dyn LogStore,
         head: &Position,
     ) -> Option<Warning> {
-        match self.project(tenant, log, head) {
+        match self.project(tenant, log, head).await {
             Ok(()) => {
                 self.failures.store(0, Ordering::SeqCst);
                 None
@@ -200,7 +201,7 @@ impl From<Readiness> for engram_contract::CoverageReadiness {
 }
 
 /// The admission decision for a keyword search, before any candidate is read.
-pub fn readiness(
+pub async fn readiness(
     projector: &Projector,
     state: &CurrentState,
     tenant: &TenantId,
@@ -210,7 +211,7 @@ pub fn readiness(
             "the keyword index is degraded after repeated failures".to_owned(),
         ));
     }
-    let caught_up = match projector.mark(tenant)? {
+    let caught_up = match projector.mark(tenant).await? {
         Some(mark) => mark.watermark.0 >= state.watermark.0 && projector.failures() == 0,
         None => state.watermark.0 == 0 && projector.failures() == 0,
     };

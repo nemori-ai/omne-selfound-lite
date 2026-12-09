@@ -16,7 +16,7 @@ engram-store-fs.workspace = true
 axum.workspace = true
 rmcp = { workspace = true }
 serde_json.workspace = true
-tokio = { version = "1", features = ["rt-multi-thread", "macros", "net", "signal"] }
+tokio = { workspace = true, features = ["rt-multi-thread", "macros", "net", "signal", "sync"] }
 
 [lints]
 workspace = true

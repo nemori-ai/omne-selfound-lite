@@ -6,7 +6,7 @@
 //! contract's own result JSON: no shape is invented here.
 
 use std::collections::BTreeMap;
-use std::sync::{Arc, RwLock};
+use std::sync::Arc;
 
 use engram_boundary::{BoundaryError, Principal, Tokens, Verb, authorize};
 use engram_contract::{
@@ -34,6 +34,7 @@ use rmcp::model::{
 };
 use rmcp::{RoleServer, ServerHandler};
 use serde_json::{Value, json};
+use tokio::sync::RwLock;
 
 /// One tenant's services. A committer is tenant-scoped by construction.
 pub struct TenantRuntime {
@@ -154,7 +155,7 @@ impl EngramMcp {
             .collect()
     }
 
-    fn dispatch(
+    async fn dispatch(
         &self,
         principal: &Principal,
         tool: &str,
@@ -174,14 +175,14 @@ impl EngramMcp {
         match verb {
             Verb::Write => {
                 let write = write_of(tool, arguments)?;
-                commit_one(&runtime, &tenant, &principal.subject, tool, write)
+                commit_one(&runtime, &tenant, &principal.subject, tool, write).await
             }
-            Verb::Read => self.read(&runtime, principal, tool, arguments),
+            Verb::Read => self.read(&runtime, principal, tool, arguments).await,
         }
     }
 
     /// Answer one read tool from the tenant's committed state.
-    fn read(
+    async fn read(
         &self,
         runtime: &TenantRuntime,
         principal: &Principal,
@@ -197,38 +198,47 @@ impl EngramMcp {
         match tool {
             "text_read" => {
                 let request: TextReadRequest = parse(arguments)?;
-                answered(read_text_range(
-                    &source,
-                    &address(request.path, request.item_id, request.version)?,
-                    request.start,
-                    request.end,
-                    request.at_least.as_ref(),
-                ))
+                answered(
+                    read_text_range(
+                        &source,
+                        &address(request.path, request.item_id, request.version)?,
+                        request.start,
+                        request.end,
+                        request.at_least.as_ref(),
+                    )
+                    .await,
+                )
             }
-            "search" => search(runtime, tenant, &parse(arguments)?),
+            "search" => search(runtime, tenant, &parse(arguments)?).await,
             "media_stat" => {
                 let request: MediaStatRequest = parse(arguments)?;
-                answered(stat_media(
-                    &source,
-                    &address(request.path, request.item_id, request.version)?,
-                    request.at_least.as_ref(),
-                ))
+                answered(
+                    stat_media(
+                        &source,
+                        &address(request.path, request.item_id, request.version)?,
+                        request.at_least.as_ref(),
+                    )
+                    .await,
+                )
             }
             "media_read" => {
                 let request: MediaRangeRequest = parse(arguments)?;
-                answered(read_media_range(
-                    &source,
-                    &address(request.path, request.item_id, request.version)?,
-                    request.start,
-                    request.end,
-                    request.at_least.as_ref(),
-                    &self.runtime.content_base,
-                    self.runtime.range_limit,
-                ))
+                answered(
+                    read_media_range(
+                        &source,
+                        &address(request.path, request.item_id, request.version)?,
+                        request.start,
+                        request.end,
+                        request.at_least.as_ref(),
+                        &self.runtime.content_base,
+                        self.runtime.range_limit,
+                    )
+                    .await,
+                )
             }
             "item_list" => {
                 let request: ItemListRequest = parse(arguments)?;
-                let state = current(runtime)?;
+                let state = runtime.state.read().await;
                 answered(list_items(
                     &state,
                     request
@@ -236,10 +246,7 @@ impl EngramMcp {
                         .as_ref()
                         .map_or_default(|prefix| String::from(prefix.clone()))
                         .as_str(),
-                    request.kind.map(|kind| match kind {
-                        engram_contract::ItemListRequestKind::Text => engram_data::ItemKind::Text,
-                        engram_contract::ItemListRequestKind::Media => engram_data::ItemKind::Media,
-                    }),
+                    request.kind.map(kind_filter),
                     request.cursor.as_ref(),
                     request.limit.map(std::num::NonZero::get),
                     request.at_least.as_ref(),
@@ -247,7 +254,7 @@ impl EngramMcp {
             }
             "item_history" => {
                 let request: ItemHistoryRequest = parse(arguments)?;
-                let state = current(runtime)?;
+                let state = runtime.state.read().await;
                 answered(list_versions(
                     &state,
                     &address(request.path, request.item_id, None)?,
@@ -258,18 +265,24 @@ impl EngramMcp {
             }
             "item_lineage" => {
                 let request: ItemLineageRequest = parse(arguments)?;
-                answered(item_lineage(
-                    &source,
-                    &address(request.path, request.item_id, request.version)?,
-                    request.direction,
-                    request.cursor.as_deref(),
-                    request.limit.map(std::num::NonZero::get),
-                    request.at_least.as_ref(),
-                ))
+                answered(
+                    item_lineage(
+                        &source,
+                        &address(request.path, request.item_id, request.version)?,
+                        request.direction,
+                        request.cursor.as_deref(),
+                        request.limit.map(std::num::NonZero::get),
+                        request.at_least.as_ref(),
+                    )
+                    .await,
+                )
             }
             "describe" => {
                 let request: DescribeRequest = parse(arguments)?;
-                answered(self.describe(runtime, principal, &source, request.at_least.as_ref()))
+                answered(
+                    self.describe(runtime, principal, &source, request.at_least.as_ref())
+                        .await,
+                )
             }
             other => Err(unknown_tool(other)),
         }
@@ -278,7 +291,7 @@ impl EngramMcp {
     /// The self-description, from what this process actually assembled: the
     /// committer's limits, the tenant's projector, the content endpoint and
     /// the very tool list `tools/list` serves.
-    fn describe(
+    async fn describe(
         &self,
         runtime: &TenantRuntime,
         principal: &Principal,
@@ -324,7 +337,15 @@ impl EngramMcp {
                 summary: first_sentence(tool.description.as_deref().unwrap_or_default()).to_owned(),
             })
             .collect();
-        describe(source, &caller, &wiring, &tools, at_least)
+        describe(source, &caller, &wiring, &tools, at_least).await
+    }
+}
+
+/// The kind an `item_list` request filters by, as the read face names it.
+fn kind_filter(kind: engram_contract::ItemListRequestKind) -> engram_data::ItemKind {
+    match kind {
+        engram_contract::ItemListRequestKind::Text => engram_data::ItemKind::Text,
+        engram_contract::ItemListRequestKind::Media => engram_data::ItemKind::Media,
     }
 }
 
@@ -340,16 +361,6 @@ fn answered<T: serde::Serialize>(result: Result<T, ReadError>) -> Result<Value, 
     result
         .map(|served| to_value(&served))
         .map_err(|error| BoundaryError::Named(error.code, error.message))
-}
-
-/// The tenant's committed state, read-locked.
-fn current(
-    runtime: &TenantRuntime,
-) -> Result<std::sync::RwLockReadGuard<'_, CurrentState>, BoundaryError> {
-    runtime
-        .state
-        .read()
-        .map_err(|_| BoundaryError::InvalidRequest("the current state lock is poisoned".to_owned()))
 }
 
 fn unknown_tool(tool: &str) -> BoundaryError {
@@ -473,7 +484,7 @@ fn write_of(tool: &str, arguments: Value) -> Result<Write, BoundaryError> {
 }
 
 /// Run one search in the mode the request names; keyword is the default.
-fn search(
+async fn search(
     runtime: &TenantRuntime,
     tenant: &engram_contract::TenantId,
     request: &SearchRequest,
@@ -485,7 +496,7 @@ fn search(
         ));
     }
     let limit = request.limit.map_or(10, std::num::NonZero::get);
-    let state = current(runtime)?;
+    let state = runtime.state.read().await;
     let result = match mode {
         SearchRequestMode::Literal => search_literal(
             &state,
@@ -519,6 +530,7 @@ fn search(
                 },
                 request.at_least.as_ref(),
             )
+            .await
         }
     };
     answered(result)
@@ -566,7 +578,7 @@ struct Write {
 
 /// Frame a write as a one-envelope batch and hand it to the tenant's commit
 /// coordinator. The coordinator's answer travels back unchanged.
-fn commit_one(
+async fn commit_one(
     runtime: &TenantRuntime,
     tenant: &engram_contract::TenantId,
     subject: &str,
@@ -582,13 +594,16 @@ fn commit_one(
         based_on: write.based_on,
         attribution: attribution(subject, tool),
     };
-    let result = runtime.committer.submit(
-        tenant,
-        write.operation_id,
-        &Batch {
-            envelopes: vec![envelope],
-        },
-    );
+    let result = runtime
+        .committer
+        .submit(
+            tenant,
+            write.operation_id,
+            &Batch {
+                envelopes: vec![envelope],
+            },
+        )
+        .await;
     Ok(to_value(&result))
 }
 
@@ -619,6 +634,7 @@ impl ServerHandler for EngramMcp {
             .with_instructions(INSTRUCTIONS)
     }
 
+    // Listing reads nothing, so the answer is ready at once.
     fn list_tools(
         &self,
         _request: Option<PaginatedRequestParams>,
@@ -632,21 +648,22 @@ impl ServerHandler for EngramMcp {
 
     // A refusal is a tool result the caller can read, so the protocol-level
     // answer is always `Ok`.
-    fn call_tool(
+    async fn call_tool(
         &self,
         request: CallToolRequestParams,
         context: rmcp::service::RequestContext<RoleServer>,
-    ) -> impl Future<Output = Result<CallToolResponse, ErrorData>> {
+    ) -> Result<CallToolResponse, ErrorData> {
         let arguments = Value::Object(request.arguments.unwrap_or_default());
-        let outcome = self
-            .principal(&context)
-            .and_then(|principal| self.dispatch(&principal, &request.name, arguments));
-        std::future::ready(Ok(match outcome {
+        let outcome = match self.principal(&context) {
+            Ok(principal) => self.dispatch(&principal, &request.name, arguments).await,
+            Err(error) => Err(error),
+        };
+        Ok(match outcome {
             Ok(result) => {
                 CallToolResult::success(vec![ContentBlock::text(result.to_string())]).into()
             }
             Err(error) => tool_error(&error),
-        }))
+        })
     }
 }
 

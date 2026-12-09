@@ -6,10 +6,12 @@ client: no in-process shortcuts, no fakes.
 
 from __future__ import annotations
 
+import hashlib
 import http.client
 import json
 import os
 import pathlib
+import re
 import subprocess
 
 REPO = pathlib.Path(__file__).resolve().parents[2]
@@ -179,3 +181,41 @@ class Mcp:
         is_error, payload = self.call_raw(name, arguments)
         assert not is_error, f"{name} refused: {payload}"
         return payload
+
+
+# --- data directories earlier programs wrote ----------------------------------
+
+FIXTURES = REPO / "tests" / "e2e" / "fixtures"
+# Each holds `data/` as its program left it, `reads.json` (every read that
+# program's successor answered on it) and `digests.json` (its logs' digests).
+OLD_DIRECTORIES = ["third-slice-data", "fifth-slice-data"]
+
+_DAEMON_ADDRESS = re.compile(r"http://127\.0\.0\.1:\d+")
+
+
+def without_address(reply: dict) -> dict:
+    """A reply with the daemon's own address taken out: the port is new on every start."""
+    return json.loads(_DAEMON_ADDRESS.sub("http://daemon", json.dumps(reply)))
+
+
+def log_digests(data: pathlib.Path) -> dict[str, str]:
+    """SHA-256 of each tenant's log file under a data directory."""
+    return {
+        tenant.name: hashlib.sha256((tenant / "log.jsonl").read_bytes()).hexdigest()
+        for tenant in sorted(data.iterdir())
+        if (tenant / "log.jsonl").exists()
+    }
+
+
+def replay_recorded_reads(address: str, reads: list[dict]) -> list[str]:
+    """Issue every recorded read again; one line per answer that differs."""
+    clients: dict[str, Mcp] = {}
+    differences = []
+    for read in reads:
+        token = read["token"]
+        if token not in clients:
+            clients[token] = Mcp(address, token)
+        is_error, reply = clients[token].call_raw(read["tool"], read["arguments"])
+        if is_error != read["is_error"] or without_address(reply) != without_address(read["reply"]):
+            differences.append(f"{read['tool']} {json.dumps(read['arguments'], sort_keys=True)}")
+    return differences

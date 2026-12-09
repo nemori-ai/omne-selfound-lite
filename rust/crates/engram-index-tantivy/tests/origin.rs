@@ -18,6 +18,17 @@ use engram_contract::{ItemId, Origin, Path, Position, TenantId, Version};
 use engram_data::{IndexMark, IndexOp, KeywordIndex, KeywordQuery, PassageDoc};
 use engram_index_tantivy::TantivyIndex;
 
+/// Run a future to its end on this thread. The tests stay synchronous; only
+/// the ports are awaited.
+fn wait<F: Future>(future: F) -> F::Output {
+    thread_local! {
+        static RUNTIME: tokio::runtime::Runtime = tokio::runtime::Builder::new_current_thread()
+            .build()
+            .expect("a current-thread runtime builds");
+    }
+    RUNTIME.with(|runtime| runtime.block_on(future))
+}
+
 fn tenant() -> TenantId {
     TenantId::try_from("tenant-a").unwrap()
 }
@@ -56,16 +67,14 @@ fn query(text: &str, origin: Option<Origin>, limit: u64) -> KeywordQuery {
 
 fn totals(index: &TantivyIndex, text: &str, limit: u64) -> [u64; 3] {
     [None, Some(Origin::Original), Some(Origin::Derived)].map(|origin| {
-        index
-            .search(&tenant(), &query(text, origin, limit))
+        wait(index.search(&tenant(), &query(text, origin, limit)))
             .unwrap()
             .total
     })
 }
 
 fn ids(index: &TantivyIndex, text: &str, origin: Option<Origin>) -> Vec<String> {
-    let mut found: Vec<String> = index
-        .search(&tenant(), &query(text, origin, 100))
+    let mut found: Vec<String> = wait(index.search(&tenant(), &query(text, origin, 100)))
         .unwrap()
         .candidates
         .into_iter()
@@ -86,7 +95,7 @@ fn mixed(directory: &FsPath) -> TantivyIndex {
         op("d2", "harbor transcript", Origin::Derived),
         op("o4", "no match here", Origin::Original),
     ];
-    index.apply(&tenant(), &ops, &mark(6)).unwrap();
+    wait(index.apply(&tenant(), &ops, &mark(6))).unwrap();
     index
 }
 
@@ -121,9 +130,7 @@ fn a_filtered_total_counts_every_match_not_just_the_page() {
     let directory = tempfile::tempdir().unwrap();
     let index = mixed(directory.path());
     assert_eq!(totals(&index, "harbor", 1), [5, 3, 2]);
-    let page = index
-        .search(&tenant(), &query("harbor", Some(Origin::Derived), 1))
-        .unwrap();
+    let page = wait(index.search(&tenant(), &query("harbor", Some(Origin::Derived), 1))).unwrap();
     assert_eq!((page.candidates.len(), page.total), (1, 2));
 }
 
@@ -131,13 +138,12 @@ fn a_filtered_total_counts_every_match_not_just_the_page() {
 fn a_replaced_item_moves_to_the_origin_of_its_new_passages() {
     let directory = tempfile::tempdir().unwrap();
     let index = mixed(directory.path());
-    index
-        .apply(
-            &tenant(),
-            &[op("d1", "summary of the harbor", Origin::Original)],
-            &mark(7),
-        )
-        .unwrap();
+    wait(index.apply(
+        &tenant(),
+        &[op("d1", "summary of the harbor", Origin::Original)],
+        &mark(7),
+    ))
+    .unwrap();
     assert_eq!(totals(&index, "harbor", 100), [5, 4, 1]);
     assert_eq!(ids(&index, "harbor", Some(Origin::Derived)), ["d2"]);
 }
@@ -146,22 +152,21 @@ fn a_replaced_item_moves_to_the_origin_of_its_new_passages() {
 fn an_index_built_under_the_previous_field_table_is_rebuilt_by_reset() {
     let directory = tempfile::tempdir().unwrap();
     let index = previous_table_index(directory.path());
-    let found = index.mark(&tenant()).unwrap().unwrap();
+    let found = wait(index.mark(&tenant())).unwrap().unwrap();
     assert!(
         found.fingerprint.starts_with("passages-v1"),
         "{}",
         found.fingerprint
     );
 
-    index.reset(&tenant(), "passages-v2:test").unwrap();
-    assert_eq!(index.mark(&tenant()).unwrap().unwrap().watermark.0, 0);
-    index
-        .apply(
-            &tenant(),
-            &[op("d1", "harbor transcript", Origin::Derived)],
-            &mark(1),
-        )
-        .unwrap();
+    wait(index.reset(&tenant(), "passages-v2:test")).unwrap();
+    assert_eq!(wait(index.mark(&tenant())).unwrap().unwrap().watermark.0, 0);
+    wait(index.apply(
+        &tenant(),
+        &[op("d1", "harbor transcript", Origin::Derived)],
+        &mark(1),
+    ))
+    .unwrap();
     assert_eq!(totals(&index, "harbor", 10), [1, 0, 1]);
 }
 
@@ -169,8 +174,8 @@ fn an_index_built_under_the_previous_field_table_is_rebuilt_by_reset() {
 fn a_reset_before_any_other_use_starts_an_empty_index() {
     let directory = tempfile::tempdir().unwrap();
     let index = TantivyIndex::new(directory.path());
-    index.reset(&tenant(), "passages-v2:test").unwrap();
-    let found = index.mark(&tenant()).unwrap().unwrap();
+    wait(index.reset(&tenant(), "passages-v2:test")).unwrap();
+    let found = wait(index.mark(&tenant())).unwrap().unwrap();
     assert_eq!(
         (found.watermark.0, found.fingerprint.as_str()),
         (0, "passages-v2:test")
@@ -187,7 +192,7 @@ fn a_reset_that_cannot_remove_the_old_directory_is_an_error() {
     let index = previous_table_index(directory.path());
     let parent = directory.path().join("tenant-a/index");
     std::fs::set_permissions(&parent, std::fs::Permissions::from_mode(0o555)).unwrap();
-    let outcome = index.reset(&tenant(), "passages-v2:test");
+    let outcome = wait(index.reset(&tenant(), "passages-v2:test"));
     std::fs::set_permissions(&parent, std::fs::Permissions::from_mode(0o755)).unwrap();
     assert!(outcome.is_err(), "{outcome:?}");
 }
@@ -201,8 +206,8 @@ fn rebuilding_an_index_of_the_previous_field_table_succeeds_every_time() {
     for attempt in 0..100 {
         let directory = tempfile::tempdir().unwrap();
         let index = previous_table_index(directory.path());
-        assert!(index.mark(&tenant()).unwrap().is_some());
-        if let Err(error) = index.reset(&tenant(), "passages-v2:test") {
+        assert!(wait(index.mark(&tenant())).unwrap().is_some());
+        if let Err(error) = wait(index.reset(&tenant(), "passages-v2:test")) {
             failures.push((attempt, format!("{error:?}")));
         }
     }
@@ -223,8 +228,8 @@ fn opening_then_resetting_a_fresh_directory_succeeds_every_time() {
     for attempt in 0..200 {
         let directory = tempfile::tempdir().unwrap();
         let index = TantivyIndex::new(directory.path());
-        assert!(index.mark(&tenant()).unwrap().is_none());
-        if let Err(error) = index.reset(&tenant(), "passages-v2:test") {
+        assert!(wait(index.mark(&tenant())).unwrap().is_none());
+        if let Err(error) = wait(index.reset(&tenant(), "passages-v2:test")) {
             failures.push((attempt, format!("{error:?}")));
         }
     }

@@ -266,7 +266,8 @@ fn a_cited_past_version_whose_record_fails_its_checksum_is_refused_as_maintenanc
     let rig = Rig::new();
     let source = common::mem::applied(rig.write("a.md", "first body", None)).item_id;
     common::mem::applied(rig.write("a.md", "two", None));
-    rig.log.records.lock().unwrap()[0].checksum = "damaged".to_owned();
+    rig.log
+        .tamper(0, |record| record.checksum = "damaged".to_owned());
 
     let claim = engram_kernel::DerivationClaim {
         kind: "summary".to_owned(),
@@ -285,7 +286,7 @@ fn a_cited_past_version_whose_record_fails_its_checksum_is_refused_as_maintenanc
         }
         other => panic!("expected a maintenance refusal, got {other:?}"),
     }
-    assert_eq!(rig.log.records.lock().unwrap().len(), 2, "nothing lands");
+    assert_eq!(rig.log.len(), 2, "nothing lands");
 }
 
 /// The current version of a source is answered from the current state, not
@@ -295,7 +296,8 @@ fn a_cited_past_version_whose_record_fails_its_checksum_is_refused_as_maintenanc
 fn a_cited_current_version_is_answered_without_the_log() {
     let rig = Rig::new();
     let source = common::mem::applied(rig.write("a.md", "only version", None)).item_id;
-    rig.log.records.lock().unwrap()[0].checksum = "damaged".to_owned();
+    rig.log
+        .tamper(0, |record| record.checksum = "damaged".to_owned());
 
     let claim = engram_kernel::DerivationClaim {
         kind: "summary".to_owned(),

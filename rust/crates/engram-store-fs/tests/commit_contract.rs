@@ -10,13 +10,14 @@
 )]
 
 use std::path::Path as FsPath;
-use std::sync::{Arc, RwLock};
+use std::sync::Arc;
 
 use engram_contract::{
     ErrorCode, OperationId, Path, Position, SubmitResult, TenantId, TextReadResult,
 };
 use engram_data::ports::LogStore;
 use engram_data::record::LogRecord;
+use engram_data::seal::{SealedRecord, read_opened};
 use engram_data::{Address, Committer, CurrentState, ItemKind, Source, UuidIds, load, read_text};
 use engram_kernel::{
     ActiveModel, Attribution, Batch, CitationClaim, DerivationClaim, Envelope, History, Limits,
@@ -24,8 +25,21 @@ use engram_kernel::{
 };
 use engram_store_fs::{FileContent, FileLog, FileState};
 use tempfile::TempDir;
+use tokio::sync::RwLock;
 
 const TENANT: &str = "tenant-a";
+
+/// Run a future to its end on this thread. The tests stay synchronous; only
+/// the ports are awaited.
+fn wait<F: Future>(future: F) -> F::Output {
+    thread_local! {
+        static RUNTIME: tokio::runtime::Runtime = tokio::runtime::Builder::new_current_thread()
+            .build()
+            .expect("a current-thread runtime builds");
+    }
+    RUNTIME.with(|runtime| runtime.block_on(future))
+}
+
 struct Harness {
     dir: TempDir,
     log: Arc<FileLog>,
@@ -53,7 +67,7 @@ fn harness_with(text_bytes: u64) -> Harness {
     let dir = tempfile::tempdir().unwrap();
     let log = Arc::new(FileLog::new(dir.path()));
     let states = Arc::new(FileState::new(dir.path()));
-    let current = load(&tenant(TENANT), log.as_ref(), states.as_ref()).unwrap();
+    let current = wait(load(&tenant(TENANT), log.as_ref(), states.as_ref())).unwrap();
     let state = Arc::new(RwLock::new(current));
     let committer = Committer::new(
         Arc::<FileLog>::clone(&log),
@@ -81,7 +95,7 @@ fn harness() -> Harness {
 fn reopen(harness: &Harness) -> (Committer, Arc<RwLock<CurrentState>>) {
     let log = Arc::new(FileLog::new(harness.dir.path()));
     let states = Arc::new(FileState::new(harness.dir.path()));
-    let current = load(&tenant(TENANT), log.as_ref(), states.as_ref()).unwrap();
+    let current = wait(load(&tenant(TENANT), log.as_ref(), states.as_ref())).unwrap();
     let state = Arc::new(RwLock::new(current));
     let committer = Committer::new(
         log,
@@ -141,13 +155,13 @@ fn put_with(
     based_on: Option<u64>,
     operation: Option<&str>,
 ) -> SubmitResult {
-    harness.committer.submit(
+    wait(harness.committer.submit(
         &tenant(TENANT),
         operation.map(op),
         &Batch {
             envelopes: vec![envelope(path_value, body, based_on)],
         },
-    )
+    ))
 }
 
 fn append(harness: &Harness, path_value: &str, addition: &str) -> SubmitResult {
@@ -157,13 +171,13 @@ fn append(harness: &Harness, path_value: &str, addition: &str) -> SubmitResult {
         addition: addition.to_owned(),
         derivation: None,
     };
-    harness.committer.submit(
+    wait(harness.committer.submit(
         &tenant(TENANT),
         None,
         &Batch {
             envelopes: vec![base],
         },
-    )
+    ))
 }
 
 fn receipt(result: &SubmitResult) -> &engram_contract::Receipt {
@@ -189,7 +203,12 @@ fn read_in(
         state,
         log: &log,
     };
-    read_text(&source, &Address::Path(path(path_value)), at_least).unwrap()
+    wait(read_text(
+        &source,
+        &Address::Path(path(path_value)),
+        at_least,
+    ))
+    .unwrap()
 }
 
 fn read(harness: &Harness, path_value: &str) -> TextReadResult {
@@ -321,7 +340,7 @@ fn listing_pages_with_total_partial_and_next() {
     for name in ["a", "b", "c", "d", "e"] {
         put(&harness, &format!("notes/{name}.md"), name, None);
     }
-    let state = harness.state.read().unwrap();
+    let state = harness.state.blocking_read();
     let first = engram_data::list_items(&state, "notes/", None, None, Some(2), None).unwrap();
     let (items, total, partial, next) = match first {
         engram_contract::ItemListResult::Served {
@@ -366,7 +385,7 @@ fn listing_pages_with_total_partial_and_next() {
 fn a_limit_over_the_ceiling_is_refused_not_truncated() {
     let harness = harness();
     put(&harness, "notes/a.md", "x", None);
-    let state = harness.state.read().unwrap();
+    let state = harness.state.blocking_read();
     let error = engram_data::list_items(&state, "notes/", None, None, Some(201), None).unwrap_err();
     assert_eq!(error.code, ErrorCode::LimitTooLarge);
 }
@@ -375,7 +394,7 @@ fn a_limit_over_the_ceiling_is_refused_not_truncated() {
 fn listing_filters_by_kind() {
     let harness = harness();
     put(&harness, "notes/a.md", "x", None);
-    let state = harness.state.read().unwrap();
+    let state = harness.state.blocking_read();
     match engram_data::list_items(&state, "notes/", Some(ItemKind::Media), None, None, None)
         .unwrap()
     {
@@ -395,17 +414,17 @@ fn restart_reads_the_same_text_back() {
     put(&harness, "notes/a.md", "persisted", None);
     put(&harness, "notes/b.md", "second", None);
     let (restarted, state) = reopen(&harness);
-    assert_eq!(state.read().unwrap().watermark.0, 2);
+    assert_eq!(state.blocking_read().watermark.0, 2);
     let read_back = read_in(&harness, TENANT, &state, "notes/a.md", None);
     assert_eq!(served_body(&read_back).0, "persisted");
     // The restarted coordinator keeps writing at the right position.
-    let result = restarted.submit(
+    let result = wait(restarted.submit(
         &tenant(TENANT),
         None,
         &Batch {
             envelopes: vec![envelope("notes/c.md", "third", None)],
         },
-    );
+    ));
     assert_eq!(receipt(&result).position.0, 3);
 }
 
@@ -422,7 +441,7 @@ fn a_torn_tail_is_truncated_and_the_earlier_records_survive() {
     std::fs::write(&log_path, &torn).unwrap();
 
     let (_, state) = reopen(&harness);
-    assert_eq!(state.read().unwrap().watermark.0, 2);
+    assert_eq!(state.blocking_read().watermark.0, 2);
     assert_eq!(
         served_body(&read_in(&harness, TENANT, &state, "notes/b.md", None)).0,
         "two"
@@ -450,15 +469,15 @@ fn corruption_before_the_tail_is_maintenance_not_a_guess() {
 
     let log = FileLog::new(harness.dir.path());
     let states = FileState::new(harness.dir.path());
-    let result = load(&tenant(TENANT), &log, &states);
+    let result = wait(load(&tenant(TENANT), &log, &states));
     assert!(
         result.is_err(),
         "a non-tail corrupt record must not be skipped"
     );
     // The writer path also refuses rather than continuing at a wrong head.
-    let error = log.head(&tenant(TENANT));
+    let error = wait(log.head(&tenant(TENANT)));
     assert!(error.is_ok(), "head still counts lines; repair refuses");
-    assert!(log.repair_tail(&tenant(TENANT)).is_err());
+    assert!(wait(log.repair_tail(&tenant(TENANT))).is_err());
 }
 
 #[test]
@@ -475,7 +494,7 @@ fn the_same_operation_id_and_request_replays_the_original_receipt() {
         }
         other => panic!("expected replayed, got {other:?}"),
     }
-    assert_eq!(harness.state.read().unwrap().watermark.0, 1);
+    assert_eq!(harness.state.blocking_read().watermark.0, 1);
     assert_eq!(served_body(&read(&harness, "notes/a.md")).0, "hello");
 }
 
@@ -488,7 +507,7 @@ fn the_same_operation_id_with_another_request_conflicts() {
         SubmitResult::Conflict { code, .. } => assert_eq!(code, ErrorCode::InvalidRequest),
         other => panic!("expected conflict, got {other:?}"),
     }
-    assert_eq!(harness.state.read().unwrap().watermark.0, 1);
+    assert_eq!(harness.state.blocking_read().watermark.0, 1);
     assert_eq!(served_body(&read(&harness, "notes/a.md")).0, "hello");
 }
 
@@ -497,13 +516,13 @@ fn replay_survives_a_restart() {
     let harness = harness();
     put_with(&harness, "notes/a.md", "hello", None, Some("op-1"));
     let (restarted, _) = reopen(&harness);
-    let replay = restarted.submit(
+    let replay = wait(restarted.submit(
         &tenant(TENANT),
         Some(op("op-1")),
         &Batch {
             envelopes: vec![envelope("notes/a.md", "hello", None)],
         },
-    );
+    ));
     match replay {
         SubmitResult::Replayed { receipt } => assert_eq!(receipt.position.0, 1),
         other => panic!("expected replayed, got {other:?}"),
@@ -519,7 +538,7 @@ fn two_tenants_cannot_see_or_overwrite_each_other() {
     // and its own in-memory state.
     let other = tenant("tenant-b");
     let other_state = Arc::new(RwLock::new(
-        load(&other, harness.log.as_ref(), harness.states.as_ref()).unwrap(),
+        wait(load(&other, harness.log.as_ref(), harness.states.as_ref())).unwrap(),
     ));
     let other_committer = Committer::new(
         Arc::<FileLog>::clone(&harness.log),
@@ -529,13 +548,13 @@ fn two_tenants_cannot_see_or_overwrite_each_other() {
         Arc::clone(&other_state),
         Arc::new(UuidIds),
     );
-    let result = other_committer.submit(
+    let result = wait(other_committer.submit(
         &other,
         None,
         &Batch {
             envelopes: vec![envelope("notes/a.md", "tenant-b text", None)],
         },
-    );
+    ));
     assert_eq!(receipt(&result).position.0, 1, "positions are per tenant");
 
     assert_eq!(
@@ -555,7 +574,7 @@ fn two_tenants_cannot_see_or_overwrite_each_other() {
         "tenant-a text",
         "one tenant's write must not reach another tenant"
     );
-    assert_eq!(harness.state.read().unwrap().watermark.0, 1);
+    assert_eq!(harness.state.blocking_read().watermark.0, 1);
 }
 
 #[test]
@@ -567,7 +586,7 @@ fn a_body_over_the_limit_is_named_and_nothing_lands() {
         }
         other => panic!("expected rejected, got {other:?}"),
     }
-    assert_eq!(harness.state.read().unwrap().watermark.0, 0);
+    assert_eq!(harness.state.blocking_read().watermark.0, 0);
     match read(&harness, "notes/a.md") {
         TextReadResult::NotFound { .. } => {}
         other => panic!("expected not_found, got {other:?}"),
@@ -591,10 +610,11 @@ fn the_log_is_the_commit_point_so_the_snapshot_is_only_a_cache() {
 #[test]
 fn an_empty_batch_is_refused_rather_than_succeeding_emptily() {
     let harness = harness();
-    match harness
-        .committer
-        .submit(&tenant(TENANT), None, &Batch { envelopes: vec![] })
-    {
+    match wait(
+        harness
+            .committer
+            .submit(&tenant(TENANT), None, &Batch { envelopes: vec![] }),
+    ) {
         SubmitResult::NotServable { code, .. } => assert_eq!(code, ErrorCode::InvalidRequest),
         other => panic!("expected not_servable, got {other:?}"),
     }
@@ -606,12 +626,9 @@ fn positions_are_contiguous_across_writers() {
     let first = put(&harness, "notes/a.md", "one", None);
     let second = put(&harness, "notes/b.md", "two", None);
     assert_eq!(receipt(&first).position.0 + 1, receipt(&second).position.0);
-    let records = harness
-        .log
-        .read(&tenant(TENANT), Position::from(0u64), 10)
-        .unwrap();
+    let records = wait(harness.log.read(&tenant(TENANT), Position::from(0u64), 10)).unwrap();
     assert_eq!(records.len(), 2);
-    assert!(records.iter().all(LogRecord::checksum_matches));
+    assert!(records.iter().all(SealedRecord::intact));
     assert!(FsPath::new(&harness.dir.path().join(TENANT)).is_dir());
 }
 
@@ -634,13 +651,13 @@ fn item_envelope(
 }
 
 fn submit_one(harness: &Harness, envelope: Envelope, operation: Option<&str>) -> SubmitResult {
-    harness.committer.submit(
+    wait(harness.committer.submit(
         &tenant(TENANT),
         operation.map(op),
         &Batch {
             envelopes: vec![envelope],
         },
-    )
+    ))
 }
 
 fn move_to(harness: &Harness, from: &str, to: &str, operation: Option<&str>) -> SubmitResult {
@@ -701,12 +718,10 @@ fn already_in_the_target_state_writes_nothing() {
             .unwrap(),
         modified_before
     );
-    assert_eq!(harness.log.head(&tenant(TENANT)).unwrap().0, 1);
+    assert_eq!(wait(harness.log.head(&tenant(TENANT))).unwrap().0, 1);
     // The operation id of an unchanged request is not on the books.
     assert!(
-        harness
-            .log
-            .receipt(&tenant(TENANT), &op("same-place"))
+        wait(harness.log.position_of(&tenant(TENANT), &op("same-place")))
             .unwrap()
             .is_none()
     );
@@ -741,12 +756,15 @@ fn a_move_and_a_delete_land_and_survive_a_restart() {
         (deleted.item_id.clone(), deleted.version.get()),
         (second.item_id.clone(), 2)
     );
-    assert_eq!(harness.log.head(&tenant(TENANT)).unwrap().0, 4);
+    assert_eq!(wait(harness.log.head(&tenant(TENANT))).unwrap().0, 4);
 
-    let records = harness
-        .log
-        .read(&tenant(TENANT), Position::from(3u64), 2)
-        .unwrap();
+    let records = wait(read_opened(
+        harness.log.as_ref(),
+        &tenant(TENANT),
+        Position::from(3u64),
+        2,
+    ))
+    .unwrap();
     assert_eq!(records[0].batch[0].kind, "item_move");
     assert_eq!(records[1].batch[0].kind, "item_delete");
     assert!(matches!(
@@ -755,7 +773,7 @@ fn a_move_and_a_delete_land_and_survive_a_restart() {
     ));
 
     for state in [Arc::clone(&harness.state), reopen(&harness).1] {
-        let current = state.read().unwrap();
+        let current = state.blocking_read();
         assert!(current.item_at(&path("notes/a.md")).is_none());
         assert!(current.item_at(&path("notes/b.md")).is_none());
         let (reference, _) = current.item_at(&path("archive/a.md")).unwrap();
@@ -781,7 +799,7 @@ fn a_move_replays_its_receipt_by_operation_id() {
         move_to(&harness, "notes/c.md", "notes/d.md", Some("mv")),
         SubmitResult::Conflict { .. }
     ));
-    assert_eq!(harness.log.head(&tenant(TENANT)).unwrap().0, 3);
+    assert_eq!(wait(harness.log.head(&tenant(TENANT))).unwrap().0, 3);
 }
 
 /// A claim citing `item` at `version`, optionally narrowed to bytes.
@@ -815,13 +833,13 @@ fn put_claimed(
         body: body.to_owned(),
         derivation: Some(derivation),
     };
-    harness.committer.submit(
+    wait(harness.committer.submit(
         &tenant(TENANT),
         operation.map(op),
         &Batch {
             envelopes: vec![claimed],
         },
-    )
+    ))
 }
 
 /// Two versions of a source: version 1 is ten bytes, version 2 three.
@@ -878,10 +896,10 @@ fn provenance_and_its_index_survive_a_restart() {
         None,
     );
     let derived_id = receipt(&derived).item_id.clone();
-    let before = serde_json::to_value(&*harness.state.read().unwrap()).unwrap();
+    let before = serde_json::to_value(&*harness.state.blocking_read()).unwrap();
 
     let (_, restarted) = reopen(&harness);
-    let after = restarted.read().unwrap();
+    let after = restarted.blocking_read();
     assert_eq!(serde_json::to_value(&*after).unwrap(), before);
     assert_eq!(after.items[&derived_id].derivations.len(), 1);
     assert!(after.derived_by[&source].contains(&derived_id));
@@ -890,7 +908,7 @@ fn provenance_and_its_index_survive_a_restart() {
     std::fs::remove_file(harness.dir.path().join(TENANT).join("state.json")).unwrap();
     let (_, refolded) = reopen(&harness);
     assert_eq!(
-        serde_json::to_value(&*refolded.read().unwrap()).unwrap(),
+        serde_json::to_value(&*refolded.blocking_read()).unwrap(),
         before
     );
 }
@@ -934,16 +952,17 @@ fn a_claimed_write_replays_and_a_changed_citation_conflicts() {
         "{changed:?}"
     );
     assert_eq!(
-        harness.state.read().unwrap().watermark.0,
+        harness.state.blocking_read().watermark.0,
         original.position.0
     );
 }
 
-// Property guarded: table one's last row, on the file backend. A damaged
-// record is caught before the kernel is asked, by the tail repair every
-// write runs, so the caller sees `maintenance` and nothing lands. (The
-// supply's own refusal of a record that fails its checksum is in
-// `engram-data`'s lineage tests, where the log does not pre-check.)
+// Property guarded: table one's last row, on the file backend. A record
+// damaged after it was checked is caught when the write needs it: the supply
+// opens the sealed record, the checksum fails, and the caller sees
+// `maintenance` with nothing landed. Serving the damaged value turns this
+// red. (A log damaged before this process first reads it is refused by the
+// tail repair instead: `corruption_before_the_tail_is_maintenance_not_a_guess`.)
 #[test]
 fn a_damaged_log_refuses_a_claimed_write_as_maintenance() {
     let harness = harness();

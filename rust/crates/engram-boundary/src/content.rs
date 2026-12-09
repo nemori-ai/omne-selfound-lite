@@ -99,7 +99,7 @@ async fn put_content(
             format!("the body is over the {} byte limit", state.max_bytes),
         );
     };
-    let existed = match state.content.size(&principal.tenant, &digest) {
+    let existed = match state.content.size(&principal.tenant, &digest).await {
         Ok(size) => size.is_some(),
         Err(error) => {
             return error_response(
@@ -109,7 +109,7 @@ async fn put_content(
             );
         }
     };
-    match state.content.put(&principal.tenant, &digest, &body) {
+    match state.content.put(&principal.tenant, &digest, &body).await {
         Ok(()) => (if existed {
             StatusCode::OK
         } else {
@@ -152,7 +152,7 @@ async fn get_content(
             );
         }
     };
-    let size = match state.content.size(&principal.tenant, &digest) {
+    let size = match state.content.size(&principal.tenant, &digest).await {
         Ok(Some(size)) => size,
         Ok(None) => {
             return error_response(
@@ -169,7 +169,9 @@ async fn get_content(
             );
         }
     };
-    if let Err(ContentError::Corrupt(detail)) = state.content.verify(&principal.tenant, &digest) {
+    if let Err(ContentError::Corrupt(detail)) =
+        state.content.verify(&principal.tenant, &digest).await
+    {
         return error_response(StatusCode::CONFLICT, ErrorCode::ContentCorrupt, detail);
     }
 
@@ -199,6 +201,7 @@ async fn get_content(
         match state
             .content
             .read_range(&principal.tenant, &digest, start, end)
+            .await
         {
             Ok(bytes) => bytes,
             Err(ContentError::Missing) => {

@@ -7,8 +7,6 @@
 //! through a bounded shape: total and partial are always present, and a
 //! limit above the ceiling is refused, never truncated.
 
-use std::sync::RwLock;
-
 use engram_contract::{
     ErrorCode, ItemHistoryResult, ItemHistoryResultKind, ItemId, ItemListResult, ItemSummary,
     ItemSummaryKind, Origin, Path, Position, TenantId, TextItem, TextReadResult,
@@ -21,6 +19,8 @@ use crate::locate::{Address, Located, locate};
 use crate::offset;
 use crate::ports::LogStore;
 use crate::record::{RecordedEffect, RecordedValue};
+use crate::seal::read_opened;
+use tokio::sync::RwLock;
 
 /// The default page size when the caller does not name one.
 pub const DEFAULT_LIMIT: u64 = 50;
@@ -150,15 +150,12 @@ pub(crate) fn current_value(item: &StoredItem) -> Result<RecordedValue, ReadErro
 /// Watermark, then address. The state lock is released before this returns,
 /// so fetching a past value never holds it: the log is append-only and the
 /// record at a row's position does not change.
-fn admit(
+async fn admit(
     source: &Source<'_>,
     address: &Address,
     at_least: Option<&Position>,
 ) -> Result<Admitted, ReadError> {
-    let state = source
-        .state
-        .read()
-        .map_err(|_| ReadError::new(ErrorCode::Internal, "the current state lock is poisoned"))?;
+    let state = source.state.read().await;
     if let Some(requested) = not_caught_up(&state, at_least) {
         return Ok(Admitted::NotCaughtUp {
             requested,
@@ -213,28 +210,19 @@ fn admit(
 /// there must sit at that position, match its checksum and carry this
 /// item's node at this version; anything else is refused by name. A read
 /// never answers with an empty value or with another version's value.
-pub fn past_value(
+pub async fn past_value(
     log: &dyn LogStore,
     tenant: &TenantId,
     item_id: &ItemId,
     row: &VersionRow,
 ) -> Result<RecordedValue, ReadError> {
     let at = row.position.0;
-    let record = log
-        .read(tenant, row.position.clone(), 1)
+    let record = read_opened(log, tenant, row.position.clone(), 1)
+        .await
         .map_err(|error| maintenance(format!("cannot read the log at {at}: {error:?}")))?
         .into_iter()
         .next()
         .ok_or_else(|| maintenance(format!("the log has no record at {at}")))?;
-    if record.position != at {
-        return Err(maintenance(format!(
-            "expected the record at {at}, found {}",
-            record.position
-        )));
-    }
-    if !record.checksum_matches() {
-        return Err(maintenance(format!("record {at} fails its checksum")));
-    }
     record
         .effects
         .into_iter()
@@ -255,10 +243,10 @@ pub fn past_value(
         })
 }
 
-fn value_of(source: &Source<'_>, target: &Target) -> Result<RecordedValue, ReadError> {
+async fn value_of(source: &Source<'_>, target: &Target) -> Result<RecordedValue, ReadError> {
     match &target.held {
         Held::Now(value) => Ok(value.clone()),
-        Held::At(row) => past_value(source.log, source.tenant, &target.item_id, row),
+        Held::At(row) => past_value(source.log, source.tenant, &target.item_id, row).await,
     }
 }
 
@@ -270,12 +258,12 @@ fn echo(address: &Address) -> (Option<Path>, Option<ItemId>, Option<Version>) {
     }
 }
 
-pub fn read_text(
+pub async fn read_text(
     source: &Source<'_>,
     address: &Address,
     at_least: Option<&Position>,
 ) -> Result<TextReadResult, ReadError> {
-    read_text_range(source, address, None, None, at_least)
+    read_text_range(source, address, None, None, at_least).await
 }
 
 /// Read the text at an address, optionally narrowed to a byte-closed range.
@@ -283,14 +271,14 @@ pub fn read_text(
 /// Both ends are inclusive. Supplying one end without the other, start after
 /// end, an end at or past the body size, or an end inside a character is
 /// refused with `range_invalid`.
-pub fn read_text_range(
+pub async fn read_text_range(
     source: &Source<'_>,
     address: &Address,
     start: Option<u64>,
     end: Option<u64>,
     at_least: Option<&Position>,
 ) -> Result<TextReadResult, ReadError> {
-    let target = match admit(source, address, at_least)? {
+    let target = match admit(source, address, at_least).await? {
         Admitted::NotCaughtUp {
             requested,
             watermark,
@@ -329,7 +317,7 @@ pub fn read_text_range(
             actual: TextReadResultActual::Media,
         });
     }
-    let RecordedValue::Text { body, derivations } = value_of(source, &target)? else {
+    let RecordedValue::Text { body, derivations } = value_of(source, &target).await? else {
         return Err(maintenance("a text version holds no text"));
     };
     let size = offset::wire(body.len());
@@ -495,12 +483,12 @@ enum MediaAdmitted {
 }
 
 /// The admission both media reads share: watermark, address, kind, value.
-fn admit_media(
+async fn admit_media(
     source: &Source<'_>,
     address: &Address,
     at_least: Option<&Position>,
 ) -> Result<MediaAdmitted, ReadError> {
-    let target = match admit(source, address, at_least)? {
+    let target = match admit(source, address, at_least).await? {
         Admitted::NotCaughtUp {
             requested,
             watermark,
@@ -525,7 +513,7 @@ fn admit_media(
         size,
         digest,
         title,
-    } = value_of(source, &target)?
+    } = value_of(source, &target).await?
     else {
         return Err(maintenance("a media version holds no media metadata"));
     };
@@ -540,13 +528,13 @@ fn admit_media(
 }
 
 /// The media metadata read. Admission is watermark, address, kind.
-pub fn stat_media(
+pub async fn stat_media(
     source: &Source<'_>,
     address: &Address,
     at_least: Option<&Position>,
 ) -> Result<engram_contract::MediaStatResult, ReadError> {
     use engram_contract::{MediaItem, MediaItemMediaType, MediaStatResult, MediaStatResultActual};
-    let found = match admit_media(source, address, at_least)? {
+    let found = match admit_media(source, address, at_least).await? {
         MediaAdmitted::NotCaughtUp {
             requested,
             watermark,
@@ -599,7 +587,7 @@ pub fn stat_media(
 
 /// Resolve a byte range to a content URL. The bytes never travel through
 /// this face.
-pub fn read_media_range(
+pub async fn read_media_range(
     source: &Source<'_>,
     address: &Address,
     start: u64,
@@ -611,7 +599,7 @@ pub fn read_media_range(
     use engram_contract::{
         MediaRangeResult, MediaRangeResultActual, MediaRangeResultMediaType, MediaRangeResultUrl,
     };
-    let found = match admit_media(source, address, at_least)? {
+    let found = match admit_media(source, address, at_least).await? {
         MediaAdmitted::NotCaughtUp {
             requested,
             watermark,
