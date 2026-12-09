@@ -32,6 +32,7 @@ engram-kernel = { path = "crates/engram-kernel" }
 engram-data = { path = "crates/engram-data" }
 engram-index-tantivy = { path = "crates/engram-index-tantivy" }
 engram-store-fs = { path = "crates/engram-store-fs" }
+engram-store-sqlite = { path = "crates/engram-store-sqlite" }
 engram-conformance = { path = "crates/engram-conformance" }
 engram-boundary = { path = "crates/engram-boundary" }
 engram-mcp = { path = "crates/engram-mcp" }

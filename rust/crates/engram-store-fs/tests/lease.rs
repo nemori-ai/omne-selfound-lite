@@ -1,5 +1,5 @@
-//! The file backend's writer lease: the port's lease cases, and what the
-//! lock file adds to them.
+//! The file backend's log: the log port's conformance suite, and what the
+//! lock file adds to the lease.
 //!
 //! Property guarded: a tenant directory has one writer. Through one handle
 //! the lease behaves as the lease table says. Across handles, which is
@@ -14,10 +14,8 @@
 
 use std::time::Duration;
 
-use async_trait::async_trait;
-use engram_contract::{OperationId, Position, TenantId};
+use engram_contract::{Position, TenantId};
 use engram_data::ports::{AcquireError, Lease, LogError, LogStore};
-use engram_data::seal::SealedRecord;
 use engram_store_fs::FileLog;
 use tempfile::TempDir;
 
@@ -42,57 +40,13 @@ impl Fresh {
     }
 }
 
-#[async_trait]
-impl LogStore for Fresh {
-    async fn head(&self, tenant: &TenantId) -> Result<Position, LogError> {
-        self.log.head(tenant).await
-    }
-    async fn acquire(
-        &self,
-        tenant: &TenantId,
-        holder: &str,
-        ttl: Duration,
-    ) -> Result<Lease, AcquireError> {
-        self.log.acquire(tenant, holder, ttl).await
-    }
-    async fn renew(
-        &self,
-        tenant: &TenantId,
-        lease: &Lease,
-        ttl: Duration,
-    ) -> Result<Lease, LogError> {
-        self.log.renew(tenant, lease, ttl).await
-    }
-    async fn release(&self, tenant: &TenantId, lease: &Lease) -> Result<(), LogError> {
-        self.log.release(tenant, lease).await
-    }
-    async fn append(
-        &self,
-        tenant: &TenantId,
-        lease: &Lease,
-        expected: Position,
-        records: &[SealedRecord],
-    ) -> Result<Position, LogError> {
-        self.log.append(tenant, lease, expected, records).await
-    }
-    async fn read(
-        &self,
-        tenant: &TenantId,
-        from: Position,
-        limit: usize,
-    ) -> Result<Vec<SealedRecord>, LogError> {
-        self.log.read(tenant, from, limit).await
-    }
-    async fn position_of(
-        &self,
-        tenant: &TenantId,
-        operation: &OperationId,
-    ) -> Result<Option<Position>, LogError> {
-        self.log.position_of(tenant, operation).await
-    }
+/// A file log in a directory of its own, for one conformance case.
+fn fresh() -> (FileLog, TempDir) {
+    let fresh = Fresh::new();
+    (fresh.log, fresh.dir)
 }
 
-engram_conformance::log_lease!(tests; Fresh::new());
+engram_conformance::log_port!(tests; fresh());
 
 const LONG: Duration = Duration::from_secs(600);
 

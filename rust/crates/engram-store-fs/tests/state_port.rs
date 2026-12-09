@@ -15,9 +15,8 @@
 use std::path::{Path as FsPath, PathBuf};
 use std::time::{Duration, Instant};
 
-use async_trait::async_trait;
 use engram_contract::{Position, TenantId};
-use engram_data::ports::{Applied, Direction, KeyRange, StateError, StateStore, StateView, Write};
+use engram_data::ports::{Applied, Direction, KeyRange, StateStore, Write};
 use engram_store_fs::FileState;
 use tempfile::TempDir;
 
@@ -46,26 +45,13 @@ impl Fresh {
     }
 }
 
-#[async_trait]
-impl StateStore for Fresh {
-    async fn view(&self, tenant: &TenantId) -> Result<Box<dyn StateView>, StateError> {
-        self.states.view(tenant).await
-    }
-    async fn apply(
-        &self,
-        tenant: &TenantId,
-        from: Position,
-        through: Position,
-        writes: &[Write],
-    ) -> Result<Applied, StateError> {
-        self.states.apply(tenant, from, through, writes).await
-    }
-    async fn reset(&self, tenant: &TenantId) -> Result<(), StateError> {
-        self.states.reset(tenant).await
-    }
+/// A file state in a directory of its own, for one conformance case.
+fn fresh() -> (FileState, TempDir) {
+    let fresh = Fresh::new();
+    (fresh.states, fresh.dir)
 }
 
-engram_conformance::state_port!(tests; Fresh::new());
+engram_conformance::state_port!(tests; fresh());
 
 const TENANT: &str = "tenant-a";
 

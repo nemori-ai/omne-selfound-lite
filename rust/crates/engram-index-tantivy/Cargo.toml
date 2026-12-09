@@ -18,6 +18,7 @@ zhconv = "0.4.2"
 unicode-normalization = "0.1.26"
 
 [dev-dependencies]
+engram-conformance.workspace = true
 tempfile.workspace = true
 tokio = { workspace = true, features = ["rt"] }
 

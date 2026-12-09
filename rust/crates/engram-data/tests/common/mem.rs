@@ -404,6 +404,9 @@ pub(crate) enum StateFault {
     PutKeepsOld,
     /// An apply writes its keys and leaves the watermark where it was.
     WatermarkNotWritten,
+    /// A view reads the table as it is when asked, not as it was when the
+    /// view was opened.
+    ViewReadsLive,
 }
 
 /// The reference state backend: one ordered map and its watermark per
@@ -463,6 +466,35 @@ struct MemView {
     fault: Option<StateFault>,
 }
 
+/// The view of a backend with [`StateFault::ViewReadsLive`]: it holds the
+/// table, not a moment of it.
+struct LiveView {
+    table: Arc<RwLock<MemTable>>,
+    opened_at: u64,
+}
+
+#[async_trait]
+impl StateView for LiveView {
+    fn watermark(&self) -> Position {
+        Position::from(self.opened_at)
+    }
+    async fn get(&self, key: &[u8]) -> Result<Option<Vec<u8>>, StateError> {
+        Ok(self.table.read().await.entries.get(key).cloned())
+    }
+    async fn scan(
+        &self,
+        range: &KeyRange,
+        direction: Direction,
+        limit: usize,
+    ) -> Result<Vec<(Vec<u8>, Vec<u8>)>, StateError> {
+        let now = MemView {
+            table: Arc::clone(&self.table).read_owned().await,
+            fault: None,
+        };
+        now.scan(range, direction, limit).await
+    }
+}
+
 #[async_trait]
 impl StateView for MemView {
     fn watermark(&self) -> Position {
@@ -506,6 +538,11 @@ impl StateView for MemView {
 #[async_trait]
 impl StateStore for MemStates {
     async fn view(&self, tenant: &TenantId) -> Result<Box<dyn StateView>, StateError> {
+        if self.fault == Some(StateFault::ViewReadsLive) {
+            let table = self.table(tenant);
+            let opened_at = table.read().await.watermark;
+            return Ok(Box::new(LiveView { table, opened_at }));
+        }
         let table = self.table(tenant).read_owned().await;
         Ok(Box::new(MemView {
             table,
@@ -687,11 +724,24 @@ impl Reader {
     }
 }
 
+/// A caller of one tenant's writer: the requests a test sends, built the
+/// way the face builds them. It does not care what the writer commits to.
+pub(crate) struct Driver {
+    pub writer: Writer,
+}
+
 /// The real commit path over in-memory ports.
 pub(crate) struct Rig {
     pub log: Arc<MemLog>,
     pub states: Arc<MemStates>,
-    pub writer: Writer,
+    driver: Driver,
+}
+
+impl std::ops::Deref for Rig {
+    type Target = Driver;
+    fn deref(&self) -> &Driver {
+        &self.driver
+    }
 }
 
 impl Default for Rig {
@@ -749,19 +799,46 @@ impl Rig {
         limits: WriterLimits,
         projector: Option<Arc<Projector>>,
     ) -> Self {
+        // A rig that joins a log already written mints from a range of its
+        // own, as two processes never mint the same id.
+        let first_id = wire(log.len()) * 1000;
+        let driver = Driver::start(
+            Stores {
+                log: Arc::<MemLog>::clone(&log),
+                states: Arc::<MemStates>::clone(&states),
+                content: Arc::new(MemContent::with_fixtures(super::MEDIA_COUNT)),
+                projector,
+            },
+            sources_per_item,
+            limits,
+            first_id,
+        );
+        Self {
+            log,
+            states,
+            driver,
+        }
+    }
+}
+
+impl Driver {
+    /// Start a tenant on `stores` the way a process does: the writer first,
+    /// then the state caught up with the log. Item ids are minted in order
+    /// from `first_id`, so two drivers given the same requests mint the
+    /// same ids.
+    pub(crate) fn start(
+        stores: Stores,
+        sources_per_item: u64,
+        limits: WriterLimits,
+        first_id: u64,
+    ) -> Self {
         let writer = wait(async {
+            let (log, states) = (Arc::clone(&stores.log), Arc::clone(&stores.states));
             let writer = Writer::start(
                 tenant(),
-                Stores {
-                    log: Arc::<MemLog>::clone(&log),
-                    states: Arc::<MemStates>::clone(&states),
-                    content: Arc::new(MemContent::with_fixtures(super::MEDIA_COUNT)),
-                    projector,
-                },
+                stores,
                 model_with_limit(sources_per_item),
-                // A rig that joins a log already written mints from a range
-                // of its own, as two processes never mint the same id.
-                Arc::new(SeqIds(AtomicU64::new(wire(log.len()) * 1000))),
+                Arc::new(SeqIds(AtomicU64::new(first_id))),
                 limits,
             )
             .await
@@ -771,11 +848,7 @@ impl Rig {
             let _ = catch_up(&tenant(), log.as_ref(), states.as_ref()).await;
             writer
         });
-        Self {
-            log,
-            states,
-            writer,
-        }
+        Self { writer }
     }
 
     pub(crate) fn envelope(
@@ -962,7 +1035,9 @@ impl Rig {
             "tool:item_delete",
         ))
     }
+}
 
+impl Rig {
     /// What a read of the rig's state reads from. It holds a view, so it is
     /// dropped before the next write.
     pub(crate) fn reader(&self) -> Reader {

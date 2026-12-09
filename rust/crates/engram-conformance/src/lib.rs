@@ -6,16 +6,23 @@
 //! adapter runs the suite of every role it takes, from its own tests:
 //!
 //! ```ignore
-//! engram_conformance::state_port!(tests; MyState::in_a_fresh_directory());
-//! engram_conformance::log_port!(tests; MyLog::in_a_fresh_directory());
+//! fn fresh() -> (MyState, TempDir) { .. }
+//!
+//! engram_conformance::state_port!(tests; fresh());
+//! engram_conformance::log_port!(tests; (MyLog::in_memory(), ()));
 //! ```
 //!
 //! `tests` makes one test per case. The expression is evaluated once per
-//! case and must give a backend that holds nothing. `failures` instead
-//! evaluates to the names of the cases the backend fails, for a test that
-//! breaks a backend on purpose to see the suite notice.
+//! case and gives a pair: a backend that holds nothing, and whatever must
+//! outlive it, such as the temporary directory it lives in, or `()`.
+//! `failures` instead evaluates to the names of the cases the backend
+//! fails, for a test that breaks a backend on purpose to see the suite
+//! notice.
 
+pub mod content;
+pub mod keyword;
 pub mod lease;
+pub mod log;
 pub mod state;
 
 /// Run a case to its end on this thread, on a runtime of its own.
@@ -37,7 +44,7 @@ macro_rules! __cases {
         $(
             #[test]
             fn $case() {
-                let subject = $new;
+                let (subject, _kept) = $new;
                 $crate::wait($crate::$module::$case(&subject));
             }
         )*
@@ -45,7 +52,7 @@ macro_rules! __cases {
     (failures; $module:ident; $new:expr; $($case:ident),* $(,)?) => {{
         let mut failed: ::std::vec::Vec<&'static str> = ::std::vec::Vec::new();
         $(
-            let subject = $new;
+            let (subject, _kept) = $new;
             let run = ::std::panic::AssertUnwindSafe(|| {
                 $crate::wait($crate::$module::$case(&subject));
             });
@@ -80,9 +87,58 @@ macro_rules! state_port {
     };
 }
 
-/// The suite of the log role's writer lease: [`lease`].
+/// The suite of the log role: [`log`] for its records and [`lease`] for the
+/// writer's lease, as two modules of tests, or as the cases of both that
+/// fail.
 #[macro_export]
-macro_rules! log_lease {
+macro_rules! log_port {
+    (tests; $new:expr) => {
+        mod records {
+            #[allow(
+                unused_imports,
+                reason = "whatever the expression that makes the backend names"
+            )]
+            use super::*;
+
+            $crate::__log_records! { tests; $new }
+        }
+        mod lease {
+            #[allow(
+                unused_imports,
+                reason = "whatever the expression that makes the backend names"
+            )]
+            use super::*;
+
+            $crate::__log_lease! { tests; $new }
+        }
+    };
+    (failures; $new:expr) => {{
+        let mut failed = $crate::__log_records! { failures; $new };
+        failed.extend($crate::__log_lease! { failures; $new });
+        failed
+    }};
+}
+
+#[doc(hidden)]
+#[macro_export]
+macro_rules! __log_records {
+    ($mode:ident; $new:expr) => {
+        $crate::__cases! {
+            $mode; log; $new;
+            an_empty_log_has_head_zero,
+            a_record_reads_back_as_it_was_stored,
+            an_append_lands_only_after_the_head_it_names,
+            a_group_lands_whole_or_not_at_all,
+            a_read_is_a_window_by_position,
+            an_operation_id_is_found_at_its_position,
+            tenants_hold_separate_logs
+        }
+    };
+}
+
+#[doc(hidden)]
+#[macro_export]
+macro_rules! __log_lease {
     ($mode:ident; $new:expr) => {
         $crate::__cases! {
             $mode; lease; $new;
@@ -94,6 +150,37 @@ macro_rules! log_lease {
             a_released_lease_is_nobodys_until_it_is_taken,
             the_epoch_only_grows,
             tenants_hold_separate_leases
+        }
+    };
+}
+
+/// The suite of the content role: [`content`].
+#[macro_export]
+macro_rules! content_port {
+    ($mode:ident; $new:expr) => {
+        $crate::__cases! {
+            $mode; content; $new;
+            put_stores_bytes_under_their_own_digest,
+            has_is_true_only_for_bytes_of_that_size,
+            size_is_the_stored_byte_count,
+            verify_passes_stored_bytes_and_names_missing_ones,
+            read_range_gives_the_bytes_between_both_ends,
+            tenants_hold_separate_content
+        }
+    };
+}
+
+/// The suite of the keyword side-band role: [`keyword`].
+#[macro_export]
+macro_rules! keyword_port {
+    ($mode:ident; $new:expr) => {
+        $crate::__cases! {
+            $mode; keyword; $new;
+            two_tenants_do_not_see_each_other,
+            replacing_an_item_drops_its_old_terms,
+            reset_leaves_an_empty_index_at_zero,
+            a_query_without_terms_is_refused,
+            an_empty_passage_list_only_drops_the_item
         }
     };
 }

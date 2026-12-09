@@ -1,10 +1,793 @@
 //! SQLite implementations of the log and state ports.
 //!
-//! One database file holds the logs and the current states of every tenant.
-//! SQLite is compiled into the program, so every build runs the same
-//! version.
+//! One database file holds the logs, the writer leases and the current
+//! states of every tenant. SQLite is compiled into the program, so every
+//! build runs the same version.
+//!
+//! What the ports promise is kept by transactions:
+//!
+//! - An append is one write transaction that checks the lease, checks the
+//!   head, and inserts the records. A lease that is not the tenant's, or a
+//!   head that moved, ends the transaction with nothing written.
+//! - An apply is one write transaction: the keys and the watermark change
+//!   together.
+//! - A view is a read transaction on a connection of its own. It reads the
+//!   database as it was when the view was opened, whatever is committed
+//!   after, and it holds no writer up.
+//!
+//! The database runs in write-ahead mode with `synchronous=FULL`: a commit
+//! that returned is on disk. Write-ahead mode needs every process on the
+//! same host, so this backend serves several processes on one host and no
+//! more. Every write goes through one connection per process; a second
+//! process waits for the write lock up to [`BUSY_WAIT`].
+//!
+//! Every port method runs its database work on the blocking pool.
 
-/// The version of the SQLite library compiled in.
-pub fn sqlite_version() -> &'static str {
-    rusqlite::version()
+use std::path::{Path as FsPath, PathBuf};
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
+
+use async_trait::async_trait;
+use engram_contract::{Digest, OperationId, Position, TenantId};
+use engram_data::ports::{
+    AcquireError, Applied, Direction, KeyRange, Lease, LogError, LogStore, StateError, StateStore,
+    StateView, Write,
+};
+use engram_data::seal::SealedRecord;
+use rusqlite::{Connection, OptionalExtension, TransactionBehavior, params};
+
+/// How long a statement waits for another process's write lock.
+pub const BUSY_WAIT: Duration = Duration::from_secs(5);
+
+/// The layout this program reads and writes, kept in the database's
+/// `user_version`. A database with another number was written by another
+/// program and is not touched.
+const LAYOUT: i64 = 1;
+
+const SCHEMA: &str = "
+CREATE TABLE IF NOT EXISTS log(
+    tenant TEXT NOT NULL,
+    position INTEGER NOT NULL,
+    format INTEGER NOT NULL,
+    operation TEXT,
+    bytes BLOB NOT NULL,
+    checksum TEXT NOT NULL,
+    PRIMARY KEY(tenant, position)
+) WITHOUT ROWID;
+CREATE UNIQUE INDEX IF NOT EXISTS log_operation
+    ON log(tenant, operation) WHERE operation IS NOT NULL;
+CREATE TABLE IF NOT EXISTS lease(
+    tenant TEXT PRIMARY KEY,
+    epoch INTEGER NOT NULL,
+    holder TEXT NOT NULL,
+    expires_ms INTEGER NOT NULL,
+    released INTEGER NOT NULL
+) WITHOUT ROWID;
+CREATE TABLE IF NOT EXISTS state(
+    tenant TEXT NOT NULL,
+    key BLOB NOT NULL,
+    value BLOB NOT NULL,
+    PRIMARY KEY(tenant, key)
+) WITHOUT ROWID;
+CREATE TABLE IF NOT EXISTS watermark(
+    tenant TEXT PRIMARY KEY,
+    position INTEGER NOT NULL
+) WITHOUT ROWID;
+";
+
+/// Why a database could not be opened.
+#[derive(Debug)]
+pub enum OpenError {
+    Io(String),
+    /// The file holds a layout this program does not know.
+    Layout {
+        found: i64,
+    },
+}
+
+impl std::fmt::Display for OpenError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Io(detail) => write!(f, "the database cannot be opened: {detail}"),
+            Self::Layout { found } => write!(
+                f,
+                "the database has layout {found}; this program reads and writes layout {LAYOUT}"
+            ),
+        }
+    }
+}
+
+/// One open database file: a connection for writes, and connections for
+/// reads that are opened as they are needed and kept for the next read.
+#[derive(Debug)]
+pub struct Database {
+    path: PathBuf,
+    writer: Mutex<Connection>,
+    readers: Mutex<Vec<Connection>>,
+}
+
+/// Run database work on the blocking pool. `lost` names the failure of a
+/// task that was cancelled or panicked, in the port's own error type.
+async fn off_thread<T, E>(
+    lost: fn(String) -> E,
+    work: impl FnOnce() -> Result<T, E> + Send + 'static,
+) -> Result<T, E>
+where
+    T: Send + 'static,
+    E: Send + 'static,
+{
+    tokio::task::spawn_blocking(work)
+        .await
+        .unwrap_or_else(|error| Err(lost(format!("the storage task did not finish: {error}"))))
+}
+
+fn connect(path: &FsPath) -> rusqlite::Result<Connection> {
+    let connection = Connection::open(path)?;
+    connection.busy_timeout(BUSY_WAIT)?;
+    connection.pragma_update(None, "journal_mode", "WAL")?;
+    connection.pragma_update(None, "synchronous", "FULL")?;
+    // Where a plain sync does not reach the platter, ask for the one that
+    // does. A no-op elsewhere.
+    connection.pragma_update(None, "fullfsync", "ON")?;
+    Ok(connection)
+}
+
+/// A position as SQLite stores it. Positions count records, so one past the
+/// signed range does not occur; it is refused rather than wrapped.
+fn stored(position: u64) -> rusqlite::Result<i64> {
+    i64::try_from(position).map_err(|_| rusqlite::Error::IntegralValueOutOfRange(0, i64::MAX))
+}
+
+fn position_from(stored: i64) -> rusqlite::Result<u64> {
+    u64::try_from(stored).map_err(|_| rusqlite::Error::IntegralValueOutOfRange(0, stored))
+}
+
+fn millis_since_epoch(time: SystemTime) -> i64 {
+    let since = time.duration_since(UNIX_EPOCH).unwrap_or_default();
+    i64::try_from(since.as_millis()).unwrap_or(i64::MAX)
+}
+
+fn time_from_millis(millis: i64) -> SystemTime {
+    UNIX_EPOCH + Duration::from_millis(u64::try_from(millis).unwrap_or(0))
+}
+
+impl Database {
+    /// Open the database at `path`, creating the file and its tables when
+    /// they are not there.
+    pub fn open(path: impl Into<PathBuf>) -> Result<Arc<Self>, OpenError> {
+        let path = path.into();
+        let io = |error: &dyn std::fmt::Display| OpenError::Io(error.to_string());
+        if let Some(dir) = path.parent() {
+            std::fs::create_dir_all(dir).map_err(|error| io(&error))?;
+        }
+        let writer = connect(&path).map_err(|error| io(&error))?;
+        let found: i64 = writer
+            .query_row("PRAGMA user_version", [], |row| row.get(0))
+            .map_err(|error| io(&error))?;
+        let tables: i64 = writer
+            .query_row("SELECT count(*) FROM sqlite_schema", [], |row| row.get(0))
+            .map_err(|error| io(&error))?;
+        if found != LAYOUT && (found != 0 || tables != 0) {
+            return Err(OpenError::Layout { found });
+        }
+        writer
+            .execute_batch(SCHEMA)
+            .and_then(|()| writer.pragma_update(None, "user_version", LAYOUT))
+            .map_err(|error| io(&error))?;
+        Ok(Arc::new(Self {
+            path,
+            writer: Mutex::new(writer),
+            readers: Mutex::new(Vec::new()),
+        }))
+    }
+
+    /// The version of the SQLite library compiled in.
+    pub fn sqlite_version() -> &'static str {
+        rusqlite::version()
+    }
+
+    fn writer(&self) -> MutexGuard<'_, Connection> {
+        // A transaction a panic left open was rolled back when its guard
+        // dropped, so the connection is usable.
+        self.writer.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// A connection for reading: one kept from an earlier read, or a new one.
+    fn reader(self: &Arc<Self>) -> rusqlite::Result<Reader> {
+        let kept = self
+            .readers
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .pop();
+        let connection = match kept {
+            Some(connection) => connection,
+            None => connect(&self.path)?,
+        };
+        Ok(Reader {
+            database: Arc::clone(self),
+            connection: Some(connection),
+            in_transaction: false,
+        })
+    }
+}
+
+/// A read connection on loan. It goes back to the database when dropped,
+/// with the read transaction it had, if any, ended.
+struct Reader {
+    database: Arc<Database>,
+    connection: Option<Connection>,
+    in_transaction: bool,
+}
+
+impl Reader {
+    fn connection(&self) -> &Connection {
+        self.connection
+            .as_ref()
+            .expect("the connection is there until the reader drops")
+    }
+
+    /// Begin a read transaction and pin what it sees: in write-ahead mode a
+    /// transaction sees the database as of its first read, so the first
+    /// read is made here.
+    fn pin(&mut self, tenant: &str) -> rusqlite::Result<u64> {
+        self.connection().execute_batch("BEGIN")?;
+        self.in_transaction = true;
+        watermark_of(self.connection(), tenant)
+    }
+}
+
+impl Drop for Reader {
+    fn drop(&mut self) {
+        let Some(connection) = self.connection.take() else {
+            return;
+        };
+        if self.in_transaction && connection.execute_batch("ROLLBACK").is_err() {
+            // A connection that cannot end its transaction is not kept.
+            return;
+        }
+        self.database
+            .readers
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .push(connection);
+    }
+}
+
+fn watermark_of(connection: &Connection, tenant: &str) -> rusqlite::Result<u64> {
+    let stored: Option<i64> = connection
+        .query_row(
+            "SELECT position FROM watermark WHERE tenant = ?1",
+            [tenant],
+            |row| row.get(0),
+        )
+        .optional()?;
+    stored.map_or(Ok(0), position_from)
+}
+
+// --- the log ------------------------------------------------------------------
+
+/// The log role on a [`Database`].
+#[derive(Clone, Debug)]
+pub struct SqliteLog {
+    database: Arc<Database>,
+}
+
+#[expect(
+    clippy::needless_pass_by_value,
+    reason = "the signature `map_err` calls with an owned error"
+)]
+fn log_io(error: rusqlite::Error) -> LogError {
+    LogError::Io(error.to_string())
+}
+
+/// The tenant's lease row.
+struct LeaseRow {
+    epoch: i64,
+    holder: String,
+    expires_ms: i64,
+    released: bool,
+}
+
+impl LeaseRow {
+    fn read(connection: &Connection, tenant: &str) -> rusqlite::Result<Option<Self>> {
+        connection
+            .query_row(
+                "SELECT epoch, holder, expires_ms, released FROM lease WHERE tenant = ?1",
+                [tenant],
+                |row| {
+                    Ok(Self {
+                        epoch: row.get(0)?,
+                        holder: row.get(1)?,
+                        expires_ms: row.get(2)?,
+                        released: row.get(3)?,
+                    })
+                },
+            )
+            .optional()
+    }
+
+    /// Whether `lease` is the grant this row stands for, still held.
+    fn stands_for(&self, lease: &Lease) -> bool {
+        !self.released
+            && self.holder == lease.holder()
+            && u64::try_from(self.epoch).is_ok_and(|epoch| epoch == lease.epoch())
+    }
+}
+
+/// Whether `lease` is the grant the tenant stands under.
+fn stands(connection: &Connection, tenant: &str, lease: &Lease) -> rusqlite::Result<bool> {
+    Ok(LeaseRow::read(connection, tenant)?.is_some_and(|row| row.stands_for(lease)))
+}
+
+/// Whether a lease row is held or was given up.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Standing {
+    Held,
+    Released,
+}
+
+fn write_lease(
+    connection: &Connection,
+    tenant: &str,
+    lease: &Lease,
+    standing: Standing,
+) -> rusqlite::Result<()> {
+    connection.execute(
+        "INSERT INTO lease(tenant, epoch, holder, expires_ms, released)
+         VALUES(?1, ?2, ?3, ?4, ?5)
+         ON CONFLICT(tenant) DO UPDATE SET
+            epoch = excluded.epoch, holder = excluded.holder,
+            expires_ms = excluded.expires_ms, released = excluded.released",
+        params![
+            tenant,
+            stored(lease.epoch())?,
+            lease.holder(),
+            millis_since_epoch(lease.expires()),
+            standing == Standing::Released
+        ],
+    )?;
+    Ok(())
+}
+
+fn head_of(connection: &Connection, tenant: &str) -> rusqlite::Result<u64> {
+    let head: i64 = connection.query_row(
+        "SELECT coalesce(max(position), 0) FROM log WHERE tenant = ?1",
+        [tenant],
+        |row| row.get(0),
+    )?;
+    position_from(head)
+}
+
+impl SqliteLog {
+    pub fn new(database: Arc<Database>) -> Self {
+        Self { database }
+    }
+
+    /// Run one read on a read connection.
+    async fn read_with<T: Send + 'static>(
+        &self,
+        tenant: &TenantId,
+        work: impl FnOnce(&Connection, &str) -> rusqlite::Result<T> + Send + 'static,
+    ) -> Result<T, LogError> {
+        let database = Arc::clone(&self.database);
+        let tenant = tenant.to_string();
+        off_thread(LogError::Io, move || {
+            let reader = database.reader().map_err(log_io)?;
+            work(reader.connection(), &tenant).map_err(log_io)
+        })
+        .await
+    }
+
+    /// Run one write transaction on the write connection. `work` answers
+    /// `Ok(Ok(..))` to commit and `Ok(Err(..))` to end the transaction with
+    /// nothing written and that refusal.
+    async fn write_with<T: Send + 'static, E: Send + 'static>(
+        &self,
+        tenant: &TenantId,
+        failed: fn(LogError) -> E,
+        work: impl FnOnce(&Connection, &str) -> rusqlite::Result<Result<T, E>> + Send + 'static,
+    ) -> Result<T, E> {
+        let database = Arc::clone(&self.database);
+        let tenant = tenant.to_string();
+        let done = tokio::task::spawn_blocking(move || {
+            let mut writer = database.writer();
+            // Immediate: the write lock is taken at once, so what the
+            // transaction reads cannot change under it.
+            let transaction = writer.transaction_with_behavior(TransactionBehavior::Immediate)?;
+            let outcome = work(&transaction, &tenant)?;
+            if outcome.is_ok() {
+                transaction.commit()?;
+            }
+            Ok::<_, rusqlite::Error>(outcome)
+        })
+        .await;
+        match done {
+            Ok(Ok(outcome)) => outcome,
+            Ok(Err(error)) => Err(failed(log_io(error))),
+            Err(error) => Err(failed(LogError::Io(format!(
+                "the storage task did not finish: {error}"
+            )))),
+        }
+    }
+}
+
+fn restored(row: &rusqlite::Row<'_>) -> rusqlite::Result<SealedRecord> {
+    let corrupt = |column: usize, what: &str| {
+        rusqlite::Error::FromSqlConversionFailure(
+            column,
+            rusqlite::types::Type::Text,
+            format!("a stored {what} is not one").into(),
+        )
+    };
+    let format: u32 = row.get(0)?;
+    let position = position_from(row.get(1)?)?;
+    let operation: Option<String> = row.get(2)?;
+    let operation = operation
+        .map(|operation| OperationId::try_from(operation).map_err(|_| corrupt(2, "operation id")))
+        .transpose()?;
+    let checksum: String = row.get(4)?;
+    Ok(SealedRecord::restore(
+        format,
+        Position::from(position),
+        operation,
+        row.get(3)?,
+        Digest::try_from(checksum).map_err(|_| corrupt(4, "checksum"))?,
+    ))
+}
+
+#[async_trait]
+impl LogStore for SqliteLog {
+    async fn head(&self, tenant: &TenantId) -> Result<Position, LogError> {
+        self.read_with(tenant, head_of).await.map(Position::from)
+    }
+
+    async fn acquire(
+        &self,
+        tenant: &TenantId,
+        holder: &str,
+        ttl: Duration,
+    ) -> Result<Lease, AcquireError> {
+        let holder = holder.to_owned();
+        self.write_with(tenant, AcquireError::Log, move |connection, tenant| {
+            let now = SystemTime::now();
+            let current = LeaseRow::read(connection, tenant)?;
+            let mut epoch = 0;
+            if let Some(row) = &current {
+                epoch = position_from(row.epoch)?;
+                let expires = time_from_millis(row.expires_ms);
+                if !row.released && expires > now {
+                    // Unexpired: the holder's own lease as it is, a refusal
+                    // to anyone else.
+                    return Ok(if row.holder == holder {
+                        Ok(Lease::granted(&holder, epoch, expires))
+                    } else {
+                        Err(AcquireError::Held { expires })
+                    });
+                }
+            }
+            // The expiry is kept to the millisecond the row can hold, so
+            // the lease handed out is the lease read back.
+            let expires = time_from_millis(millis_since_epoch(now + ttl));
+            let lease = Lease::granted(&holder, epoch + 1, expires);
+            write_lease(connection, tenant, &lease, Standing::Held)?;
+            Ok(Ok(lease))
+        })
+        .await
+    }
+
+    async fn renew(
+        &self,
+        tenant: &TenantId,
+        lease: &Lease,
+        ttl: Duration,
+    ) -> Result<Lease, LogError> {
+        let lease = lease.clone();
+        self.write_with(tenant, std::convert::identity, move |connection, tenant| {
+            if !stands(connection, tenant, &lease)? {
+                return Ok(Err(LogError::NotWriter));
+            }
+            let expires = time_from_millis(millis_since_epoch(SystemTime::now() + ttl));
+            let renewed = Lease::granted(lease.holder(), lease.epoch(), expires);
+            write_lease(connection, tenant, &renewed, Standing::Held)?;
+            Ok(Ok(renewed))
+        })
+        .await
+    }
+
+    async fn release(&self, tenant: &TenantId, lease: &Lease) -> Result<(), LogError> {
+        let lease = lease.clone();
+        self.write_with(tenant, std::convert::identity, move |connection, tenant| {
+            Ok(match LeaseRow::read(connection, tenant)? {
+                // Nobody holds a lease: nothing to release.
+                None => Ok(()),
+                Some(row) if row.released => Ok(()),
+                Some(row) if row.stands_for(&lease) => {
+                    write_lease(connection, tenant, &lease, Standing::Released)?;
+                    Ok(())
+                }
+                Some(_) => Err(LogError::NotWriter),
+            })
+        })
+        .await
+    }
+
+    async fn append(
+        &self,
+        tenant: &TenantId,
+        lease: &Lease,
+        expected: Position,
+        records: &[SealedRecord],
+    ) -> Result<Position, LogError> {
+        let lease = lease.clone();
+        let records = records.to_vec();
+        self.write_with(tenant, std::convert::identity, move |connection, tenant| {
+            // The lease is checked inside the transaction that lands the
+            // records: a writer that was taken over lands nothing.
+            if !stands(connection, tenant, &lease)? {
+                return Ok(Err(LogError::NotWriter));
+            }
+            let head = head_of(connection, tenant)?;
+            if head != expected.0 {
+                return Ok(Err(LogError::Corrupt(format!(
+                    "expected head {}, found {head}",
+                    expected.0
+                ))));
+            }
+            let mut insert = connection.prepare_cached(
+                "INSERT INTO log(tenant, position, format, operation, bytes, checksum)
+                 VALUES(?1, ?2, ?3, ?4, ?5, ?6)",
+            )?;
+            for (record, position) in records.iter().zip(head + 1..) {
+                if record.position().0 != position {
+                    return Ok(Err(LogError::Corrupt(format!(
+                        "record position {} does not follow head {head}",
+                        record.position().0
+                    ))));
+                }
+                insert.execute(params![
+                    tenant,
+                    stored(position)?,
+                    record.format(),
+                    record.operation().map(|operation| operation.to_string()),
+                    record.bytes(),
+                    record.checksum().to_string(),
+                ])?;
+            }
+            let landed = u64::try_from(records.len()).unwrap_or(u64::MAX);
+            Ok(Ok(Position::from(head + landed)))
+        })
+        .await
+    }
+
+    async fn read(
+        &self,
+        tenant: &TenantId,
+        from: Position,
+        limit: usize,
+    ) -> Result<Vec<SealedRecord>, LogError> {
+        self.read_with(tenant, move |connection, tenant| {
+            let mut select = connection.prepare_cached(
+                "SELECT format, position, operation, bytes, checksum FROM log
+                 WHERE tenant = ?1 AND position >= ?2 ORDER BY position LIMIT ?3",
+            )?;
+            let limit = i64::try_from(limit).unwrap_or(i64::MAX);
+            select
+                .query_map(params![tenant, stored(from.0)?, limit], restored)?
+                .collect()
+        })
+        .await
+    }
+
+    async fn position_of(
+        &self,
+        tenant: &TenantId,
+        operation: &OperationId,
+    ) -> Result<Option<Position>, LogError> {
+        let operation = operation.to_string();
+        self.read_with(tenant, move |connection, tenant| {
+            let position: Option<i64> = connection
+                .query_row(
+                    "SELECT position FROM log WHERE tenant = ?1 AND operation = ?2",
+                    params![tenant, operation],
+                    |row| row.get(0),
+                )
+                .optional()?;
+            position
+                .map(|position| position_from(position).map(Position::from))
+                .transpose()
+        })
+        .await
+    }
+}
+
+// --- current state ------------------------------------------------------------
+
+/// The current-state role on a [`Database`].
+#[derive(Clone, Debug)]
+pub struct SqliteState {
+    database: Arc<Database>,
+}
+
+#[expect(
+    clippy::needless_pass_by_value,
+    reason = "the signature `map_err` calls with an owned error"
+)]
+fn state_io(error: rusqlite::Error) -> StateError {
+    StateError::Io(error.to_string())
+}
+
+impl SqliteState {
+    pub fn new(database: Arc<Database>) -> Self {
+        Self { database }
+    }
+
+    /// Run one write transaction on the write connection, as
+    /// [`SqliteLog::write_with`] does.
+    async fn write_with<T: Send + 'static>(
+        &self,
+        tenant: &TenantId,
+        work: impl FnOnce(&Connection, &str) -> rusqlite::Result<Result<T, StateError>> + Send + 'static,
+    ) -> Result<T, StateError> {
+        let database = Arc::clone(&self.database);
+        let tenant = tenant.to_string();
+        off_thread(StateError::Io, move || {
+            let mut writer = database.writer();
+            let transaction = writer
+                .transaction_with_behavior(TransactionBehavior::Immediate)
+                .map_err(state_io)?;
+            let outcome = work(&transaction, &tenant).map_err(state_io)?;
+            if outcome.is_ok() {
+                transaction.commit().map_err(state_io)?;
+            }
+            outcome
+        })
+        .await
+    }
+}
+
+/// One tenant's state inside a read transaction: the database as it was
+/// when the view was opened.
+struct SqliteView {
+    tenant: String,
+    watermark: u64,
+    reader: Arc<Mutex<Reader>>,
+}
+
+impl SqliteView {
+    async fn read_with<T: Send + 'static>(
+        &self,
+        work: impl FnOnce(&Connection, &str) -> rusqlite::Result<T> + Send + 'static,
+    ) -> Result<T, StateError> {
+        let reader = Arc::clone(&self.reader);
+        let tenant = self.tenant.clone();
+        off_thread(StateError::Io, move || {
+            let reader = reader.lock().unwrap_or_else(PoisonError::into_inner);
+            work(reader.connection(), &tenant).map_err(state_io)
+        })
+        .await
+    }
+}
+
+#[async_trait]
+impl StateView for SqliteView {
+    fn watermark(&self) -> Position {
+        Position::from(self.watermark)
+    }
+
+    async fn get(&self, key: &[u8]) -> Result<Option<Vec<u8>>, StateError> {
+        let key = key.to_vec();
+        self.read_with(move |connection, tenant| {
+            connection
+                .prepare_cached("SELECT value FROM state WHERE tenant = ?1 AND key = ?2")?
+                .query_row(params![tenant, key], |row| row.get(0))
+                .optional()
+        })
+        .await
+    }
+
+    async fn scan(
+        &self,
+        range: &KeyRange,
+        direction: Direction,
+        limit: usize,
+    ) -> Result<Vec<(Vec<u8>, Vec<u8>)>, StateError> {
+        if range.start >= range.end {
+            return Ok(Vec::new());
+        }
+        let range = range.clone();
+        self.read_with(move |connection, tenant| {
+            // BLOBs compare byte by byte, a shorter one first when it is a
+            // prefix: the order the port asks for.
+            let mut select = connection.prepare_cached(match direction {
+                Direction::Ascending => {
+                    "SELECT key, value FROM state
+                     WHERE tenant = ?1 AND key >= ?2 AND key < ?3 ORDER BY key ASC LIMIT ?4"
+                }
+                Direction::Descending => {
+                    "SELECT key, value FROM state
+                     WHERE tenant = ?1 AND key >= ?2 AND key < ?3 ORDER BY key DESC LIMIT ?4"
+                }
+            })?;
+            let limit = i64::try_from(limit).unwrap_or(i64::MAX);
+            select
+                .query_map(params![tenant, range.start, range.end, limit], |row| {
+                    Ok((row.get(0)?, row.get(1)?))
+                })?
+                .collect()
+        })
+        .await
+    }
+}
+
+#[async_trait]
+impl StateStore for SqliteState {
+    async fn view(&self, tenant: &TenantId) -> Result<Box<dyn StateView>, StateError> {
+        let database = Arc::clone(&self.database);
+        let tenant = tenant.to_string();
+        off_thread(StateError::Io, move || {
+            let mut reader = database.reader().map_err(state_io)?;
+            let watermark = reader.pin(&tenant).map_err(state_io)?;
+            let view: Box<dyn StateView> = Box::new(SqliteView {
+                tenant,
+                watermark,
+                reader: Arc::new(Mutex::new(reader)),
+            });
+            Ok(view)
+        })
+        .await
+    }
+
+    async fn apply(
+        &self,
+        tenant: &TenantId,
+        from: Position,
+        through: Position,
+        writes: &[Write],
+    ) -> Result<Applied, StateError> {
+        let writes = writes.to_vec();
+        self.write_with(tenant, move |connection, tenant| {
+            let watermark = watermark_of(connection, tenant)?;
+            if through.0 <= watermark {
+                return Ok(Ok(Applied::Before));
+            }
+            if from.0 > watermark + 1 {
+                return Ok(Err(StateError::Gap {
+                    watermark: Position::from(watermark),
+                }));
+            }
+            if from.0 <= watermark {
+                return Ok(Err(StateError::Straddles {
+                    watermark: Position::from(watermark),
+                }));
+            }
+            let mut put = connection.prepare_cached(
+                "INSERT INTO state(tenant, key, value) VALUES(?1, ?2, ?3)
+                 ON CONFLICT(tenant, key) DO UPDATE SET value = excluded.value",
+            )?;
+            let mut delete =
+                connection.prepare_cached("DELETE FROM state WHERE tenant = ?1 AND key = ?2")?;
+            for write in &writes {
+                match write {
+                    Write::Put(key, value) => put.execute(params![tenant, key, value])?,
+                    Write::Delete(key) => delete.execute(params![tenant, key])?,
+                };
+            }
+            connection.execute(
+                "INSERT INTO watermark(tenant, position) VALUES(?1, ?2)
+                 ON CONFLICT(tenant) DO UPDATE SET position = excluded.position",
+                params![tenant, stored(through.0)?],
+            )?;
+            Ok(Ok(Applied::Now))
+        })
+        .await
+    }
+
+    async fn reset(&self, tenant: &TenantId) -> Result<(), StateError> {
+        self.write_with(tenant, |connection, tenant| {
+            connection.execute("DELETE FROM state WHERE tenant = ?1", [tenant])?;
+            connection.execute("DELETE FROM watermark WHERE tenant = ?1", [tenant])?;
+            Ok(Ok(()))
+        })
+        .await
+    }
 }

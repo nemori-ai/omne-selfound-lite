@@ -15,16 +15,20 @@ mod common;
 
 use common::mem::{LogFault, MemLog, MemStates, StateFault};
 
-engram_conformance::state_port!(tests; MemStates::default());
+engram_conformance::state_port!(tests; (MemStates::default(), ()));
 
-mod lease {
+mod log {
     use super::MemLog;
 
-    engram_conformance::log_lease!(tests; MemLog::default());
+    engram_conformance::log_port!(tests; (MemLog::default(), ()));
 }
 
 /// Each defect and the case that must notice it.
-const BROKEN: [(StateFault, &str); 6] = [
+const BROKEN: [(StateFault, &str); 7] = [
+    (
+        StateFault::ViewReadsLive,
+        "a_view_does_not_see_an_apply_started_after_it_was_opened",
+    ),
     (
         StateFault::DeleteSkipped,
         "a_put_replaces_and_a_delete_removes",
@@ -54,7 +58,7 @@ const BROKEN: [(StateFault, &str); 6] = [
 #[test]
 fn each_broken_backend_fails_the_case_written_for_it() {
     for (fault, expected) in BROKEN {
-        let failed = engram_conformance::state_port!(failures; MemStates::faulty(fault));
+        let failed = engram_conformance::state_port!(failures; (MemStates::faulty(fault), ()));
         assert!(
             failed.contains(&expected),
             "{fault:?} must fail {expected}; it failed {failed:?}"
@@ -85,7 +89,7 @@ const BROKEN_LEASES: [(LogFault, &str); 4] = [
 #[test]
 fn each_broken_log_fails_the_lease_case_written_for_it() {
     for (fault, expected) in BROKEN_LEASES {
-        let failed = engram_conformance::log_lease!(failures; MemLog::faulty(fault));
+        let failed = engram_conformance::log_port!(failures; (MemLog::faulty(fault), ()));
         assert!(
             failed.contains(&expected),
             "{fault:?} must fail {expected}; it failed {failed:?}"
