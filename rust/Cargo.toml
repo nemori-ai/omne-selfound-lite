@@ -6,6 +6,8 @@ members = [
     "crates/engram-data",
     "crates/engram-index-tantivy",
     "crates/engram-store-fs",
+    "crates/engram-store-sqlite",
+    "crates/engram-conformance",
     "crates/engram-boundary",
     "crates/engram-mcp",
     "crates/engramd",
@@ -30,12 +32,15 @@ engram-kernel = { path = "crates/engram-kernel" }
 engram-data = { path = "crates/engram-data" }
 engram-index-tantivy = { path = "crates/engram-index-tantivy" }
 engram-store-fs = { path = "crates/engram-store-fs" }
+engram-conformance = { path = "crates/engram-conformance" }
 engram-boundary = { path = "crates/engram-boundary" }
 engram-mcp = { path = "crates/engram-mcp" }
 rmcp = { version = "3.12.1", features = ["transport-streamable-http-server"] }
 axum = "0.8.9"
 async-trait = "0.1"
 tokio = "1"
+# SQLite itself is compiled in: no system library, one version everywhere.
+rusqlite = { version = "0.43.0", features = ["bundled"] }
 
 # The lint table is BeautifulRust's, in its application profile: the six entries
 # that only fit a library with outside users are left out (missing_docs,

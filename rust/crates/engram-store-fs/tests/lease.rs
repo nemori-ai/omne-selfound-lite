@@ -21,11 +21,7 @@ use engram_data::seal::SealedRecord;
 use engram_store_fs::FileLog;
 use tempfile::TempDir;
 
-#[path = "../../engram-data/tests/conformance/lease.rs"]
-#[macro_use]
-mod lease_suite;
-
-use lease_suite::wait;
+use engram_conformance::wait;
 
 /// A file log in a directory of its own, removed when the test ends.
 struct Fresh {
@@ -96,7 +92,7 @@ impl LogStore for Fresh {
     }
 }
 
-each_lease_case!(lease_tests!(Fresh::new()));
+engram_conformance::log_lease!(tests; Fresh::new());
 
 const LONG: Duration = Duration::from_secs(600);
 

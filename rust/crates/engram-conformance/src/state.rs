@@ -7,17 +7,8 @@
 //! but not its end, either way round. Current state answers the same on every
 //! backend only because each of them passes these cases.
 //!
-//! A backend's test file includes this file as `state_suite` and makes one
-//! test per case:
-//!
-//! ```ignore
-//! #[path = "<...>/conformance/state.rs"]
-//! #[macro_use]
-//! mod state_suite;
-//! each_state_case!(state_port_tests!(MyBackend::new()));
-//! ```
-//!
-//! Each case gets a backend of its own, empty, at watermark 0.
+//! Each case is a function over the port and gets a backend of its own,
+//! empty, at watermark 0.
 
 #![expect(
     clippy::unwrap_used,
@@ -34,14 +25,6 @@ use std::task::Poll;
 
 use engram_contract::{Position, TenantId};
 use engram_data::ports::{Applied, Direction, KeyRange, StateError, StateStore, StateView, Write};
-
-/// Run a case to its end on this thread, on a runtime of its own.
-pub(crate) fn wait<F: Future>(future: F) -> F::Output {
-    tokio::runtime::Builder::new_current_thread()
-        .build()
-        .expect("a current-thread runtime builds")
-        .block_on(future)
-}
 
 fn tenant() -> TenantId {
     TenantId::try_from("tenant-a").unwrap()
@@ -116,7 +99,7 @@ fn entry(key: &[u8], value: &[u8]) -> (Vec<u8>, Vec<u8>) {
 
 /// A range that starts just after the watermark takes effect: its writes and
 /// its end as the new watermark. A range may cover several positions.
-pub(crate) async fn the_next_range_takes_effect_with_its_watermark(states: &dyn StateStore) {
+pub async fn the_next_range_takes_effect_with_its_watermark(states: &dyn StateStore) {
     assert_eq!(whole(states).await, (0, Vec::new()));
     let first = apply(states, 1, 1, &[put(b"a", b"1")]).await;
     assert!(matches!(first, Ok(Applied::Now)), "{first:?}");
@@ -132,7 +115,7 @@ pub(crate) async fn the_next_range_takes_effect_with_its_watermark(states: &dyn 
 
 /// A range at or below the watermark was applied before: it is answered so
 /// and changes nothing, whatever writes it carries. A redo meets this.
-pub(crate) async fn a_range_at_or_below_the_watermark_is_answered_as_applied_before(
+pub async fn a_range_at_or_below_the_watermark_is_answered_as_applied_before(
     states: &dyn StateStore,
 ) {
     apply(states, 1, 2, &[put(b"a", b"1")]).await.unwrap();
@@ -151,7 +134,7 @@ pub(crate) async fn a_range_at_or_below_the_watermark_is_answered_as_applied_bef
 
 /// A range that starts past the position after the watermark would leave a
 /// hole: it is refused by name with the watermark, and nothing is applied.
-pub(crate) async fn a_range_past_the_next_position_is_refused_as_a_gap(states: &dyn StateStore) {
+pub async fn a_range_past_the_next_position_is_refused_as_a_gap(states: &dyn StateStore) {
     apply(states, 1, 1, &[put(b"a", b"1")]).await.unwrap();
     let gap = apply(states, 3, 3, &[put(b"b", b"2")]).await;
     assert!(
@@ -164,7 +147,7 @@ pub(crate) async fn a_range_past_the_next_position_is_refused_as_a_gap(states: &
 /// A range that starts at or below the watermark and ends above it is
 /// refused by name with the watermark, and nothing is applied: half of it
 /// was applied before, and the backend cannot tell which half.
-pub(crate) async fn a_range_straddling_the_watermark_is_refused(states: &dyn StateStore) {
+pub async fn a_range_straddling_the_watermark_is_refused(states: &dyn StateStore) {
     apply(states, 1, 2, &[put(b"a", b"1")]).await.unwrap();
     for from in [1, 2] {
         let straddling = apply(states, from, 3, &[put(b"a", b"other")]).await;
@@ -181,9 +164,7 @@ pub(crate) async fn a_range_straddling_the_watermark_is_refused(states: &dyn Sta
 /// A view is the state at the watermark it was opened at: an apply started
 /// after it does not show through it, whether the backend lets that apply
 /// finish at once or makes it wait for the view.
-pub(crate) async fn a_view_does_not_see_an_apply_started_after_it_was_opened(
-    states: &dyn StateStore,
-) {
+pub async fn a_view_does_not_see_an_apply_started_after_it_was_opened(states: &dyn StateStore) {
     apply(states, 1, 1, &[put(b"a", b"old")]).await.unwrap();
     let before = view(states).await;
     let later = [put(b"a", b"new"), put(b"b", b"2")];
@@ -225,7 +206,7 @@ async fn lettered(states: &dyn StateStore) {
 
 /// A scan answers the keys from its start up to but not its end, smallest
 /// first, with their values, and stops at its limit.
-pub(crate) async fn a_scan_runs_from_its_start_up_to_but_not_its_end(states: &dyn StateStore) {
+pub async fn a_scan_runs_from_its_start_up_to_but_not_its_end(states: &dyn StateStore) {
     lettered(states).await;
     let view = view(states).await;
     let view = view.as_ref();
@@ -252,7 +233,7 @@ pub(crate) async fn a_scan_runs_from_its_start_up_to_but_not_its_end(states: &dy
 
 /// A descending scan answers the same keys greatest first, and its limit
 /// keeps the greatest ones.
-pub(crate) async fn a_descending_scan_answers_the_greatest_keys_first(states: &dyn StateStore) {
+pub async fn a_descending_scan_answers_the_greatest_keys_first(states: &dyn StateStore) {
     lettered(states).await;
     let view = view(states).await;
     let view = view.as_ref();
@@ -268,7 +249,7 @@ pub(crate) async fn a_descending_scan_answers_the_greatest_keys_first(states: &d
 
 /// A range with nothing in it, an empty range and a range whose end is
 /// below its start all scan to nothing, either way round.
-pub(crate) async fn an_empty_range_scans_to_nothing(states: &dyn StateStore) {
+pub async fn an_empty_range_scans_to_nothing(states: &dyn StateStore) {
     lettered(states).await;
     let view = view(states).await;
     let view = view.as_ref();
@@ -291,7 +272,7 @@ pub(crate) async fn an_empty_range_scans_to_nothing(states: &dyn StateStore) {
 /// Keys are ordered by their bytes: a key sorts before any key it is a
 /// prefix of, a zero byte sorts first and 0xff last. A value may be empty,
 /// and an empty value is not an absent key.
-pub(crate) async fn keys_are_ordered_by_their_bytes(states: &dyn StateStore) {
+pub async fn keys_are_ordered_by_their_bytes(states: &dyn StateStore) {
     let ordered: [&[u8]; 6] = [b"a", b"a\x00", b"a\x00\x01", b"a\x01", b"a\xff", b"b"];
     // Written in another order than the one they sort in.
     let writes: Vec<Write> = ordered.iter().rev().map(|key| put(key, b"")).collect();
@@ -315,7 +296,7 @@ pub(crate) async fn keys_are_ordered_by_their_bytes(states: &dyn StateStore) {
 
 /// The writes of one apply take effect in the order they are given: the last
 /// write of a key decides.
-pub(crate) async fn the_writes_of_one_apply_take_effect_in_order(states: &dyn StateStore) {
+pub async fn the_writes_of_one_apply_take_effect_in_order(states: &dyn StateStore) {
     apply(states, 1, 1, &[put(b"kept", b"old"), put(b"gone", b"old")])
         .await
         .unwrap();
@@ -336,7 +317,7 @@ pub(crate) async fn the_writes_of_one_apply_take_effect_in_order(states: &dyn St
 
 /// A put replaces the value its key had; a delete removes its key; deleting
 /// a key that is not there changes nothing.
-pub(crate) async fn a_put_replaces_and_a_delete_removes(states: &dyn StateStore) {
+pub async fn a_put_replaces_and_a_delete_removes(states: &dyn StateStore) {
     apply(states, 1, 1, &[put(b"a", b"1"), put(b"b", b"2")])
         .await
         .unwrap();
@@ -355,7 +336,7 @@ pub(crate) async fn a_put_replaces_and_a_delete_removes(states: &dyn StateStore)
 
 /// A reset leaves nothing and watermark 0, and the state is applied to again
 /// from position 1.
-pub(crate) async fn a_reset_leaves_nothing_at_watermark_zero(states: &dyn StateStore) {
+pub async fn a_reset_leaves_nothing_at_watermark_zero(states: &dyn StateStore) {
     apply(states, 1, 3, &[put(b"a", b"1"), put(b"b", b"2")])
         .await
         .unwrap();
@@ -367,7 +348,7 @@ pub(crate) async fn a_reset_leaves_nothing_at_watermark_zero(states: &dyn StateS
 }
 
 /// Each tenant has a state of its own: its keys, its watermark, its reset.
-pub(crate) async fn tenants_hold_separate_states(states: &dyn StateStore) {
+pub async fn tenants_hold_separate_states(states: &dyn StateStore) {
     let other = TenantId::try_from("tenant-b").unwrap();
     apply(states, 1, 2, &[put(b"a", b"mine")]).await.unwrap();
     {
@@ -392,40 +373,4 @@ pub(crate) async fn tenants_hold_separate_states(states: &dyn StateStore) {
         theirs.get(b"a").await.unwrap().as_deref(),
         Some(&b"theirs"[..])
     );
-}
-
-/// Hand every case, by name, to `$then!`, after the arguments given to it.
-/// The list is here and nowhere else, so a backend cannot leave a case out.
-macro_rules! each_state_case {
-    ($then:ident!($($arguments:tt)*)) => {
-        $then! {
-            $($arguments)*;
-            the_next_range_takes_effect_with_its_watermark,
-            a_range_at_or_below_the_watermark_is_answered_as_applied_before,
-            a_range_past_the_next_position_is_refused_as_a_gap,
-            a_range_straddling_the_watermark_is_refused,
-            a_view_does_not_see_an_apply_started_after_it_was_opened,
-            a_scan_runs_from_its_start_up_to_but_not_its_end,
-            a_descending_scan_answers_the_greatest_keys_first,
-            an_empty_range_scans_to_nothing,
-            keys_are_ordered_by_their_bytes,
-            the_writes_of_one_apply_take_effect_in_order,
-            a_put_replaces_and_a_delete_removes,
-            a_reset_leaves_nothing_at_watermark_zero,
-            tenants_hold_separate_states
-        }
-    };
-}
-
-/// One test per case, each on a backend made by `$new`.
-macro_rules! state_port_tests {
-    ($new:expr; $($case:ident),*) => {
-        $(
-            #[test]
-            fn $case() {
-                let states = $new;
-                state_suite::wait(state_suite::$case(&states));
-            }
-        )*
-    };
 }

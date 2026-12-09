@@ -1,0 +1,12 @@
+[package]
+name = "engram-store-sqlite"
+version = "0.1.0"
+edition.workspace = true
+rust-version.workspace = true
+description = "SQLite implementations of the engram log and state ports."
+
+[dependencies]
+rusqlite.workspace = true
+
+[lints]
+workspace = true

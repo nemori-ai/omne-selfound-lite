@@ -16,6 +16,7 @@ async-trait.workspace = true
 tokio = { workspace = true, features = ["rt", "sync"] }
 
 [dev-dependencies]
+engram-conformance.workspace = true
 engram-kernel.workspace = true
 tempfile.workspace = true
 

@@ -7,17 +7,8 @@
 //! case here: for each state of the lease, what taking it, renewing it,
 //! appending under it and releasing it answer.
 //!
-//! A backend's test file includes this file as `lease_suite` and makes one
-//! test per case:
-//!
-//! ```ignore
-//! #[path = "<...>/conformance/lease.rs"]
-//! #[macro_use]
-//! mod lease_suite;
-//! each_lease_case!(lease_tests!(MyLog::new()));
-//! ```
-//!
-//! Each case gets a log of its own, empty, with no lease ever granted. "I"
+//! Each case is a function over the port and gets a log of its own,
+//! empty, with no lease ever granted. "I"
 //! and "another" are two holders asking through the same log.
 
 #![expect(
@@ -35,14 +26,6 @@ use engram_contract::{ItemId, Position, Receipt, TenantId, Version};
 use engram_data::ports::{AcquireError, Lease, LogError, LogStore};
 use engram_data::record::LogRecord;
 use engram_data::seal::{SealedRecord, seal};
-
-/// Run a case to its end on this thread, on a runtime of its own.
-pub(crate) fn wait<F: Future>(future: F) -> F::Output {
-    tokio::runtime::Builder::new_current_thread()
-        .build()
-        .expect("a current-thread runtime builds")
-        .block_on(future)
-}
 
 const ME: &str = "writer-me";
 const ANOTHER: &str = "writer-another";
@@ -109,7 +92,7 @@ async fn is_not_the_writer(log: &dyn LogStore, lease: &Lease) {
 
 /// No lease was ever granted: taking it starts epoch 1; renewing and
 /// appending are refused to anyone; there is nothing to release.
-pub(crate) async fn with_no_lease_only_taking_it_works(log: &dyn LogStore) {
+pub async fn with_no_lease_only_taking_it_works(log: &dyn LogStore) {
     let ghost = never_granted(ME, 1);
     is_not_the_writer(log, &ghost).await;
     assert!(log.release(&tenant(), &ghost).await.is_ok());
@@ -121,7 +104,7 @@ pub(crate) async fn with_no_lease_only_taking_it_works(log: &dyn LogStore) {
 
 /// I hold it and it has not run out: taking it again gives the same lease,
 /// renewing moves its expiry and keeps its epoch, an append lands.
-pub(crate) async fn the_holder_of_a_live_lease_renews_and_appends(log: &dyn LogStore) {
+pub async fn the_holder_of_a_live_lease_renews_and_appends(log: &dyn LogStore) {
     let mine = take(log, ME, LONG).await.unwrap();
     let again = take(log, ME, LONG).await.unwrap();
     assert_eq!(again, mine, "the same lease, not a new epoch");
@@ -137,7 +120,7 @@ pub(crate) async fn the_holder_of_a_live_lease_renews_and_appends(log: &dyn LogS
 
 /// Mine ran out and nobody took over: I can still finish an append and
 /// renew in the same epoch; taking it again starts a new one.
-pub(crate) async fn an_expired_lease_nobody_took_over_still_serves_its_holder(log: &dyn LogStore) {
+pub async fn an_expired_lease_nobody_took_over_still_serves_its_holder(log: &dyn LogStore) {
     let mine = take(log, ME, GONE).await.unwrap();
     assert_eq!(append(log, &mine).await.unwrap().0, 1);
     let renewed = log.renew(&tenant(), &mine, GONE).await.unwrap();
@@ -153,7 +136,7 @@ pub(crate) async fn an_expired_lease_nobody_took_over_still_serves_its_holder(lo
 
 /// Another holds it and it has not run out: I am refused with its expiry,
 /// and whatever lease I show, I am not the writer.
-pub(crate) async fn a_live_lease_keeps_everyone_else_out(log: &dyn LogStore) {
+pub async fn a_live_lease_keeps_everyone_else_out(log: &dyn LogStore) {
     let theirs = take(log, ANOTHER, LONG).await.unwrap();
     let refused = take(log, ME, LONG).await;
     assert!(
@@ -172,7 +155,7 @@ pub(crate) async fn a_live_lease_keeps_everyone_else_out(log: &dyn LogStore) {
 
 /// Another's ran out: I take over in the next epoch, and from then on the
 /// old holder is not the writer, whatever it does with its old lease.
-pub(crate) async fn an_expired_lease_is_taken_over_in_a_new_epoch(log: &dyn LogStore) {
+pub async fn an_expired_lease_is_taken_over_in_a_new_epoch(log: &dyn LogStore) {
     let theirs = take(log, ANOTHER, GONE).await.unwrap();
     assert_eq!(append(log, &theirs).await.unwrap().0, 1);
 
@@ -189,7 +172,7 @@ pub(crate) async fn an_expired_lease_is_taken_over_in_a_new_epoch(log: &dyn LogS
 /// Released: the epoch stays until someone takes the lease, which starts
 /// the next one; the released lease is nobody's, and releasing it again
 /// changes nothing.
-pub(crate) async fn a_released_lease_is_nobodys_until_it_is_taken(log: &dyn LogStore) {
+pub async fn a_released_lease_is_nobodys_until_it_is_taken(log: &dyn LogStore) {
     let mine = take(log, ME, LONG).await.unwrap();
     assert_eq!(append(log, &mine).await.unwrap().0, 1);
     log.release(&tenant(), &mine).await.unwrap();
@@ -203,7 +186,7 @@ pub(crate) async fn a_released_lease_is_nobodys_until_it_is_taken(log: &dyn LogS
 
 /// The epoch only grows: every grant that is not the holder's own live
 /// lease is a higher one, through takeovers and releases alike.
-pub(crate) async fn the_epoch_only_grows(log: &dyn LogStore) {
+pub async fn the_epoch_only_grows(log: &dyn LogStore) {
     let mut last = 0;
     for round in 0..4 {
         let holder = if round % 2 == 0 { ME } else { ANOTHER };
@@ -217,7 +200,7 @@ pub(crate) async fn the_epoch_only_grows(log: &dyn LogStore) {
 }
 
 /// Each tenant has a lease of its own.
-pub(crate) async fn tenants_hold_separate_leases(log: &dyn LogStore) {
+pub async fn tenants_hold_separate_leases(log: &dyn LogStore) {
     let other = TenantId::try_from("tenant-b").unwrap();
     let mine = take(log, ME, LONG).await.unwrap();
     let theirs = log.acquire(&other, ANOTHER, LONG).await.unwrap();
@@ -229,35 +212,4 @@ pub(crate) async fn tenants_hold_separate_leases(log: &dyn LogStore) {
         .await;
     assert!(matches!(crossed, Err(LogError::NotWriter)), "{crossed:?}");
     assert_eq!(log.head(&other).await.unwrap().0, 0);
-}
-
-/// Hand every case, by name, to `$then!`, after the arguments given to it.
-/// The list is here and nowhere else, so a backend cannot leave a case out.
-macro_rules! each_lease_case {
-    ($then:ident!($($arguments:tt)*)) => {
-        $then! {
-            $($arguments)*;
-            with_no_lease_only_taking_it_works,
-            the_holder_of_a_live_lease_renews_and_appends,
-            an_expired_lease_nobody_took_over_still_serves_its_holder,
-            a_live_lease_keeps_everyone_else_out,
-            an_expired_lease_is_taken_over_in_a_new_epoch,
-            a_released_lease_is_nobodys_until_it_is_taken,
-            the_epoch_only_grows,
-            tenants_hold_separate_leases
-        }
-    };
-}
-
-/// One test per case, each on a log made by `$new`.
-macro_rules! lease_tests {
-    ($new:expr; $($case:ident),*) => {
-        $(
-            #[test]
-            fn $case() {
-                let log = $new;
-                lease_suite::wait(lease_suite::$case(&log));
-            }
-        )*
-    };
 }

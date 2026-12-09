@@ -21,11 +21,7 @@ use engram_data::ports::{Applied, Direction, KeyRange, StateError, StateStore, S
 use engram_store_fs::FileState;
 use tempfile::TempDir;
 
-#[path = "../../engram-data/tests/conformance/state.rs"]
-#[macro_use]
-mod state_suite;
-
-use state_suite::wait;
+use engram_conformance::wait;
 
 /// A file backend in a directory of its own, removed when the test ends.
 struct Fresh {
@@ -69,7 +65,7 @@ impl StateStore for Fresh {
     }
 }
 
-each_state_case!(state_port_tests!(Fresh::new()));
+engram_conformance::state_port!(tests; Fresh::new());
 
 const TENANT: &str = "tenant-a";
 
