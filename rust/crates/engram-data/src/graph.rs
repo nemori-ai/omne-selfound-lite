@@ -29,7 +29,7 @@ pub const SOURCES_PER_NODE: usize = 5;
 fn kept_wrong(what: &str) -> ReadError {
     ReadError::new(
         ErrorCode::Maintenance,
-        format!("a declared type holds {what} the contract does not admit"),
+        format!("current state holds {what} the contract does not admit"),
     )
 }
 

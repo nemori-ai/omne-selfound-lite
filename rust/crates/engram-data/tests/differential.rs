@@ -5,7 +5,9 @@
 //! in-memory reference, the file directory, the SQLite database); after
 //! every few commits each kind of read is asked of each of them, and the
 //! answers must be equal one by one, as must every answer a write got and,
-//! at the end, every byte of the logs.
+//! at the end, every byte of the logs. There are two kinds of history: one
+//! of texts and media at paths, and one of structure (declared types, nodes
+//! and edges written in batches, and their deletions).
 //!
 //! This holds because the key layout and the fold exist once and a backend
 //! only keeps bytes in order. What turns it red is a backend that does not:
@@ -22,18 +24,25 @@ mod common;
 use std::any::Any;
 use std::sync::Arc;
 
+use common::graph::{declaration, display, drawn_from, drop_item, edge, keyed, node};
 use common::mem::{
     Driver, MemContent, MemLog, MemStates, StateFault, item_id, path, tenant, version, wait,
 };
 use common::{MEDIA_COUNT, Model, Outcome, PATHS, STEPS, Vocabulary, generate};
-use engram_contract::{LineageDirection, Position};
+use engram_contract::{
+    ItemId, ItemRef, KeyRef, LineageDirection, NodeKey, NodeRef, Position, SubmitResult, TypeName,
+    WalkDirection,
+};
+use engram_data::graph::{list_nodes, list_types, read_node};
 use engram_data::lineage::item_lineage;
 use engram_data::ports::{LogStore, StateStore};
 use engram_data::search::{LiteralQuery, search_literal};
+use engram_data::walk::{Walk, walk};
 use engram_data::{
     Address, ReadError, Source, Stores, WriterLimits, list_items, list_versions, read_text,
-    stat_media,
+    stat_media, state, structure,
 };
+use engram_kernel::{Batch, Envelope, Ref};
 use engram_store_fs::{FileLog, FileState};
 use engram_store_sqlite::{Database, SqliteLog, SqliteState};
 use serde::Serialize;
@@ -350,6 +359,412 @@ fn a_backend_that_breaks_the_port_answers_differently() {
             // A broken backend may also fail outright; that is noticed too.
             std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
                 first_difference(seed, &compositions)
+            }))
+            .map_or(true, |difference| difference.is_some())
+        });
+        assert!(noticed, "{fault:?} went unnoticed");
+    }
+}
+
+// --- the same for structure --------------------------------------------------------
+
+/// The keys the structure history plays on.
+const PEOPLE: [&str; 4] = ["ada", "bob", "cy", "dee"];
+const PARTS: [&str; 2] = ["billing", "search"];
+
+fn key_ref(node_type: &str, key: &str) -> NodeRef {
+    NodeRef::KeyRef(KeyRef {
+        type_: TypeName::try_from(node_type).unwrap(),
+        key: NodeKey::try_from(key).unwrap(),
+    })
+}
+
+/// The reads of one identifier: the item at several versions, its version
+/// list and its lineage both ways.
+fn item_answers(source: &Source<'_>, id: &str) -> Vec<(String, Value)> {
+    let view = source.view;
+    let mut answers = Vec::new();
+    let mut answer = |label: String, value: Value| answers.push((label, value));
+    let by_id = NodeRef::ItemRef(ItemRef { id: item_id(id) });
+    // The current version, two earlier ones and one that never was.
+    for at in [None, Some(1), Some(2), Some(99)] {
+        let at_version = at.map(version);
+        answer(
+            format!("item {id} at {at:?}"),
+            said(wait(read_node(source, &by_id, at_version.as_ref(), None))),
+        );
+    }
+    let address = Address::Item {
+        item_id: item_id(id),
+        version: None,
+    };
+    // Versions, newest first: the first page, and the page before a
+    // cursor, which is where a scan's far end shows.
+    for cursor in [None, Some(2)] {
+        let before = cursor.map(version);
+        answer(
+            format!("versions of {id} before {cursor:?}"),
+            said(wait(list_versions(
+                view,
+                &address,
+                before.as_ref(),
+                Some(3),
+                None,
+            ))),
+        );
+    }
+    for direction in [LineageDirection::Sources, LineageDirection::Derived] {
+        answer(
+            format!("lineage of {id}, {direction:?}"),
+            said(wait(item_lineage(
+                source,
+                &address,
+                direction,
+                None,
+                Some(50),
+                None,
+            ))),
+        );
+    }
+    answers
+}
+
+/// Every read of structure, asked of one composition: a label and the
+/// answer. `minted` are the identifiers the history handed out so far,
+/// whether or not the write that carried them was accepted.
+fn structure_answers(composition: &Composition, minted: &[String]) -> Vec<(String, Value)> {
+    let tenant = tenant();
+    let view = wait(composition.states.view(&tenant)).unwrap();
+    let view = view.as_ref();
+    let source = Source {
+        tenant: &tenant,
+        view,
+        log: composition.log.as_ref(),
+    };
+    let mut answers = vec![("watermark".to_owned(), json!(view.watermark().0))];
+    let mut answer = |label: String, value: Value| answers.push((label, value));
+
+    answer("types".to_owned(), said(wait(list_types(view, None))));
+    // Listings: whole, in pages, under a prefix, after a cursor, and of
+    // types that have no node or are not declared.
+    for (node_type, prefix, cursor, limit) in [
+        ("person", None, None, 200),
+        ("person", None, None, 2),
+        ("person", Some("b"), None, 2),
+        ("person", None, Some("bob"), 2),
+        ("component", None, None, 1),
+        ("team", None, None, 5),
+        ("knows", None, None, 5),
+    ] {
+        answer(
+            format!("nodes of {node_type} with {prefix:?} after {cursor:?} limit {limit}"),
+            said(wait(list_nodes(
+                view,
+                node_type,
+                prefix,
+                cursor,
+                Some(limit),
+                None,
+            ))),
+        );
+    }
+    let knows = [TypeName::try_from("knows").unwrap()];
+    for key in PEOPLE {
+        let from = key_ref("person", key);
+        answer(
+            format!("person {key}"),
+            said(wait(read_node(&source, &from, None, None))),
+        );
+        // Walks: each way, to each depth, all edge types and one, whole and
+        // cut short by the edge bound.
+        for (direction, depth, limit, edge_types) in [
+            (WalkDirection::Out, 1, 50, &[][..]),
+            (WalkDirection::In, 2, 50, &[][..]),
+            (WalkDirection::Both, 3, 200, &[][..]),
+            (WalkDirection::Both, 3, 2, &[][..]),
+            (WalkDirection::Out, 3, 50, &knows[..]),
+        ] {
+            let asked = Walk {
+                from: &from,
+                edge_types,
+                direction: Some(direction),
+                depth: Some(depth),
+                limit: Some(limit),
+            };
+            answer(
+                format!(
+                    "walk from {key} {direction:?} depth {depth} limit {limit} along {}",
+                    edge_types.len()
+                ),
+                said(wait(walk(view, asked, None))),
+            );
+        }
+    }
+    for id in minted {
+        answers.extend(item_answers(&source, id));
+    }
+    answers
+}
+
+/// The node the reference composition holds at a key now, for a deletion
+/// that has to name an identifier.
+fn node_held(reference: &Composition, key: &str) -> Option<ItemId> {
+    let view = wait(reference.states.view(&tenant())).unwrap();
+    let view = view.as_ref();
+    let person = wait(state::schema(view)).unwrap().find("person")?.number;
+    wait(structure::node_at(view, person, key)).unwrap()
+}
+
+/// The `knows` edge the reference composition holds between two keys now.
+fn edge_held(reference: &Composition, first: &str, second: &str) -> Option<ItemId> {
+    let (from, to) = (node_held(reference, first)?, node_held(reference, second)?);
+    let view = wait(reference.states.view(&tenant())).unwrap();
+    let view = view.as_ref();
+    let knows = wait(state::schema(view)).unwrap().find("knows")?.number;
+    wait(structure::edge_at(view, knows, &from, &to)).unwrap()
+}
+
+/// One envelope of the structure history. `pick` draws the next number
+/// below a bound; `minted` is the identifier the envelope takes if it
+/// creates an item. `None` when the step would delete what is not there.
+fn structure_envelope(
+    pick: &mut impl FnMut(u64) -> usize,
+    reference: &Composition,
+    note: &ItemId,
+    minted: &str,
+) -> Option<Envelope> {
+    let first = PEOPLE[pick(4)];
+    let second = PEOPLE[pick(4)];
+    let part = PARTS[pick(2)];
+    Some(match pick(12) {
+        0 | 1 => node("person", first, display(minted), minted),
+        2 => drawn_from(node("person", first, display(first), minted), note, 1),
+        3 => node("component", part, json!([]), minted),
+        4 | 5 => edge(
+            "knows",
+            keyed("person", first),
+            keyed("person", second),
+            minted,
+        ),
+        6 => drawn_from(
+            edge(
+                "owns",
+                keyed("person", first),
+                keyed("component", part),
+                minted,
+            ),
+            note,
+            1,
+        ),
+        7 => edge(
+            "knows",
+            keyed("person", first),
+            Ref::Item(note.clone()),
+            minted,
+        ),
+        8 => drop_item(&node_held(reference, first)?),
+        9 => drop_item(&edge_held(reference, first, second)?),
+        // A relaxation of a type that nodes already have, and a new type.
+        10 => declaration(
+            "person",
+            json!({"form": "type", "kind": "node", "fields": [
+                {"name": "display", "value": "text"},
+                {"name": "nick", "value": "text"}
+            ]}),
+        ),
+        _ => declaration("team", json!({"form": "type", "kind": "node"})),
+    })
+}
+
+/// What a history of structure came to, counted over every composition's
+/// first: how many batches were applied, refused, and left things as they
+/// were.
+#[derive(Default)]
+struct Came {
+    applied: usize,
+    refused: usize,
+    unchanged: usize,
+}
+
+/// One batch, settled on every composition: what each answered.
+fn settle_on_all(compositions: &[Composition], envelopes: &[Envelope]) -> Vec<String> {
+    compositions
+        .iter()
+        .map(|composition| {
+            let batch = Batch {
+                envelopes: envelopes.to_vec(),
+            };
+            format!("{:?}", wait(composition.driver.writer.settle(None, &batch)))
+        })
+        .collect()
+}
+
+/// Every composition starts from the same note and the same four types.
+/// Returns the note's identifier, which each of them minted alike.
+fn structure_start(compositions: &[Composition]) -> ItemId {
+    let mut notes = compositions.iter().map(|composition| {
+        match composition
+            .driver
+            .write("notes/a.md", "Ada owns billing.", None)
+        {
+            SubmitResult::Applied { receipt } => receipt.item_id,
+            other => panic!("{other:?}"),
+        }
+    });
+    let note = notes.next().unwrap();
+    assert!(
+        notes.all(|other| other == note),
+        "every composition mints alike"
+    );
+    for (name, payload) in [
+        (
+            "person",
+            json!({"form": "type", "kind": "node", "fields": [
+                {"name": "display", "value": "text", "required": true}
+            ]}),
+        ),
+        ("component", json!({"form": "type", "kind": "node"})),
+        (
+            "owns",
+            json!({"form": "type", "kind": "edge", "from": ["person"], "to": ["component"]}),
+        ),
+        (
+            "knows",
+            json!({"form": "type", "kind": "edge", "from": ["person"], "to": ["person", "text"]}),
+        ),
+    ] {
+        settle_on_all(compositions, &[declaration(name, payload)]);
+    }
+    note
+}
+
+/// The first read of structure that a composition answers unlike the first
+/// one, if any.
+fn structure_read_differently(compositions: &[Composition], minted: &[String]) -> Option<String> {
+    let expected = structure_answers(&compositions[0], minted);
+    for composition in &compositions[1..] {
+        let found = structure_answers(composition, minted);
+        assert_eq!(
+            found.len(),
+            expected.len(),
+            "every composition is asked the same reads"
+        );
+        for ((label, found), (_, expected)) in found.iter().zip(&expected) {
+            if found != expected {
+                return Some(format!(
+                    "{label} answered {found} on {} and {expected} on {}",
+                    composition.name, compositions[0].name
+                ));
+            }
+        }
+    }
+    None
+}
+
+/// Commit one generated history of structure through every composition and
+/// compare, as [`first_difference`] does for texts.
+fn first_structural_difference(
+    seed: u64,
+    compositions: &[Composition],
+    came: &mut Came,
+) -> Option<String> {
+    let mut state = seed.wrapping_mul(0x9E37_79B9_7F4A_7C15) | 1;
+    let mut pick = move |bound: u64| {
+        state ^= state << 13;
+        state ^= state >> 7;
+        state ^= state << 17;
+        usize::try_from(state % bound).unwrap()
+    };
+
+    let note = structure_start(compositions);
+    let mut minted = vec![String::from(note.clone())];
+    for step in 0..STEPS {
+        let context = format!("seed {seed} step {step}");
+        let mut envelopes = Vec::new();
+        for part in 0..=pick(3) {
+            let name = format!("s{seed}-{step}-{part}");
+            if let Some(envelope) = structure_envelope(&mut pick, &compositions[0], &note, &name) {
+                envelopes.push(envelope);
+                minted.push(name);
+            }
+        }
+        if envelopes.is_empty() {
+            continue;
+        }
+        let answered = settle_on_all(compositions, &envelopes);
+        for (composition, answer) in compositions.iter().zip(&answered).skip(1) {
+            if *answer != answered[0] {
+                return Some(format!(
+                    "{context}: the write answered {answer} on {} and {} on {}",
+                    composition.name, answered[0], compositions[0].name
+                ));
+            }
+        }
+        match answered[0].split_whitespace().next() {
+            Some("Applied") => came.applied += 1,
+            Some("Rejected") => came.refused += 1,
+            Some("Unchanged") => came.unchanged += 1,
+            other => panic!("{context}: the write answered {other:?}"),
+        }
+
+        if (step % 5 == 4 || step + 1 == STEPS)
+            && let Some(difference) = structure_read_differently(compositions, &minted)
+        {
+            return Some(format!("{context}: {difference}"));
+        }
+    }
+    let expected = log_of(&compositions[0]);
+    compositions[1..]
+        .iter()
+        .find(|composition| log_of(composition) != expected)
+        .map(|composition| {
+            format!(
+                "seed {seed}: the log of {} is not the log of {}",
+                composition.name, compositions[0].name
+            )
+        })
+}
+
+#[test]
+fn every_composition_answers_every_read_of_structure_the_same() {
+    let mut came = Came::default();
+    for seed in 0..SEEDS {
+        let compositions = [
+            Composition::reference(),
+            Composition::file(),
+            Composition::sqlite(),
+        ];
+        assert_eq!(
+            first_structural_difference(seed, &compositions, &mut came),
+            None
+        );
+    }
+    // The histories met what the comparison is about: writes that landed,
+    // writes that were refused, and writes that changed nothing.
+    assert!(
+        came.applied > 60 && came.refused > 20 && came.unchanged > 0,
+        "applied {}, refused {}, unchanged {}",
+        came.applied,
+        came.refused,
+        came.unchanged
+    );
+}
+
+/// The comparison of structure notices a backend that breaks the port, as
+/// the comparison of texts does: the listings and the walks are scans.
+#[test]
+fn a_backend_that_breaks_the_port_answers_structure_differently() {
+    for fault in [
+        StateFault::ScanIncludesEnd,
+        StateFault::ScanIgnoresDirection,
+    ] {
+        let noticed = (0..SEEDS).any(|seed| {
+            let compositions = [
+                Composition::reference(),
+                Composition::on_memory("broken", MemStates::faulty(fault)),
+            ];
+            std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                first_structural_difference(seed, &compositions, &mut Came::default())
             }))
             .map_or(true, |difference| difference.is_some())
         });

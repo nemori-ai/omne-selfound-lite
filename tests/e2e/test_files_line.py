@@ -249,3 +249,27 @@ def test_where_the_log_is_not_in_files_there_is_no_copy_and_the_commands_say_so(
         code, out, err = processes.engramd_once(tmp_path, env, command)
         assert code not in (0, None), out
         assert "only where the file backend holds the log" in err, err
+
+
+@pytest.mark.data_files
+def test_a_log_that_cannot_be_opened_is_not_reported_as_a_tenant_in_use(tmp_path):
+    """C14: when the lease cannot be taken because the log is damaged, the
+    command says so; it does not tell the operator to stop a process that
+    is not running."""
+    build_binary()
+    server = Daemon(tmp_path, FILE_ENV)
+    try:
+        client = Mcp(server.address)
+        write(client, "notes/a.md", "alpha")
+        write(client, "notes/b.md", "bravo")
+    finally:
+        server.stop()
+    log = tmp_path / "tenant-a" / "log.jsonl"
+    first, second = log.read_text(encoding="utf-8").splitlines()
+    # One changed character inside the first record: damage before the tail.
+    log.write_text(first.replace("alpha", "alphA") + "\n" + second + "\n", encoding="utf-8")
+    for command in ("check-files", "rebuild-files"):
+        code, _, err = processes.engramd_once(tmp_path, FILE_ENV, command)
+        assert code not in (0, None), command
+        assert "cannot take the lease of tenant tenant-a" in err, err
+        assert "is being served" not in err, err

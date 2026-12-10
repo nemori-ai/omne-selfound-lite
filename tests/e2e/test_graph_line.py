@@ -1414,3 +1414,41 @@ def test_describe_lists_the_four_structural_access_paths(client):
         assert paths[name]["status"] == "ready"
         assert paths[name]["provider"] == paths["by_path"]["provider"]
     assert {"node_read", "node_list", "graph_walk"} <= {tool["name"] for tool in client.tools()}
+
+
+def test_describe_reports_the_limits_structure_is_held_to(client):
+    """C21: the limits describe reports are the ones in force: one over
+    each is refused by name, and exactly each is served."""
+    seeded(client)
+    limits = client.call("describe", {})["limits"]
+    of_structure = ("graph_elements", "node_key_bytes", "type_fields", "walk_depth", "walk_edges")
+    assert {name: limits[name] for name in of_structure} == {
+        "graph_elements": 200,
+        "node_key_bytes": 256,
+        "type_fields": 64,
+        "walk_depth": 3,
+        "walk_edges": 200,
+    }
+    crowd = [
+        {"type": "component", "key": f"c{index}"} for index in range(limits["graph_elements"] + 1)
+    ]
+    assert client.call_raw("graph_write", {"nodes": crowd})[1]["code"] == "limit_too_large"
+    assert applied(write(client, crowd[1:]))["nodes"][0]["version"] == 1
+
+    long_key = "k" * limits["node_key_bytes"]
+    assert applied(write(client, [{"type": "component", "key": long_key}]))["nodes"]
+    assert client.call_raw(
+        "graph_write", {"nodes": [{"type": "component", "key": long_key + "k"}]}
+    )[0]
+
+    fields = [{"name": f"f{index}", "value": "text"} for index in range(limits["type_fields"] + 1)]
+    wide = define(client, {"kind": "node", "name": "wide", "fields": fields})
+    assert wide["outcome"] == "rejected", wide
+    applied(define(client, {"kind": "node", "name": "wide", "fields": fields[1:]}))
+
+    start = {"type": "component", "key": "c1"}
+    at_the_limits = {"from": start, "depth": limits["walk_depth"], "limit": limits["walk_edges"]}
+    assert client.call("graph_walk", at_the_limits)["outcome"] == "served"
+    for over in ({"depth": limits["walk_depth"] + 1}, {"limit": limits["walk_edges"] + 1}):
+        is_error, payload = client.call_raw("graph_walk", {"from": start, **over})
+        assert is_error and payload["code"] == "limit_too_large", payload

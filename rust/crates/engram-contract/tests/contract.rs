@@ -523,7 +523,8 @@ fn describe_results_round_trip() {
             "text_body_bytes": 1, "media_bytes": 2, "range_bytes": 3,
             "sources_per_item": 4, "list_limit": 5, "search_limit": 6,
             "group_batches": 7, "media_put_bytes": 8, "part_bytes": 9,
-            "upload_seconds": 10
+            "upload_seconds": 10, "graph_elements": 11, "node_key_bytes": 12,
+            "type_fields": 13, "walk_depth": 14, "walk_edges": 15
         },
         "access_paths": [
             {"name": "by_path", "status": "ready", "provider": "main"},

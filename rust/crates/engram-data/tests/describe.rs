@@ -113,6 +113,11 @@ fn limits() -> ServiceLimits {
         list_limit: 55,
         search_limit: 66,
         group_batches: std::num::NonZeroU64::new(77).unwrap(),
+        graph_elements: std::num::NonZeroU64::new(81).unwrap(),
+        node_key_bytes: std::num::NonZeroU64::new(82).unwrap(),
+        type_fields: std::num::NonZeroU64::new(83).unwrap(),
+        walk_depth: std::num::NonZeroU64::new(84).unwrap(),
+        walk_edges: std::num::NonZeroU64::new(85).unwrap(),
     }
 }
 

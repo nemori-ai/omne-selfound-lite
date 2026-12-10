@@ -379,6 +379,11 @@ impl EngramMcp {
                 self.runtime.group_limit,
             ))
             .unwrap_or(std::num::NonZeroU64::MIN),
+            graph_elements: positive(engram_data::offset::wire(GRAPH_ELEMENTS)),
+            node_key_bytes: positive(engram_data::offset::wire(engram_kernel::KEY_BYTES)),
+            type_fields: positive(engram_data::offset::wire(engram_kernel::FIELDS_PER_TYPE)),
+            walk_depth: positive(engram_data::walk::MAX_DEPTH),
+            walk_edges: positive(engram_data::read::MAX_LIMIT),
         };
         let service = ServiceInfo {
             name: "engram".to_owned(),
@@ -489,6 +494,12 @@ async fn read_structure(
         }
         _ => Err(unknown_tool(tool)),
     }
+}
+
+/// A limit as the contract reports it. The limits are positive constants;
+/// one that were zero would still report the least the contract admits.
+fn positive(limit: u64) -> std::num::NonZeroU64 {
+    std::num::NonZeroU64::new(limit).unwrap_or(std::num::NonZeroU64::MIN)
 }
 
 fn unknown_tool(tool: &str) -> BoundaryError {

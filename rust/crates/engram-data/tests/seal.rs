@@ -278,3 +278,32 @@ fn a_digest_taken_in_pieces_is_the_digest_of_the_whole() {
     assert_eq!(Sha256Hex::default().finish(), sha256_hex(b""));
     assert_ne!(sha256_hex(b"a"), sha256_hex(b""));
 }
+
+/// A format 1 line vouches for itself only in the place its writer put the
+/// checksum: the last member, named `checksum`. A sum that is right for the
+/// bytes before it but sits under another name vouches for nothing.
+#[test]
+fn a_sum_under_another_name_does_not_vouch_for_a_line() {
+    use engram_data::record::sha256_hex;
+    const KEY: &str = ",\"checksum\":\"";
+    let line = old_lines()[0];
+    assert!(
+        SealedRecord::headerless(line.as_bytes().to_vec())
+            .unwrap()
+            .intact(),
+        "the line as it was written vouches for itself"
+    );
+
+    let at = line.rfind(KEY).unwrap();
+    assert_eq!(
+        at + KEY.len() + 64 + 2,
+        line.len(),
+        "the sum is the last member"
+    );
+    let head = format!("{},\"checksun\":\"", &line[..at]);
+    let renamed = format!("{head}{}\"}}", sha256_hex(format!("{head}\"}}").as_bytes()));
+    assert_eq!(renamed.len(), line.len());
+    let framed = SealedRecord::headerless(renamed.into_bytes()).unwrap();
+    assert!(!framed.intact(), "a sum under another name was taken");
+    assert!(matches!(framed.open(), Err(SealError::Corrupt(_))));
+}
