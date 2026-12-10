@@ -940,3 +940,28 @@ fn a_failed_renewal_alone_does_not_cost_the_tenant() {
     assert_eq!(applied(only.write("a.md", "two", Some(1))).position.0, 2);
     assert_eq!(only.log.epoch(), 1);
 }
+
+// --- saying that a group has landed --------------------------------------------
+
+/// A reader that waits for a change takes a watch first and reads after.
+/// The watch does not count what landed before it was taken, hears the
+/// next group, and carries the position that group ends at. A writer that
+/// commits without saying so turns this red.
+#[test]
+fn a_watch_taken_before_a_commit_hears_it_and_nothing_before_it() {
+    let rig = Rig::new();
+    applied(rig.write("a.md", "one", None));
+    let mut watch = rig.writer.landed();
+    assert!(
+        !watch.has_changed().unwrap(),
+        "what landed before the watch was taken is not news"
+    );
+    applied(rig.append("a.md", " two"));
+    assert!(watch.has_changed().unwrap(), "the group was not announced");
+    assert_eq!(*watch.borrow_and_update(), 2);
+    assert!(!watch.has_changed().unwrap());
+    // A batch that changes nothing lands nothing.
+    let same = rig.move_item("a.md", "a.md", None);
+    assert!(matches!(same, SubmitResult::Unchanged { .. }), "{same:?}");
+    assert!(!watch.has_changed().unwrap());
+}

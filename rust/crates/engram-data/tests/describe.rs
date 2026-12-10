@@ -121,6 +121,9 @@ fn limits() -> ServiceLimits {
         version_records: std::num::NonZeroU64::new(86).unwrap(),
         edit_window: std::num::NonZeroU64::new(87).unwrap(),
         edits_per_call: std::num::NonZeroU64::new(88).unwrap(),
+        changes_limit: std::num::NonZeroU64::new(89).unwrap(),
+        changes_wait_ms: 90,
+        locate_versions: std::num::NonZeroU64::new(91).unwrap(),
     }
 }
 
@@ -260,10 +263,10 @@ fn strike(projector: &Projector, index: &FakeIndex, log: &MemLog, times: usize) 
     *index.failing.lock().unwrap() = false;
 }
 
-// --- the shape: thirteen paths, and what is handed in comes back unchanged ----
+// --- the shape: fifteen paths, and what is handed in comes back unchanged ----
 
 #[test]
-fn the_thirteen_access_paths_come_in_the_contract_order() {
+fn the_fifteen_access_paths_come_in_the_contract_order() {
     let names: Vec<_> = paths(ask(&rig(0), None, Some(CONTENT), None).unwrap())
         .into_iter()
         .map(|path| path.name)
@@ -284,6 +287,8 @@ fn the_thirteen_access_paths_come_in_the_contract_order() {
             AccessPathName::ByType,
             AccessPathName::Adjacency,
             AccessPathName::Types,
+            AccessPathName::Changes,
+            AccessPathName::RangeLocation,
         ]
     );
 }
@@ -557,6 +562,28 @@ fn the_writer_advances_the_side_band_once_per_group() {
 
 // --- who serves what -----------------------------------------------------------
 
+/// Who serves each path under the composition the next test gives: the
+/// state backend `now`, the log backend `ledger`, the content backend
+/// `bytes`, the first keyword backend `words`, and nobody.
+const SERVED_BY: [(AccessPathName, Option<&str>); 15] = [
+    (AccessPathName::ByPath, Some("now")),
+    (AccessPathName::ByVersion, Some("ledger")),
+    (AccessPathName::History, Some("now")),
+    (AccessPathName::ByPrefix, Some("now")),
+    (AccessPathName::LiteralSearch, Some("now")),
+    (AccessPathName::KeywordSearch, Some("words")),
+    (AccessPathName::SemanticSearch, None),
+    (AccessPathName::Lineage, Some("now")),
+    (AccessPathName::MediaRange, Some("bytes")),
+    // The reads of structure are served from current state.
+    (AccessPathName::ByKey, Some("now")),
+    (AccessPathName::ByType, Some("now")),
+    (AccessPathName::Adjacency, Some("now")),
+    (AccessPathName::Types, Some("now")),
+    (AccessPathName::Changes, Some("ledger")),
+    (AccessPathName::RangeLocation, Some("now")),
+];
+
 /// Each access path names the backend of the plan that serves it: the state
 /// for what is read from current state, the log for past versions, the
 /// content role for media, the keyword provider for keyword search; a path
@@ -615,25 +642,7 @@ fn every_path_names_the_backend_of_the_plan_that_serves_it() {
         .iter()
         .map(|path| (path.name, path.provider.as_deref()))
         .collect();
-    assert_eq!(
-        providers,
-        [
-            (AccessPathName::ByPath, Some("now")),
-            (AccessPathName::ByVersion, Some("ledger")),
-            (AccessPathName::History, Some("now")),
-            (AccessPathName::ByPrefix, Some("now")),
-            (AccessPathName::LiteralSearch, Some("now")),
-            (AccessPathName::KeywordSearch, Some("words")),
-            (AccessPathName::SemanticSearch, None),
-            (AccessPathName::Lineage, Some("now")),
-            (AccessPathName::MediaRange, Some("bytes")),
-            // The reads of structure are served from current state.
-            (AccessPathName::ByKey, Some("now")),
-            (AccessPathName::ByType, Some("now")),
-            (AccessPathName::Adjacency, Some("now")),
-            (AccessPathName::Types, Some("now")),
-        ]
-    );
+    assert_eq!(providers, SERVED_BY);
     let named =
         |backend: &engram_contract::BackendInfo| (backend.name.clone(), backend.kind.clone());
     assert_eq!(

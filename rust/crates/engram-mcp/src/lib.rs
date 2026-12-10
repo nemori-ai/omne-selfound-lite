@@ -19,10 +19,13 @@ use engram_contract::{
     TextPutRequest, TextReadRequest, ToolSummary, TypeDefineRequest, TypeDefineResult,
     TypeListRequest, TypeReceipt, Written,
 };
+use engram_contract::{ChangesRequest, ChangesResult, ItemLocateRequest};
+use engram_data::changes::{Asked, CHANGES_LIMIT, CHANGES_WAIT_MS, changes};
 use engram_data::composition::Plan;
 use engram_data::describe::{Wiring, describe};
 use engram_data::graph::{list_nodes, list_types, read_node, type_as_it_stands};
 use engram_data::lineage::item_lineage;
+use engram_data::place::{LOCATE_VERSIONS, item_locate};
 use engram_data::ports::UploadLimits;
 use engram_data::record::{RecordedSettled, RecordedType};
 use engram_data::walk::{Walk, walk};
@@ -39,6 +42,7 @@ use rmcp::model::{
 };
 use rmcp::{RoleServer, ServerHandler};
 use serde_json::{Value, json};
+use tokio::time::{Duration, Instant, sleep, timeout};
 
 /// One tenant's services. A writer is tenant-scoped by construction.
 pub struct TenantRuntime {
@@ -110,7 +114,7 @@ impl Runtime {
 pub const INSTRUCTIONS: &str = include_str!("../../../../contracts/engram/v1/instructions.md");
 
 /// The agent tools the contract declares, in its order.
-const EXPOSED_TOOLS: [&str; 20] = [
+const EXPOSED_TOOLS: [&str; 22] = [
     "text_write",
     "text_append",
     "text_read",
@@ -130,6 +134,8 @@ const EXPOSED_TOOLS: [&str; 20] = [
     "node_list",
     "graph_walk",
     "text_edit",
+    "changes",
+    "item_locate",
     "describe",
 ];
 
@@ -225,7 +231,7 @@ impl EngramMcp {
             | "type_define" | "graph_write" | "text_edit" => Verb::Write,
             "text_read" | "item_list" | "media_stat" | "media_read" | "search" | "item_history"
             | "item_lineage" | "type_list" | "node_read" | "node_list" | "graph_walk"
-            | "describe" => Verb::Read,
+            | "changes" | "item_locate" | "describe" => Verb::Read,
             other => return Err(unknown_tool(other)),
         };
         authorize(principal, verb)?;
@@ -239,6 +245,7 @@ impl EngramMcp {
                 write_graph(&runtime, principal, arguments).await
             }
             Verb::Write if tool == "text_edit" => edit_text(&runtime, principal, arguments).await,
+            Verb::Read if tool == "changes" => feed(&runtime, principal, arguments).await,
             Verb::Write => {
                 let write = write_of(tool, arguments)?;
                 commit_one(&runtime, &principal.subject, tool, write).await
@@ -331,6 +338,7 @@ impl EngramMcp {
             "type_list" | "node_read" | "node_list" | "graph_walk" => {
                 read_structure(&source, tool, arguments).await
             }
+            "item_locate" => locate_range(&source, parse(arguments)?).await,
             "item_lineage" => {
                 let request: ItemLineageRequest = parse(arguments)?;
                 answered(
@@ -388,6 +396,9 @@ impl EngramMcp {
             walk_depth: positive(engram_data::walk::MAX_DEPTH),
             walk_edges: positive(engram_data::read::MAX_LIMIT),
             edits_per_call: positive(engram_data::offset::wire(EDITS_PER_CALL)),
+            changes_limit: positive(CHANGES_LIMIT),
+            changes_wait_ms: CHANGES_WAIT_MS,
+            locate_versions: positive(LOCATE_VERSIONS),
             version_records: positive(engram_data::revision::RECORDS_PER_VERSION),
             edit_window: positive(engram_data::revision::EDIT_WINDOW),
         };
@@ -428,6 +439,24 @@ impl EngramMcp {
 }
 
 /// The kind an `item_list` request filters by, as the read face names it.
+/// Answer where a range of one version of a text is in a later one.
+async fn locate_range(
+    source: &Source<'_>,
+    request: ItemLocateRequest,
+) -> Result<Value, BoundaryError> {
+    answered(
+        item_locate(
+            source,
+            &request.item_id,
+            &request.version,
+            &request.range,
+            request.to_version.as_ref(),
+            request.at_least.as_ref(),
+        )
+        .await,
+    )
+}
+
 fn kind_filter(kind: engram_contract::ItemListRequestKind) -> engram_data::ItemKind {
     match kind {
         engram_contract::ItemListRequestKind::Text => engram_data::ItemKind::Text,
@@ -782,6 +811,63 @@ async fn commit_one(
         )
         .await;
     Ok(to_value(&result))
+}
+
+/// How often a read that waits for a change looks again by itself: a group
+/// another process committed is not announced to this one.
+const LOOK_AGAIN: Duration = Duration::from_millis(250);
+
+/// Read a page of the change feed. When the caller asked to wait and there
+/// is nothing after its position yet, wait for a group to land and read
+/// again, until there is a change to return or the time is up.
+async fn feed(
+    runtime: &TenantRuntime,
+    principal: &Principal,
+    arguments: Value,
+) -> Result<Value, BoundaryError> {
+    let request: ChangesRequest = parse(arguments)?;
+    let wait = request.wait_ms.unwrap_or(0);
+    if wait > CHANGES_WAIT_MS {
+        return Err(BoundaryError::Named(
+            ErrorCode::LimitTooLarge,
+            format!("wait_ms {wait} is over the ceiling {CHANGES_WAIT_MS}"),
+        ));
+    }
+    let tenant = &principal.tenant;
+    let prefix = request.prefix.map(String::from);
+    let asked = Asked {
+        since: request.since.as_ref(),
+        prefix: prefix.as_deref(),
+        limit: request.limit.map(std::num::NonZero::get),
+    };
+    // Taken before the first read: a group that lands after this is seen
+    // as a change, so the wait below cannot sleep through it.
+    let mut landed = runtime.writer.landed();
+    let deadline = Instant::now() + Duration::from_millis(wait);
+    loop {
+        let page = {
+            let view = open_view(runtime, tenant).await?;
+            let source = Source {
+                tenant,
+                view: view.as_ref(),
+                log: runtime.log.as_ref(),
+            };
+            changes(&source, asked).await
+        };
+        let nothing_yet = matches!(
+            &page,
+            Ok(ChangesResult::Served { changes, partial: false, .. }) if changes.is_empty()
+        );
+        let left = deadline.saturating_duration_since(Instant::now());
+        if !nothing_yet || left.is_zero() {
+            return answered(page);
+        }
+        let step = left.min(LOOK_AGAIN);
+        if matches!(timeout(step, landed.changed()).await, Ok(Err(_))) {
+            // This process has no writer to announce anything.
+            sleep(step).await;
+        }
+    }
 }
 
 /// The most edits one `text_edit` carries.

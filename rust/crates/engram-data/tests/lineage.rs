@@ -830,8 +830,11 @@ fn every_version_reads_back_its_provenance_and_every_state_matches_the_model() {
                         .iter()
                         .flat_map(|record| &record.citations)
                         .map(|citation| {
-                            let state = match model.citation_state(citation.item, citation.version)
-                            {
+                            let state = match model.citation_state(
+                                citation.item,
+                                citation.version,
+                                citation.range,
+                            ) {
                                 Some(ModelState::Current) => CitationState::Current,
                                 Some(ModelState::Stale) => CitationState::Stale,
                                 Some(ModelState::SourceDeleted) => CitationState::SourceDeleted,

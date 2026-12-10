@@ -9,11 +9,12 @@ from __future__ import annotations
 
 import json
 import pathlib
+import shutil
 import threading
 import time
 
 import pytest
-from support import Daemon, Mcp, build_binary, split_log_line
+from support import REPO, Daemon, Mcp, build_binary, split_log_line
 from test_media_line import digest_of, put_bytes
 
 INDEX_OFF = {"ENGRAM_KEYWORD_INDEX": "off"}
@@ -701,5 +702,378 @@ def test_provenance_follows_the_text_it_covers_through_edits(tmp_path):
         assert rows() == [("transcript", closed_range(now, more), closed_range(now, "bell"))]
         read = client.call("text_read", {"item_id": item_id})
         assert (read["item"]["body"], read["origin"], read["sources_total"]) == (now, "derived", 1)
+    finally:
+        server.stop()
+
+
+# --- the change feed ------------------------------------------------------------------
+
+
+def feed(client: Mcp, **asked) -> dict:
+    page = client.call("changes", asked)
+    assert page["outcome"] == "served", page
+    return page
+
+
+def every_change(client: Mcp, limit: int, **asked) -> list[dict]:
+    """The whole feed, page by page at one page size, each page going on
+    from where the one before ended."""
+    found: list[dict] = []
+    since = 0
+    for _ in range(200):
+        page = feed(client, since=since, limit=limit, **asked)
+        assert all(change["position"] > since for change in page["changes"]), page
+        found.extend(page["changes"])
+        assert page["partial"] == (page["next"] < page["head"]), page
+        if not page["partial"]:
+            return found
+        assert page["next"] > since, "a partial page that does not move on"
+        since = page["next"]
+    raise AssertionError("the feed does not end")
+
+
+def test_the_change_feed_tells_every_kind_of_change_in_order_at_any_page_size(tmp_path):
+    """C30: texts, media, nodes, edges and types all show up, once, in order.
+
+    Each change says what it is about, how it changed, the address it had
+    then, its version and who made it; a text says where it changed. The
+    pages of any size, taken one after another, are the same feed: nothing
+    is repeated and nothing is missed. Going on from a page's first position
+    instead of its last, or splitting a write across two pages, turns this
+    red.
+    """
+    build_binary()
+    server = Daemon(tmp_path)
+    try:
+        client = Mcp(server.address)
+        text = applied(client.call("text_write", {"path": "notes/a.md", "body": "one two three"}))
+        applied(client.call("text_append", {"path": "notes/a.md", "addition": " four"}))
+        applied(edit(client, text["item_id"], 2, [{"old_text": "two", "new_text": "2"}]))
+        assert client.call("item_move", {"from": "notes/a.md", "to": "archive/a.md"})["outcome"]
+        data = b"RIFF....WAVEfmt feed"
+        put_bytes(server, data)
+        media = {"media_type": "audio/wav", "size": len(data), "digest": digest_of(data)}
+        clip = applied(client.call("media_write", {"path": "media/clip.wav", **media}))
+        for declaration in (
+            {"kind": "node", "name": "person"},
+            {"kind": "node", "name": "component"},
+            {"kind": "edge", "name": "owns", "from": ["person"], "to": ["component"]},
+        ):
+            assert client.call("type_define", declaration)["outcome"] == "applied"
+        graph = client.call(
+            "graph_write",
+            {
+                "nodes": [
+                    {"type": "person", "key": "ada"},
+                    {"type": "component", "key": "billing"},
+                ],
+                "edges": [
+                    {
+                        "type": "owns",
+                        "from": {"type": "person", "key": "ada"},
+                        "to": {"type": "component", "key": "billing"},
+                    }
+                ],
+            },
+        )
+        ada, billing = graph["receipt"]["nodes"]
+        (owns,) = graph["receipt"]["edges"]
+        assert client.call("item_delete", {"item_id": owns["item_id"]})["outcome"] == "applied"
+        assert client.call("item_delete", {"path": "media/clip.wav"})["outcome"] == "applied"
+
+        whole = feed(client)
+        changes = whole["changes"]
+        assert (whole["head"], whole["next"], whole["partial"]) == (11, 11, False)
+        assert [(c["position"], c["kind"], c["change"]) for c in changes] == [
+            (1, "text", "created"),
+            (2, "text", "appended"),
+            (3, "text", "edited"),
+            (4, "text", "moved"),
+            (5, "media", "created"),
+            (6, "type", "declared"),
+            (7, "type", "declared"),
+            (8, "type", "declared"),
+            (9, "node", "created"),
+            (9, "node", "created"),
+            (9, "edge", "created"),
+            (10, "edge", "deleted"),
+            (11, "media", "deleted"),
+        ]
+        by_position = {c["position"]: c for c in changes}
+        assert all(c["by"] == {"subject": "agent-a"} for c in changes)
+        assert all("body" not in c for c in changes)
+        # A text: its item, its version, the path it had then, where it changed.
+        assert [(c["version"], c["path"]) for c in changes[:4]] == [
+            (1, "notes/a.md"),
+            (2, "notes/a.md"),
+            (3, "notes/a.md"),
+            (4, "archive/a.md"),
+        ]
+        assert {c["item_id"] for c in changes[:4]} == {text["item_id"]}
+        assert by_position[2]["ranges"] == [{"start": 13, "end": 17}]
+        assert (by_position[3]["ranges"], by_position[3]["ranges_total"]) == (
+            [{"start": 4, "end": 4}],
+            1,
+        )
+        assert by_position[3]["intent"] == "tool:text_edit"
+        assert (by_position[5]["item_id"], by_position[5]["path"]) == (
+            clip["item_id"],
+            "media/clip.wav",
+        )
+        # A declaration: the type. A node: its type and key. An edge: its
+        # type and its two ends, also once it is deleted.
+        assert [by_position[at]["type"] for at in (6, 7, 8)] == ["person", "component", "owns"]
+        assert [(c["type"], c.get("key")) for c in changes[8:10]] == [
+            ("person", "ada"),
+            ("component", "billing"),
+        ]
+        for change in (changes[10], by_position[10]):
+            assert (change["item_id"], change["type"]) == (owns["item_id"], "owns")
+            assert (change["from"], change["to"]) == (ada["item_id"], billing["item_id"])
+
+        for limit in (1, 2, 3, 5, 100):
+            assert every_change(client, limit) == changes, f"page size {limit}"
+        # A page does not split what one write changed.
+        alone = feed(client, since=8, limit=1)
+        assert (len(alone["changes"]), alone["next"]) == (3, 9)
+        # A prefix keeps the items under it, and the position still moves on.
+        notes = feed(client, prefix="notes/")
+        assert [c["position"] for c in notes["changes"]] == [1, 2, 3]
+        assert (notes["next"], notes["partial"]) == (11, False)
+        assert every_change(client, 1, prefix="notes/") == notes["changes"]
+
+        # The edges of a read.
+        at_head = feed(client, since=11)
+        assert (at_head["changes"], at_head["next"]) == ([], 11)
+        limits = client.call("describe", {})["limits"]
+        assert (limits["changes_limit"], limits["changes_wait_ms"]) == (100, 30000)
+        for refused, code in (
+            ({"since": 12}, "invalid_request"),
+            ({"limit": limits["changes_limit"] + 1}, "limit_too_large"),
+            ({"wait_ms": limits["changes_wait_ms"] + 1}, "limit_too_large"),
+        ):
+            is_error, payload = client.call_raw("changes", refused)
+            assert is_error and payload["code"] == code, (refused, payload)
+    finally:
+        server.stop()
+
+
+def test_a_read_that_waits_is_woken_by_a_commit_and_returns_empty_when_time_is_up(tmp_path):
+    """C30: with a wait, no change means waiting until there is one or time is up.
+
+    A read at the head that may wait returns as soon as another client
+    commits, with that change, well before its time is up; twenty times in a
+    row, so a wake-up lost between the read and the wait would show. With
+    nothing committed it returns an empty page when its time is up, not
+    before. A read that has changes to return does not wait at all.
+    """
+    build_binary()
+    server = Daemon(tmp_path, INDEX_OFF)
+    try:
+        reader = Mcp(server.address)
+        writer = Mcp(server.address)
+        applied(writer.call("text_write", {"path": "a.md", "body": "start\n"}))
+        for turn in range(20):
+            head = feed(reader)["head"]
+            heard: dict = {}
+
+            def wait_for_one(since: int = head, into: dict = heard) -> None:
+                began = time.monotonic()
+                into["page"] = feed(Mcp(server.address), since=since, wait_ms=8000)
+                into["took"] = time.monotonic() - began
+
+            waiting = threading.Thread(target=wait_for_one)
+            waiting.start()
+            # Sometimes the commit lands before the reader has begun to wait,
+            # sometimes after: both must be heard.
+            time.sleep(0.0 if turn % 2 else 0.15)
+            applied(writer.call("text_append", {"path": "a.md", "addition": f"line {turn}\n"}))
+            waiting.join(timeout=20)
+            assert not waiting.is_alive(), f"turn {turn}: the read never returned"
+            page = heard["page"]
+            assert [c["position"] for c in page["changes"]] == [head + 1], (turn, page)
+            assert heard["took"] < 4.0, f"turn {turn}: woken after {heard['took']:.2f}s"
+
+        began = time.monotonic()
+        quiet = feed(reader, since=feed(reader)["head"], wait_ms=700)
+        took = time.monotonic() - began
+        assert quiet["changes"] == [] and 0.6 <= took < 3.0, (quiet, took)
+        began = time.monotonic()
+        assert len(feed(reader, since=0, wait_ms=8000)["changes"]) == 21
+        assert time.monotonic() - began < 2.0, "a read with changes to return waited"
+    finally:
+        server.stop()
+
+
+# --- where a range is now -------------------------------------------------------------
+
+
+def locate(client: Mcp, item_id: str, version: int, where: dict, **more) -> dict:
+    found = client.call(
+        "item_locate", {"item_id": item_id, "version": version, "range": where, **more}
+    )
+    assert found["outcome"] == "served", found
+    return found
+
+
+def test_a_range_is_located_in_a_later_version_with_one_of_four_answers(tmp_path):
+    """C31: at, changed, unchecked and deleted each hold.
+
+    A range nothing touched is found where the changes around it left it,
+    and reading that range gives the bytes it held. A range a version
+    changed has no place and names the first version that changed it. More
+    versions between than one call checks: how far it got, and where the
+    range is there, to go on from. A deleted item: deleted, and the range
+    still reads at the version it was read in.
+    """
+    build_binary()
+    server = Daemon(tmp_path, INDEX_OFF)
+    try:
+        client = Mcp(server.address)
+        first = "alpha beta gamma delta"
+        item_id = applied(client.call("text_write", {"path": "a.md", "body": first}))["item_id"]
+        applied(edit(client, item_id, 1, [{"before": 0, "new_text": "# title\n"}]))
+        applied(edit(client, item_id, 2, [{"old_text": "gamma", "new_text": "GAMMA!"}]))
+        applied(client.call("text_append", {"path": "a.md", "addition": "\nmore"}))
+
+        now: dict[str, dict] = {}
+        for part in ("alpha", "beta", "delta"):
+            found = locate(client, item_id, 1, closed_range(first, part))
+            assert (found["state"], found["version"]) == ("at", 4), found
+            assert read_place(client, item_id, 4, found["range"]) == part
+            now[part] = found["range"]
+        changed = locate(client, item_id, 1, closed_range(first, "beta gamma"))
+        assert (changed["state"], changed["by_version"]) == ("changed", 3)
+        assert "range" not in changed and "version" not in changed
+        earlier = locate(client, item_id, 1, closed_range(first, "gamma"), to_version=2)
+        assert (earlier["state"], earlier["version"]) == ("at", 2)
+        assert read_place(client, item_id, 2, earlier["range"]) == "gamma"
+
+        bound = client.call("describe", {})["limits"]["locate_versions"]
+        for _ in range(bound + 1):
+            applied(client.call("text_append", {"path": "a.md", "addition": "."}))
+        far = locate(client, item_id, 4, now["alpha"])
+        assert (far["state"], far["through_version"]) == ("unchecked", 4 + bound), far
+        assert read_place(client, item_id, far["through_version"], far["range"]) == "alpha"
+        onward = locate(client, item_id, far["through_version"], far["range"])
+        assert (onward["state"], onward["version"]) == ("at", 5 + bound)
+
+        for refused, code in (
+            ({"range": {"start": 0, "end": 999}}, "range_invalid"),
+            ({"range": {"start": 0, "end": 4}, "version": 3, "to_version": 2}, "invalid_request"),
+        ):
+            arguments = {"item_id": item_id, "version": 1, **refused}
+            is_error, payload = client.call_raw("item_locate", arguments)
+            assert is_error and payload["code"] == code, (refused, payload)
+        missing = client.call(
+            "item_locate",
+            {"item_id": "no-such-item", "version": 1, "range": {"start": 0, "end": 0}},
+        )
+        assert missing["outcome"] == "not_found"
+
+        assert client.call("item_delete", {"path": "a.md"})["outcome"] == "applied"
+        gone = locate(client, item_id, 1, closed_range(first, "alpha"))
+        assert gone["state"] == "deleted" and "range" not in gone
+        assert read_place(client, item_id, 1, closed_range(first, "alpha")) == "alpha"
+    finally:
+        server.stop()
+
+
+def test_a_citation_of_a_range_stays_current_until_its_range_is_changed(tmp_path):
+    """C31: a change outside a cited range leaves the citation current.
+
+    A derived text cites a range of a source. The source is edited
+    elsewhere: the citation is still current and says where the range is
+    now, and those bytes are the bytes that were cited. The range itself is
+    edited: stale. A citation of the whole version is stale at the first
+    edit, as before.
+    """
+    build_binary()
+    server = Daemon(tmp_path, INDEX_OFF)
+    try:
+        client = Mcp(server.address)
+        body = "The harbor opens at dawn. The bell rings at noon.\n"
+        source = applied(client.call("text_write", {"path": "notes/source.md", "body": body}))
+        quoted = "The bell rings at noon."
+        cited = closed_range(body, quoted)
+
+        def derive(path: str, range_of_source: dict | None) -> None:
+            citation = {"item_id": source["item_id"], "version": 1}
+            if range_of_source is not None:
+                citation["range"] = {"unit": "bytes", **range_of_source}
+            claim = {"kind": "summary", "processor": "agent-a", "sources": [citation]}
+            applied(
+                client.call("text_write", {"path": path, "body": "noted", "derived_from": claim})
+            )
+
+        def row(path: str) -> dict:
+            listed = client.call("item_lineage", {"direction": "sources", "path": path})
+            assert listed["outcome"] == "served", listed
+            (only,) = listed["sources"]
+            return only
+
+        derive("d/bell.md", cited)
+        derive("d/whole.md", None)
+        assert (row("d/bell.md")["state"], row("d/bell.md")["range_now"]) == (
+            "current",
+            {"unit": "bytes", **cited},
+        )
+
+        applied(
+            edit(client, source["item_id"], 1, [{"old_text": "at dawn", "new_text": "before dawn"}])
+        )
+        bell = row("d/bell.md")
+        assert (bell["state"], bell["latest_version"]) == ("current", 2)
+        assert bell["range"] == {"unit": "bytes", **cited}, "what was cited does not move"
+        now = {key: bell["range_now"][key] for key in ("start", "end")}
+        assert now["start"] == cited["start"] + len("before") - len("at")
+        assert read_place(client, source["item_id"], 2, now) == quoted
+        whole = row("d/whole.md")
+        assert whole["state"] == "stale" and "range_now" not in whole
+
+        applied(edit(client, source["item_id"], 2, [{"old_text": "noon", "new_text": "one"}]))
+        bell = row("d/bell.md")
+        assert bell["state"] == "stale" and "range_now" not in bell
+    finally:
+        server.stop()
+
+
+@pytest.mark.data_files
+def test_a_citation_recorded_by_an_earlier_program_is_judged_by_its_range(tmp_path):
+    """C31: on a directory an earlier program wrote, the rule holds too.
+
+    Its summary cites bytes of a note at one version; the note's next
+    version added text after them. The citation is current, the row says
+    where the range is now, and the bytes there are the bytes that were
+    cited. The citation beside it names a whole version of a note that was
+    written again: stale, as that program said. This is why nine of the
+    answers recorded on this directory are compared with
+    `answers-since.json` and not with the recording.
+    """
+    build_binary()
+    data = tmp_path / "data"
+    shutil.copytree(REPO / "tests" / "e2e" / "fixtures" / "fifth-slice-data" / "data", data)
+    server = Daemon(data)
+    try:
+        client = Mcp(server.address)
+        listed = client.call("item_lineage", {"direction": "sources", "path": "derived/summary.md"})
+        assert listed["outcome"] == "served", listed
+        ranged, whole = listed["sources"][:2]
+        assert (ranged["state"], ranged["range"]["unit"]) == ("current", "bytes")
+        cited = read_place(
+            client,
+            ranged["item_id"],
+            ranged["version"],
+            {key: ranged["range"][key] for key in ("start", "end")},
+        )
+        now = read_place(
+            client,
+            ranged["item_id"],
+            ranged["latest_version"],
+            {key: ranged["range_now"][key] for key in ("start", "end")},
+        )
+        assert cited == now == "Alpha note about the harbor, revised."
+        assert ranged["latest_version"] > ranged["version"], "the source was written again"
+        assert (whole["state"], "range" in whole, "range_now" in whole) == ("stale", False, False)
     finally:
         server.stop()

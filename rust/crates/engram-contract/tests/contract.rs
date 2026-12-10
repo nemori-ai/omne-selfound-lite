@@ -8,11 +8,11 @@
 )]
 
 use engram_contract::{
-    DescribeRequest, DescribeResult, ErrorCode, ItemDeleteRequest, ItemHistoryRequest,
-    ItemHistoryResult, ItemLineageRequest, ItemListRequest, ItemListResult, ItemMoveRequest,
-    MediaPutRequest, MediaRangeRequest, MediaRangeResult, MediaStatRequest, MediaStatResult,
-    SearchRequest, SearchResult, SubmitResult, TOOL_SCHEMAS, TextAppendRequest, TextEditRequest,
-    TextPutRequest, TextReadRequest, TextReadResult,
+    ChangesRequest, DescribeRequest, DescribeResult, ErrorCode, ItemDeleteRequest,
+    ItemHistoryRequest, ItemHistoryResult, ItemLineageRequest, ItemListRequest, ItemListResult,
+    ItemLocateRequest, ItemMoveRequest, MediaPutRequest, MediaRangeRequest, MediaRangeResult,
+    MediaStatRequest, MediaStatResult, SearchRequest, SearchResult, SubmitResult, TOOL_SCHEMAS,
+    TextAppendRequest, TextEditRequest, TextPutRequest, TextReadRequest, TextReadResult,
 };
 use serde_json::{Value, json};
 
@@ -227,6 +227,8 @@ fn every_tool_carries_a_fully_inlined_schema() {
             "node_list",
             "graph_walk",
             "text_edit",
+            "changes",
+            "item_locate",
             "describe"
         ]
     );
@@ -283,6 +285,11 @@ fn tool_schemas_agree_with_their_request_types() {
         (
             "text_edit",
             json!({"item_id": "i1", "based_on": 1, "edits": [{"before": 0, "new_text": "x"}]}),
+        ),
+        ("changes", json!({})),
+        (
+            "item_locate",
+            json!({"item_id": "i1", "version": 1, "range": {"start": 0, "end": 0}}),
         ),
     ];
     for (name, sample) in samples {
@@ -341,6 +348,12 @@ fn tool_schemas_agree_with_their_request_types() {
             }
             "text_edit" => {
                 serde_json::from_value::<TextEditRequest>(sample).unwrap();
+            }
+            "changes" => {
+                serde_json::from_value::<ChangesRequest>(sample).unwrap();
+            }
+            "item_locate" => {
+                serde_json::from_value::<ItemLocateRequest>(sample).unwrap();
             }
             other => panic!("unexpected tool {other}"),
         }
@@ -545,7 +558,8 @@ fn describe_results_round_trip() {
             "group_batches": 7, "media_put_bytes": 8, "part_bytes": 9,
             "upload_seconds": 10, "graph_elements": 11, "node_key_bytes": 12,
             "type_fields": 13, "walk_depth": 14, "walk_edges": 15,
-            "version_records": 16, "edit_window": 17, "edits_per_call": 18
+            "version_records": 16, "edit_window": 17, "edits_per_call": 18,
+            "changes_limit": 19, "changes_wait_ms": 20, "locate_versions": 21
         },
         "access_paths": [
             {"name": "by_path", "status": "ready", "provider": "main"},

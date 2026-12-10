@@ -354,24 +354,87 @@ impl Model {
             .collect()
     }
 
-    /// What has happened to `source` since `version`. `None` for a citation
-    /// admission never accepts: no such item, no such version, a tombstone.
-    pub(crate) fn citation_state(&self, source: usize, version: u64) -> Option<CitationState> {
+    /// What has happened to `source` since `version`, for a citation of
+    /// `range` of it. `None` for a citation admission never accepts: no
+    /// such item, no such version, a tombstone.
+    ///
+    /// A citation of bytes of a text is about those bytes: it is stale
+    /// when a later write changed any of them, and current while every
+    /// later write left them alone. Any other citation is stale as soon as
+    /// the source is written again.
+    pub(crate) fn citation_state(
+        &self,
+        source: usize,
+        version: u64,
+        range: Option<Span>,
+    ) -> Option<CitationState> {
         let versions = self.items.get(source)?;
         let index = usize::try_from(version.checked_sub(1)?).ok()?;
-        versions.get(index)?.value.as_ref()?;
+        let cited = versions.get(index)?.value.as_ref()?;
         let later = &versions[index + 1..];
-        Some(
-            if later
-                .last()
-                .is_some_and(|last| last.change == Change::Deleted)
-            {
-                CitationState::SourceDeleted
-            } else if later.iter().any(|row| row.change == Change::Written) {
-                CitationState::Stale
-            } else {
-                CitationState::Current
-            },
-        )
+        if later
+            .last()
+            .is_some_and(|last| last.change == Change::Deleted)
+        {
+            return Some(CitationState::SourceDeleted);
+        }
+        if !later.iter().any(|row| row.change == Change::Written) {
+            return Some(CitationState::Current);
+        }
+        let (Value::Text(first), Some(range)) = (cited, range) else {
+            return Some(CitationState::Stale);
+        };
+        if range.unit != Unit::Bytes {
+            return Some(CitationState::Stale);
+        }
+        let mut held = (range.start, range.end);
+        let mut body = first.as_str();
+        for row in later {
+            let Some(Value::Text(next)) = &row.value else {
+                return Some(CitationState::Stale);
+            };
+            match kept(held, body, next) {
+                Some(moved) => held = moved,
+                None => return Some(CitationState::Stale),
+            }
+            body = next;
+        }
+        Some(CitationState::Current)
     }
+}
+
+/// Where the bytes `cited.0..=cited.1` of `old` are in `new`, when the write
+/// from one to the other left them alone. What a write changed is what is
+/// left of the old body after the bytes both bodies start with and the
+/// bytes both end with are set aside, each cut moved back to a character
+/// boundary. Bytes wholly inside the common start stay; bytes wholly inside
+/// the common end move by the difference in length; any other were changed.
+fn kept(cited: (u64, u64), old: &str, new: &str) -> Option<(u64, u64)> {
+    let (old_bytes, new_bytes) = (old.as_bytes(), new.as_bytes());
+    let shorter = old_bytes.len().min(new_bytes.len());
+    let mut front = 0;
+    while front < shorter && old_bytes[front] == new_bytes[front] {
+        front += 1;
+    }
+    while !old.is_char_boundary(front) {
+        front -= 1;
+    }
+    let mut tail = 0;
+    while tail < shorter - front
+        && old_bytes[old_bytes.len() - 1 - tail] == new_bytes[new_bytes.len() - 1 - tail]
+    {
+        tail += 1;
+    }
+    while !old.is_char_boundary(old_bytes.len() - tail) {
+        tail -= 1;
+    }
+    let (front, tail_from) = (wire(front), wire(old_bytes.len() - tail));
+    if cited.1 < front {
+        return Some(cited);
+    }
+    if cited.0 >= tail_from {
+        let (was, is) = (wire(old_bytes.len()), wire(new_bytes.len()));
+        return Some((cited.0 + is - was, cited.1 + is - was));
+    }
+    None
 }

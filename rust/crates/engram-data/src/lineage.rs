@@ -23,6 +23,7 @@ use engram_kernel::Schema;
 use crate::graph::type_name_of;
 use crate::locate::{Address, Located, locate};
 use crate::offset;
+use crate::place::{Whereabouts, closed, span_of, whereabouts};
 use crate::ports::StateView;
 use crate::read::{
     DEFAULT_LIMIT, MAX_LIMIT, ReadError, Source, not_reached, past_derivations, past_structure,
@@ -383,6 +384,7 @@ async fn source_entry(
         item_id: citation.item_id.clone(),
         version: citation.version.clone(),
         range: citation.range.map(source_range),
+        range_now: source.range_now.map(source_range),
         at: citation.at.map(byte_range),
         state: cited_state,
         source_kind,
@@ -403,6 +405,41 @@ struct CitedSource {
     /// neither has a node or an edge.
     path: Option<Path>,
     latest: Version,
+    /// Where the cited range is in the source's latest version, when the
+    /// citation names bytes of a text and nothing has touched them.
+    range_now: Option<RecordedRange>,
+}
+
+/// The state of a citation of a byte range of a text whose source was
+/// written again since: current, with where the range is now, when no
+/// version in between touched the range; stale when one did, and when
+/// there are more versions in between than one read checks.
+async fn by_range(
+    view: &dyn StateView,
+    citation: &RecordedCitation,
+    range: RecordedRange,
+    latest: &Version,
+) -> Result<(CitationState, Option<RecordedRange>), ReadError> {
+    let span = span_of(range.start, range.end);
+    let found = whereabouts(
+        view,
+        &citation.item_id,
+        citation.version.get(),
+        span,
+        latest.get(),
+    )
+    .await?;
+    Ok(match found {
+        Whereabouts::At(now) => (
+            CitationState::Current,
+            closed(now).map(|(start, end)| RecordedRange {
+                unit: RecordedUnit::Bytes,
+                start,
+                end,
+            }),
+        ),
+        Whereabouts::Changed(_) | Whereabouts::Unchecked(..) => (CitationState::Stale, None),
+    })
 }
 
 /// The state of a stored citation, with its source as it is now: from the
@@ -415,13 +452,27 @@ async fn cited(
 ) -> Result<(CitationState, CitedSource), ReadError> {
     let found = if let Some(source) = state::item(view, &citation.item_id).await? {
         let row = state::version_row(view, &citation.item_id, &citation.version).await?;
-        citation_state(row.as_ref(), &source).map(|cited_state| {
+        let mut judged = citation_state(row.as_ref(), &source).map(|state| (state, None));
+        // A citation of bytes of a text is about those bytes: a write that
+        // left them alone leaves the citation current.
+        let bytes = citation
+            .range
+            .filter(|range| range.unit == RecordedUnit::Bytes && source.kind == ItemKind::Text);
+        if let (Some((state, _)), Some(range)) = (judged, bytes) {
+            judged = Some(match state {
+                CitationState::Stale => by_range(view, citation, range, &source.version).await?,
+                CitationState::Current => (state, Some(range)),
+                CitationState::SourceDeleted => (state, None),
+            });
+        }
+        judged.map(|(cited_state, range_now)| {
             (
                 cited_state,
                 CitedSource {
                     kind: SourceKind::Item(source.kind),
                     path: (!source.deleted).then_some(source.path),
                     latest: source.version,
+                    range_now,
                 },
             )
         })
@@ -439,6 +490,7 @@ async fn cited(
                         kind: SourceKind::Structure(source.kind),
                         path: None,
                         latest: source.version,
+                        range_now: None,
                     },
                 )
             })

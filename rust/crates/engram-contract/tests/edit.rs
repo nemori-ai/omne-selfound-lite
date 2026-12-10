@@ -299,7 +299,13 @@ fn locating_a_range_says_what_became_of_it() {
             "position": 30
         }),
         json!({"outcome": "served", "state": "changed", "by_version": 5, "position": 30}),
-        json!({"outcome": "served", "state": "unchecked", "through_version": 66, "position": 30}),
+        json!({
+            "outcome": "served",
+            "state": "unchecked",
+            "through_version": 66,
+            "range": {"start": 12, "end": 16},
+            "position": 30
+        }),
         json!({"outcome": "served", "state": "deleted", "position": 30}),
         json!({"outcome": "not_found", "item_id": "t1"}),
         json!({"outcome": "not_found", "item_id": "t1", "version": 2}),

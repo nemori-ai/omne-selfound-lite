@@ -26,7 +26,7 @@ use engram_contract::{
 };
 use engram_kernel::{ActiveModel, Batch};
 use tokio::sync::mpsc::error::TrySendError;
-use tokio::sync::{mpsc, oneshot};
+use tokio::sync::{mpsc, oneshot, watch};
 use tokio::time::Instant;
 
 use crate::commit::{Answer, Deciding, IdSource, Landed, Settled};
@@ -93,6 +93,9 @@ impl std::fmt::Debug for Stores {
 /// One tenant's writer, as a request sees it: a queue to hand a batch to.
 pub struct Writer {
     queue: mpsc::Sender<Message>,
+    /// The position the last group this writer committed ends at. A read
+    /// that waits for a change watches it.
+    landed: watch::Receiver<u64>,
     /// Whether the task holds the tenant's lease, as of its last group.
     holds_lease: Arc<AtomicBool>,
     wait: Duration,
@@ -142,6 +145,7 @@ impl Writer {
         limits: WriterLimits,
     ) -> Result<Self, LogError> {
         let (queue, inbox) = mpsc::channel(limits.queue.max(1));
+        let (landed, watched) = watch::channel(0);
         let mut task = Task {
             tenant,
             stores,
@@ -150,6 +154,7 @@ impl Writer {
             holder: format!("{}-{}", std::process::id(), uuid::Uuid::new_v4()),
             lease: None,
             holds_lease: Arc::new(AtomicBool::new(false)),
+            landed,
             stopped: false,
         };
         let holds_lease = Arc::clone(&task.holds_lease);
@@ -160,11 +165,21 @@ impl Writer {
         tokio::spawn(task.run(inbox));
         Ok(Self {
             queue,
+            landed: watched,
             holds_lease,
             wait: limits.wait,
             model,
             ids,
         })
+    }
+
+    /// A watch on the position this writer's last committed group ends at.
+    /// Take it before reading: a group that lands after the watch was taken
+    /// is seen as a change, so a reader that then waits is not left asleep.
+    pub fn landed(&self) -> watch::Receiver<u64> {
+        let mut watched = self.landed.clone();
+        watched.mark_unchanged();
+        watched
     }
 
     pub fn model(&self) -> &ActiveModel {
@@ -247,6 +262,8 @@ struct Task {
     lease: Option<Lease>,
     /// What [`Writer::holds_lease`] reads: whether `lease` is set.
     holds_lease: Arc<AtomicBool>,
+    /// Where the last committed group ends, for [`Writer::landed`].
+    landed: watch::Sender<u64>,
     stopped: bool,
 }
 
@@ -394,6 +411,8 @@ impl Task {
         let through = Position::from(head.0 + offset::wire(group.records.len()));
         let mut warnings = Vec::new();
         warnings.extend(self.apply(&head, &through, &group.writes).await);
+        // The state has the group: whoever waits for a change may look now.
+        self.landed.send_replace(through.0);
         warnings.extend(self.advance(&through).await);
         Ok(group.landed(&warnings))
     }

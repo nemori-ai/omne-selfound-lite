@@ -27,6 +27,8 @@ ACCESS_PATHS = [
     "by_type",
     "adjacency",
     "types",
+    "changes",
+    "range_location",
 ]
 
 

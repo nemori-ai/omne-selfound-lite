@@ -310,7 +310,7 @@
       ]
     },
     "ChangesRequest": {
-      "description": "Read what changed after a log position. An absent since means 0, the empty log. prefix keeps only text and media items whose path starts with it. An absent limit means 100, and more is refused. wait_ms asks the read to wait up to that long for a change when there is none yet; more than 30000 is refused.",
+      "description": "Read what changed after a log position. An absent since means 0, the empty log; a since past the log head is refused. prefix keeps only text and media items whose path starts with it. An absent limit means 100, and more is refused. wait_ms asks the read to wait up to that long for a change when there is none yet; more than 30000 is refused.",
       "type": "object",
       "properties": {
         "since": {
@@ -437,7 +437,7 @@
       "additionalProperties": false
     },
     "ChangesResult": {
-      "description": "A bounded page of changes in log order. head is the log head when the page was read. next is the position to pass as since for the following page: the last position this page looked at. partial is true when positions after next were not looked at yet.",
+      "description": "A bounded page of changes in log order. head is the log head when the page was read. next is the position to pass as since for the following page: the last position this page looked at. partial is true when positions after next were not looked at yet. A page does not split what one write changed: it ends before a write whose changes would take it past the limit, and a write with more changes than the limit makes a page of its own.",
       "oneOf": [
         {
           "type": "object",
@@ -500,7 +500,7 @@
       "additionalProperties": false
     },
     "LocateState": {
-      "description": "What became of a range. at: nothing touched it, and it holds the same bytes at the returned range. changed: a later version touched it. unchecked: more versions lie between than one call checks. deleted: the item was deleted.",
+      "description": "What became of a range. at: nothing touched it, and it holds the same bytes at the returned range. changed: a later version touched it. unchecked: more versions lie between than one call checks, or a version in between does not say what it changed. deleted: the item was deleted.",
       "type": "string",
       "enum": [
         "at",
@@ -510,7 +510,7 @@
       ]
     },
     "ItemLocateResult": {
-      "description": "Where a range is now. With state at, version and range say where: the bytes there are the bytes asked about. With state changed, by_version is the first version that touched the range, and no place is given. With state unchecked, through_version is how far the check got; ask again from there. With state deleted the item is gone, and the range still reads at the version asked about.",
+      "description": "Where a range is now. With state at, version and range say where: the bytes there are the bytes asked about. With state changed, by_version is the first version that touched the range, and no place is given. With state unchecked, through_version is how far the check got and range is where the range is in that version; ask again from there, with that version and that range. With state deleted the item is gone, and the range still reads at the version asked about.",
       "oneOf": [
         {
           "type": "object",

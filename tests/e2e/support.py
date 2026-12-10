@@ -42,6 +42,8 @@ TOOLS = [
     "node_list",
     "graph_walk",
     "text_edit",
+    "changes",
+    "item_locate",
     "describe",
 ]
 
@@ -306,15 +308,79 @@ def log_digests(data: pathlib.Path) -> dict[str, str]:
     }
 
 
+ANSWERS_SINCE = "answers-since.json"
+
+
+def answers_since() -> list[dict]:
+    """The recorded answers a later rule changed, from every old directory.
+
+    A recording is what an earlier program answered and is never edited. When
+    a rule that decides part of an answer is changed on purpose, the file
+    beside the recording names each read it touches and the members of the
+    reply that changed, as they were and as they are now.
+    """
+    listed: list[dict] = []
+    for path in sorted((REPO / "tests" / "e2e" / "fixtures").glob(f"*/{ANSWERS_SINCE}")):
+        listed.extend(json.loads(path.read_text(encoding="utf-8"))["answers"])
+    return listed
+
+
+def _member(reply: dict, pointer: str) -> tuple[dict, str] | None:
+    """The object that holds the member a pointer names, and the member's
+    name; nothing when the reply has no such place."""
+    *way, last = pointer.strip("/").split("/")
+    holder = reply
+    for step in way:
+        try:
+            holder = holder[int(step)] if isinstance(holder, list) else holder[step]
+        except (KeyError, IndexError, ValueError):
+            return None
+    return (holder, last) if isinstance(holder, dict) else None
+
+
+def expected_now(read: dict, since: list[dict]) -> dict:
+    """The reply a recorded read is expected to get now: the recording, with
+    the members a later rule changed set to what the rule gives.
+
+    Two old directories can hold the same read with different answers, so a
+    change is this recording's only when the recording says, at every member
+    the change names, what the change says it said. Otherwise the recording
+    stands as it is.
+    """
+    reply = json.loads(json.dumps(read["reply"]))
+    asked = (read["token"], read["tool"], read["arguments"])
+    for change in since:
+        if (change["token"], change["tool"], change["arguments"]) != asked:
+            continue
+        places = {pointer: _member(reply, pointer) for pointer in change["members"]}
+        said = all(
+            place is not None and place[0].get(place[1]) == change["members"][pointer].get("was")
+            for pointer, place in places.items()
+        )
+        if not said:
+            continue
+        for pointer, place in places.items():
+            assert place is not None
+            holder, name = place
+            if "now" in change["members"][pointer]:
+                holder[name] = change["members"][pointer]["now"]
+            else:
+                holder.pop(name, None)
+    return reply
+
+
 def replay_recorded_reads(address: str, reads: list[dict]) -> list[str]:
-    """Issue every recorded read again; one line per answer that differs."""
+    """Issue every recorded read again; one line per answer that differs
+    from the recording, or from what `answers_since` says it is now."""
     clients: dict[str, Mcp] = {}
+    since = answers_since()
     differences = []
     for read in reads:
         token = read["token"]
         if token not in clients:
             clients[token] = Mcp(address, token)
         is_error, reply = clients[token].call_raw(read["tool"], read["arguments"])
-        if is_error != read["is_error"] or without_address(reply) != without_address(read["reply"]):
+        expected = without_address(expected_now(read, since))
+        if is_error != read["is_error"] or without_address(reply) != expected:
             differences.append(f"{read['tool']} {json.dumps(read['arguments'], sort_keys=True)}")
     return differences

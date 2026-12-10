@@ -14,6 +14,7 @@ Every tool below is served. If a tool search returns only some of them, the rest
 - search: find passages by keyword or literal text.
 - item_move, item_delete: rename; delete (earlier versions stay readable).
 - item_lineage: what an item was derived from, what was derived from it, and whether each source changed since.
+- changes: what changed after a log position. item_locate: where a range of an older version is now.
 - type_define, type_list, graph_write: declare a node or edge type; list the types; write nodes and edges, each citing its source items.
 - node_read, node_list, graph_walk: read a node or edge; list a type's nodes; follow edges from an item.
 

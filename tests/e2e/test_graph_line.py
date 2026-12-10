@@ -1413,7 +1413,8 @@ def test_describe_lists_the_four_structural_access_paths(client):
     """C21: the four reads of structure are baseline access paths: ready,
     and served by the backend that holds current state."""
     paths = {path["name"]: path for path in client.call("describe", {})["access_paths"]}
-    assert list(paths)[-4:] == ["by_key", "by_type", "adjacency", "types"]
+    structural = ["by_key", "by_type", "adjacency", "types"]
+    assert [name for name in paths if name in structural] == structural
     for name in ("by_key", "by_type", "adjacency", "types"):
         assert paths[name]["status"] == "ready"
         assert paths[name]["provider"] == paths["by_path"]["provider"]
