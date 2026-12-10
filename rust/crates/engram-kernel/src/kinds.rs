@@ -123,6 +123,9 @@ enum Form {
         body: String,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         derivation: Option<Claim>,
+        /// The item the writer says the path holds.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        item: Option<ItemId>,
     },
     TextAppend {
         addition: String,
@@ -137,8 +140,13 @@ enum Form {
     },
     Move {
         to: Path,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        item: Option<ItemId>,
     },
-    Delete,
+    Delete {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        item: Option<ItemId>,
+    },
     Type {
         kind: Kindness,
         #[serde(default)]
@@ -413,7 +421,7 @@ fn read(envelope: &Envelope) -> Result<(&'static Kind, Form), Violation> {
         | (MutationKind::ItemMove, Form::Move { .. }) => {
             matches!(envelope.target, Target::Path { .. })
         }
-        (MutationKind::ItemDelete, Form::Delete) => {
+        (MutationKind::ItemDelete, Form::Delete { .. }) => {
             matches!(envelope.target, Target::Path { .. } | Target::Item { .. })
         }
         (MutationKind::TypeDeclare, Form::Type { .. }) => {
@@ -522,7 +530,9 @@ fn declared(
 /// The payload of a kind that writes the item at a path.
 fn payload(envelope: &Envelope, form: Form) -> Result<Payload, Violation> {
     Ok(match form {
-        Form::Text { body, derivation } => Payload::Text {
+        Form::Text {
+            body, derivation, ..
+        } => Payload::Text {
             body,
             derivation: claimed(envelope, derivation)?,
         },
@@ -544,8 +554,8 @@ fn payload(envelope: &Envelope, form: Form) -> Result<Payload, Violation> {
             digest,
             title,
         },
-        Form::Move { to } => Payload::Move { to },
-        Form::Delete => Payload::Delete,
+        Form::Move { to, .. } => Payload::Move { to },
+        Form::Delete { .. } => Payload::Delete,
         Form::Node { .. } | Form::Edge { .. } | Form::Type { .. } | Form::TextEdit { .. } => {
             return Err(refusal(
                 envelope,
@@ -561,10 +571,18 @@ fn payload(envelope: &Envelope, form: Form) -> Result<Payload, Violation> {
 pub(crate) fn resolve(envelope: &Envelope) -> Result<(&'static Kind, Read), Violation> {
     let (entry, form) = read(envelope)?;
     let read = match (form, &envelope.target) {
-        (Form::Delete, Target::Item { item_id }) => Read::Drop(Drop {
-            item_id: item_id.clone(),
-            based_on: envelope.based_on.clone(),
-        }),
+        (Form::Delete { item }, Target::Item { item_id }) => {
+            if item.is_some_and(|named| &named != item_id) {
+                return Err(refusal(
+                    envelope,
+                    "the deletion names one item to delete and another it was based on".to_owned(),
+                ));
+            }
+            Read::Drop(Drop {
+                item_id: item_id.clone(),
+                based_on: envelope.based_on.clone(),
+            })
+        }
         (
             Form::Node { fields, derivation },
             Target::Key {
@@ -632,6 +650,12 @@ pub(crate) fn resolve(envelope: &Envelope) -> Result<(&'static Kind, Read), Viol
             kind: entry.id,
             item_id: item_id.clone(),
             path: path.clone(),
+            expects: match &form {
+                Form::Text { item, .. } | Form::Move { item, .. } | Form::Delete { item } => {
+                    item.clone()
+                }
+                _ => None,
+            },
             payload: payload(envelope, form)?,
             based_on: envelope.based_on.clone(),
             attribution: envelope.attribution.clone(),

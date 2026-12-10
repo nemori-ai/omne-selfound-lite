@@ -147,7 +147,7 @@
       ]
     },
     "EditReceipt": {
-      "description": "What an accepted text_edit returns. placed has one entry per edit of the request, in request order: where that edit's text is in the new version.",
+      "description": "What an accepted text_edit returns. placed has one entry per edit of the request, in request order: where that edit's text is in the new version. It comes with the call that applied the edit; a receipt replayed for a retried call does not carry it.",
       "type": "object",
       "properties": {
         "position": {
@@ -179,7 +179,6 @@
         "position",
         "item_id",
         "version",
-        "placed",
         "warnings"
       ],
       "additionalProperties": false

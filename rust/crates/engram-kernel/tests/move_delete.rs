@@ -4,8 +4,10 @@
 //! the old id), V-3 (a move keeps the item's id and value and never lands on
 //! an occupied path), V-5 (a stale base refuses the move or delete and
 //! changes nothing), V-9 (moving an item to the path it has is accepted with
-//! no effect). The cells follow the totalization table of moves and
-//! deletes; each test names what turns it red.
+//! no effect), T-5 (a versioned write that names its item tells an item
+//! created at a freed path from the one that was there). The cells follow
+//! the totalization table of moves and deletes; each test names what turns
+//! it red.
 
 #![expect(
     clippy::unwrap_used,
@@ -18,7 +20,8 @@ use std::num::NonZeroU64;
 use engram_contract::{Digest, ErrorCode, ItemId, Path, Version};
 use engram_kernel::{
     ActiveModel, AtomicOp, Attribution, Batch, Envelope, History, ItemValue, ItemView, Limits,
-    Need, NodeValue, Policy, Settled, Step, Supplied, Target, Verdict, Violation, start,
+    Need, NodeValue, Policy, Settled, Step, Supplied, Target, Verdict, Violation,
+    canonical_request, start,
 };
 use serde_json::{Value, json};
 
@@ -485,4 +488,120 @@ fn an_unanswered_need_refuses_its_envelope_and_the_session_goes_on() {
     assert_eq!(violations.len(), 1);
     assert_eq!(violations[0].code, ErrorCode::Internal);
     assert_eq!(violations[0].path, Some(path("a.md")));
+}
+
+// --- the item a versioned write names --------------------------------------
+
+/// The envelope, also naming the item its writer read at the path.
+fn naming(mut envelope: Envelope, item: &str) -> Envelope {
+    envelope.payload["item"] = json!(item);
+    envelope
+}
+
+fn rewrite(at: &str, body: &str, based_on: Option<u64>) -> Envelope {
+    envelope(
+        "text_put",
+        at,
+        json!({"form": "text", "body": body}),
+        based_on,
+    )
+}
+
+/// T-5. An item deleted and another created at its path can come to the
+/// same version number. A whole write, a move and a delete that name the
+/// item they were based on are refused when the path holds the other one,
+/// and the refusal says which item is there and at which version. The same
+/// envelope naming the item that is there, or naming none, is accepted.
+/// Comparing the version alone turns this red.
+#[test]
+fn a_versioned_write_that_names_its_item_is_refused_over_another_item() {
+    let there = [("a.md", text_item("second", 2, "another document"))];
+    for stale in [
+        rewrite("a.md", "mine", Some(2)),
+        move_item("a.md", "b.md", Some(2)),
+        delete("a.md", Some(2)),
+    ] {
+        let refusals = refused(run(vec![naming(stale.clone(), "first")], &there).verdict);
+        let [refusal] = &refusals[..] else {
+            panic!("expected one refusal, got {refusals:?}");
+        };
+        assert_eq!(refusal.code, ErrorCode::VersionConflict, "{}", stale.kind);
+        assert_eq!(
+            refusal.details,
+            [
+                ("item_id".to_owned(), "second".to_owned()),
+                ("current_version".to_owned(), "2".to_owned())
+            ],
+            "{}",
+            stale.kind
+        );
+        accepted(run(vec![naming(stale.clone(), "second")], &there).verdict);
+        accepted(run(vec![stale], &there).verdict);
+    }
+}
+
+/// The item is judged before the version: over another item at another
+/// version the refusal still says which item is there. A write that names
+/// its item does not create one: where the path holds nothing it is
+/// `not_found`, and the same write naming no item creates the first version.
+#[test]
+fn the_item_is_judged_before_the_version_and_a_named_write_creates_nothing() {
+    let later = [("a.md", text_item("second", 5, "another document"))];
+    let refusals = refused(
+        run(
+            vec![naming(rewrite("a.md", "mine", Some(2)), "first")],
+            &later,
+        )
+        .verdict,
+    );
+    assert_eq!(refusals[0].code, ErrorCode::VersionConflict);
+    assert_eq!(
+        refusals[0].details[0],
+        ("item_id".to_owned(), "second".to_owned())
+    );
+    // The item that is there, at a version that is not: the base is stale.
+    let stale = refused(
+        run(
+            vec![naming(rewrite("a.md", "mine", Some(2)), "second")],
+            &later,
+        )
+        .verdict,
+    );
+    assert_eq!(stale[0].code, ErrorCode::VersionConflict);
+    assert_eq!(stale[0].details, [], "a stale version names no other item");
+
+    assert_eq!(
+        codes(run(vec![naming(rewrite("a.md", "mine", Some(2)), "first")], &[]).verdict),
+        [ErrorCode::NotFound]
+    );
+    let (effects, _) = accepted(run(vec![rewrite("a.md", "mine", Some(2))], &[]).verdict);
+    assert_eq!(effects.len(), 1, "without a named item the write creates");
+}
+
+/// The item a write names is part of what it asks, so it is part of the
+/// request's fingerprint; a write that names none spells its request as it
+/// always did. A deletion by identifier that names another item as its base
+/// names two items and is refused before anything is read.
+#[test]
+fn naming_the_item_is_part_of_the_request() {
+    let plain = rewrite("a.md", "mine", Some(2));
+    let spelled = canonical_request(&plain).unwrap();
+    assert!(!spelled.contains("item"), "{spelled}");
+    let named = canonical_request(&naming(plain.clone(), "first")).unwrap();
+    assert_ne!(spelled, named);
+    assert_ne!(
+        named,
+        canonical_request(&naming(plain, "second")).unwrap(),
+        "two items, two requests"
+    );
+
+    let mut by_id = naming(delete("a.md", None), "first");
+    by_id.target = Target::Item {
+        item_id: ItemId::try_from("second").unwrap(),
+    };
+    let world = [("a.md", text_item("second", 1, "body"))];
+    assert_eq!(
+        codes(run(vec![by_id], &world).verdict),
+        [ErrorCode::InvalidRequest]
+    );
 }

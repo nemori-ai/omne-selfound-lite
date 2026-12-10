@@ -223,7 +223,7 @@ fn a_later_declaration_of_a_batch_sees_an_earlier_one() {
         },
     ));
     match answer {
-        Answer::Applied { receipt } => {
+        Answer::Applied { receipt, .. } => {
             let versions: Vec<u64> = receipt
                 .settled
                 .iter()

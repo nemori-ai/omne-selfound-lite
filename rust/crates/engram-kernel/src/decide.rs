@@ -784,7 +784,7 @@ pub(crate) fn delete_item(session: &Session, read: &Read) -> Attempt {
             "the path holds no item",
         )));
     };
-    if let Err(conflict) = check_base(envelope, &view.version) {
+    if let Err(conflict) = check_base(envelope, &view.item_id, &view.version) {
         return Ok(Err(conflict));
     }
     // A text or a media item can be an end of an edge; while it is, it stays.
@@ -828,7 +828,7 @@ pub(crate) fn move_item(session: &Session, read: &Read) -> Attempt {
             "the path holds no item",
         )));
     };
-    if let Err(conflict) = check_base(envelope, &view.version) {
+    if let Err(conflict) = check_base(envelope, &view.item_id, &view.version) {
         return Ok(Err(conflict));
     }
     if to == &envelope.path {
@@ -1096,6 +1096,13 @@ fn put_text(
     current: Option<ItemView>,
 ) -> Result<Node, Violation> {
     let (item_id, version) = match current {
+        None if envelope.expects.is_some() => {
+            return Err(violation(
+                envelope,
+                ErrorCode::NotFound,
+                "the path holds no item; the item this write names is not there",
+            ));
+        }
         None => (envelope.item_id.clone(), Version::from(NonZeroU64::MIN)),
         Some(view) => match view.value {
             ItemValue::Media { .. } => {
@@ -1107,7 +1114,7 @@ fn put_text(
             }
             ItemValue::Node { .. } | ItemValue::Edge { .. } => return Err(off_path(envelope)),
             ItemValue::Text { .. } => {
-                check_base(envelope, &view.version)?;
+                check_base(envelope, &view.item_id, &view.version)?;
                 (view.item_id, bump(&view.version))
             }
         },
@@ -1184,7 +1191,7 @@ fn put_media(
             )),
             ItemValue::Node { .. } | ItemValue::Edge { .. } => Err(off_path(envelope)),
             ItemValue::Media { .. } => {
-                check_base(envelope, &view.version)?;
+                check_base(envelope, &view.item_id, &view.version)?;
                 Ok(Node {
                     item_id: view.item_id.clone(),
                     path: envelope.path.clone(),
@@ -1206,7 +1213,25 @@ fn off_path(envelope: &Resolved) -> Violation {
     )
 }
 
-fn check_base(envelope: &Resolved, current: &Version) -> Result<(), Violation> {
+/// Refuse a write whose base is not what the path holds: another item than
+/// the one the write names, or another version than the one it was based
+/// on. An item deleted and another created at its path can come to the same
+/// version number; the identifier tells the two apart.
+fn check_base(envelope: &Resolved, item_id: &ItemId, current: &Version) -> Result<(), Violation> {
+    if let Some(named) = &envelope.expects
+        && named != item_id
+    {
+        let mut another = violation(
+            envelope,
+            ErrorCode::VersionConflict,
+            "the path holds another item than the one this write names; read the path again",
+        );
+        another.details = vec![
+            ("item_id".to_owned(), String::from(item_id.clone())),
+            ("current_version".to_owned(), current.get().to_string()),
+        ];
+        return Err(another);
+    }
     match &envelope.based_on {
         None => Ok(()),
         Some(base) if base.get() == current.get() => Ok(()),
@@ -1268,6 +1293,7 @@ mod tests {
             kind,
             item_id: ItemId::try_from("item-1").unwrap(),
             path: path("notes/a.md"),
+            expects: None,
             payload,
             based_on,
             attribution: attribution(),

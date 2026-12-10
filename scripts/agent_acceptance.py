@@ -43,6 +43,7 @@ import struct
 import subprocess
 import sys
 import tempfile
+import threading
 import zlib
 from collections.abc import Callable, Sequence
 from dataclasses import dataclass
@@ -210,6 +211,9 @@ class World:
         self.daemon = Daemon(root / "data")
         self.store = Mcp(self.daemon.address, TOKEN)
         self.transcripts: list[Transcript] = []
+        # Sessions may run at the same time; each takes its number here.
+        self.started = 0
+        self.lock = threading.Lock()
 
     def close(self) -> None:
         self.daemon.stop()
@@ -241,7 +245,9 @@ class World:
     ) -> Transcript:
         """Give a fresh session the task; it sees the engram tools plus the
         built-in ones named, less the engram tools in `without`."""
-        number = len(self.transcripts) + 1
+        with self.lock:
+            self.started += 1
+            number = self.started
         workdir = self.root / f"session-{number}"
         workdir.mkdir()
         config = self.root / "mcp.json"
@@ -293,7 +299,8 @@ class World:
             except subprocess.TimeoutExpired:
                 output.write(json.dumps({"type": "result", "is_error": True, "result": ""}) + "\n")
         transcript = read_transcript(record)
-        self.transcripts.append(transcript)
+        with self.lock:
+            self.transcripts.append(transcript)
         return transcript
 
 
@@ -589,6 +596,163 @@ def build_structure(world: World) -> Verdict:
     )
 
 
+# --- several hands on one text ----------------------------------------------------------
+
+REPORT_PATH = "reports/kestrel-weekly.md"
+REPORT_FILLER = (
+    "The ingestion service moved to the new queue this week. Throughput held at the level "
+    "measured before the move, and the backlog that had built up over the holiday drained by "
+    "Wednesday. No customer-visible incident was recorded. The on-call rotation is unchanged.\n\n"
+)
+RISK_ADDED = "- R4: the vendor contract expires on 2027-03-31. Owner: Zhao.\n"
+DECISION_ADDED = "- D3: freeze the schema on 2026-12-20. Status: approved.\n"
+UNTOUCHED_LINES = (
+    "- R1: queue migration rollback is untested. Owner: Chen.\n",
+    "- R3: one reviewer covers all schema changes. Owner: Wu.\n",
+    "- D2: keep the weekly release train. Status: approved.\n",
+)
+TYPING_SECONDS = 0.4
+
+
+def weekly_report() -> str:
+    """The report the scenario starts from: two short sections to change, a
+    long one nobody is asked to touch, and notes a person keeps adding to."""
+    background = "".join(f"### Workstream {n}\n\n" + REPORT_FILLER * 3 for n in range(1, 7))
+    return (
+        "# Project Kestrel weekly report\n\n"
+        "## Summary\n\nOn track. Two decisions are open.\n\n"
+        "## Background\n\n" + background + "## Risks\n\n"
+        "- R1: queue migration rollback is untested. Owner: Chen.\n"
+        "- R2: the search index rebuild takes nine hours. Owner: Lin.\n"
+        "- R3: one reviewer covers all schema changes. Owner: Wu.\n\n"
+        "## Decisions\n\n"
+        "- D1: adopt the new retention window. Status: pending.\n"
+        "- D2: keep the weekly release train. Status: approved.\n\n"
+        "## Notes\n\n"
+        "- Notes from the Tuesday sync follow.\n"
+    )
+
+
+RISKS_TASK = (
+    f"The text at {REPORT_PATH} in the engram store is the team's weekly report. Other people are "
+    "editing it right now. In its Risks section make two changes and nothing else: change the "
+    "owner of R2 from Lin to Zhao, and add a new bullet after R3 that reads exactly "
+    f"'{RISK_ADDED.strip()}' Then reply with the single word done."
+)
+DECISIONS_TASK = (
+    f"The text at {REPORT_PATH} in the engram store is the team's weekly report. Other people are "
+    "editing it right now. In its Decisions section make two changes and nothing else: change "
+    "the status of D1 from pending to approved, and add a new bullet after D2 that reads exactly "
+    f"'{DECISION_ADDED.strip()}' Then reply with the single word done."
+)
+
+
+def section_of(body: str, title: str) -> str:
+    """A second-level section of the report, heading included."""
+    start = body.index(f"## {title}\n")
+    end = body.find("\n## ", start + 1)
+    return body[start : end if end != -1 else len(body)]
+
+
+def judge_coedit(original: str, body: str, typed: Sequence[str]) -> dict[str, bool]:
+    """C34, check by check, from the final text alone. `typed` are the lines
+    the store told the scripted person it had applied, in the order typed."""
+    try:
+        risks, decisions = section_of(body, "Risks"), section_of(body, "Decisions")
+        notes, background = section_of(body, "Notes"), section_of(body, "Background")
+        summary = section_of(body, "Summary")
+    except ValueError:
+        return {"every section is still there": False}
+    r2 = next((line for line in risks.splitlines() if line.startswith("- R2:")), "")
+    d1 = next((line for line in decisions.splitlines() if line.startswith("- D1:")), "")
+    places = [notes.find(line) for line in typed]
+    return {
+        "every section is still there": True,
+        "first session: R2 is owned by Zhao": "Owner: Zhao." in r2 and "Lin" not in r2,
+        "first session: R4 is in Risks once": risks.count(RISK_ADDED) == 1
+        and body.count(RISK_ADDED) == 1,
+        "second session: D1 is approved": "Status: approved." in d1 and "pending" not in d1,
+        "second session: D3 is in Decisions once": decisions.count(DECISION_ADDED) == 1
+        and body.count(DECISION_ADDED) == 1,
+        "person: every line the store took is in Notes once, in order": bool(typed)
+        and all(place >= 0 for place in places)
+        and places == sorted(places)
+        and all(body.count(line) == 1 for line in typed),
+        "nobody's text was lost: Summary and Background are as they were": (
+            background == section_of(original, "Background")
+            and summary == section_of(original, "Summary")
+        ),
+        "nobody's text was lost: R1, R3 and D2 are as they were": all(
+            body.count(line) == 1 for line in UNTOUCHED_LINES
+        ),
+    }
+
+
+def type_notes(
+    address: str, item_id: str, stop: threading.Event, typed: list[str], refused: list[str]
+) -> None:
+    """A person adding a line to the end of the report every 0.4 s: read the
+    text, then put the line at the end of what was read."""
+    store = Mcp(address, TOKEN)
+    number = 0
+    while not stop.is_set() and number < 600:
+        line = f"- note {number:03d} typed during the meeting.\n"
+        read = store.call("text_read", {"item_id": item_id})["item"]
+        answer = store.call(
+            "text_edit",
+            {
+                "item_id": item_id,
+                "based_on": read["version"],
+                "edits": [{"before": len(read["body"].encode()), "new_text": line}],
+            },
+        )
+        (typed if answer["outcome"] == "applied" else refused).append(line)
+        number += 1
+        stop.wait(TYPING_SECONDS)
+
+
+def coedit(world: World) -> Verdict:
+    """C34: two sessions each change one section of a text at the same time
+    while a scripted person keeps adding lines to a third; the final text
+    holds what all three wrote and nothing anyone else wrote is gone."""
+    original = weekly_report()
+    written = world.store.call("text_write", {"path": REPORT_PATH, "body": original})
+    assert written["outcome"] == "applied", written
+    item_id = written["receipt"]["item_id"]
+    stop = threading.Event()
+    typed: list[str] = []
+    refused: list[str] = []
+    person = threading.Thread(
+        target=type_notes, args=(world.daemon.address, item_id, stop, typed, refused), daemon=True
+    )
+    person.start()
+    finished: list[bool] = []
+
+    def work(task: str) -> None:
+        finished.append(world.session(task, max_turns=24).finished)
+
+    sessions = [
+        threading.Thread(target=work, args=(task,)) for task in (RISKS_TASK, DECISIONS_TASK)
+    ]
+    for session in sessions:
+        session.start()
+    for session in sessions:
+        session.join()
+    stop.set()
+    person.join()
+    final = world.store.call("text_read", {"item_id": item_id})["item"]
+    checks = judge_coedit(original, final["body"], typed)
+    failed = [name for name, held in checks.items() if not held]
+    edits = sum(transcript.called("text_edit") for transcript in world.transcripts)
+    held = finished == [True, True] and not failed
+    return Verdict(
+        held,
+        f"{final['version']} versions; the person's lines: {len(typed)} taken, {len(refused)} "
+        f"refused; sessions that called text_edit: {edits} of {len(world.transcripts)}; "
+        f"not held: {failed or 'none'}",
+    )
+
+
 @dataclass(frozen=True)
 class Scenario:
     run: Callable[[World], Verdict]
@@ -597,6 +761,11 @@ class Scenario:
 
 
 SCENARIOS: dict[str, Scenario] = {
+    "coedit": Scenario(
+        coedit,
+        "C34: two sessions and a person change one text at once and nobody's text is lost",
+        takes_hint=False,
+    ),
     "build-structure": Scenario(
         build_structure,
         "C25: structure built by one session answers another that cannot read the notes",

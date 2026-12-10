@@ -29,7 +29,7 @@ use tokio::sync::mpsc::error::TrySendError;
 use tokio::sync::{mpsc, oneshot};
 use tokio::time::Instant;
 
-use crate::commit::{Answer, Deciding, IdSource, Settled};
+use crate::commit::{Answer, Deciding, IdSource, Landed, Settled};
 use crate::fold::catch_up;
 use crate::offset;
 use crate::overlay::Overlay;
@@ -256,8 +256,9 @@ enum Outcome {
     Answered(Answer),
     /// True once the group's earlier records have landed.
     Decided(Answer),
-    /// The batch's own record is in the group, at this index.
-    Accepted(usize),
+    /// The batch's own record is in the group, at this index; and where
+    /// its range edits landed.
+    Accepted(usize, Vec<Landed>),
 }
 
 /// A group, settled: what each batch answers, and what is to be committed.
@@ -278,10 +279,10 @@ impl Group {
             .into_iter()
             .map(|outcome| match outcome {
                 Outcome::Answered(answer) | Outcome::Decided(answer) => answer,
-                Outcome::Accepted(index) => {
+                Outcome::Accepted(index, landed) => {
                     let mut receipt = records[index].receipt.clone();
                     receipt.warnings.extend_from_slice(warnings);
-                    Answer::Applied { receipt }
+                    Answer::Applied { receipt, landed }
                 }
             })
             .collect()
@@ -294,7 +295,7 @@ impl Group {
             .into_iter()
             .map(|outcome| match outcome {
                 Outcome::Answered(answer) => answer,
-                Outcome::Decided(_) | Outcome::Accepted(_) => refusal.clone(),
+                Outcome::Decided(_) | Outcome::Accepted(..) => refusal.clone(),
             })
             .collect()
     }
@@ -480,7 +481,7 @@ impl Task {
                     state.stage(&accepted.writes);
                     group.writes.extend(accepted.writes);
                     group.records.push(accepted.record);
-                    Outcome::Accepted(group.records.len() - 1)
+                    Outcome::Accepted(group.records.len() - 1, accepted.landed)
                 }
             });
         }

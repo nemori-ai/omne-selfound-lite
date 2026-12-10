@@ -96,7 +96,7 @@ pub(crate) fn settle(rig: &Rig, envelopes: Vec<Envelope>) -> Answer {
 /// The identifiers an accepted batch settled on, one per envelope.
 pub(crate) fn accepted(rig: &Rig, envelopes: Vec<Envelope>) -> Vec<(ItemId, u64)> {
     match settle(rig, envelopes) {
-        Answer::Applied { receipt } => receipt
+        Answer::Applied { receipt, .. } => receipt
             .settled
             .iter()
             .map(|settled| match settled {

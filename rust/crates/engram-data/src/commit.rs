@@ -60,9 +60,12 @@ pub(crate) struct Deciding<'a> {
 /// type it left standing.
 #[derive(Clone, Debug)]
 pub enum Answer {
-    /// Accepted and in the log.
+    /// Accepted and in the log. `landed` says, for each range edit of the
+    /// batch in the order asked, where its replacements are in the version
+    /// it made. It is told once, with this answer, and is not in the log.
     Applied {
         receipt: RecordedReceipt,
+        landed: Vec<Landed>,
     },
     /// The same request under the same operation id, answered before.
     Replayed {
@@ -86,6 +89,11 @@ pub enum Answer {
         message: String,
     },
 }
+
+/// Where the replacements of one accepted range edit are in the version it
+/// made, in the order the request gave them. A span of no bytes is where a
+/// part was only taken out.
+pub type Landed = Vec<engram_kernel::edit::Span>;
 
 /// The item a write of one item settled on: the first envelope's.
 fn first_item(settled: &[RecordedSettled]) -> Option<(ItemId, Version)> {
@@ -114,7 +122,7 @@ impl From<Answer> for SubmitResult {
             message: "the write settled no item".to_owned(),
         };
         match answer {
-            Answer::Applied { receipt } => {
+            Answer::Applied { receipt, .. } => {
                 item_receipt(receipt).map_or_else(no_item, |receipt| Self::Applied { receipt })
             }
             Answer::Replayed { receipt } => {
@@ -159,6 +167,8 @@ pub(crate) enum Settled {
 pub(crate) struct Accepted {
     pub record: LogRecord,
     pub writes: Vec<Write>,
+    /// Where each range edit of the batch landed, for its answer.
+    pub landed: Vec<Landed>,
 }
 
 impl Deciding<'_> {
@@ -245,6 +255,13 @@ impl Deciding<'_> {
                 });
             }
         };
+        let landed = effects
+            .iter()
+            .filter_map(|effect| match effect {
+                AtomicOp::EditText { landed, .. } => Some(landed.clone()),
+                _ => None,
+            })
+            .collect();
         let effects = match recorded_effects(state, receipt.position.0, &effects).await {
             Ok(effects) => effects,
             Err(refusal) => return Settled::Answered(refusal),
@@ -258,7 +275,11 @@ impl Deciding<'_> {
             &receipt,
         );
         match fold(state, &record).await {
-            Ok(writes) => Settled::Accepted(Accepted { record, writes }),
+            Ok(writes) => Settled::Accepted(Accepted {
+                record,
+                writes,
+                landed,
+            }),
             Err(error) => Settled::Answered(Answer::NotServable {
                 code: ErrorCode::Internal,
                 message: format!("an accepted batch does not fold: {error:?}"),

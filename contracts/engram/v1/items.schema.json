@@ -124,7 +124,7 @@
       ]
     },
     "ItemMoveRequest": {
-      "description": "Move the item at one path to another. The item keeps its id and its value; its version increments. Supplying based_on makes a stale base a version conflict.",
+      "description": "Move the item at one path to another. The item keeps its id and its value; its version increments. Supplying based_on makes a stale base a version conflict. item_id names the item the caller read at from: the move is refused when from holds another item.",
       "type": "object",
       "properties": {
         "from": {
@@ -135,6 +135,9 @@
         },
         "based_on": {
           "$ref": "common.schema.json#/$defs/Version"
+        },
+        "item_id": {
+          "$ref": "common.schema.json#/$defs/ItemId"
         },
         "operation_id": {
           "$ref": "common.schema.json#/$defs/OperationId"
@@ -147,7 +150,7 @@
       "additionalProperties": false
     },
     "ItemDeleteRequest": {
-      "description": "Logically delete one item: the text or media item at a path, or the node or edge an item_id names. Supply exactly one of path and item_id. The deletion is the item's last version; earlier versions stay readable by item id and version. An item that current edges still end at is refused with has_edges.",
+      "description": "Logically delete one item: the text or media item at a path, or the node or edge an item_id names. Supply path, item_id, or both: with both, the item at the path is deleted only when it is the item item_id names. The deletion is the item's last version; earlier versions stay readable by item id and version. An item that current edges still end at is refused with has_edges.",
       "type": "object",
       "properties": {
         "path": {

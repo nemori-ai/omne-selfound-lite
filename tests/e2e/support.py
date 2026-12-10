@@ -41,6 +41,7 @@ TOOLS = [
     "node_read",
     "node_list",
     "graph_walk",
+    "text_edit",
     "describe",
 ]
 

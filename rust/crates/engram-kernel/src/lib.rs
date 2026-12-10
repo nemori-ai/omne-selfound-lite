@@ -85,6 +85,9 @@ pub(crate) struct Resolved {
     pub kind: MutationKind,
     pub item_id: ItemId,
     pub path: Path,
+    /// The item the writer says the path holds, when it says: a write that
+    /// names one is refused when the path holds another, or none.
+    pub expects: Option<ItemId>,
     pub payload: Payload,
     pub based_on: Option<Version>,
     #[expect(dead_code, reason = "attribution is recorded by the host, not judged")]

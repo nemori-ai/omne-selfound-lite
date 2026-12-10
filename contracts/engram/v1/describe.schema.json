@@ -170,6 +170,11 @@
           "description": "How many versions back from the current one an edit of parts of a text may be based on. An older base is refused with base_too_old.",
           "type": "integer",
           "minimum": 1
+        },
+        "edits_per_call": {
+          "description": "The most edits one text_edit may carry.",
+          "type": "integer",
+          "minimum": 1
         }
       },
       "required": [
@@ -186,7 +191,8 @@
         "walk_depth",
         "walk_edges",
         "version_records",
-        "edit_window"
+        "edit_window",
+        "edits_per_call"
       ],
       "additionalProperties": false
     },

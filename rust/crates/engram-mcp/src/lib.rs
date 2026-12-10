@@ -10,13 +10,14 @@ use std::sync::Arc;
 
 use engram_boundary::{BoundaryError, Principal, Tokens, Verb, authorize};
 use engram_contract::{
-    CallerInfo, CallerVerb, DerivedFrom, DescribeRequest, ErrorCode, Field, GraphReceipt,
-    GraphWalkRequest, GraphWriteRequest, GraphWriteResult, ItemDeleteRequest, ItemHistoryRequest,
-    ItemId, ItemLineageRequest, ItemListRequest, ItemMoveRequest, MediaPutRequest,
-    MediaRangeRequest, MediaStatRequest, NodeListRequest, NodeReadRequest, NodeRef, SearchRequest,
-    SearchRequestMatch, SearchRequestMode, ServiceInfo, ServiceLimits, TOOL_SCHEMAS,
-    TextAppendRequest, TextPutRequest, TextReadRequest, ToolSummary, TypeDefineRequest,
-    TypeDefineResult, TypeListRequest, TypeReceipt, Written,
+    CallerInfo, CallerVerb, DerivedFrom, DescribeRequest, EditReceipt, ErrorCode, Field,
+    GraphReceipt, GraphWalkRequest, GraphWriteRequest, GraphWriteResult, ItemDeleteRequest,
+    ItemHistoryRequest, ItemId, ItemLineageRequest, ItemListRequest, ItemMoveRequest,
+    MediaPutRequest, MediaRangeRequest, MediaStatRequest, NodeListRequest, NodeReadRequest,
+    NodeRef, Place, PlacedPoint, PlacedRange, SearchRequest, SearchRequestMatch, SearchRequestMode,
+    ServiceInfo, ServiceLimits, TOOL_SCHEMAS, TextAppendRequest, TextEditRequest, TextEditResult,
+    TextPutRequest, TextReadRequest, ToolSummary, TypeDefineRequest, TypeDefineResult,
+    TypeListRequest, TypeReceipt, Written,
 };
 use engram_data::composition::Plan;
 use engram_data::describe::{Wiring, describe};
@@ -26,7 +27,7 @@ use engram_data::ports::UploadLimits;
 use engram_data::record::{RecordedSettled, RecordedType};
 use engram_data::walk::{Walk, walk};
 use engram_data::{
-    Address, Answer, KeywordRequest, LiteralQuery, LogStore, Projector, ReadError, Source,
+    Address, Answer, KeywordRequest, Landed, LiteralQuery, LogStore, Projector, ReadError, Source,
     StateStore, StateView, Writer, list_items, list_versions, read_media_range, read_text_range,
     search_keyword, search_literal, stat_media,
 };
@@ -109,7 +110,7 @@ impl Runtime {
 pub const INSTRUCTIONS: &str = include_str!("../../../../contracts/engram/v1/instructions.md");
 
 /// The agent tools the contract declares, in its order.
-const EXPOSED_TOOLS: [&str; 19] = [
+const EXPOSED_TOOLS: [&str; 20] = [
     "text_write",
     "text_append",
     "text_read",
@@ -128,6 +129,7 @@ const EXPOSED_TOOLS: [&str; 19] = [
     "node_read",
     "node_list",
     "graph_walk",
+    "text_edit",
     "describe",
 ];
 
@@ -220,7 +222,7 @@ impl EngramMcp {
     ) -> Result<Value, BoundaryError> {
         let verb = match tool {
             "text_write" | "text_append" | "media_write" | "item_move" | "item_delete"
-            | "type_define" | "graph_write" => Verb::Write,
+            | "type_define" | "graph_write" | "text_edit" => Verb::Write,
             "text_read" | "item_list" | "media_stat" | "media_read" | "search" | "item_history"
             | "item_lineage" | "type_list" | "node_read" | "node_list" | "graph_walk"
             | "describe" => Verb::Read,
@@ -236,6 +238,7 @@ impl EngramMcp {
             Verb::Write if tool == "graph_write" => {
                 write_graph(&runtime, principal, arguments).await
             }
+            Verb::Write if tool == "text_edit" => edit_text(&runtime, principal, arguments).await,
             Verb::Write => {
                 let write = write_of(tool, arguments)?;
                 commit_one(&runtime, &principal.subject, tool, write).await
@@ -384,6 +387,7 @@ impl EngramMcp {
             type_fields: positive(engram_data::offset::wire(engram_kernel::FIELDS_PER_TYPE)),
             walk_depth: positive(engram_data::walk::MAX_DEPTH),
             walk_edges: positive(engram_data::read::MAX_LIMIT),
+            edits_per_call: positive(engram_data::offset::wire(EDITS_PER_CALL)),
             version_records: positive(engram_data::revision::RECORDS_PER_VERSION),
             edit_window: positive(engram_data::revision::EDIT_WINDOW),
         };
@@ -549,6 +553,15 @@ fn text_payload(form: &str, field: &str, text: String, claim: Option<Value>) -> 
     Value::Object(payload)
 }
 
+/// A payload that also names the item the caller read at the path, when
+/// the caller named one.
+fn naming(mut payload: Value, item: Option<ItemId>) -> Value {
+    if let (Some(item), Some(members)) = (item, payload.as_object_mut()) {
+        members.insert("item".to_owned(), Value::String(item.into()));
+    }
+    payload
+}
+
 fn reversed(field: &str) -> BoundaryError {
     BoundaryError::InvalidRequest(format!("`{field}` starts after it ends"))
 }
@@ -564,7 +577,10 @@ fn write_of(tool: &str, arguments: Value) -> Result<Write, BoundaryError> {
             Ok(Write {
                 kind: "text_put",
                 at: At::Path(request.path),
-                payload: text_payload("text", "body", request.body, claim),
+                payload: naming(
+                    text_payload("text", "body", request.body, claim),
+                    request.item_id,
+                ),
                 based_on: request.based_on,
                 operation_id: request.operation_id,
             })
@@ -601,26 +617,28 @@ fn write_of(tool: &str, arguments: Value) -> Result<Write, BoundaryError> {
             Ok(Write {
                 kind: "item_move",
                 at: At::Path(request.from),
-                payload: json!({ "form": "move", "to": request.to }),
+                payload: naming(json!({ "form": "move", "to": request.to }), request.item_id),
                 based_on: request.based_on,
                 operation_id: request.operation_id,
             })
         }
         "item_delete" => {
             let request: ItemDeleteRequest = parse(arguments)?;
-            let at = match (request.path, request.item_id) {
-                (Some(path), None) => At::Path(path),
-                (None, Some(item_id)) => At::Item(item_id),
-                (Some(_), Some(_)) | (None, None) => {
+            // A path with an identifier deletes the item at the path, and
+            // only when it is the one the identifier names.
+            let (at, named) = match (request.path, request.item_id) {
+                (Some(path), named) => (At::Path(path), named),
+                (None, Some(item_id)) => (At::Item(item_id), None),
+                (None, None) => {
                     return Err(BoundaryError::InvalidRequest(
-                        "supply exactly one of `path` and `item_id`".to_owned(),
+                        "supply `path`, `item_id`, or both".to_owned(),
                     ));
                 }
             };
             Ok(Write {
                 kind: "item_delete",
                 at,
-                payload: json!({ "form": "delete" }),
+                payload: naming(json!({ "form": "delete" }), named),
                 based_on: request.based_on,
                 operation_id: request.operation_id,
             })
@@ -766,6 +784,131 @@ async fn commit_one(
     Ok(to_value(&result))
 }
 
+/// The most edits one `text_edit` carries.
+const EDITS_PER_CALL: usize = 64;
+
+/// Change parts of a text: one envelope that targets the item by its
+/// identifier and carries the edits as the request gave them. The kernel
+/// reads them; the answer says where each one landed.
+async fn edit_text(
+    runtime: &TenantRuntime,
+    principal: &Principal,
+    arguments: Value,
+) -> Result<Value, BoundaryError> {
+    let request: TextEditRequest = parse(arguments)?;
+    if request.edits.is_empty() {
+        return Err(BoundaryError::InvalidRequest(
+            "`edits` must hold at least one edit".to_owned(),
+        ));
+    }
+    if request.edits.len() > EDITS_PER_CALL {
+        return Err(BoundaryError::Named(
+            ErrorCode::LimitTooLarge,
+            format!(
+                "`edits` holds {} edits; one call carries at most {EDITS_PER_CALL}",
+                request.edits.len()
+            ),
+        ));
+    }
+    let claim = claim_of(request.derived_from)?;
+    let mut payload = serde_json::Map::new();
+    payload.insert("form".to_owned(), Value::String("text_edit".to_owned()));
+    payload.insert("edits".to_owned(), to_value(&request.edits));
+    if let Some(claim) = claim {
+        payload.insert("derivation".to_owned(), claim);
+    }
+    let envelope = Envelope {
+        kind: "text_edit".to_owned(),
+        target: Target::Item {
+            item_id: request.item_id,
+        },
+        payload: Value::Object(payload),
+        based_on: Some(request.based_on),
+        attribution: attribution(&principal.subject, "text_edit"),
+    };
+    let answer = runtime
+        .writer
+        .settle(
+            request.operation_id,
+            &Batch {
+                envelopes: vec![envelope],
+            },
+        )
+        .await;
+    Ok(to_value(&edit_result(answer)))
+}
+
+/// A span of the new version as the wire says where an edit's text is: the
+/// range it occupies, or the point where text was only taken out.
+fn place(span: engram_kernel::edit::Span) -> Place {
+    if span.is_point() {
+        Place::Point(PlacedPoint { before: span.start })
+    } else {
+        Place::Range(PlacedRange {
+            start: span.start,
+            end: span.end - 1,
+        })
+    }
+}
+
+/// An edit's answer in the shape `text_edit` gives.
+fn edit_result(answer: Answer) -> TextEditResult {
+    let no_item = || TextEditResult::NotServable {
+        code: ErrorCode::Internal,
+        message: "the edit settled no item".to_owned(),
+    };
+    let item = |settled: &[RecordedSettled]| {
+        settled.iter().find_map(|settled| match settled {
+            RecordedSettled::Item { item_id, version } => Some((item_id.clone(), version.clone())),
+            RecordedSettled::Type { .. } => None,
+        })
+    };
+    let receipt = |receipt: engram_data::record::RecordedReceipt, landed: Vec<Landed>| {
+        let (item_id, version) = item(&receipt.settled)?;
+        Some(EditReceipt {
+            position: receipt.position,
+            operation_id: receipt.operation_id,
+            item_id,
+            version,
+            placed: landed
+                .into_iter()
+                .next()
+                .unwrap_or_default()
+                .into_iter()
+                .map(place)
+                .collect(),
+            warnings: receipt.warnings,
+        })
+    };
+    match answer {
+        Answer::Applied {
+            receipt: applied,
+            landed,
+        } => receipt(applied, landed)
+            .map_or_else(no_item, |receipt| TextEditResult::Applied { receipt }),
+        Answer::Replayed { receipt: replayed } => receipt(replayed, Vec::new())
+            .map_or_else(no_item, |receipt| TextEditResult::Replayed { receipt }),
+        Answer::Unchanged { settled, position } => {
+            item(&settled).map_or_else(no_item, |(item_id, version)| TextEditResult::Unchanged {
+                item_id,
+                version,
+                position,
+            })
+        }
+        Answer::Rejected { violations } => TextEditResult::Rejected { violations },
+        Answer::Conflict {
+            code,
+            message,
+            details,
+        } => TextEditResult::Conflict {
+            code,
+            message,
+            details,
+        },
+        Answer::NotServable { code, message } => TextEditResult::NotServable { code, message },
+    }
+}
+
 /// An identifier for an item a write may create.
 fn minted(runtime: &TenantRuntime) -> Result<ItemId, BoundaryError> {
     ItemId::try_from(runtime.writer.mint_item_id())
@@ -883,7 +1026,9 @@ fn graph_result(answer: Answer, nodes: usize) -> GraphWriteResult {
         }
     };
     match answer {
-        Answer::Applied { receipt: applied } => GraphWriteResult::Applied {
+        Answer::Applied {
+            receipt: applied, ..
+        } => GraphWriteResult::Applied {
             receipt: receipt(applied),
         },
         Answer::Replayed { receipt: replayed } => GraphWriteResult::Replayed {
@@ -970,7 +1115,7 @@ async fn type_result(view: &dyn StateView, answer: Answer) -> Result<TypeDefineR
             })
     }
     Ok(match answer {
-        Answer::Applied { receipt } => {
+        Answer::Applied { receipt, .. } => {
             let (kept, schema_version) = standing(&receipt.settled)?;
             TypeDefineResult::Applied {
                 receipt: TypeReceipt {

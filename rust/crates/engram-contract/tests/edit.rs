@@ -140,12 +140,15 @@ fn an_edit_result_has_the_six_outcomes_of_a_write() {
         json!({"outcome": "conflict", "code": "writer_busy", "message": "another writer holds the log"}),
         json!({"outcome": "not_servable", "code": "maintenance", "message": "the store is being repaired"}),
     ]);
-    // A receipt says where every edit landed.
+    // The places come with the call that applied the edit: a receipt
+    // replayed for a retried call reads back without them.
     let mut unplaced = receipt();
     unplaced.as_object_mut().unwrap().remove("placed");
+    round_trips::<TextEditResult>(&[json!({"outcome": "replayed", "receipt": unplaced.clone()})]);
+    unplaced.as_object_mut().unwrap().remove("version");
     assert!(
-        refused::<TextEditResult>(&json!({"outcome": "applied", "receipt": unplaced})),
-        "a receipt without the places is accepted"
+        refused::<TextEditResult>(&json!({"outcome": "replayed", "receipt": unplaced})),
+        "a receipt without the version is accepted"
     );
     assert!(
         refused::<TextEditResult>(&json!({"outcome": "merged", "receipt": receipt()})),

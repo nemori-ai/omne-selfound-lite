@@ -28,7 +28,7 @@ pub mod structure;
 pub mod walk;
 pub mod writer;
 
-pub use commit::{Answer, IdSource, UuidIds};
+pub use commit::{Answer, IdSource, Landed, UuidIds};
 pub use fold::{FoldError, catch_up, fold};
 pub use locate::{Address, Located, locate};
 pub use overlay::Overlay;

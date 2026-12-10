@@ -120,6 +120,7 @@ fn limits() -> ServiceLimits {
         walk_edges: std::num::NonZeroU64::new(85).unwrap(),
         version_records: std::num::NonZeroU64::new(86).unwrap(),
         edit_window: std::num::NonZeroU64::new(87).unwrap(),
+        edits_per_call: std::num::NonZeroU64::new(88).unwrap(),
     }
 }
 

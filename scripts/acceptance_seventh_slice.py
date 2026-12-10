@@ -177,7 +177,7 @@ def face_and_contract(root: pathlib.Path) -> tuple[bool, str]:
         and re.search(r"^pub struct (LogRecord|RecordV1)\b", path.read_text(), re.MULTILINE)
     ]
     holds = (
-        len(listed) == 19
+        len(listed) == 20
         and listed == declared == TOOLS == described
         and not unnamed
         and served == instructions
