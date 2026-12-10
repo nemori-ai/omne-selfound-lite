@@ -5,9 +5,10 @@
 //! in-memory reference, the file directory, the SQLite database); after
 //! every few commits each kind of read is asked of each of them, and the
 //! answers must be equal one by one, as must every answer a write got and,
-//! at the end, every byte of the logs. There are two kinds of history: one
-//! of texts and media at paths, and one of structure (declared types, nodes
-//! and edges written in batches, and their deletions).
+//! at the end, every byte of the logs. There are three kinds of history: one
+//! of texts and media at paths, one of structure (declared types, nodes and
+//! edges written in batches, and their deletions), and one of edits of
+//! parts of a text written against versions that are no longer current.
 //!
 //! This holds because the key layout and the fold exist once and a backend
 //! only keeps bytes in order. What turns it red is a backend that does not:
@@ -21,117 +22,26 @@
 
 mod common;
 
-use std::any::Any;
-use std::sync::Arc;
-
+use common::compositions::{Composition, log_of, said};
 use common::graph::{declaration, display, drawn_from, drop_item, edge, keyed, node};
-use common::mem::{
-    Driver, MemContent, MemLog, MemStates, StateFault, item_id, path, tenant, version, wait,
-};
-use common::{MEDIA_COUNT, Model, Outcome, PATHS, STEPS, Vocabulary, generate};
+use common::mem::{MemStates, StateFault, item_id, path, tenant, version, wait};
+use common::{Model, Outcome, PATHS, STEPS, Vocabulary, generate};
 use engram_contract::{
-    ItemId, ItemRef, KeyRef, LineageDirection, NodeKey, NodeRef, Position, SubmitResult, TypeName,
+    ItemId, ItemRef, KeyRef, LineageDirection, NodeKey, NodeRef, SubmitResult, TypeName,
     WalkDirection,
 };
 use engram_data::graph::{list_nodes, list_types, read_node};
 use engram_data::lineage::item_lineage;
-use engram_data::ports::{LogStore, StateStore};
 use engram_data::search::{LiteralQuery, search_literal};
 use engram_data::walk::{Walk, walk};
 use engram_data::{
-    Address, ReadError, Source, Stores, WriterLimits, list_items, list_versions, read_text,
-    stat_media, state, structure,
+    Address, Source, list_items, list_versions, read_text, stat_media, state, structure,
 };
 use engram_kernel::{Batch, Envelope, Ref};
-use engram_store_fs::{FileLog, FileState};
-use engram_store_sqlite::{Database, SqliteLog, SqliteState};
-use serde::Serialize;
 use serde_json::{Value, json};
 
 /// How many histories one run commits.
 const SEEDS: u64 = 6;
-
-/// One set of backends with a tenant running on it.
-struct Composition {
-    name: &'static str,
-    log: Arc<dyn LogStore>,
-    states: Arc<dyn StateStore>,
-    driver: Driver,
-    /// What the backends live in, removed when the composition goes.
-    _kept: Box<dyn Any>,
-}
-
-impl Composition {
-    fn start(
-        name: &'static str,
-        log: Arc<dyn LogStore>,
-        states: Arc<dyn StateStore>,
-        kept: Box<dyn Any>,
-    ) -> Self {
-        let driver = Driver::start(
-            Stores {
-                log: Arc::clone(&log),
-                states: Arc::clone(&states),
-                // The media bytes are fixtures; the content role is not what
-                // is compared here.
-                content: Some(Arc::new(MemContent::with_fixtures(MEDIA_COUNT))),
-                projector: None,
-            },
-            1024,
-            WriterLimits::default(),
-            0,
-        );
-        Self {
-            name,
-            log,
-            states,
-            driver,
-            _kept: kept,
-        }
-    }
-
-    fn reference() -> Self {
-        Self::on_memory("reference", MemStates::default())
-    }
-
-    fn on_memory(name: &'static str, states: MemStates) -> Self {
-        Self::start(
-            name,
-            Arc::new(MemLog::default()),
-            Arc::new(states),
-            Box::new(()),
-        )
-    }
-
-    fn file() -> Self {
-        let dir = tempfile::tempdir().unwrap();
-        Self::start(
-            "file",
-            Arc::new(FileLog::new(dir.path())),
-            Arc::new(FileState::new(dir.path())),
-            Box::new(dir),
-        )
-    }
-
-    fn sqlite() -> Self {
-        let dir = tempfile::tempdir().unwrap();
-        let database = Database::open(dir.path().join("engram.db")).unwrap();
-        Self::start(
-            "sqlite",
-            Arc::new(SqliteLog::new(Arc::clone(&database))),
-            Arc::new(SqliteState::new(database)),
-            Box::new(dir),
-        )
-    }
-}
-
-/// An answer in a form two compositions can be compared in.
-fn said<T: Serialize>(answer: Result<T, ReadError>) -> Value {
-    match answer {
-        Ok(answer) => serde_json::to_value(answer).unwrap(),
-        Err(error) => json!({ "refused": error.code.to_string() }),
-    }
-}
 
 /// Every kind of read, asked of one composition: a label and the answer.
 /// `ids` are the item ids minted so far, each with its latest version.
@@ -235,25 +145,6 @@ fn answers(composition: &Composition, ids: &[(String, u64)]) -> Vec<(String, Val
         );
     }
     answers
-}
-
-/// The log as the port gives it back: each record's position and bytes.
-fn log_of(composition: &Composition) -> Vec<(u64, Vec<u8>, String)> {
-    wait(
-        composition
-            .log
-            .read(&tenant(), Position::from(1u64), usize::MAX / 2),
-    )
-    .unwrap()
-    .iter()
-    .map(|record| {
-        (
-            record.position().0,
-            record.bytes().to_vec(),
-            record.checksum().to_string(),
-        )
-    })
-    .collect()
 }
 
 /// Commit one generated history through every composition and compare, the

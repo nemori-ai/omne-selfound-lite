@@ -29,7 +29,7 @@ use std::sync::Arc;
 use std::sync::atomic::Ordering;
 
 use common::Lcg;
-use common::mem::{MemLog, MemStates, Rig, applied, tenant, version, wait};
+use common::mem::{Driver, MemLog, MemStates, Rig, applied, tenant, version, wait};
 use engram_conformance::writes::{MutationKind, Payload};
 use engram_contract::{Digest, ErrorCode, ItemId, Position, SubmitResult, TextReadResult};
 use engram_data::ports::LoadError;
@@ -38,9 +38,11 @@ use engram_data::revision::{
     EDIT_WINDOW, Gathered, RECORDS_PER_VERSION, Replay, Replayed, patched,
 };
 use engram_data::{
-    Address, LogRecord, RecordedEffect, RecordedValue, SealedRecord, WriterLimits, catch_up, read,
+    Address, Answer, LogRecord, RecordedEffect, RecordedValue, SealedRecord, WriterLimits,
+    catch_up, read,
 };
 use engram_kernel::Batch;
+use engram_kernel::edit::Span;
 use serde_json::{Value, json};
 
 const OLD_LOG: &str = include_str!("fixtures/third-slice-log.jsonl");
@@ -512,6 +514,35 @@ fn an_edit_written_against_an_older_version_is_placed_across_what_came_after() {
     assert_eq!(details["current_version"], latest.to_string());
     applied(rig.edit(&item, 5, replace("two", "2")));
     assert!(read_at(&rig, &item, latest + 1).starts_with("1 2 3 four five."));
+}
+
+/// The answer to an edit says where each replacement is in the version it
+/// made, in the order the request gave them and across what was committed
+/// after the version it was written against. A part that was only taken
+/// out is the point it was taken from.
+#[test]
+fn an_applied_edit_says_where_each_replacement_landed() {
+    let rig = Rig::new();
+    let item = applied(rig.write("a.md", "one two three", None)).item_id;
+    applied(rig.edit(&item, 1, json!([{"before": 0, "new_text": ">> "}])));
+    let edits = json!([
+        {"old_text": "three", "new_text": "3"},
+        {"old_text": "one ", "new_text": ""},
+    ]);
+    let answer = wait(rig.writer.settle(
+        None,
+        &Batch {
+            envelopes: vec![Driver::edit_envelope(&item, 1, edits)],
+        },
+    ));
+    let Answer::Applied { landed, .. } = answer else {
+        panic!("expected applied, got {answer:?}");
+    };
+    assert_eq!(read_at(&rig, &item, 3), ">> two 3");
+    assert_eq!(
+        landed,
+        vec![vec![Span { start: 7, end: 8 }, Span { start: 3, end: 3 }]]
+    );
 }
 
 // --- a patch that cannot be laid, a replay led astray ----------------------------------

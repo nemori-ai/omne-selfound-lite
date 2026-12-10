@@ -927,13 +927,12 @@ async fn edit_text(
 /// A span of the new version as the wire says where an edit's text is: the
 /// range it occupies, or the point where text was only taken out.
 fn place(span: engram_kernel::edit::Span) -> Place {
-    if span.is_point() {
-        Place::Point(PlacedPoint { before: span.start })
-    } else {
-        Place::Range(PlacedRange {
+    match span.end.checked_sub(1) {
+        Some(end) if end >= span.start => Place::Range(PlacedRange {
             start: span.start,
-            end: span.end - 1,
-        })
+            end,
+        }),
+        _ => Place::Point(PlacedPoint { before: span.start }),
     }
 }
 

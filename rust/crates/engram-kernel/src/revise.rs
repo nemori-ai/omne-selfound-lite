@@ -507,7 +507,8 @@ pub(crate) fn edit_text(session: &Session, read: &Read) -> Attempt {
     let placed = match rebase(&in_order, &ground.later) {
         Ok(placed) => placed,
         Err((at, by_version)) => {
-            let index = order[at];
+            // `in_order` and `order` are one list seen two ways.
+            let index = order.get(at).copied().unwrap_or(at);
             let conflict = refuse(
                 Some(ground.path),
                 ErrorCode::EditConflict,

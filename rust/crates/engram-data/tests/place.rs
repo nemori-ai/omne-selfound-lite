@@ -448,6 +448,30 @@ fn a_citation_of_a_range_is_current_until_its_range_is_touched() {
     }
 }
 
+/// Only the bytes of a text are followed. A citation of bytes of a media
+/// item is judged by the whole item, and its row says nothing of where the
+/// bytes are now.
+#[test]
+fn a_citation_of_bytes_of_a_media_item_is_judged_by_the_whole_item() {
+    let rig = Rig::new();
+    let media = applied(rig.media_write("m.bin", 0, None)).item_id;
+    let head = ByteRange { start: 0, end: 3 };
+    applied(rig.write_claimed(
+        "d.md",
+        "from the file",
+        None,
+        Some(cite(&media, 1, Some(&head))),
+    ));
+    let row = &sources(&rig, "d.md")[0];
+    assert_eq!(row["state"], "current");
+    assert!(row.get("range_now").is_none());
+
+    applied(rig.media_write("m.bin", 1, None));
+    let row = &sources(&rig, "d.md")[0];
+    assert_eq!(row["state"], "stale");
+    assert!(row.get("range_now").is_none());
+}
+
 /// A range followed across more versions than one read checks is called
 /// stale: the reader is told to look, not that nothing happened.
 #[test]

@@ -95,6 +95,23 @@ fn every_old_line_opens_and_a_sealed_record_survives_its_line() {
     assert!(with_operation > 0, "some lines carry an operation id");
 }
 
+/// From format 3 on, the line of a record that has no operation does not
+/// name one. A format 2 line says `null` for it, as the program that wrote
+/// that format did, so the lines it left stay the bytes they were.
+#[test]
+fn a_line_leaves_out_an_absent_operation_only_from_format_three() {
+    let first = first_line();
+    let line = |format: u32, operation: Option<&str>| {
+        let operation = operation.map(|name| OperationId::try_from(name).unwrap());
+        let sealed = with(&first, format, 7, operation, b"{}".to_vec());
+        String::from_utf8(sealed.line()).unwrap()
+    };
+    assert!(!line(3, None).contains("operation_id"));
+    assert!(line(3, Some("op-1")).contains("\"operation_id\":\"op-1\""));
+    assert!(line(2, None).contains("\"operation_id\":null"));
+    assert!(line(2, Some("op-1")).contains("\"operation_id\":\"op-1\""));
+}
+
 #[test]
 fn one_changed_byte_is_a_named_corruption_wherever_it_is() {
     let sealed = first_line();

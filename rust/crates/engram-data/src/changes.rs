@@ -205,10 +205,10 @@ async fn named(
     schema: &mut Option<Schema>,
     number: u64,
 ) -> Result<TypeName, ReadError> {
-    if schema.is_none() {
-        *schema = Some(state::schema(source.view).await?);
-    }
-    let schema = schema.as_ref().expect("the schema was just read");
+    let schema = match schema {
+        Some(read) => read,
+        None => schema.insert(state::schema(source.view).await?),
+    };
     type_name_of(schema, number)
 }
 

@@ -1044,9 +1044,18 @@ impl Driver {
         based_on: u64,
         edits: serde_json::Value,
     ) -> SubmitResult {
+        self.submit(Self::edit_envelope(item, based_on, edits))
+    }
+
+    /// A range edit as an envelope, for a test that submits it itself.
+    pub(crate) fn edit_envelope(
+        item: &ItemId,
+        based_on: u64,
+        edits: serde_json::Value,
+    ) -> Envelope {
         let mut payload = serde_json::json!({"form": "text_edit"});
         payload["edits"] = edits;
-        self.submit(Envelope {
+        Envelope {
             kind: "text_edit".to_owned(),
             target: Target::Item {
                 item_id: item.clone(),
@@ -1054,7 +1063,7 @@ impl Driver {
             payload,
             based_on: Some(version(based_on)),
             attribution: attribution("agent-a", "tool:text_edit"),
-        })
+        }
     }
 
     pub(crate) fn append_claimed(
