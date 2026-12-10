@@ -16,7 +16,7 @@ use engram_contract::{
 };
 use serde_json::{Value, json};
 
-const ERROR_CODES: [&str; 35] = [
+const ERROR_CODES: [&str; 39] = [
     "invalid_request",
     "no_grant",
     "not_found",
@@ -52,7 +52,13 @@ const ERROR_CODES: [&str; 35] = [
     "endpoint_not_found",
     "endpoint_type",
     "has_edges",
+    "edit_conflict",
+    "base_too_old",
+    "text_not_found",
+    "text_ambiguous",
 ];
+
+const COMMON_SCHEMA: &str = include_str!("../../../../contracts/engram/v1/common.schema.json");
 
 const DIGEST: &str = "sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
 
@@ -151,6 +157,12 @@ fn error_codes_are_exactly_the_catalog() {
     for unknown in ["nope", "NotFound", ""] {
         assert!(serde_json::from_value::<ErrorCode>(json!(unknown)).is_err());
     }
+    let common: Value = serde_json::from_str(COMMON_SCHEMA).unwrap();
+    assert_eq!(
+        common["$defs"]["ErrorCode"]["enum"],
+        json!(ERROR_CODES.as_slice()),
+        "the catalog in the contract and the one this test names differ"
+    );
 }
 
 #[test]

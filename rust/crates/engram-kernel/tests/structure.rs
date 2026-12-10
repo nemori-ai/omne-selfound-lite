@@ -178,6 +178,7 @@ impl World {
             item.to_owned(),
             ItemView {
                 item_id: id(item),
+                path: Some(Path::try_from(path).unwrap()),
                 version: version(1),
                 value: ItemValue::Text {
                     body: "a text".to_owned(),
@@ -210,6 +211,7 @@ impl World {
                             Supplied::Item(self.items.get(item_id.as_str()).cloned())
                         }
                         Need::EdgeCount { item_id } => Supplied::Count(self.edges_at(item_id)),
+                        Need::Steps { .. } => panic!("these tests edit no text"),
                         Need::ItemByPath { path, .. } => Supplied::Item(
                             self.paths
                                 .get(path.as_str())
@@ -263,6 +265,7 @@ impl World {
                                 item_id.to_string(),
                                 ItemView {
                                     item_id: item_id.clone(),
+                                    path: None,
                                     version: version.clone(),
                                     value: value.clone(),
                                 },
@@ -275,7 +278,9 @@ impl World {
                             self.items.remove(item_id.as_str());
                             self.paths.remove(path.as_str());
                         }
-                        AtomicOp::PutNode(_) => panic!("these tests write no text"),
+                        AtomicOp::PutNode(_) | AtomicOp::EditText { .. } => {
+                            panic!("these tests write no text")
+                        }
                     }
                 }
                 (effects, settled)

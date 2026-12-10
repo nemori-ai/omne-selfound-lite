@@ -83,6 +83,7 @@ fn write(at: &str, body: &str) -> Envelope {
 fn text_item(id: &str, at: u64, body: &str) -> ItemView {
     ItemView {
         item_id: ItemId::try_from(id).unwrap(),
+        path: None,
         version: version(at),
         value: ItemValue::Text {
             body: body.to_owned(),
@@ -273,6 +274,7 @@ fn a_media_move_keeps_its_digest() {
     let digest = Digest::try_from(format!("sha256:{}", "b".repeat(64)).as_str()).unwrap();
     let media = ItemView {
         item_id: ItemId::try_from("m1").unwrap(),
+        path: None,
         version: version(1),
         value: ItemValue::Media {
             media_type: "image/png".to_owned(),

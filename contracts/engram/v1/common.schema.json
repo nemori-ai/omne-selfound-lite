@@ -80,7 +80,11 @@
         "field_missing",
         "endpoint_not_found",
         "endpoint_type",
-        "has_edges"
+        "has_edges",
+        "edit_conflict",
+        "base_too_old",
+        "text_not_found",
+        "text_ambiguous"
       ]
     },
     "Origin": {

@@ -310,7 +310,9 @@ impl Deciding<'_> {
                                 Err(error) => unreadable(&error),
                             }
                         }
-                        None => Supplied::Missing,
+                        // The data plane does not keep what each version of
+                        // a text changed yet, so it cannot place an edit.
+                        Some(Need::Steps { .. }) | None => Supplied::Missing,
                     };
                     reply = session.step(supplied);
                 }
@@ -548,6 +550,7 @@ impl Committed<'_> {
         match value.ok().as_ref().and_then(kernel_value) {
             Some(value) => Supplied::Item(Some(ItemView {
                 item_id: reference.item_id,
+                path: Some(path.clone()),
                 version: reference.version,
                 value,
             })),
@@ -580,6 +583,7 @@ impl Committed<'_> {
             Ok(value) => match kernel_value(&value) {
                 Some(value) => Supplied::Item(Some(ItemView {
                     item_id: item_id.clone(),
+                    path: Some(row.path.clone()),
                     version: version.clone(),
                     value,
                 })),
@@ -654,6 +658,7 @@ impl Committed<'_> {
         match value.ok().as_ref().and_then(kernel_value) {
             Some(value) => Supplied::Item(Some(ItemView {
                 item_id: item_id.clone(),
+                path: Some(entry.path),
                 version: entry.version,
                 value,
             })),
@@ -691,6 +696,7 @@ impl Committed<'_> {
         Some(match held.as_ref().and_then(structure::kernel_value) {
             Some(value) => Supplied::Item(Some(ItemView {
                 item_id: item_id.clone(),
+                path: None,
                 version: version.clone(),
                 value,
             })),
@@ -843,5 +849,7 @@ fn recorded_effect(effect: &AtomicOp) -> Option<RecordedEffect> {
             item_id: item_id.clone(),
             version: version.clone(),
         },
+        // No record keeps the parts of a text an edit replaced yet.
+        AtomicOp::EditText { .. } => return None,
     })
 }

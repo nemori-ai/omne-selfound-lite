@@ -1,0 +1,590 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://omne-selfound.local/contracts/engram/v1/edit.schema.json",
+  "$defs": {
+    "EditByText": {
+      "description": "Replace a piece of text named by what it says. old_text must occur exactly once in the version the edit is based on: no occurrence is refused with text_not_found and more than one with text_ambiguous, never guessed.",
+      "type": "object",
+      "properties": {
+        "old_text": {
+          "type": "string",
+          "minLength": 1
+        },
+        "new_text": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "old_text",
+        "new_text"
+      ],
+      "additionalProperties": false
+    },
+    "EditByRange": {
+      "description": "Replace a byte range of the version the edit is based on. Both ends are inclusive and lie on character boundaries. An empty new_text deletes the range.",
+      "type": "object",
+      "properties": {
+        "range": {
+          "$ref": "search.schema.json#/$defs/ByteRange"
+        },
+        "new_text": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "range",
+        "new_text"
+      ],
+      "additionalProperties": false
+    },
+    "EditAtPoint": {
+      "description": "Insert new_text before the byte at this offset of the version the edit is based on; the body's length inserts at the end.",
+      "type": "object",
+      "properties": {
+        "before": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "new_text": {
+          "type": "string",
+          "minLength": 1
+        }
+      },
+      "required": [
+        "before",
+        "new_text"
+      ],
+      "additionalProperties": false
+    },
+    "TextEdit": {
+      "description": "One replacement, named in one of three ways: by the text it replaces, by a byte range, or by an insert point.",
+      "oneOf": [
+        {
+          "$ref": "#/$defs/EditByText"
+        },
+        {
+          "$ref": "#/$defs/EditByRange"
+        },
+        {
+          "$ref": "#/$defs/EditAtPoint"
+        }
+      ]
+    },
+    "TextEditRequest": {
+      "description": "Change parts of a text item. The item is named by item_id, never by path, and every edit is read against the version based_on names; the server places the edits on the current version. Edits of one request do not overlap, and at most one inserts at any point.",
+      "type": "object",
+      "properties": {
+        "item_id": {
+          "$ref": "common.schema.json#/$defs/ItemId"
+        },
+        "based_on": {
+          "$ref": "common.schema.json#/$defs/Version"
+        },
+        "edits": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/TextEdit"
+          },
+          "minItems": 1,
+          "maxItems": 64
+        },
+        "operation_id": {
+          "$ref": "common.schema.json#/$defs/OperationId"
+        },
+        "derived_from": {
+          "$ref": "lineage.schema.json#/$defs/DerivedFrom"
+        }
+      },
+      "required": [
+        "item_id",
+        "based_on",
+        "edits"
+      ],
+      "additionalProperties": false
+    },
+    "PlacedRange": {
+      "description": "Where text sits in a version: a byte range, both ends inclusive.",
+      "type": "object",
+      "properties": {
+        "start": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "end": {
+          "type": "integer",
+          "minimum": 0
+        }
+      },
+      "required": [
+        "start",
+        "end"
+      ],
+      "additionalProperties": false
+    },
+    "PlacedPoint": {
+      "description": "Where text was taken out of a version and nothing put in: the offset of the byte that now follows.",
+      "type": "object",
+      "properties": {
+        "before": {
+          "type": "integer",
+          "minimum": 0
+        }
+      },
+      "required": [
+        "before"
+      ],
+      "additionalProperties": false
+    },
+    "Place": {
+      "description": "The place of a change in a version of a text: the range its new text occupies, or the point where text was only removed.",
+      "oneOf": [
+        {
+          "$ref": "#/$defs/PlacedRange"
+        },
+        {
+          "$ref": "#/$defs/PlacedPoint"
+        }
+      ]
+    },
+    "EditReceipt": {
+      "description": "What an accepted text_edit returns. placed has one entry per edit of the request, in request order: where that edit's text is in the new version.",
+      "type": "object",
+      "properties": {
+        "position": {
+          "$ref": "common.schema.json#/$defs/Position"
+        },
+        "operation_id": {
+          "$ref": "common.schema.json#/$defs/OperationId"
+        },
+        "item_id": {
+          "$ref": "common.schema.json#/$defs/ItemId"
+        },
+        "version": {
+          "$ref": "common.schema.json#/$defs/Version"
+        },
+        "placed": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/Place"
+          }
+        },
+        "warnings": {
+          "type": "array",
+          "items": {
+            "$ref": "common.schema.json#/$defs/Warning"
+          }
+        }
+      },
+      "required": [
+        "position",
+        "item_id",
+        "version",
+        "placed",
+        "warnings"
+      ],
+      "additionalProperties": false
+    },
+    "TextEditResult": {
+      "description": "The outcome of a text_edit: the six outcomes of any write. unchanged means every edit's text was already in place, so nothing was appended and no version moved. A rejected edit names its reason: edit_conflict when a later version touched a range an edit names, with details edit (its index from 0) and by_version; base_too_old when based_on lies further back than edits can be placed from, with details current_version; text_not_found and text_ambiguous for old_text, with details edit.",
+      "oneOf": [
+        {
+          "type": "object",
+          "properties": {
+            "outcome": {
+              "const": "applied"
+            },
+            "receipt": {
+              "$ref": "#/$defs/EditReceipt"
+            }
+          },
+          "required": [
+            "outcome",
+            "receipt"
+          ],
+          "additionalProperties": false
+        },
+        {
+          "type": "object",
+          "properties": {
+            "outcome": {
+              "const": "replayed"
+            },
+            "receipt": {
+              "$ref": "#/$defs/EditReceipt"
+            }
+          },
+          "required": [
+            "outcome",
+            "receipt"
+          ],
+          "additionalProperties": false
+        },
+        {
+          "type": "object",
+          "properties": {
+            "outcome": {
+              "const": "unchanged"
+            },
+            "item_id": {
+              "$ref": "common.schema.json#/$defs/ItemId"
+            },
+            "version": {
+              "$ref": "common.schema.json#/$defs/Version"
+            },
+            "position": {
+              "$ref": "common.schema.json#/$defs/Position"
+            }
+          },
+          "required": [
+            "outcome",
+            "item_id",
+            "version",
+            "position"
+          ],
+          "additionalProperties": false
+        },
+        {
+          "type": "object",
+          "properties": {
+            "outcome": {
+              "const": "rejected"
+            },
+            "violations": {
+              "type": "array",
+              "items": {
+                "$ref": "common.schema.json#/$defs/Violation"
+              }
+            }
+          },
+          "required": [
+            "outcome",
+            "violations"
+          ],
+          "additionalProperties": false
+        },
+        {
+          "type": "object",
+          "properties": {
+            "outcome": {
+              "const": "conflict"
+            },
+            "code": {
+              "$ref": "common.schema.json#/$defs/ErrorCode"
+            },
+            "message": {
+              "type": "string"
+            },
+            "details": {
+              "type": "object",
+              "additionalProperties": {
+                "type": "string"
+              }
+            }
+          },
+          "required": [
+            "outcome",
+            "code",
+            "message"
+          ],
+          "additionalProperties": false
+        },
+        {
+          "type": "object",
+          "properties": {
+            "outcome": {
+              "const": "not_servable"
+            },
+            "code": {
+              "$ref": "common.schema.json#/$defs/ErrorCode"
+            },
+            "message": {
+              "type": "string"
+            }
+          },
+          "required": [
+            "outcome",
+            "code",
+            "message"
+          ],
+          "additionalProperties": false
+        }
+      ]
+    },
+    "ChangesRequest": {
+      "description": "Read what changed after a log position. An absent since means 0, the empty log. prefix keeps only text and media items whose path starts with it. An absent limit means 100, and more is refused. wait_ms asks the read to wait up to that long for a change when there is none yet; more than 30000 is refused.",
+      "type": "object",
+      "properties": {
+        "since": {
+          "$ref": "common.schema.json#/$defs/Position"
+        },
+        "prefix": {
+          "type": "string",
+          "maxLength": 1024
+        },
+        "limit": {
+          "type": "integer",
+          "minimum": 1
+        },
+        "wait_ms": {
+          "type": "integer",
+          "minimum": 0
+        }
+      },
+      "required": [],
+      "additionalProperties": false
+    },
+    "ChangedKind": {
+      "description": "What kind of thing a change is about.",
+      "type": "string",
+      "enum": [
+        "text",
+        "media",
+        "node",
+        "edge",
+        "type"
+      ]
+    },
+    "ChangeVerb": {
+      "description": "How a thing changed. created and written give an item a value; appended adds to the end of a text and edited changes parts of it; moved changes a path; deleted leaves a tombstone; declared is a type declaration.",
+      "type": "string",
+      "enum": [
+        "created",
+        "written",
+        "appended",
+        "edited",
+        "moved",
+        "deleted",
+        "declared"
+      ]
+    },
+    "ChangedBy": {
+      "description": "Who made a change.",
+      "type": "object",
+      "properties": {
+        "subject": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "subject"
+      ],
+      "additionalProperties": false
+    },
+    "Change": {
+      "description": "One change of one thing at one log position. The address is the one the thing had then: a text or media item its path; a node its type and key; an edge its type and its two ends; a type its name in type. ranges holds at most the first eight places a text changed in that version, in that version's coordinates, and ranges_total counts them all. A change carries no body: read it by item_id and version.",
+      "type": "object",
+      "properties": {
+        "position": {
+          "$ref": "common.schema.json#/$defs/Position"
+        },
+        "kind": {
+          "$ref": "#/$defs/ChangedKind"
+        },
+        "change": {
+          "$ref": "#/$defs/ChangeVerb"
+        },
+        "item_id": {
+          "$ref": "common.schema.json#/$defs/ItemId"
+        },
+        "version": {
+          "$ref": "common.schema.json#/$defs/Version"
+        },
+        "path": {
+          "$ref": "common.schema.json#/$defs/Path"
+        },
+        "type": {
+          "$ref": "graph.schema.json#/$defs/TypeName"
+        },
+        "key": {
+          "$ref": "graph.schema.json#/$defs/NodeKey"
+        },
+        "from": {
+          "$ref": "common.schema.json#/$defs/ItemId"
+        },
+        "to": {
+          "$ref": "common.schema.json#/$defs/ItemId"
+        },
+        "by": {
+          "$ref": "#/$defs/ChangedBy"
+        },
+        "intent": {
+          "type": "string"
+        },
+        "occurred_at": {
+          "type": "string"
+        },
+        "ranges": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/Place"
+          },
+          "maxItems": 8
+        },
+        "ranges_total": {
+          "type": "integer",
+          "minimum": 0
+        }
+      },
+      "required": [
+        "position",
+        "kind",
+        "change",
+        "by",
+        "intent",
+        "occurred_at",
+        "ranges",
+        "ranges_total"
+      ],
+      "additionalProperties": false
+    },
+    "ChangesResult": {
+      "description": "A bounded page of changes in log order. head is the log head when the page was read. next is the position to pass as since for the following page: the last position this page looked at. partial is true when positions after next were not looked at yet.",
+      "oneOf": [
+        {
+          "type": "object",
+          "properties": {
+            "outcome": {
+              "const": "served"
+            },
+            "head": {
+              "$ref": "common.schema.json#/$defs/Position"
+            },
+            "next": {
+              "$ref": "common.schema.json#/$defs/Position"
+            },
+            "partial": {
+              "type": "boolean"
+            },
+            "changes": {
+              "type": "array",
+              "items": {
+                "$ref": "#/$defs/Change"
+              }
+            }
+          },
+          "required": [
+            "outcome",
+            "head",
+            "next",
+            "partial",
+            "changes"
+          ],
+          "additionalProperties": false
+        }
+      ]
+    },
+    "ItemLocateRequest": {
+      "description": "Ask where a byte range of one version of a text is in another version. range lies in version; an absent to_version means the current one.",
+      "type": "object",
+      "properties": {
+        "item_id": {
+          "$ref": "common.schema.json#/$defs/ItemId"
+        },
+        "version": {
+          "$ref": "common.schema.json#/$defs/Version"
+        },
+        "range": {
+          "$ref": "search.schema.json#/$defs/ByteRange"
+        },
+        "to_version": {
+          "$ref": "common.schema.json#/$defs/Version"
+        },
+        "at_least": {
+          "$ref": "common.schema.json#/$defs/Position"
+        }
+      },
+      "required": [
+        "item_id",
+        "version",
+        "range"
+      ],
+      "additionalProperties": false
+    },
+    "LocateState": {
+      "description": "What became of a range. at: nothing touched it, and it holds the same bytes at the returned range. changed: a later version touched it. unchecked: more versions lie between than one call checks. deleted: the item was deleted.",
+      "type": "string",
+      "enum": [
+        "at",
+        "changed",
+        "unchecked",
+        "deleted"
+      ]
+    },
+    "ItemLocateResult": {
+      "description": "Where a range is now. With state at, version and range say where: the bytes there are the bytes asked about. With state changed, by_version is the first version that touched the range, and no place is given. With state unchecked, through_version is how far the check got; ask again from there. With state deleted the item is gone, and the range still reads at the version asked about.",
+      "oneOf": [
+        {
+          "type": "object",
+          "properties": {
+            "outcome": {
+              "const": "served"
+            },
+            "state": {
+              "$ref": "#/$defs/LocateState"
+            },
+            "version": {
+              "$ref": "common.schema.json#/$defs/Version"
+            },
+            "range": {
+              "$ref": "search.schema.json#/$defs/ByteRange"
+            },
+            "by_version": {
+              "$ref": "common.schema.json#/$defs/Version"
+            },
+            "through_version": {
+              "$ref": "common.schema.json#/$defs/Version"
+            },
+            "position": {
+              "$ref": "common.schema.json#/$defs/Position"
+            }
+          },
+          "required": [
+            "outcome",
+            "state",
+            "position"
+          ],
+          "additionalProperties": false
+        },
+        {
+          "type": "object",
+          "properties": {
+            "outcome": {
+              "const": "not_found"
+            },
+            "item_id": {
+              "$ref": "common.schema.json#/$defs/ItemId"
+            },
+            "version": {
+              "$ref": "common.schema.json#/$defs/Version"
+            }
+          },
+          "required": [
+            "outcome",
+            "item_id"
+          ],
+          "additionalProperties": false
+        },
+        {
+          "type": "object",
+          "properties": {
+            "outcome": {
+              "const": "not_caught_up"
+            },
+            "watermark": {
+              "$ref": "common.schema.json#/$defs/Position"
+            },
+            "requested": {
+              "$ref": "common.schema.json#/$defs/Position"
+            }
+          },
+          "required": [
+            "outcome",
+            "watermark",
+            "requested"
+          ],
+          "additionalProperties": false
+        }
+      ]
+    }
+  }
+}

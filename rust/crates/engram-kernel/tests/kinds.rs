@@ -91,7 +91,8 @@ fn the_registry_holds_every_kind_by_name() {
             "item_delete",
             "type_declare",
             "node_put",
-            "edge_put"
+            "edge_put",
+            "text_edit"
         ]
     );
 }
