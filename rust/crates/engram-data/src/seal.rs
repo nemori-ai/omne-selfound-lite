@@ -4,23 +4,43 @@
 //! number, the position, the operation id, the bytes, and a checksum over
 //! those bytes. What the bytes mean is decided here, by format number, and
 //! nowhere else. Written bytes are never rewritten; a record of an older
-//! format is read as it was written.
+//! format is read as it was written and becomes a current record on the way
+//! out.
 //!
-//! Format 1 is the line the first five runs wrote: the record as compact
-//! JSON, carrying its own position, operation id and a checksum over its own
-//! re-serialization. A file that keeps such lines keeps no header beside
-//! them, so [`SealedRecord::headerless`] frames one from its bytes alone; no
-//! checksum was stored beside those bytes, and the record's own vouches for
-//! them.
+//! Format 1 is the line the first releases wrote: the record as compact
+//! JSON, carrying its own position, operation id and, as its last field, a
+//! checksum over the line with that checksum left empty. A file that keeps
+//! such lines keeps no header beside them, so [`SealedRecord::headerless`]
+//! frames one from its bytes alone, and the record's own checksum vouches
+//! for them.
+//!
+//! Format 2 keeps the checksum beside the bytes. A backend with columns
+//! stores the five things apart; a backend that keeps one line per record
+//! stores [`SealedRecord::line`], one JSON object whose last member is the
+//! record's bytes exactly as they were sealed.
 
 use engram_contract::{Digest, OperationId, Position, TenantId};
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 
 use crate::ports::{LogError, LogStore};
-use crate::record::{LogRecord, sha256_hex};
+use crate::record::{LogRecord, RecordV1, Sha256Hex, sha256_hex, upcast};
 
 /// The format this program writes.
-pub const WRITTEN_FORMAT: u32 = 1;
+pub const WRITTEN_FORMAT: u32 = 2;
+
+/// How a line that carries its header begins.
+const FRAMED: &[u8] = b"{\"format\":";
+/// What sits between a line's header and the record's bytes.
+const RECORD_KEY: &[u8] = b",\"record\":";
+
+/// The header of a line that keeps a record of format 2 or later.
+#[derive(Serialize, Deserialize)]
+struct Header {
+    format: u32,
+    position: u64,
+    operation_id: Option<OperationId>,
+    checksum: Digest,
+}
 
 /// Why sealed bytes cannot be read as a record.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -96,6 +116,58 @@ impl SealedRecord {
         })
     }
 
+    /// A record from the line a one-line-per-record backend kept: a line
+    /// with a header is taken apart into the five things it holds, and any
+    /// other line is a format 1 record.
+    pub fn from_line(line: Vec<u8>) -> Result<Self, SealError> {
+        if !line.starts_with(FRAMED) {
+            return Self::headerless(line);
+        }
+        let framed = || SealError::Corrupt("a log line has a header and no record".to_owned());
+        let at = line
+            .windows(RECORD_KEY.len())
+            .position(|window| window == RECORD_KEY)
+            .ok_or_else(framed)?;
+        let Some((b'}', rest)) = line.split_last() else {
+            return Err(framed());
+        };
+        let record = rest.get(at + RECORD_KEY.len()..).ok_or_else(framed)?;
+        let mut header = line[..at].to_vec();
+        header.push(b'}');
+        let header: Header = serde_json::from_slice(&header).map_err(|error| {
+            SealError::Corrupt(format!("a log line's header does not parse: {error}"))
+        })?;
+        Ok(Self {
+            format: header.format,
+            position: Position::from(header.position),
+            operation: header.operation_id,
+            bytes: record.to_vec(),
+            checksum: Some(header.checksum),
+        })
+    }
+
+    /// The record as one line, for a backend that keeps a line per record.
+    /// A format 1 record is its own bytes, as the first releases wrote it.
+    /// Later formats are one JSON object: the header's members, then the
+    /// record's bytes unchanged as the last member.
+    pub fn line(&self) -> Vec<u8> {
+        if self.format == 1 {
+            return self.bytes.clone();
+        }
+        let header = Header {
+            format: self.format,
+            position: self.position.0,
+            operation_id: self.operation.clone(),
+            checksum: self.checksum(),
+        };
+        let mut line = serde_json::to_vec(&header).expect("a line header is serializable");
+        line.pop();
+        line.extend_from_slice(RECORD_KEY);
+        line.extend_from_slice(&self.bytes);
+        line.push(b'}');
+        line
+    }
+
     pub fn format(&self) -> u32 {
         self.format
     }
@@ -120,40 +192,47 @@ impl SealedRecord {
             .unwrap_or_else(|| digest_of(&self.bytes))
     }
 
-    /// The record these bytes hold, after every check its format has: the
-    /// checksum stored beside the bytes when there is one, and for format 1
-    /// the record's own checksum, position and operation id against the
-    /// envelope's.
+    /// The record these bytes hold, as a current record, after every check
+    /// its format has: the checksum stored beside the bytes when there is
+    /// one, for format 1 the record's own checksum, and for every format the
+    /// record's position and operation id against the envelope's.
     pub fn open(&self) -> Result<LogRecord, SealError> {
         let at = self.position.0;
+        let fails = || SealError::Corrupt(format!("record {at} fails its checksum"));
+        let unreadable = |error: serde_json::Error| {
+            SealError::Corrupt(format!("record {at} does not parse: {error}"))
+        };
         if self
             .checksum
             .as_ref()
             .is_some_and(|stored| &digest_of(&self.bytes) != stored)
         {
+            return Err(fails());
+        }
+        let record = match self.format {
+            1 => {
+                if !vouches_for_itself(&self.bytes) {
+                    return Err(fails());
+                }
+                let old: RecordV1 = serde_json::from_slice(&self.bytes).map_err(unreadable)?;
+                upcast(old)
+            }
+            2 => {
+                if self.checksum.is_none() {
+                    return Err(SealError::Corrupt(format!(
+                        "record {at} has no checksum beside it"
+                    )));
+                }
+                serde_json::from_slice(&self.bytes).map_err(unreadable)?
+            }
+            other => return Err(SealError::UnknownFormat(other)),
+        };
+        if record.position != at || record.operation_id != self.operation {
             return Err(SealError::Corrupt(format!(
-                "record {at} fails its checksum"
+                "record {at} disagrees with its envelope"
             )));
         }
-        match self.format {
-            1 => {
-                let record: LogRecord = serde_json::from_slice(&self.bytes).map_err(|error| {
-                    SealError::Corrupt(format!("record {at} does not parse: {error}"))
-                })?;
-                if !record.checksum_matches() {
-                    return Err(SealError::Corrupt(format!(
-                        "record {at} fails its checksum"
-                    )));
-                }
-                if record.position != at || record.operation_id != self.operation {
-                    return Err(SealError::Corrupt(format!(
-                        "record {at} disagrees with its envelope"
-                    )));
-                }
-                Ok(record)
-            }
-            other => Err(SealError::UnknownFormat(other)),
-        }
+        Ok(record)
     }
 
     /// Whether [`SealedRecord::open`] would succeed. A backend may ask this
@@ -175,6 +254,28 @@ pub fn seal(record: &LogRecord) -> SealedRecord {
         bytes,
         checksum: Some(checksum),
     }
+}
+
+/// Whether a format 1 line carries the checksum of itself. The checksum is
+/// the line's last member, and it was taken over the line with that member's
+/// value left empty; taking it over the written bytes, with the 64 digits
+/// cut out, is the same sum without re-serializing anything.
+fn vouches_for_itself(line: &[u8]) -> bool {
+    const KEY: &[u8] = b",\"checksum\":\"";
+    const CLOSE: &[u8] = b"\"}";
+    const DIGITS: usize = 64;
+    let Some(cut) = line.len().checked_sub(DIGITS + CLOSE.len()) else {
+        return false;
+    };
+    let (head, rest) = line.split_at(cut);
+    let (digits, close) = rest.split_at(DIGITS);
+    if !head.ends_with(KEY) || close != CLOSE {
+        return false;
+    }
+    let mut sum = Sha256Hex::default();
+    sum.update(head);
+    sum.update(CLOSE);
+    sum.finish().as_bytes() == digits
 }
 
 fn digest_of(bytes: &[u8]) -> Digest {

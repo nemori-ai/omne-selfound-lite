@@ -23,6 +23,10 @@ ACCESS_PATHS = [
     "semantic_search",
     "lineage",
     "media_range",
+    "by_key",
+    "by_type",
+    "adjacency",
+    "types",
 ]
 
 

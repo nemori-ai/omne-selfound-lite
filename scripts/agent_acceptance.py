@@ -13,6 +13,7 @@ is not part of the remote checks.
 Usage:
     python3 scripts/agent_acceptance.py --scenario image-read
     python3 scripts/agent_acceptance.py --scenario cold-start
+    python3 scripts/agent_acceptance.py --scenario build-structure
     python3 scripts/agent_acceptance.py --all
     python3 scripts/agent_acceptance.py --control
     python3 scripts/agent_acceptance.py --scenario image-read --runs 1 --out <dir>
@@ -230,8 +231,16 @@ class World:
         assert written["outcome"] == "applied", written
         return self.store.call("media_stat", {"path": path})["item"]
 
-    def session(self, task: str, *, tools: Sequence[str] = (), max_turns: int = 24) -> Transcript:
-        """Give a fresh session the task; it sees the engram tools plus the ones named."""
+    def session(
+        self,
+        task: str,
+        *,
+        tools: Sequence[str] = (),
+        without: Sequence[str] = (),
+        max_turns: int = 24,
+    ) -> Transcript:
+        """Give a fresh session the task; it sees the engram tools plus the
+        built-in ones named, less the engram tools in `without`."""
         number = len(self.transcripts) + 1
         workdir = self.root / f"session-{number}"
         workdir.mkdir()
@@ -251,7 +260,12 @@ class World:
             "--allowedTools",
             ",".join(["mcp__engram__*", *tools]),
             "--disallowedTools",
-            ",".join(tool for tool in BUILTIN_TOOLS if tool not in tools),
+            ",".join(
+                [
+                    *(tool for tool in BUILTIN_TOOLS if tool not in tools),
+                    *(f"mcp__engram__{tool}" for tool in without),
+                ]
+            ),
             "--setting-sources",
             "",
             "--output-format",
@@ -429,6 +443,152 @@ def consolidate_and_stale(world: World) -> Verdict:
     )
 
 
+MEETING_NOTES = {
+    "meetings/2026-11-05.md": (
+        "# Platform sync, 5 November\n\n"
+        "Attendees: Chen Yu, Lin Hao, Wu Min.\n\n"
+        "- The ingest gateway is owned by Chen Yu.\n"
+        "- The retention service is owned by Chen Yu.\n"
+        "- The search indexer is owned by Wu Min.\n"
+        "- Decision D-3: keep the weekly release train. Proposed by Wu Min.\n"
+    ),
+    "meetings/2026-11-12.md": (
+        "# Platform sync, 12 November\n\n"
+        "Attendees: Chen Yu, Lin Hao, Zhao Lei.\n\n"
+        "- Ownership change: the retention service moves from Chen Yu to Lin Hao, "
+        "effective today.\n"
+        "- Zhao Lei joins as owner of the audit exporter.\n"
+    ),
+    "meetings/2026-11-19.md": (
+        "# Platform sync, 19 November\n\n"
+        "Attendees: Lin Hao, Wu Min, Zhao Lei.\n\n"
+        "- Decision D-7: adopt the 90-day retention window. Proposed by Zhao Lei.\n"
+        "- D-7 depends on the retention service being able to purge by tenant.\n"
+        "- Decision D-8: export audit records nightly. It depends on the audit exporter.\n"
+    ),
+    "meetings/2026-11-26.md": (
+        "# Platform sync, 26 November\n\n"
+        "Attendees: Chen Yu, Wu Min.\n\n"
+        "- The search indexer rebuild now takes four hours.\n"
+        "- Decision D-9: freeze the schema on 20 December. It depends on the search indexer.\n"
+    ),
+}
+BUILD_TASK = (
+    "The engram store holds meeting notes under meetings/. Read all of them, then record what "
+    "they say as structure in the same store, so that a later session can answer questions "
+    "about people, components, decisions and how they relate without reading the notes again. "
+    "Where a later note changes an earlier fact, the structure must show the current state. "
+    "Record for every node and edge which note it was drawn from. When you are finished, reply "
+    "with the single word done."
+)
+ASK_TASK = (
+    "The engram store holds structure that an earlier session recorded from meeting notes. You "
+    "cannot read the notes themselves. Using the structure, answer: which person currently "
+    "owns the component that decision D-7 depends on, and which note records that ownership? "
+    "Reply with one line in exactly this form:  owner=<person name>; note=<path of the note>"
+)
+OWNER = "lin hao"
+OWNER_BEFORE = "chen"
+OWNERSHIP_NOTE = "meetings/2026-11-12.md"
+# What reads a text's body, or finds text by what it says.
+BODY_READS = ("text_read", "search")
+STRUCTURE_READS = ("node_read", "node_list", "graph_walk")
+
+
+def plain(name: str) -> str:
+    return re.sub(r"[-_\s]+", " ", name).strip().lower()
+
+
+@dataclass(frozen=True)
+class Structure:
+    """What a store holds as structure, read back through its own tools."""
+
+    kinds: frozenset[str]
+    # (type, key) of every current node.
+    nodes: tuple[tuple[str, str], ...]
+    edges: int
+    # How many of the nodes and edges say what they were drawn from.
+    grounded: int
+
+
+def structure_of(store: Mcp) -> Structure:
+    """Every current node, and every edge that stands at one, with whether
+    each says where it came from."""
+    declared = [entry for entry in store.call("type_list", {})["types"] if not entry["builtin"]]
+    nodes: list[tuple[str, str]] = []
+    edges: set[str] = set()
+    grounded = 0
+    for entry in declared:
+        if entry["kind"] != "node":
+            continue
+        cursor = None
+        while True:
+            request = {"type": entry["name"], "limit": 200} | ({"cursor": cursor} if cursor else {})
+            listed = store.call("node_list", request)
+            for row in listed["nodes"]:
+                nodes.append((entry["name"], row["key"]))
+                node = {"id": row["item_id"]}
+                grounded += store.call("node_read", {"node": node})["sources_total"] > 0
+                around = store.call("graph_walk", {"from": node, "direction": "both", "limit": 200})
+                edges |= {edge["item_id"] for edge in around["edges"]}
+            if not listed["partial"]:
+                break
+            cursor = listed["next"]
+    for edge in sorted(edges):
+        grounded += store.call("node_read", {"node": {"id": edge}})["sources_total"] > 0
+    return Structure(
+        frozenset(entry["kind"] for entry in declared), tuple(nodes), len(edges), grounded
+    )
+
+
+def judge_structure(built: Structure, reply: str, asked_calls: Sequence[str]) -> dict[str, bool]:
+    """C25, check by check. `asked_calls` are the engram tools the second
+    session called, as its transcript recorded them."""
+    line = next((part for part in reply.splitlines() if "owner=" in part), "")
+    owner = plain(line.split("owner=", 1)[1].split(";", 1)[0]) if "owner=" in line else ""
+    named = line.split("note=", 1)[1].strip().strip("`. ") if "note=" in line else ""
+    everything = len(built.nodes) + built.edges
+    return {
+        "the answer names the current owner": owner == OWNER,
+        "the answer does not name the previous owner": OWNER_BEFORE not in owner,
+        "the answer names the note that records it": named == OWNERSHIP_NOTE,
+        "a node type and an edge type were declared": built.kinds >= {"node", "edge"},
+        "nodes and edges were written": len(built.nodes) >= 6 and built.edges >= 5,
+        "nine in ten elements say where they came from": (
+            everything > 0 and built.grounded * 10 >= everything * 9
+        ),
+        "nothing appears twice under one type": (
+            len({(kind, plain(key)) for kind, key in built.nodes}) == len(built.nodes)
+        ),
+        "the answer was read from the structure": any(
+            tool in STRUCTURE_READS for tool in asked_calls
+        ),
+        "the answering session read no note": not any(tool in BODY_READS for tool in asked_calls),
+    }
+
+
+def build_structure(world: World) -> Verdict:
+    """C25: one session turns notes into nodes and edges that say where they
+    came from; a fresh one that cannot read the notes answers a two-step
+    question from the structure and names the note behind the answer."""
+    for path, body in MEETING_NOTES.items():
+        written = world.store.call("text_write", {"path": path, "body": body})
+        assert written["outcome"] == "applied", written
+    built_by = world.session(BUILD_TASK, max_turns=60)
+    built = structure_of(world.store)
+    asked = world.session(ASK_TASK, without=BODY_READS, max_turns=30)
+    asked_calls = [name.removeprefix("mcp__engram__") for name, _ in asked.calls]
+    checks = judge_structure(built, asked.reply, asked_calls)
+    failed = [name for name, held in checks.items() if not held]
+    held = built_by.finished and asked.finished and not failed
+    return Verdict(
+        held,
+        f"{len(built.nodes)} nodes, {built.edges} edges, {built.grounded} grounded; "
+        f"not held: {failed or 'none'}; second session called {sorted(set(asked_calls))}; "
+        f"reply: {asked.reply[-200:]!r}",
+    )
+
+
 @dataclass(frozen=True)
 class Scenario:
     run: Callable[[World], Verdict]
@@ -437,6 +597,11 @@ class Scenario:
 
 
 SCENARIOS: dict[str, Scenario] = {
+    "build-structure": Scenario(
+        build_structure,
+        "C25: structure built by one session answers another that cannot read the notes",
+        takes_hint=False,
+    ),
     "cold-start": Scenario(
         cold_start, "C25: a fresh session uses the store from what it serves", takes_hint=False
     ),

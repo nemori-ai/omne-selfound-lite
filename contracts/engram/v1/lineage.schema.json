@@ -123,7 +123,9 @@
           "type": "string",
           "enum": [
             "text",
-            "media"
+            "media",
+            "node",
+            "edge"
           ]
         },
         "source_path": {
@@ -161,7 +163,7 @@
       "additionalProperties": false
     },
     "DerivedEntry": {
-      "description": "One provenance record of a current item that cites the item asked about, as a row of the derived direction. item_id, path and version are the citing item as it is now. cites holds at most five of the record's citations of the item asked about and cites_total counts them all. state is the worst state among them.",
+      "description": "One provenance record of a current item that cites the item asked about, as a row of the derived direction. item_id and version are the citing item as it is now; a citing text carries its path, a citing node its type and key, a citing edge its type. cites holds at most five of the record's citations of the item asked about and cites_total counts them all. state is the worst state among them.",
       "type": "object",
       "properties": {
         "item_id": {
@@ -169,6 +171,12 @@
         },
         "path": {
           "$ref": "common.schema.json#/$defs/Path"
+        },
+        "type": {
+          "$ref": "graph.schema.json#/$defs/TypeName"
+        },
+        "key": {
+          "$ref": "graph.schema.json#/$defs/NodeKey"
         },
         "version": {
           "$ref": "common.schema.json#/$defs/Version"
@@ -196,7 +204,6 @@
       },
       "required": [
         "item_id",
-        "path",
         "version",
         "kind",
         "processor",
@@ -375,7 +382,6 @@
             "outcome",
             "item_id",
             "version",
-            "path",
             "position"
           ],
           "additionalProperties": false

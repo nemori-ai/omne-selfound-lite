@@ -12,18 +12,19 @@
 use std::path::Path as FsPath;
 use std::sync::Arc;
 
+use engram_conformance::writes::{
+    CitationClaim, DerivationClaim, MutationKind, Payload, Typed, data,
+};
 use engram_contract::{
     ErrorCode, OperationId, Path, Position, SubmitResult, TenantId, TextReadResult,
 };
 use engram_data::ports::{AcquireError, LogError, LogStore, StateStore};
-use engram_data::record::LogRecord;
 use engram_data::seal::{SealedRecord, read_opened};
 use engram_data::{
     Address, ItemKind, Source, Stores, UuidIds, Writer, WriterLimits, catch_up, read_text,
 };
 use engram_kernel::{
-    ActiveModel, Attribution, Batch, CitationClaim, DerivationClaim, Envelope, History, Limits,
-    MutationKind, Payload, Policy, RangeUnit, SourceRange,
+    ActiveModel, Attribution, Batch, Envelope, History, Limits, Policy, RangeUnit, SourceRange,
 };
 use engram_store_fs::{FileContent, FileLog, FileState};
 use tempfile::TempDir;
@@ -167,7 +168,7 @@ fn op(value: &str) -> OperationId {
 }
 
 fn envelope(path_value: &str, body: &str, based_on: Option<u64>) -> Envelope {
-    Envelope {
+    Envelope::from(Typed {
         kind: MutationKind::TextPut,
         item_id: engram_contract::ItemId::try_from(uuid_like()).unwrap(),
         path: path(path_value),
@@ -183,7 +184,7 @@ fn envelope(path_value: &str, body: &str, based_on: Option<u64>) -> Envelope {
             occurred_at: "2026-01-01T00:00:00Z".to_owned(),
             parent_tx: None,
         },
-    }
+    })
 }
 
 fn uuid_like() -> String {
@@ -211,11 +212,11 @@ fn put_with(
 
 fn append(harness: &Harness, path_value: &str, addition: &str) -> SubmitResult {
     let mut base = envelope(path_value, "", None);
-    base.kind = MutationKind::TextAppend;
-    base.payload = Payload::TextAppend {
+    MutationKind::TextAppend.name().clone_into(&mut base.kind);
+    base.payload = data(&Payload::TextAppend {
         addition: addition.to_owned(),
         derivation: None,
-    };
+    });
     wait(harness.writer.submit(
         None,
         &Batch {
@@ -536,12 +537,11 @@ fn corruption_before_the_tail_is_maintenance_not_a_guess() {
     let log_path = harness.dir.path().join(TENANT).join("log.jsonl");
     let text = std::fs::read_to_string(&log_path).unwrap();
     let mut lines: Vec<String> = text.lines().map(str::to_owned).collect();
-    // Damage the first record's checksum, leaving valid JSON behind.
-    let first: LogRecord = serde_json::from_str(&lines[0]).unwrap();
-    let mut value: serde_json::Value = serde_json::from_str(&lines[0]).unwrap();
-    value["checksum"] = serde_json::Value::String("0".repeat(64));
-    let _ = first;
-    lines[0] = serde_json::to_string(&value).unwrap();
+    // Damage the checksum kept beside the first record, leaving a line that
+    // still parses.
+    let marker = "\"checksum\":\"sha256:";
+    let at = lines[0].find(marker).unwrap() + marker.len();
+    lines[0].replace_range(at..at + 64, &"0".repeat(64));
     std::fs::write(&log_path, format!("{}\n", lines.join("\n"))).unwrap();
 
     // The process that wrote the log is gone, and its lease with it.
@@ -740,12 +740,12 @@ fn positions_are_contiguous_across_writers() {
 fn item_envelope(
     kind: MutationKind,
     path_value: &str,
-    payload: Payload,
+    payload: &Payload,
     based_on: Option<u64>,
 ) -> Envelope {
     let mut base = envelope(path_value, "", based_on);
-    base.kind = kind;
-    base.payload = payload;
+    kind.name().clone_into(&mut base.kind);
+    base.payload = data(payload);
     base
 }
 
@@ -764,7 +764,7 @@ fn move_to(harness: &Harness, from: &str, to: &str, operation: Option<&str>) -> 
         item_envelope(
             MutationKind::ItemMove,
             from,
-            Payload::Move { to: path(to) },
+            &Payload::Move { to: path(to) },
             None,
         ),
         operation,
@@ -845,7 +845,7 @@ fn a_move_and_a_delete_land_and_survive_a_restart() {
         item_envelope(
             MutationKind::ItemDelete,
             "notes/b.md",
-            Payload::Delete,
+            &Payload::Delete,
             None,
         ),
         None,
@@ -928,10 +928,10 @@ fn put_claimed(
     operation: Option<&str>,
 ) -> SubmitResult {
     let mut claimed = envelope(path_value, body, None);
-    claimed.payload = Payload::Text {
+    claimed.payload = data(&Payload::Text {
         body: body.to_owned(),
         derivation: Some(derivation),
-    };
+    });
     wait(harness.writer.submit(
         operation.map(op),
         &Batch {

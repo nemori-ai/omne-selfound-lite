@@ -114,3 +114,32 @@ def test_an_adapter_without_a_declaration_is_reported(tmp_path: Path) -> None:
     assert check_conformance.misdeclared(tmp_path) == [
         ("store-disk", [], ["LogStore", "StateStore"])
     ]
+
+
+def test_a_host_that_names_a_per_kind_kernel_type_is_reported(tmp_path: Path) -> None:
+    crate(
+        tmp_path,
+        "face",
+        "use engram_kernel::{Attribution, Envelope, MutationKind};\n"
+        "fn build() { let _ = engram_kernel::Payload::Delete; }\n"
+        "// use engram_kernel::DerivationClaim; in a comment does not count\n",
+        "",
+    )
+    crate(tmp_path, "quiet", "use engram_kernel::{Batch, Envelope, Target};\n", "")
+    assert check_conformance.kinds_leaked(tmp_path) == [
+        ("face", "MutationKind"),
+        ("face", "Payload"),
+    ]
+
+
+def test_a_kernel_that_exports_a_per_kind_type_is_reported(tmp_path: Path) -> None:
+    crate(
+        tmp_path,
+        "engram-kernel",
+        "pub(crate) enum MutationKind { TextPut }\n"
+        "pub struct Envelope;\n"
+        "pub enum Payload { Delete }\n"
+        "mod kinds;\n",
+        "",
+    )
+    assert check_conformance.kinds_leaked(tmp_path) == [("engram-kernel", "exports Payload")]

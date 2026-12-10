@@ -9,6 +9,7 @@ pub mod composition;
 mod crash;
 pub mod describe;
 pub mod fold;
+pub mod graph;
 pub mod keys;
 pub mod lineage;
 pub mod locate;
@@ -22,9 +23,11 @@ pub mod record;
 pub mod seal;
 pub mod search;
 pub mod state;
+pub mod structure;
+pub mod walk;
 pub mod writer;
 
-pub use commit::{IdSource, UuidIds};
+pub use commit::{Answer, IdSource, UuidIds};
 pub use fold::{FoldError, catch_up, fold};
 pub use locate::{Address, Located, locate};
 pub use overlay::Overlay;
@@ -39,7 +42,7 @@ pub use read::{
     ReadError, Source, list_items, list_versions, past_value, read_media_range, read_text,
     read_text_range, stat_media,
 };
-pub use record::{CanonicalEnvelope, CanonicalPayload, LogRecord, RecordedEffect, RecordedValue};
+pub use record::{CanonicalEnvelope, LogRecord, RecordedEffect, RecordedValue};
 pub use seal::{SealError, SealedRecord, seal};
 pub use search::{
     KeywordRequest, LiteralQuery, MAX_BACKFILL_ROUNDS, search_keyword, search_literal,

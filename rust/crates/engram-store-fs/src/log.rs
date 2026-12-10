@@ -138,7 +138,7 @@ impl LineTable {
             let line = &added[from..from + newline];
             self.starts.push(self.end + offset::wire(from));
             let position = offset::wire(self.starts.len());
-            if let Ok(record) = SealedRecord::headerless(line.to_vec())
+            if let Ok(record) = SealedRecord::from_line(line.to_vec())
                 && let Some(operation) = record.operation()
             {
                 self.operations.entry(operation.clone()).or_insert(position);
@@ -160,7 +160,7 @@ impl LineTable {
         if file.read_exact(&mut line).is_err() || line.pop() != Some(b'\n') {
             return Ok(false);
         }
-        Ok(SealedRecord::headerless(line)
+        Ok(SealedRecord::from_line(line)
             .is_ok_and(|record| record.position().0 == offset::wire(self.starts.len())))
     }
 
@@ -171,7 +171,7 @@ impl LineTable {
     /// A line this process has just appended and synced at the table's end.
     fn note_appended(&mut self, record: &SealedRecord) {
         self.starts.push(self.end);
-        self.end += offset::wire(record.bytes().len()) + 1;
+        self.end += offset::wire(record.line().len()) + 1;
         if let Some(operation) = record.operation() {
             self.operations
                 .entry(operation.clone())
@@ -363,15 +363,16 @@ impl LogFiles {
             .map_err(log_io)?;
         let mut lines = Vec::new();
         for record in records {
-            // Format 1 is a line of its own bytes; no other format has a
-            // line form yet.
-            if record.format() != 1 || record.bytes().contains(&b'\n') {
+            // One record is one line: its own bytes for format 1, a header
+            // and the bytes for any later format.
+            let line = record.line();
+            if line.contains(&b'\n') {
                 return Err(LogError::Corrupt(format!(
-                    "a format {} record has no line form in this log",
-                    record.format()
+                    "record {} does not fit on one line",
+                    record.position().0
                 )));
             }
-            lines.extend_from_slice(record.bytes());
+            lines.extend_from_slice(&line);
             lines.push(b'\n');
         }
         let appended = self.with_table(tenant, |table, file, len| {
@@ -447,7 +448,7 @@ impl LogFiles {
         let framed: Vec<Option<SealedRecord>> = self
             .lines(tenant, first, limit)?
             .into_iter()
-            .map(|line| SealedRecord::headerless(line).ok())
+            .map(|line| SealedRecord::from_line(line).ok())
             .collect();
         let in_place = framed.iter().zip(first..).all(|(record, position)| {
             record
@@ -482,7 +483,7 @@ impl LogFiles {
         let complete = bytes.iter().rposition(|byte| *byte == b'\n').unwrap_or(0);
         let mut records = Vec::new();
         for line in lines_of(&bytes[..complete]) {
-            let record = SealedRecord::headerless(line.to_vec())
+            let record = SealedRecord::from_line(line.to_vec())
                 .map_err(|error| LogError::Corrupt(error.to_string()))?;
             if record.position().0 >= from && records.len() < limit {
                 records.push(record);
@@ -527,7 +528,7 @@ impl LogFiles {
                 .map_err(log_io)?;
             let total = table.starts.len();
             for (index, line) in (table.verified..total).zip(lines_of(&bytes)) {
-                let intact = SealedRecord::headerless(line.to_vec()).is_ok_and(|record| {
+                let intact = SealedRecord::from_line(line.to_vec()).is_ok_and(|record| {
                     record.position().0 == offset::wire(index + 1) && record.intact()
                 });
                 if intact {

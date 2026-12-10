@@ -16,7 +16,7 @@ use engram_contract::{
 };
 use serde_json::{Value, json};
 
-const ERROR_CODES: [&str; 26] = [
+const ERROR_CODES: [&str; 35] = [
     "invalid_request",
     "no_grant",
     "not_found",
@@ -43,6 +43,15 @@ const ERROR_CODES: [&str; 26] = [
     "writer_busy",
     "upload_not_found",
     "upload_incomplete",
+    "type_not_found",
+    "type_conflict",
+    "evolution_not_relaxing",
+    "field_undeclared",
+    "field_type",
+    "field_missing",
+    "endpoint_not_found",
+    "endpoint_type",
+    "has_edges",
 ];
 
 const DIGEST: &str = "sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
@@ -181,7 +190,7 @@ fn tool_entries() -> Vec<(String, Value)> {
 }
 
 #[test]
-fn thirteen_tools_carry_fully_inlined_schemas() {
+fn every_tool_carries_a_fully_inlined_schema() {
     let tools = tool_entries();
     let names: Vec<&str> = tools.iter().map(|(name, _)| name.as_str()).collect();
     assert_eq!(
@@ -199,6 +208,12 @@ fn thirteen_tools_carry_fully_inlined_schemas() {
             "item_delete",
             "item_history",
             "item_lineage",
+            "type_define",
+            "type_list",
+            "graph_write",
+            "node_read",
+            "node_list",
+            "graph_walk",
             "describe"
         ]
     );
@@ -457,7 +472,6 @@ fn history_round_trips_and_cannot_drop_its_bounds() {
     for missing in [
         "position",
         "change",
-        "path",
         "initiated_by",
         "intent",
         "occurred_at",
@@ -472,6 +486,23 @@ fn history_round_trips_and_cannot_drop_its_bounds() {
             "an entry without {missing} must be refused"
         );
     }
+
+    // A node or an edge has no path: its entries leave the field out, and
+    // the result says which kind of item the versions belong to.
+    for kind in ["node", "edge"] {
+        let mut structure = served.clone();
+        structure["kind"] = json!(kind);
+        structure["entries"][0]["change"] = json!("written");
+        structure["entries"][0]
+            .as_object_mut()
+            .unwrap()
+            .remove("path");
+        let parsed: ItemHistoryResult = serde_json::from_value(structure.clone()).unwrap();
+        assert_eq!(serde_json::to_value(parsed).unwrap(), structure);
+    }
+    let mut unknown_kind = served.clone();
+    unknown_kind["kind"] = json!("folder");
+    assert!(serde_json::from_value::<ItemHistoryResult>(unknown_kind).is_err());
     let mut unknown_change = served;
     unknown_change["entries"][0]["change"] = json!("appended");
     assert!(serde_json::from_value::<ItemHistoryResult>(unknown_change).is_err());
@@ -492,7 +523,8 @@ fn describe_results_round_trip() {
             "text_body_bytes": 1, "media_bytes": 2, "range_bytes": 3,
             "sources_per_item": 4, "list_limit": 5, "search_limit": 6,
             "group_batches": 7, "media_put_bytes": 8, "part_bytes": 9,
-            "upload_seconds": 10
+            "upload_seconds": 10, "graph_elements": 11, "node_key_bytes": 12,
+            "type_fields": 13, "walk_depth": 14, "walk_edges": 15
         },
         "access_paths": [
             {"name": "by_path", "status": "ready", "provider": "main"},
@@ -525,6 +557,31 @@ fn describe_results_round_trip() {
         .remove("content");
     let parsed: DescribeResult = serde_json::from_value(without_content.clone()).unwrap();
     assert_eq!(serde_json::to_value(parsed).unwrap(), without_content);
+
+    // The thirteen names an access path may have, and no other.
+    for name in [
+        "by_path",
+        "by_version",
+        "history",
+        "by_prefix",
+        "literal_search",
+        "keyword_search",
+        "semantic_search",
+        "lineage",
+        "media_range",
+        "by_key",
+        "by_type",
+        "adjacency",
+        "types",
+    ] {
+        let mut named = served.clone();
+        named["access_paths"][0]["name"] = json!(name);
+        let parsed: DescribeResult = serde_json::from_value(named.clone()).unwrap();
+        assert_eq!(serde_json::to_value(parsed).unwrap(), named, "{name}");
+    }
+    let mut unnamed = served.clone();
+    unnamed["access_paths"][0]["name"] = json!("by_guess");
+    assert!(serde_json::from_value::<DescribeResult>(unnamed).is_err());
 
     let mut unknown = served;
     unknown["access_paths"][0]["status"] = json!("half");

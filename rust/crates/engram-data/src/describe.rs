@@ -23,8 +23,8 @@ pub const TOOLS_NOTE: &str = "Every tool listed here is served now. If your host
 demand and one of them is not loaded in your session, look it up by its bare name with your tool \
 search; that search reaches every tool listed here.";
 
-/// The nine access paths, in the contract's order.
-const ACCESS_PATHS: [AccessPathName; 9] = [
+/// The thirteen access paths, in the contract's order.
+const ACCESS_PATHS: [AccessPathName; 13] = [
     AccessPathName::ByPath,
     AccessPathName::ByVersion,
     AccessPathName::History,
@@ -34,6 +34,10 @@ const ACCESS_PATHS: [AccessPathName; 9] = [
     AccessPathName::SemanticSearch,
     AccessPathName::Lineage,
     AccessPathName::MediaRange,
+    AccessPathName::ByKey,
+    AccessPathName::ByType,
+    AccessPathName::Adjacency,
+    AccessPathName::Types,
 ];
 
 /// What the running service assembled, as the face knows it.
@@ -115,9 +119,11 @@ async fn access_path(
         | AccessPathName::History
         | AccessPathName::ByPrefix
         | AccessPathName::LiteralSearch
-        | AccessPathName::Lineage => {
-            served_by(&plan.state, answered(name, AccessPathStatus::Ready))
-        }
+        | AccessPathName::Lineage
+        | AccessPathName::ByKey
+        | AccessPathName::ByType
+        | AccessPathName::Adjacency
+        | AccessPathName::Types => served_by(&plan.state, answered(name, AccessPathStatus::Ready)),
         // The value of a past version is in the log.
         AccessPathName::ByVersion => served_by(&plan.log, answered(name, AccessPathStatus::Ready)),
         AccessPathName::MediaRange => match (&plan.content, wiring.content_base) {

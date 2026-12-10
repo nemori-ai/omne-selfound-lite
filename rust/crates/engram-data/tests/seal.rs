@@ -61,7 +61,7 @@ fn with(
 }
 
 #[test]
-fn every_old_line_opens_and_seals_back_to_its_own_bytes() {
+fn every_old_line_opens_and_a_sealed_record_survives_its_line() {
     let lines = old_lines();
     assert!(lines.len() >= 30, "the fixtures hold {} lines", lines.len());
     let mut with_operation = 0;
@@ -73,12 +73,24 @@ fn every_old_line_opens_and_seals_back_to_its_own_bytes() {
         assert_eq!(framed.operation(), record.operation_id.as_ref());
         with_operation += usize::from(record.operation_id.is_some());
 
+        assert_eq!(framed.line(), line.as_bytes(), "the stored line changed");
+
+        // Sealed again it is a record of the written format: the same
+        // position, operation id and content, under a checksum of its new
+        // bytes, and the line a backend keeps for it gives all of it back.
         let sealed = seal(&record);
-        assert_eq!(sealed.bytes(), line.as_bytes(), "the spelling changed");
         assert_eq!(sealed.format(), WRITTEN_FORMAT);
         assert_eq!(sealed.position().0, framed.position().0);
         assert_eq!(sealed.operation(), framed.operation());
-        assert_eq!(sealed.checksum(), framed.checksum());
+        let back = SealedRecord::from_line(sealed.line()).unwrap();
+        assert_eq!(
+            (back.format(), back.bytes(), back.checksum()),
+            (sealed.format(), sealed.bytes(), sealed.checksum())
+        );
+        assert_eq!(
+            serde_json::to_value(back.open().unwrap()).unwrap(),
+            serde_json::to_value(&record).unwrap()
+        );
     }
     assert!(with_operation > 0, "some lines carry an operation id");
 }
@@ -225,7 +237,7 @@ fn reading_opened_records_answers_the_positions_asked_for() {
 #[test]
 fn a_damaged_or_misplaced_record_fails_the_whole_read_by_name() {
     let (log, _) = old_log();
-    log.tamper(3, |record| record.fingerprint.push('x'));
+    log.damage(3);
     assert!(matches!(
         wait(read_opened(&log, &tenant(), Position::from(2u64), 5)),
         Err(LogError::Corrupt(_))
@@ -265,4 +277,33 @@ fn a_digest_taken_in_pieces_is_the_digest_of_the_whole() {
     }
     assert_eq!(Sha256Hex::default().finish(), sha256_hex(b""));
     assert_ne!(sha256_hex(b"a"), sha256_hex(b""));
+}
+
+/// A format 1 line vouches for itself only in the place its writer put the
+/// checksum: the last member, named `checksum`. A sum that is right for the
+/// bytes before it but sits under another name vouches for nothing.
+#[test]
+fn a_sum_under_another_name_does_not_vouch_for_a_line() {
+    use engram_data::record::sha256_hex;
+    const KEY: &str = ",\"checksum\":\"";
+    let line = old_lines()[0];
+    assert!(
+        SealedRecord::headerless(line.as_bytes().to_vec())
+            .unwrap()
+            .intact(),
+        "the line as it was written vouches for itself"
+    );
+
+    let at = line.rfind(KEY).unwrap();
+    assert_eq!(
+        at + KEY.len() + 64 + 2,
+        line.len(),
+        "the sum is the last member"
+    );
+    let head = format!("{},\"checksun\":\"", &line[..at]);
+    let renamed = format!("{head}{}\"}}", sha256_hex(format!("{head}\"}}").as_bytes()));
+    assert_eq!(renamed.len(), line.len());
+    let framed = SealedRecord::headerless(renamed.into_bytes()).unwrap();
+    assert!(!framed.intact(), "a sum under another name was taken");
+    assert!(matches!(framed.open(), Err(SealError::Corrupt(_))));
 }

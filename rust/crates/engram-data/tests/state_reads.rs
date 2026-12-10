@@ -22,6 +22,7 @@ use std::panic::{AssertUnwindSafe, catch_unwind};
 
 use common::mem::{MemStates, Rig, StateFault, applied, item_id, path, version, wait};
 use common::{Change, Model, Outcome, PATHS, STEPS, Value, Vocabulary, generate, wire};
+use engram_conformance::writes::{CitationClaim, DerivationClaim};
 use engram_contract::{
     ItemLineageResult, ItemListResult, LineageDirection, SearchResult, SubmitResult,
 };
@@ -29,7 +30,6 @@ use engram_data::lineage::item_lineage;
 use engram_data::ports::StateView;
 use engram_data::search::{LiteralQuery, search_literal};
 use engram_data::{Address, keys, list_items, state};
-use engram_kernel::{CitationClaim, DerivationClaim};
 
 /// How many sequences one run plays.
 const SEEDS: u64 = 24;
@@ -294,7 +294,10 @@ fn a_read_longer_than_one_scan_page_is_whole() {
             panic!("expected derived rows, got {page:?}");
         };
         assert_eq!(total, wire(MANY), "every citing record is counted");
-        citers.extend(rows.iter().map(|row| row.path.to_string()));
+        citers.extend(
+            rows.iter()
+                .map(|row| row.path.as_ref().unwrap().to_string()),
+        );
         match next {
             Some(next) => cursor = Some(next),
             None => break,

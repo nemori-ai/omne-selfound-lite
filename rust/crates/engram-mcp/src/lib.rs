@@ -10,25 +10,27 @@ use std::sync::Arc;
 
 use engram_boundary::{BoundaryError, Principal, Tokens, Verb, authorize};
 use engram_contract::{
-    CallerInfo, CallerVerb, DerivedFrom, DescribeRequest, ErrorCode, ItemDeleteRequest,
-    ItemHistoryRequest, ItemId, ItemLineageRequest, ItemListRequest, ItemMoveRequest,
-    MediaPutRequest, MediaRangeRequest, MediaStatRequest, SearchRequest, SearchRequestMatch,
-    SearchRequestMode, ServiceInfo, ServiceLimits, TOOL_SCHEMAS, TextAppendRequest, TextPutRequest,
-    TextReadRequest, ToolSummary,
+    CallerInfo, CallerVerb, DerivedFrom, DescribeRequest, ErrorCode, Field, GraphReceipt,
+    GraphWalkRequest, GraphWriteRequest, GraphWriteResult, ItemDeleteRequest, ItemHistoryRequest,
+    ItemId, ItemLineageRequest, ItemListRequest, ItemMoveRequest, MediaPutRequest,
+    MediaRangeRequest, MediaStatRequest, NodeListRequest, NodeReadRequest, NodeRef, SearchRequest,
+    SearchRequestMatch, SearchRequestMode, ServiceInfo, ServiceLimits, TOOL_SCHEMAS,
+    TextAppendRequest, TextPutRequest, TextReadRequest, ToolSummary, TypeDefineRequest,
+    TypeDefineResult, TypeListRequest, TypeReceipt, Written,
 };
 use engram_data::composition::Plan;
 use engram_data::describe::{Wiring, describe};
+use engram_data::graph::{list_nodes, list_types, read_node, type_as_it_stands};
 use engram_data::lineage::item_lineage;
 use engram_data::ports::UploadLimits;
+use engram_data::record::{RecordedSettled, RecordedType};
+use engram_data::walk::{Walk, walk};
 use engram_data::{
-    Address, KeywordRequest, LiteralQuery, LogStore, Projector, ReadError, Source, StateStore,
-    StateView, Writer, list_items, list_versions, read_media_range, read_text_range,
+    Address, Answer, KeywordRequest, LiteralQuery, LogStore, Projector, ReadError, Source,
+    StateStore, StateView, Writer, list_items, list_versions, read_media_range, read_text_range,
     search_keyword, search_literal, stat_media,
 };
-use engram_kernel::{
-    Attribution, Batch, ByteSpan, DerivationClaim, Envelope, MutationKind, Payload, RangeUnit,
-    SourceRange,
-};
+use engram_kernel::{Attribution, Batch, Envelope, Ref, Target};
 use http::request::Parts;
 use rmcp::model::{
     CallToolRequestParams, CallToolResponse, CallToolResult, ContentBlock, ErrorData,
@@ -106,8 +108,8 @@ impl Runtime {
 /// that was stored and is the same for every tenant.
 pub const INSTRUCTIONS: &str = include_str!("../../../../contracts/engram/v1/instructions.md");
 
-/// The thirteen agent tools the contract declares.
-const EXPOSED_TOOLS: [&str; 13] = [
+/// The agent tools the contract declares, in its order.
+const EXPOSED_TOOLS: [&str; 19] = [
     "text_write",
     "text_append",
     "text_read",
@@ -120,6 +122,12 @@ const EXPOSED_TOOLS: [&str; 13] = [
     "item_delete",
     "item_history",
     "item_lineage",
+    "type_define",
+    "type_list",
+    "graph_write",
+    "node_read",
+    "node_list",
+    "graph_walk",
     "describe",
 ];
 
@@ -211,17 +219,23 @@ impl EngramMcp {
         arguments: Value,
     ) -> Result<Value, BoundaryError> {
         let verb = match tool {
-            "text_write" | "text_append" | "media_write" | "item_move" | "item_delete" => {
-                Verb::Write
-            }
+            "text_write" | "text_append" | "media_write" | "item_move" | "item_delete"
+            | "type_define" | "graph_write" => Verb::Write,
             "text_read" | "item_list" | "media_stat" | "media_read" | "search" | "item_history"
-            | "item_lineage" | "describe" => Verb::Read,
+            | "item_lineage" | "type_list" | "node_read" | "node_list" | "graph_walk"
+            | "describe" => Verb::Read,
             other => return Err(unknown_tool(other)),
         };
         authorize(principal, verb)?;
         let tenant = principal.tenant.clone();
         let runtime = self.runtime.tenant(&tenant).ok_or(BoundaryError::NoGrant)?;
         match verb {
+            Verb::Write if tool == "type_define" => {
+                declare_type(&runtime, principal, arguments).await
+            }
+            Verb::Write if tool == "graph_write" => {
+                write_graph(&runtime, principal, arguments).await
+            }
             Verb::Write => {
                 let write = write_of(tool, arguments)?;
                 commit_one(&runtime, &principal.subject, tool, write).await
@@ -311,6 +325,9 @@ impl EngramMcp {
                     .await,
                 )
             }
+            "type_list" | "node_read" | "node_list" | "graph_walk" => {
+                read_structure(&source, tool, arguments).await
+            }
             "item_lineage" => {
                 let request: ItemLineageRequest = parse(arguments)?;
                 answered(
@@ -362,6 +379,11 @@ impl EngramMcp {
                 self.runtime.group_limit,
             ))
             .unwrap_or(std::num::NonZeroU64::MIN),
+            graph_elements: positive(engram_data::offset::wire(GRAPH_ELEMENTS)),
+            node_key_bytes: positive(engram_data::offset::wire(engram_kernel::KEY_BYTES)),
+            type_fields: positive(engram_data::offset::wire(engram_kernel::FIELDS_PER_TYPE)),
+            walk_depth: positive(engram_data::walk::MAX_DEPTH),
+            walk_edges: positive(engram_data::read::MAX_LIMIT),
         };
         let service = ServiceInfo {
             name: "engram".to_owned(),
@@ -421,14 +443,74 @@ fn answered<T: serde::Serialize>(result: Result<T, ReadError>) -> Result<Value, 
         .map_err(|error| BoundaryError::Named(error.code, error.message))
 }
 
+/// Answer one read of structure: the types, one node or edge, the nodes of
+/// a type, or a walk along edges.
+async fn read_structure(
+    source: &Source<'_>,
+    tool: &str,
+    arguments: Value,
+) -> Result<Value, BoundaryError> {
+    match tool {
+        "type_list" => {
+            let request: TypeListRequest = parse(arguments)?;
+            answered(list_types(source.view, request.at_least.as_ref()).await)
+        }
+        "node_read" => {
+            let request: NodeReadRequest = parse(arguments)?;
+            answered(
+                read_node(
+                    source,
+                    &request.node,
+                    request.version.as_ref(),
+                    request.at_least.as_ref(),
+                )
+                .await,
+            )
+        }
+        "node_list" => {
+            let request: NodeListRequest = parse(arguments)?;
+            answered(
+                list_nodes(
+                    source.view,
+                    &request.type_,
+                    request.key_prefix.as_ref().map(|prefix| prefix.as_str()),
+                    request.cursor.as_ref().map(|cursor| cursor.as_str()),
+                    request.limit.map(std::num::NonZero::get),
+                    request.at_least.as_ref(),
+                )
+                .await,
+            )
+        }
+        "graph_walk" => {
+            let request: GraphWalkRequest = parse(arguments)?;
+            let asked = Walk {
+                from: &request.from,
+                edge_types: &request.edge_types,
+                direction: request.direction,
+                depth: request.depth.map(std::num::NonZero::get),
+                limit: request.limit.map(std::num::NonZero::get),
+            };
+            answered(walk(source.view, asked, request.at_least.as_ref()).await)
+        }
+        _ => Err(unknown_tool(tool)),
+    }
+}
+
+/// A limit as the contract reports it. The limits are positive constants;
+/// one that were zero would still report the least the contract admits.
+fn positive(limit: u64) -> std::num::NonZeroU64 {
+    std::num::NonZeroU64::new(limit).unwrap_or(std::num::NonZeroU64::MIN)
+}
+
 fn unknown_tool(tool: &str) -> BoundaryError {
     BoundaryError::InvalidRequest(format!("unknown tool `{tool}`"))
 }
 
-/// A request's `derived_from` as the kernel takes it. What the schema cannot
-/// rule out is refused here, before the kernel: a claim with no sources and a
-/// range whose start lies after its end.
-fn claim_of(derived_from: Option<DerivedFrom>) -> Result<Option<DerivationClaim>, BoundaryError> {
+/// A request's `derived_from` as an envelope's payload carries it: the
+/// request's own data. What the schema cannot rule out is refused here,
+/// before the kernel: a claim with no sources and a range whose start lies
+/// after its end.
+fn claim_of(derived_from: Option<DerivedFrom>) -> Result<Option<Value>, BoundaryError> {
     let Some(claim) = derived_from else {
         return Ok(None);
     };
@@ -437,67 +519,61 @@ fn claim_of(derived_from: Option<DerivedFrom>) -> Result<Option<DerivationClaim>
             "`derived_from.sources` must name at least one source".to_owned(),
         ));
     }
-    let sources = claim
-        .sources
-        .into_iter()
-        .map(|source| {
-            Ok(engram_kernel::CitationClaim {
-                item_id: source.item_id,
-                version: source.version,
-                range: source.range.as_ref().map(source_range).transpose()?,
-                at: source.at.as_ref().map(byte_span).transpose()?,
-            })
-        })
-        .collect::<Result<Vec<_>, BoundaryError>>()?;
-    Ok(Some(DerivationClaim {
-        kind: String::from(claim.kind),
-        processor: String::from(claim.processor),
-        sources,
-    }))
+    for source in &claim.sources {
+        if source
+            .range
+            .as_ref()
+            .is_some_and(|range| range.start > range.end)
+        {
+            return Err(reversed("range"));
+        }
+        if source.at.as_ref().is_some_and(|at| at.start > at.end) {
+            return Err(reversed("at"));
+        }
+    }
+    serde_json::to_value(&claim)
+        .map(Some)
+        .map_err(|error| BoundaryError::InvalidRequest(error.to_string()))
 }
 
-fn source_range(range: &engram_contract::SourceRange) -> Result<SourceRange, BoundaryError> {
-    let unit = match range.unit {
-        engram_contract::SourceRangeUnit::Bytes => RangeUnit::Bytes,
-        engram_contract::SourceRangeUnit::Ms => RangeUnit::Ms,
-        engram_contract::SourceRangeUnit::Pages => RangeUnit::Pages,
-    };
-    SourceRange::new(unit, range.start, range.end).ok_or_else(|| reversed("range"))
-}
-
-fn byte_span(at: &engram_contract::ByteRange) -> Result<ByteSpan, BoundaryError> {
-    ByteSpan::new(at.start, at.end).ok_or_else(|| reversed("at"))
+/// A text payload: the form's own field, and the claim when one was made.
+fn text_payload(form: &str, field: &str, text: String, claim: Option<Value>) -> Value {
+    let mut payload = serde_json::Map::new();
+    payload.insert("form".to_owned(), Value::String(form.to_owned()));
+    payload.insert(field.to_owned(), Value::String(text));
+    if let Some(claim) = claim {
+        payload.insert("derivation".to_owned(), claim);
+    }
+    Value::Object(payload)
 }
 
 fn reversed(field: &str) -> BoundaryError {
     BoundaryError::InvalidRequest(format!("`{field}` starts after it ends"))
 }
 
-/// The write one write tool's arguments ask for.
+/// The write one write tool's arguments ask for: a registered kind by its
+/// name and the payload as data. The kernel reads the payload; nothing here
+/// knows a kind's own types.
 fn write_of(tool: &str, arguments: Value) -> Result<Write, BoundaryError> {
     match tool {
         "text_write" => {
             let request: TextPutRequest = parse(arguments)?;
+            let claim = claim_of(request.derived_from)?;
             Ok(Write {
-                kind: MutationKind::TextPut,
-                path: request.path,
-                payload: Payload::Text {
-                    body: request.body,
-                    derivation: claim_of(request.derived_from)?,
-                },
+                kind: "text_put",
+                at: At::Path(request.path),
+                payload: text_payload("text", "body", request.body, claim),
                 based_on: request.based_on,
                 operation_id: request.operation_id,
             })
         }
         "text_append" => {
             let request: TextAppendRequest = parse(arguments)?;
+            let claim = claim_of(request.derived_from)?;
             Ok(Write {
-                kind: MutationKind::TextAppend,
-                path: request.path,
-                payload: Payload::TextAppend {
-                    addition: request.addition,
-                    derivation: claim_of(request.derived_from)?,
-                },
+                kind: "text_append",
+                at: At::Path(request.path),
+                payload: text_payload("text_append", "addition", request.addition, claim),
                 based_on: None,
                 operation_id: request.operation_id,
             })
@@ -505,14 +581,15 @@ fn write_of(tool: &str, arguments: Value) -> Result<Write, BoundaryError> {
         "media_write" => {
             let request: MediaPutRequest = parse(arguments)?;
             Ok(Write {
-                kind: MutationKind::MediaPut,
-                path: request.path,
-                payload: Payload::Media {
-                    media_type: String::from(request.media_type),
-                    size: request.size,
-                    digest: request.digest,
-                    title: request.title,
-                },
+                kind: "media_put",
+                at: At::Path(request.path),
+                payload: json!({
+                    "form": "media",
+                    "media_type": request.media_type,
+                    "size": request.size,
+                    "digest": request.digest,
+                    "title": request.title,
+                }),
                 based_on: request.based_on,
                 operation_id: request.operation_id,
             })
@@ -520,19 +597,28 @@ fn write_of(tool: &str, arguments: Value) -> Result<Write, BoundaryError> {
         "item_move" => {
             let request: ItemMoveRequest = parse(arguments)?;
             Ok(Write {
-                kind: MutationKind::ItemMove,
-                path: request.from,
-                payload: Payload::Move { to: request.to },
+                kind: "item_move",
+                at: At::Path(request.from),
+                payload: json!({ "form": "move", "to": request.to }),
                 based_on: request.based_on,
                 operation_id: request.operation_id,
             })
         }
         "item_delete" => {
             let request: ItemDeleteRequest = parse(arguments)?;
+            let at = match (request.path, request.item_id) {
+                (Some(path), None) => At::Path(path),
+                (None, Some(item_id)) => At::Item(item_id),
+                (Some(_), Some(_)) | (None, None) => {
+                    return Err(BoundaryError::InvalidRequest(
+                        "supply exactly one of `path` and `item_id`".to_owned(),
+                    ));
+                }
+            };
             Ok(Write {
-                kind: MutationKind::ItemDelete,
-                path: request.path,
-                payload: Payload::Delete,
+                kind: "item_delete",
+                at,
+                payload: json!({ "form": "delete" }),
                 based_on: request.based_on,
                 operation_id: request.operation_id,
             })
@@ -628,11 +714,19 @@ fn parse<T: serde::de::DeserializeOwned>(arguments: Value) -> Result<T, Boundary
         .map_err(|error| BoundaryError::InvalidRequest(error.to_string()))
 }
 
+/// What a one-item write addresses.
+enum At {
+    /// The item at a path; a write there may create it.
+    Path(engram_contract::Path),
+    /// A node or an edge, by its identifier.
+    Item(ItemId),
+}
+
 /// One write as a tool asks for it.
 struct Write {
-    kind: MutationKind,
-    path: engram_contract::Path,
-    payload: Payload,
+    kind: &'static str,
+    at: At,
+    payload: Value,
     based_on: Option<engram_contract::Version>,
     operation_id: Option<engram_contract::OperationId>,
 }
@@ -646,10 +740,14 @@ async fn commit_one(
     write: Write,
 ) -> Result<Value, BoundaryError> {
     let envelope = Envelope {
-        kind: write.kind,
-        item_id: ItemId::try_from(runtime.writer.mint_item_id())
-            .map_err(|error| BoundaryError::InvalidRequest(error.to_string()))?,
-        path: write.path,
+        kind: write.kind.to_owned(),
+        target: match write.at {
+            At::Path(path) => Target::Path {
+                path,
+                item_id: minted(runtime)?,
+            },
+            At::Item(item_id) => Target::Item { item_id },
+        },
         payload: write.payload,
         based_on: write.based_on,
         attribution: attribution(subject, tool),
@@ -664,6 +762,256 @@ async fn commit_one(
         )
         .await;
     Ok(to_value(&result))
+}
+
+/// An identifier for an item a write may create.
+fn minted(runtime: &TenantRuntime) -> Result<ItemId, BoundaryError> {
+    ItemId::try_from(runtime.writer.mint_item_id())
+        .map_err(|error| BoundaryError::InvalidRequest(error.to_string()))
+}
+
+/// The most nodes and edges one graph write carries.
+const GRAPH_ELEMENTS: usize = 200;
+
+fn end_of(end: NodeRef) -> Ref {
+    match end {
+        NodeRef::ItemRef(by_id) => Ref::Item(by_id.id),
+        NodeRef::KeyRef(by_key) => Ref::Key {
+            node_type: by_key.type_.to_string(),
+            key: by_key.key.to_string(),
+        },
+    }
+}
+
+/// The payload of a node or an edge: its fields as given, and the claim
+/// when one was made.
+fn structure_payload(
+    form: &str,
+    fields: &[Field],
+    derived_from: Option<DerivedFrom>,
+) -> Result<Value, BoundaryError> {
+    let mut payload = serde_json::Map::new();
+    payload.insert("form".to_owned(), Value::String(form.to_owned()));
+    payload.insert("fields".to_owned(), to_value(&fields));
+    if let Some(claim) = claim_of(derived_from)? {
+        payload.insert("derivation".to_owned(), claim);
+    }
+    Ok(Value::Object(payload))
+}
+
+/// Write nodes and edges: one batch, an envelope per element, nodes first
+/// and each list in the order given. The batch lands whole or not at all.
+async fn write_graph(
+    runtime: &TenantRuntime,
+    principal: &Principal,
+    arguments: Value,
+) -> Result<Value, BoundaryError> {
+    let request: GraphWriteRequest = parse(arguments)?;
+    let nodes = request.nodes.len();
+    let total = nodes + request.edges.len();
+    if total == 0 {
+        return Err(BoundaryError::InvalidRequest(
+            "a graph write carries at least one node or edge".to_owned(),
+        ));
+    }
+    if total > GRAPH_ELEMENTS {
+        return Err(BoundaryError::Named(
+            ErrorCode::LimitTooLarge,
+            format!("the call carries {total} elements; at most {GRAPH_ELEMENTS} go in one call"),
+        ));
+    }
+    let mut envelopes = Vec::with_capacity(total);
+    for node in request.nodes {
+        envelopes.push(Envelope {
+            kind: "node_put".to_owned(),
+            target: Target::Key {
+                node_type: node.type_.to_string(),
+                key: node.key.to_string(),
+                item_id: minted(runtime)?,
+            },
+            payload: structure_payload("node", &node.fields, node.derived_from)?,
+            based_on: None,
+            attribution: attribution(&principal.subject, "graph_write"),
+        });
+    }
+    for edge in request.edges {
+        envelopes.push(Envelope {
+            kind: "edge_put".to_owned(),
+            target: Target::Ends {
+                edge_type: edge.type_.to_string(),
+                from: end_of(edge.from),
+                to: end_of(edge.to),
+                item_id: minted(runtime)?,
+            },
+            payload: structure_payload("edge", &edge.fields, edge.derived_from)?,
+            based_on: None,
+            attribution: attribution(&principal.subject, "graph_write"),
+        });
+    }
+    let answer = runtime
+        .writer
+        .settle(request.operation_id, &Batch { envelopes })
+        .await;
+    Ok(to_value(&graph_result(answer, nodes)))
+}
+
+/// What each element settled on, split back into the call's two lists.
+fn written(settled: Vec<RecordedSettled>, nodes: usize) -> (Vec<Written>, Vec<Written>) {
+    let mut all: Vec<Written> = settled
+        .into_iter()
+        .filter_map(|settled| match settled {
+            RecordedSettled::Item { item_id, version } => Some(Written { item_id, version }),
+            RecordedSettled::Type { .. } => None,
+        })
+        .collect();
+    let edges = all.split_off(nodes.min(all.len()));
+    (all, edges)
+}
+
+/// A graph write's answer in the shape `graph_write` gives.
+fn graph_result(answer: Answer, nodes: usize) -> GraphWriteResult {
+    let receipt = |receipt: engram_data::record::RecordedReceipt| {
+        let (nodes, edges) = written(receipt.settled, nodes);
+        GraphReceipt {
+            position: receipt.position,
+            operation_id: receipt.operation_id,
+            nodes,
+            edges,
+            warnings: receipt.warnings,
+        }
+    };
+    match answer {
+        Answer::Applied { receipt: applied } => GraphWriteResult::Applied {
+            receipt: receipt(applied),
+        },
+        Answer::Replayed { receipt: replayed } => GraphWriteResult::Replayed {
+            receipt: receipt(replayed),
+        },
+        Answer::Unchanged { settled, position } => {
+            let (nodes, edges) = written(settled, nodes);
+            GraphWriteResult::Unchanged {
+                nodes,
+                edges,
+                position,
+            }
+        }
+        Answer::Rejected { violations } => GraphWriteResult::Rejected { violations },
+        Answer::Conflict {
+            code,
+            message,
+            details,
+        } => GraphWriteResult::Conflict {
+            code,
+            message,
+            details,
+        },
+        Answer::NotServable { code, message } => GraphWriteResult::NotServable { code, message },
+    }
+}
+
+/// Declare a type: one envelope that targets the type by name and carries
+/// the declaration as data. The answer names the type the declaration left
+/// standing; how it reads now is taken from current state.
+async fn declare_type(
+    runtime: &TenantRuntime,
+    principal: &Principal,
+    arguments: Value,
+) -> Result<Value, BoundaryError> {
+    let request: TypeDefineRequest = parse(arguments)?;
+    let envelope = Envelope {
+        kind: "type_declare".to_owned(),
+        target: Target::Type {
+            name: request.name.to_string(),
+        },
+        payload: json!({
+            "form": "type",
+            "kind": request.kind,
+            "fields": request.fields,
+            "from": request.from,
+            "to": request.to,
+        }),
+        based_on: None,
+        attribution: attribution(&principal.subject, "type_define"),
+    };
+    let answer = runtime
+        .writer
+        .settle(
+            request.operation_id,
+            &Batch {
+                envelopes: vec![envelope],
+            },
+        )
+        .await;
+    let view = open_view(runtime, &principal.tenant).await?;
+    let result = type_result(view.as_ref(), answer)
+        .await
+        .map_err(|error| BoundaryError::Named(error.code, error.message))?;
+    Ok(to_value(&result))
+}
+
+/// A declaration's answer in the shape `type_define` gives.
+async fn type_result(view: &dyn StateView, answer: Answer) -> Result<TypeDefineResult, ReadError> {
+    fn standing(settled: &[RecordedSettled]) -> Result<(&RecordedType, u64), ReadError> {
+        settled
+            .iter()
+            .find_map(|settled| match settled {
+                RecordedSettled::Type {
+                    type_,
+                    schema_version,
+                    ..
+                } => Some((type_, *schema_version)),
+                RecordedSettled::Item { .. } => None,
+            })
+            .ok_or_else(|| ReadError {
+                code: ErrorCode::Internal,
+                message: "the declaration settled no type".to_owned(),
+            })
+    }
+    Ok(match answer {
+        Answer::Applied { receipt } => {
+            let (kept, schema_version) = standing(&receipt.settled)?;
+            TypeDefineResult::Applied {
+                receipt: TypeReceipt {
+                    type_: type_as_it_stands(view, kept).await?,
+                    schema_version,
+                    position: receipt.position,
+                    operation_id: receipt.operation_id,
+                    warnings: receipt.warnings,
+                },
+            }
+        }
+        Answer::Replayed { receipt } => {
+            let (kept, schema_version) = standing(&receipt.settled)?;
+            TypeDefineResult::Replayed {
+                receipt: TypeReceipt {
+                    type_: type_as_it_stands(view, kept).await?,
+                    schema_version,
+                    position: receipt.position,
+                    operation_id: receipt.operation_id,
+                    warnings: receipt.warnings,
+                },
+            }
+        }
+        Answer::Unchanged { settled, position } => {
+            let (kept, schema_version) = standing(&settled)?;
+            TypeDefineResult::Unchanged {
+                type_: type_as_it_stands(view, kept).await?,
+                schema_version,
+                position,
+            }
+        }
+        Answer::Rejected { violations } => TypeDefineResult::Rejected { violations },
+        Answer::Conflict {
+            code,
+            message,
+            details,
+        } => TypeDefineResult::Conflict {
+            code,
+            message,
+            details,
+        },
+        Answer::NotServable { code, message } => TypeDefineResult::NotServable { code, message },
+    })
 }
 
 fn attribution(subject: &str, tool: &str) -> Attribution {
@@ -738,7 +1086,7 @@ mod tests {
 
     use super::*;
 
-    fn parsed(claim: Value) -> Result<Option<DerivationClaim>, BoundaryError> {
+    fn parsed(claim: Value) -> Result<Option<Value>, BoundaryError> {
         let derived_from: DerivedFrom = serde_json::from_value(claim).unwrap();
         claim_of(Some(derived_from))
     }
@@ -752,7 +1100,7 @@ mod tests {
         source
     }
 
-    fn refused(result: Result<Option<DerivationClaim>, BoundaryError>) -> String {
+    fn refused(result: Result<Option<Value>, BoundaryError>) -> String {
         match result {
             Err(BoundaryError::InvalidRequest(message)) => message,
             other => panic!("expected invalid_request, got {other:?}"),
@@ -787,30 +1135,41 @@ mod tests {
         }
     }
 
+    /// The claim travels as the request's own data: nothing is renamed or
+    /// dropped on the way into an envelope, and the kernel reads it there.
     #[test]
-    fn a_claim_maps_onto_the_kernel_claim_unit_for_unit() {
+    fn a_claim_travels_into_the_envelope_unit_for_unit() {
         let sources: Vec<Value> = ["bytes", "ms", "pages"]
             .iter()
             .map(|unit| source(&json!({"range": {"unit": unit, "start": 1, "end": 2}, "at": {"start": 0, "end": 0}})))
             .collect();
-        let claim =
-            parsed(json!({"kind": "transcript", "processor": "whisper", "sources": sources}))
-                .unwrap()
-                .unwrap();
-        assert_eq!(
-            (claim.kind.as_str(), claim.processor.as_str()),
-            ("transcript", "whisper")
-        );
-        let units: Vec<RangeUnit> = claim
-            .sources
-            .iter()
-            .map(|source| source.range.unwrap().unit())
-            .collect();
-        assert_eq!(units, [RangeUnit::Bytes, RangeUnit::Ms, RangeUnit::Pages]);
-        assert!(claim.sources.iter().all(|source| {
-            source.version.get() == 2
-                && source.at.is_some_and(|at| (at.start(), at.end()) == (0, 0))
-        }));
+        let sent = json!({"kind": "transcript", "processor": "whisper", "sources": sources});
+        let claim = parsed(sent.clone()).unwrap().unwrap();
+        assert_eq!(claim, sent);
+
+        let envelope = Envelope {
+            kind: "text_put".to_owned(),
+            target: Target::Path {
+                path: engram_contract::Path::try_from("a.md").unwrap(),
+                item_id: ItemId::try_from("item-9").unwrap(),
+            },
+            payload: text_payload("text", "body", "x".to_owned(), Some(claim)),
+            based_on: None,
+            attribution: Attribution {
+                initiated_by: "t".to_owned(),
+                intent: "t".to_owned(),
+                occurred_at: "unix:1".to_owned(),
+                parent_tx: None,
+            },
+        };
+        let request = engram_kernel::canonical_request(&envelope).unwrap();
+        for unit in ["bytes", "ms", "pages"] {
+            let range = format!(
+                r#""range":{{"unit":"{unit}","start":1,"end":2}},"at":{{"start":0,"end":0}}"#
+            );
+            assert!(request.contains(&range), "{request}");
+        }
+        assert!(request.starts_with(r#"{"kind":"text_put","path":"a.md","payload":{"form":"text","body":"x","derivation":{"kind":"transcript","processor":"whisper","#), "{request}");
     }
 
     // --- the session instructions (F-3) -----------------------------------

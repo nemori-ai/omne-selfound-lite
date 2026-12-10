@@ -78,7 +78,11 @@ pub(crate) async fn picture(view: &dyn StateView) -> Picture {
     let mut history: BTreeMap<ItemId, History> = BTreeMap::new();
     for (key, value) in state::scan_all(view, keys::all_versions()).await.unwrap() {
         let (item_id, _) = keys::version_of(&key).unwrap();
-        let kind = kinds[&item_id];
+        // The version rows of nodes and edges have their own shape; a test
+        // that cares about them reads them from `raw`.
+        let Some(kind) = kinds.get(&item_id).copied() else {
+            continue;
+        };
         history
             .entry(item_id)
             .or_insert_with(|| History {

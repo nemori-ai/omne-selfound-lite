@@ -8,7 +8,7 @@
 use std::sync::Arc;
 
 use engram_data::composition::Composition;
-use engram_data::ports::{LogStore, UploadLimits};
+use engram_data::ports::{AcquireError, LogStore, UploadLimits};
 use engram_data::{Projector, WriterLimits};
 use engram_store_fs::FileLog;
 
@@ -88,8 +88,14 @@ pub async fn files(startup: &Startup, work: FilesWork) -> Result<(), String> {
                 WriterLimits::default().lease,
             )
             .await
-            .map_err(|error| {
-                format!("tenant {name} is being served; stop that process first ({error:?})")
+            .map_err(|error| match error {
+                AcquireError::Held { .. } => {
+                    format!("tenant {name} is being served; stop that process first")
+                }
+                // A log that cannot be opened is not a tenant in use.
+                AcquireError::Log(error) => {
+                    format!("cannot take the lease of tenant {name}: {error:?}")
+                }
             })?;
         let done = files_of_one(&log, &tenant, &name, work).await;
         let released = log.release(&tenant, &lease).await;

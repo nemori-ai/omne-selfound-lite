@@ -20,6 +20,7 @@ use crate::ports::{LogStore, StateError, StateView};
 use crate::record::{LogRecord, RecordedEffect, RecordedValue};
 use crate::seal::read_opened;
 use crate::state::{self, Change, ItemEntry, ItemKind, SCAN_PAGE, VersionRow};
+use crate::structure::{self, StructEntry, StructKind, StructRow};
 
 /// The default page size when the caller does not name one.
 pub const DEFAULT_LIMIT: u64 = 50;
@@ -235,6 +236,31 @@ pub async fn past_value(
         .next()
         .ok_or_else(|| maintenance(format!("the log has no record at {at}")))?;
     value_in(&record, item_id, row)
+}
+
+/// A past version of a node or an edge, from the log at the position its
+/// row names. The same refusals as [`past_value`]: a log that has no such
+/// record, or a record that does not carry this version.
+pub async fn past_structure(
+    log: &dyn LogStore,
+    tenant: &TenantId,
+    item_id: &ItemId,
+    row: &StructRow,
+) -> Result<StructEntry, ReadError> {
+    let at = row.position.0;
+    let record = read_opened(log, tenant, row.position.clone(), 1)
+        .await
+        .map_err(|error| maintenance(format!("cannot read the log at {at}: {error:?}")))?
+        .into_iter()
+        .next()
+        .ok_or_else(|| maintenance(format!("the log has no record at {at}")))?;
+    structure::entry_in(&record, item_id, &row.version).ok_or_else(|| {
+        maintenance(format!(
+            "the record at {at} does not carry version {} of item {}",
+            row.version.get(),
+            String::from(item_id.clone())
+        ))
+    })
 }
 
 /// The value `record` gave the item at the row's version. The record is the
@@ -715,63 +741,131 @@ pub async fn list_versions(
             .map(|reference| reference.item_id),
         Address::Item { item_id, .. } => Some(item_id.clone()),
     };
-    let found = match item_id {
-        Some(item_id) => state::item(view, &item_id)
-            .await?
-            .map(|entry| (item_id, entry)),
+    // One row more than the page shows whether older versions remain.
+    let page = offset::bound(limit);
+    let before = cursor.map(|cursor| cursor.get());
+    let more = page.saturating_add(1);
+    let listed = match item_id {
+        Some(item_id) => listed(view, item_id, before, more).await?,
         None => None,
     };
-    let Some((item_id, item)) = found else {
+    let Some(mut listed) = listed else {
         let (path, item_id, _) = echo(address);
         return Ok(ItemHistoryResult::NotFound { path, item_id });
     };
-
-    // One row more than the page shows whether older versions remain.
-    let page = offset::bound(limit);
-    let mut rows = state::versions_before(
-        view,
-        &item_id,
-        cursor.map(|cursor| cursor.get()),
-        page.saturating_add(1),
-    )
-    .await?;
-    let partial = rows.len() > page;
-    rows.truncate(page);
-    let entries: Vec<VersionEntry> = rows.iter().map(entry).collect();
+    let partial = listed.entries.len() > page;
+    listed.entries.truncate(page);
     let next = partial
-        .then(|| entries.last().map(|entry| entry.version.clone()))
+        .then(|| listed.entries.last().map(|entry| entry.version.clone()))
         .flatten();
 
     Ok(ItemHistoryResult::Served {
-        item_id,
-        kind: match item.kind {
-            ItemKind::Text => ItemHistoryResultKind::Text,
-            ItemKind::Media => ItemHistoryResultKind::Media,
-        },
-        entries,
+        item_id: listed.item_id,
+        kind: listed.kind,
+        entries: listed.entries,
         // Versions run from 1 to the latest without a gap.
-        total: item.version.get(),
+        total: listed.latest.get(),
         partial,
         next,
-        latest_version: item.version,
-        deleted: item.deleted,
+        latest_version: listed.latest,
+        deleted: listed.deleted,
         position,
     })
 }
 
-fn entry(row: &VersionRow) -> VersionEntry {
+/// An item's version list as it is kept, whichever family keeps the item.
+struct Listed {
+    item_id: ItemId,
+    kind: ItemHistoryResultKind,
+    latest: Version,
+    deleted: bool,
+    /// Rows below the cursor, newest first.
+    entries: Vec<VersionEntry>,
+}
+
+/// At most `limit` versions of an item below `before`, newest first; `None`
+/// when no text, media item, node or edge has the identifier.
+async fn listed(
+    view: &dyn StateView,
+    item_id: ItemId,
+    before: Option<u64>,
+    limit: usize,
+) -> Result<Option<Listed>, ReadError> {
+    if let Some(item) = state::item(view, &item_id).await? {
+        let rows = state::versions_before(view, &item_id, before, limit).await?;
+        return Ok(Some(Listed {
+            kind: match item.kind {
+                ItemKind::Text => ItemHistoryResultKind::Text,
+                ItemKind::Media => ItemHistoryResultKind::Media,
+            },
+            latest: item.version,
+            deleted: item.deleted,
+            entries: rows
+                .iter()
+                .map(|row| VersionEntry {
+                    path: Some(row.path.clone()),
+                    ..entry(
+                        &row.version,
+                        &row.position,
+                        row.change,
+                        &row.initiated_by,
+                        &row.intent,
+                        &row.occurred_at,
+                    )
+                })
+                .collect(),
+            item_id,
+        }));
+    }
+    let Some(kept) = structure::entry(view, &item_id).await? else {
+        return Ok(None);
+    };
+    let rows = structure::rows_before(view, &item_id, before, limit).await?;
+    Ok(Some(Listed {
+        kind: match kept.kind {
+            StructKind::Node => ItemHistoryResultKind::Node,
+            StructKind::Edge => ItemHistoryResultKind::Edge,
+        },
+        latest: kept.version,
+        deleted: kept.deleted,
+        entries: rows
+            .iter()
+            .map(|row| {
+                entry(
+                    &row.version,
+                    &row.position,
+                    row.change,
+                    &row.initiated_by,
+                    &row.intent,
+                    &row.occurred_at,
+                )
+            })
+            .collect(),
+        item_id,
+    }))
+}
+
+/// One version as a caller reads it, without a path.
+fn entry(
+    version: &Version,
+    position: &Position,
+    change: Change,
+    initiated_by: &str,
+    intent: &str,
+    occurred_at: &str,
+) -> VersionEntry {
     VersionEntry {
-        version: row.version.clone(),
-        position: row.position.clone(),
-        change: match row.change {
+        version: version.clone(),
+        position: position.clone(),
+        change: match change {
             Change::Created => VersionEntryChange::Created,
             Change::Written => VersionEntryChange::Written,
             Change::Moved => VersionEntryChange::Moved,
             Change::Deleted => VersionEntryChange::Deleted,
         },
-        path: row.path.clone(),
-        initiated_by: row.initiated_by.clone(),
-        intent: row.intent.clone(),
-        occurred_at: row.occurred_at.clone(),
+        path: None,
+        initiated_by: initiated_by.to_owned(),
+        intent: intent.to_owned(),
+        occurred_at: occurred_at.to_owned(),
     }
 }

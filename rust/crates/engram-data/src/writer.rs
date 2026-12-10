@@ -29,7 +29,7 @@ use tokio::sync::mpsc::error::TrySendError;
 use tokio::sync::{mpsc, oneshot};
 use tokio::time::Instant;
 
-use crate::commit::{Deciding, IdSource, Settled};
+use crate::commit::{Answer, Deciding, IdSource, Settled};
 use crate::fold::catch_up;
 use crate::offset;
 use crate::overlay::Overlay;
@@ -116,11 +116,11 @@ enum Message {
 struct Job {
     operation: Option<OperationId>,
     batch: Batch,
-    answer: oneshot::Sender<SubmitResult>,
+    answer: oneshot::Sender<Answer>,
 }
 
-fn not_servable(code: ErrorCode, message: impl Into<String>) -> SubmitResult {
-    SubmitResult::NotServable {
+fn not_servable(code: ErrorCode, message: impl Into<String>) -> Answer {
+    Answer::NotServable {
         code,
         message: message.into(),
     }
@@ -184,7 +184,13 @@ impl Writer {
 
     /// Commit one batch, or say why not. The answer comes once the batch's
     /// group is durable; dropping this future does not take the batch back.
+    /// Submit a batch that writes one item and wait for its answer in the
+    /// shape the item tools give.
     pub async fn submit(&self, operation: Option<OperationId>, batch: &Batch) -> SubmitResult {
+        self.settle(operation, batch).await.into()
+    }
+
+    pub async fn settle(&self, operation: Option<OperationId>, batch: &Batch) -> Answer {
         if batch.envelopes.is_empty() {
             return not_servable(
                 ErrorCode::InvalidRequest,
@@ -247,9 +253,9 @@ struct Task {
 /// One batch of a group, settled and waiting for the group to land.
 enum Outcome {
     /// Stands whatever becomes of the group.
-    Answered(SubmitResult),
+    Answered(Answer),
     /// True once the group's earlier records have landed.
-    Decided(SubmitResult),
+    Decided(Answer),
     /// The batch's own record is in the group, at this index.
     Accepted(usize),
 }
@@ -264,7 +270,7 @@ struct Group {
 
 impl Group {
     /// The answers when the group's records are in the log.
-    fn landed(self, warnings: &[Warning]) -> Vec<SubmitResult> {
+    fn landed(self, warnings: &[Warning]) -> Vec<Answer> {
         let Self {
             outcomes, records, ..
         } = self;
@@ -275,7 +281,7 @@ impl Group {
                 Outcome::Accepted(index) => {
                     let mut receipt = records[index].receipt.clone();
                     receipt.warnings.extend_from_slice(warnings);
-                    SubmitResult::Applied { receipt }
+                    Answer::Applied { receipt }
                 }
             })
             .collect()
@@ -283,7 +289,7 @@ impl Group {
 
     /// The answers when the group's records did not land: nobody gets a
     /// receipt, and nothing decided against them stands.
-    fn lost(self, refusal: &SubmitResult) -> Vec<SubmitResult> {
+    fn lost(self, refusal: &Answer) -> Vec<Answer> {
         self.outcomes
             .into_iter()
             .map(|outcome| match outcome {
@@ -357,7 +363,7 @@ impl Task {
     /// Commit one group: settle every batch, append the records, apply the
     /// writes, advance the side-band. `Err` is the one refusal every batch
     /// of the group gets when the group could not even be settled.
-    async fn commit(&mut self, jobs: &[Job]) -> Result<Vec<SubmitResult>, SubmitResult> {
+    async fn commit(&mut self, jobs: &[Job]) -> Result<Vec<Answer>, Answer> {
         let lease = self.standing().await?;
         let head = self.stores.log.head(&self.tenant).await.map_err(|error| {
             not_servable(
@@ -399,7 +405,7 @@ impl Task {
         lease: &Lease,
         head: &Position,
         records: &[LogRecord],
-    ) -> Result<(), SubmitResult> {
+    ) -> Result<(), Answer> {
         let sealed: Vec<_> = records.iter().map(seal).collect();
         match self
             .stores
@@ -482,7 +488,7 @@ impl Task {
     }
 
     /// The lease this writer commits under, asked for when it has none.
-    async fn standing(&mut self) -> Result<Lease, SubmitResult> {
+    async fn standing(&mut self) -> Result<Lease, Answer> {
         if self.stopped {
             return Err(not_servable(
                 ErrorCode::NotWriter,
@@ -572,7 +578,7 @@ impl Task {
     /// behind, by a failed apply or by a writer before this one, is redone
     /// from the log first; while that cannot be done, a batch is refused as
     /// not caught up.
-    async fn caught_up_view(&self, head: &Position) -> Result<Box<dyn StateView>, SubmitResult> {
+    async fn caught_up_view(&self, head: &Position) -> Result<Box<dyn StateView>, Answer> {
         let unreadable = |error: StateError| {
             not_servable(
                 ErrorCode::Maintenance,

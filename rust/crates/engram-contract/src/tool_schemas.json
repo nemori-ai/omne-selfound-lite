@@ -561,15 +561,21 @@
       "name": "item_move"
     },
     {
-      "description": "Delete the item at a path. This is a logical delete: the item stops being read, listed or found by search, and its path becomes free for a new item with a new item_id. It is not a purge: the deletion is recorded as the item's last version, and every earlier version stays readable by item_id and version. The receipt carries the item_id and the tombstone version. A missing path is refused with not_found and a supplied based_on that is no longer the current version with version_conflict. A supplied operation_id makes a retried call return its original receipt.",
+      "description": "Delete one item: the text or media item at a path, or a node or an edge by item_id (supply exactly one of path and item_id). This is a logical delete: the item stops being read, listed or found by search, and its path becomes free for a new item with a new item_id. It is not a purge: the deletion is recorded as the item's last version, and every earlier version stays readable by item_id and version. The receipt carries the item_id and the tombstone version. A missing path is refused with not_found and a supplied based_on that is no longer the current version with version_conflict. A supplied operation_id makes a retried call return its original receipt. An item that current edges still end at is refused with has_edges, and the refusal says how many: delete those edges first.",
       "input_schema": {
         "additionalProperties": false,
-        "description": "Logically delete the item at a path. The deletion is the item's last version; earlier versions stay readable by item id and version.",
+        "description": "Logically delete one item: the text or media item at a path, or the node or edge an item_id names. Supply exactly one of path and item_id. The deletion is the item's last version; earlier versions stay readable by item id and version. An item that current edges still end at is refused with has_edges.",
         "properties": {
           "based_on": {
             "description": "Per-item version. A new item starts at 1 and each accepted mutation increments it.",
             "minimum": 1,
             "type": "integer"
+          },
+          "item_id": {
+            "description": "Opaque identifier the server mints for an item.",
+            "maxLength": 64,
+            "minLength": 1,
+            "type": "string"
           },
           "operation_id": {
             "description": "Caller-supplied identifier that makes a retried write return its original receipt.",
@@ -584,15 +590,12 @@
             "type": "string"
           }
         },
-        "required": [
-          "path"
-        ],
         "type": "object"
       },
       "name": "item_delete"
     },
     {
-      "description": "List the versions of one item, newest first. Address it by path (the current item there) or by item_id (which also reaches deleted items). Each entry carries the version, the log position it was committed at, the change (created, written, moved or deleted), the path the item had at that version, who initiated it, the intent and the time. The reply carries latest_version and deleted, always total and partial, and next (a version number to pass as cursor) when partial is true. A limit above 200 is refused with limit_too_large rather than truncated. Pass an entry's version with item_id to text_read, media_stat or media_read to read that version.",
+      "description": "List the versions of one item, newest first. Address it by path (the current item there) or by item_id (which also reaches deleted items, and is how a node or an edge is addressed). Each entry carries the version, the log position it was committed at, the change (created, written, moved or deleted), the path the item had at that version (a node or an edge has none), who initiated it, the intent and the time. The reply carries latest_version and deleted, always total and partial, and next (a version number to pass as cursor) when partial is true. A limit above 200 is refused with limit_too_large rather than truncated. Pass an entry's version with item_id to text_read, media_stat or media_read to read that version.",
       "input_schema": {
         "additionalProperties": false,
         "description": "List the versions of one item, newest first. Address the item by path (the current item there) or by item_id (also reaches deleted items); supplying both or neither is refused with invalid_request. cursor is a version number: the page holds versions older than it. An absent limit means 50; more than 200 is refused, never truncated.",
@@ -629,7 +632,7 @@
       "name": "item_history"
     },
     {
-      "description": "List where an item came from, or what was derived from it. direction=sources lists the citations of the addressed version: each row has the kind of processing, the processor, the source's item_id and version, the cited range and the part of the body it supports. direction=derived lists the current items that cite the addressed item, at any version or only at the given one, one row per provenance record. Every citation has a state. current: the source has not changed since the cited version, or was only moved. stale: the source's content was written again; latest_version says how far it has moved. source_deleted: the source was deleted. A deleted source is not a lost one: the cited version is still readable by item_id and version. Address the item by path or by item_id, optionally with version; direction=derived also answers for a deleted item. The page is bounded: limit defaults to 50 and is refused above 200 with limit_too_large; total counts every row and next accompanies partial=true.",
+      "description": "List where an item came from, or what was derived from it. direction=sources lists the citations of the addressed version: each row has the kind of processing, the processor, the source's item_id and version, the cited range and the part of the body it supports. direction=derived lists the current items that cite the addressed item, at any version or only at the given one, one row per provenance record. Every citation has a state. current: the source has not changed since the cited version, or was only moved. stale: the source's content was written again; latest_version says how far it has moved. source_deleted: the source was deleted. A deleted source is not a lost one: the cited version is still readable by item_id and version. Address the item by path or by item_id, optionally with version; direction=derived also answers for a deleted item. A node or an edge is addressed by item_id and has lineage like a text; a derived row names a citing text by path, a citing node by type and key, and a citing edge by type. The page is bounded: limit defaults to 50 and is refused above 200 with limit_too_large; total counts every row and next accompanies partial=true.",
       "input_schema": {
         "additionalProperties": false,
         "description": "List where an item came from (direction sources) or what was derived from it (direction derived). Address the item by path (the current item there) or by item_id, optionally with version; supplying both path and item_id, or neither, or version without item_id, is refused with invalid_request. An absent limit means 50; more than 200 is refused with limit_too_large, never truncated.",
@@ -678,6 +681,910 @@
         "type": "object"
       },
       "name": "item_lineage"
+    },
+    {
+      "description": "Declare a node type or an edge type, or add to one already declared. Declare a type before writing nodes or edges of it. kind is node or edge; name is the type's name; fields lists each field's name, its value type (text, integer, number, boolean or time) and whether it is required (absent means optional). An edge type also names, in from and to, the node types its two ends may have; text and media are the two built-in node types, so an edge can end at a stored text or media item. Only relaxing changes are accepted for a type that exists: a new optional field, a required field made optional, a further end type. Fields and end types you do not mention stay as they are. A new required field, an optional field made required or a field given another value type is refused with evolution_not_relaxing; a name already used by the other kind, or a built-in name, with type_conflict; an end type that is not a declared node type with type_not_found, and the refusal lists the node types there are. The receipt carries the type as it now stands and the schema version. Declaring what is already declared returns unchanged and the schema version does not move. A supplied operation_id makes a retried call return its original receipt.",
+      "input_schema": {
+        "additionalProperties": false,
+        "description": "Declare a node type or an edge type, or add to one already declared. An edge type names the types its two ends may have. Declaring again what is already declared changes nothing. Only relaxing changes are accepted for an existing type: a new optional field, a required field made optional, a further end type.",
+        "properties": {
+          "fields": {
+            "items": {
+              "additionalProperties": false,
+              "description": "One field of a type: its name, its value type and whether every node or edge of the type must carry it. An absent required means optional.",
+              "properties": {
+                "name": {
+                  "description": "The name of a declared field of a type.",
+                  "maxLength": 128,
+                  "minLength": 1,
+                  "type": "string"
+                },
+                "required": {
+                  "type": "boolean"
+                },
+                "value": {
+                  "description": "The value type of a declared field. time is an RFC 3339 timestamp.",
+                  "enum": [
+                    "text",
+                    "integer",
+                    "number",
+                    "boolean",
+                    "time"
+                  ],
+                  "type": "string"
+                }
+              },
+              "required": [
+                "name",
+                "value"
+              ],
+              "type": "object"
+            },
+            "maxItems": 64,
+            "type": "array"
+          },
+          "from": {
+            "items": {
+              "description": "The name of a node type or an edge type in this space. `text` and `media` are the two built-in node types and cannot be declared.",
+              "maxLength": 128,
+              "minLength": 1,
+              "type": "string"
+            },
+            "maxItems": 64,
+            "minItems": 1,
+            "type": "array"
+          },
+          "kind": {
+            "description": "Whether a declared type is a node type or an edge type.",
+            "enum": [
+              "node",
+              "edge"
+            ],
+            "type": "string"
+          },
+          "name": {
+            "description": "The name of a node type or an edge type in this space. `text` and `media` are the two built-in node types and cannot be declared.",
+            "maxLength": 128,
+            "minLength": 1,
+            "type": "string"
+          },
+          "operation_id": {
+            "description": "Caller-supplied identifier that makes a retried write return its original receipt.",
+            "maxLength": 128,
+            "minLength": 1,
+            "type": "string"
+          },
+          "to": {
+            "items": {
+              "description": "The name of a node type or an edge type in this space. `text` and `media` are the two built-in node types and cannot be declared.",
+              "maxLength": 128,
+              "minLength": 1,
+              "type": "string"
+            },
+            "maxItems": 64,
+            "minItems": 1,
+            "type": "array"
+          }
+        },
+        "required": [
+          "kind",
+          "name"
+        ],
+        "type": "object"
+      },
+      "name": "type_define"
+    },
+    {
+      "description": "List the types of this space as they stand: the two built-in node types, text and media, then every declared type in name order. Each carries its kind, name, fields with value types and whether each is required, for an edge type the node types its ends may have, and count, the number of current nodes or edges of the type. The reply carries schema_version, which moves by one with every accepted declaration that changed something. Call it before writing nodes or edges when you do not know the declared types.",
+      "input_schema": {
+        "additionalProperties": false,
+        "description": "List the types of this space as they stand, the two built-in ones included.",
+        "properties": {
+          "at_least": {
+            "description": "Log position. 0 is the empty log; every accepted write appends one record.",
+            "minimum": 0,
+            "type": "integer"
+          }
+        },
+        "type": "object"
+      },
+      "name": "type_list"
+    },
+    {
+      "description": "Write nodes and edges in one call; all of them are accepted or none is. Declare the types first with type_define. A node is {type, key, fields}: key is your own name for it, unique within the type, so writing the same type and key again writes that node's next version and replaces its fields. An edge is {type, from, to, fields}: each end is {id: <item_id>} for any stored item (a node, or a text or media item) or {type, key} for a node, which may be one written earlier in this same call. One edge type holds at most one edge between the same two ends. Each field is {name, type, value} with type one of text, integer, number, boolean, time (an RFC 3339 timestamp) and must match the declared field; every required field must be given each time. Supply derived_from on a node or an edge to record which stored items it was drawn from: each source's item_id and version from a read or a search reply, optionally a range; at has no meaning for structure and is refused. A refused call writes nothing. Each violation names the element it is about (list nodes or edges, and its index from 0), and details carry what would have been accepted: declared types for type_not_found, declared fields for field_undeclared, the missing ones for field_missing, which end for endpoint_not_found, the admitted end types for endpoint_type. The receipt lists item_id and version for every node and edge in the order given; an element that already stood as written keeps its version, and a call that changes nothing returns unchanged. A supplied operation_id makes a retried call return its original receipt. At most 200 elements in all.",
+      "input_schema": {
+        "additionalProperties": false,
+        "description": "Write nodes and edges in one call: all of them are accepted or none is. Nodes are judged before edges, each list in the order given. At most 200 elements in all.",
+        "properties": {
+          "edges": {
+            "items": {
+              "additionalProperties": false,
+              "description": "An edge to write: its declared type and its two ends. An end is any current item, or a node written earlier in the same call. One type holds at most one current edge between the same two ends; writing it again writes that edge's next version.",
+              "properties": {
+                "derived_from": {
+                  "additionalProperties": false,
+                  "description": "Where the text in this call came from. kind names the processing (for example transcript, ocr, summary); processor names who or what did it and is the caller's own statement, which the server records and does not verify. Every source must exist at the named version or the write is refused.",
+                  "properties": {
+                    "kind": {
+                      "maxLength": 128,
+                      "minLength": 1,
+                      "type": "string"
+                    },
+                    "processor": {
+                      "maxLength": 128,
+                      "minLength": 1,
+                      "type": "string"
+                    },
+                    "sources": {
+                      "items": {
+                        "additionalProperties": false,
+                        "description": "One source a write says its text came from: an item at one exact version, optionally narrowed to a range of that version. at names the part of the text in this call that the source supports, as a byte-closed range relative to that text; absent, the source supports all of it.",
+                        "properties": {
+                          "at": {
+                            "additionalProperties": false,
+                            "description": "A byte-closed interval in a text body: both ends are inclusive and lie on character boundaries. The same convention serves text reads and media range reads.",
+                            "properties": {
+                              "end": {
+                                "minimum": 0,
+                                "type": "integer"
+                              },
+                              "start": {
+                                "minimum": 0,
+                                "type": "integer"
+                              }
+                            },
+                            "required": [
+                              "start",
+                              "end"
+                            ],
+                            "type": "object"
+                          },
+                          "item_id": {
+                            "description": "Opaque identifier the server mints for an item.",
+                            "maxLength": 64,
+                            "minLength": 1,
+                            "type": "string"
+                          },
+                          "range": {
+                            "additionalProperties": false,
+                            "description": "The part of a source a citation points at: a closed interval, both ends inclusive, counted in the named unit. Text is addressed in bytes only; media may be addressed in bytes, milliseconds or pages.",
+                            "properties": {
+                              "end": {
+                                "minimum": 0,
+                                "type": "integer"
+                              },
+                              "start": {
+                                "minimum": 0,
+                                "type": "integer"
+                              },
+                              "unit": {
+                                "enum": [
+                                  "bytes",
+                                  "ms",
+                                  "pages"
+                                ],
+                                "type": "string"
+                              }
+                            },
+                            "required": [
+                              "unit",
+                              "start",
+                              "end"
+                            ],
+                            "type": "object"
+                          },
+                          "version": {
+                            "description": "Per-item version. A new item starts at 1 and each accepted mutation increments it.",
+                            "minimum": 1,
+                            "type": "integer"
+                          }
+                        },
+                        "required": [
+                          "item_id",
+                          "version"
+                        ],
+                        "type": "object"
+                      },
+                      "minItems": 1,
+                      "type": "array"
+                    }
+                  },
+                  "required": [
+                    "kind",
+                    "processor",
+                    "sources"
+                  ],
+                  "type": "object"
+                },
+                "fields": {
+                  "items": {
+                    "description": "One field of a node or an edge: the declared name, the value type and the value. The type must be the one the field was declared with.",
+                    "oneOf": [
+                      {
+                        "additionalProperties": false,
+                        "properties": {
+                          "name": {
+                            "description": "The name of a declared field of a type.",
+                            "maxLength": 128,
+                            "minLength": 1,
+                            "type": "string"
+                          },
+                          "type": {
+                            "const": "text"
+                          },
+                          "value": {
+                            "type": "string"
+                          }
+                        },
+                        "required": [
+                          "name",
+                          "type",
+                          "value"
+                        ],
+                        "type": "object"
+                      },
+                      {
+                        "additionalProperties": false,
+                        "properties": {
+                          "name": {
+                            "description": "The name of a declared field of a type.",
+                            "maxLength": 128,
+                            "minLength": 1,
+                            "type": "string"
+                          },
+                          "type": {
+                            "const": "integer"
+                          },
+                          "value": {
+                            "type": "integer"
+                          }
+                        },
+                        "required": [
+                          "name",
+                          "type",
+                          "value"
+                        ],
+                        "type": "object"
+                      },
+                      {
+                        "additionalProperties": false,
+                        "properties": {
+                          "name": {
+                            "description": "The name of a declared field of a type.",
+                            "maxLength": 128,
+                            "minLength": 1,
+                            "type": "string"
+                          },
+                          "type": {
+                            "const": "number"
+                          },
+                          "value": {
+                            "type": "number"
+                          }
+                        },
+                        "required": [
+                          "name",
+                          "type",
+                          "value"
+                        ],
+                        "type": "object"
+                      },
+                      {
+                        "additionalProperties": false,
+                        "properties": {
+                          "name": {
+                            "description": "The name of a declared field of a type.",
+                            "maxLength": 128,
+                            "minLength": 1,
+                            "type": "string"
+                          },
+                          "type": {
+                            "const": "boolean"
+                          },
+                          "value": {
+                            "type": "boolean"
+                          }
+                        },
+                        "required": [
+                          "name",
+                          "type",
+                          "value"
+                        ],
+                        "type": "object"
+                      },
+                      {
+                        "additionalProperties": false,
+                        "properties": {
+                          "name": {
+                            "description": "The name of a declared field of a type.",
+                            "maxLength": 128,
+                            "minLength": 1,
+                            "type": "string"
+                          },
+                          "type": {
+                            "const": "time"
+                          },
+                          "value": {
+                            "description": "A moment as an RFC 3339 timestamp, such as 2026-01-02T03:04:05Z.",
+                            "maxLength": 64,
+                            "minLength": 1,
+                            "type": "string"
+                          }
+                        },
+                        "required": [
+                          "name",
+                          "type",
+                          "value"
+                        ],
+                        "type": "object"
+                      }
+                    ]
+                  },
+                  "maxItems": 64,
+                  "type": "array"
+                },
+                "from": {
+                  "description": "How a call names a node or an edge end: by identifier, which reaches any current item (a node, an edge, a text or a media item), or by type and key, which reaches a node of a declared type.",
+                  "oneOf": [
+                    {
+                      "additionalProperties": false,
+                      "description": "An item named by the identifier the server minted for it.",
+                      "properties": {
+                        "id": {
+                          "description": "Opaque identifier the server mints for an item.",
+                          "maxLength": 64,
+                          "minLength": 1,
+                          "type": "string"
+                        }
+                      },
+                      "required": [
+                        "id"
+                      ],
+                      "type": "object"
+                    },
+                    {
+                      "additionalProperties": false,
+                      "description": "A node named by its type and the caller's key.",
+                      "properties": {
+                        "key": {
+                          "description": "The caller's own name for a node of a declared type. A type and a key together address at most one current node, the way a path addresses at most one current text or media item. At most 256 bytes of UTF-8.",
+                          "maxLength": 256,
+                          "minLength": 1,
+                          "type": "string"
+                        },
+                        "type": {
+                          "description": "The name of a node type or an edge type in this space. `text` and `media` are the two built-in node types and cannot be declared.",
+                          "maxLength": 128,
+                          "minLength": 1,
+                          "type": "string"
+                        }
+                      },
+                      "required": [
+                        "type",
+                        "key"
+                      ],
+                      "type": "object"
+                    }
+                  ]
+                },
+                "to": {
+                  "description": "How a call names a node or an edge end: by identifier, which reaches any current item (a node, an edge, a text or a media item), or by type and key, which reaches a node of a declared type.",
+                  "oneOf": [
+                    {
+                      "additionalProperties": false,
+                      "description": "An item named by the identifier the server minted for it.",
+                      "properties": {
+                        "id": {
+                          "description": "Opaque identifier the server mints for an item.",
+                          "maxLength": 64,
+                          "minLength": 1,
+                          "type": "string"
+                        }
+                      },
+                      "required": [
+                        "id"
+                      ],
+                      "type": "object"
+                    },
+                    {
+                      "additionalProperties": false,
+                      "description": "A node named by its type and the caller's key.",
+                      "properties": {
+                        "key": {
+                          "description": "The caller's own name for a node of a declared type. A type and a key together address at most one current node, the way a path addresses at most one current text or media item. At most 256 bytes of UTF-8.",
+                          "maxLength": 256,
+                          "minLength": 1,
+                          "type": "string"
+                        },
+                        "type": {
+                          "description": "The name of a node type or an edge type in this space. `text` and `media` are the two built-in node types and cannot be declared.",
+                          "maxLength": 128,
+                          "minLength": 1,
+                          "type": "string"
+                        }
+                      },
+                      "required": [
+                        "type",
+                        "key"
+                      ],
+                      "type": "object"
+                    }
+                  ]
+                },
+                "type": {
+                  "description": "The name of a node type or an edge type in this space. `text` and `media` are the two built-in node types and cannot be declared.",
+                  "maxLength": 128,
+                  "minLength": 1,
+                  "type": "string"
+                }
+              },
+              "required": [
+                "type",
+                "from",
+                "to"
+              ],
+              "type": "object"
+            },
+            "maxItems": 200,
+            "type": "array"
+          },
+          "nodes": {
+            "items": {
+              "additionalProperties": false,
+              "description": "A node to write: its declared type, the caller's key and its fields. Writing a type and key that already name a current node writes that node's next version, and the fields given replace the ones it had. derived_from says which stored items the node was drawn from; a citation's at has no meaning here and is refused.",
+              "properties": {
+                "derived_from": {
+                  "additionalProperties": false,
+                  "description": "Where the text in this call came from. kind names the processing (for example transcript, ocr, summary); processor names who or what did it and is the caller's own statement, which the server records and does not verify. Every source must exist at the named version or the write is refused.",
+                  "properties": {
+                    "kind": {
+                      "maxLength": 128,
+                      "minLength": 1,
+                      "type": "string"
+                    },
+                    "processor": {
+                      "maxLength": 128,
+                      "minLength": 1,
+                      "type": "string"
+                    },
+                    "sources": {
+                      "items": {
+                        "additionalProperties": false,
+                        "description": "One source a write says its text came from: an item at one exact version, optionally narrowed to a range of that version. at names the part of the text in this call that the source supports, as a byte-closed range relative to that text; absent, the source supports all of it.",
+                        "properties": {
+                          "at": {
+                            "additionalProperties": false,
+                            "description": "A byte-closed interval in a text body: both ends are inclusive and lie on character boundaries. The same convention serves text reads and media range reads.",
+                            "properties": {
+                              "end": {
+                                "minimum": 0,
+                                "type": "integer"
+                              },
+                              "start": {
+                                "minimum": 0,
+                                "type": "integer"
+                              }
+                            },
+                            "required": [
+                              "start",
+                              "end"
+                            ],
+                            "type": "object"
+                          },
+                          "item_id": {
+                            "description": "Opaque identifier the server mints for an item.",
+                            "maxLength": 64,
+                            "minLength": 1,
+                            "type": "string"
+                          },
+                          "range": {
+                            "additionalProperties": false,
+                            "description": "The part of a source a citation points at: a closed interval, both ends inclusive, counted in the named unit. Text is addressed in bytes only; media may be addressed in bytes, milliseconds or pages.",
+                            "properties": {
+                              "end": {
+                                "minimum": 0,
+                                "type": "integer"
+                              },
+                              "start": {
+                                "minimum": 0,
+                                "type": "integer"
+                              },
+                              "unit": {
+                                "enum": [
+                                  "bytes",
+                                  "ms",
+                                  "pages"
+                                ],
+                                "type": "string"
+                              }
+                            },
+                            "required": [
+                              "unit",
+                              "start",
+                              "end"
+                            ],
+                            "type": "object"
+                          },
+                          "version": {
+                            "description": "Per-item version. A new item starts at 1 and each accepted mutation increments it.",
+                            "minimum": 1,
+                            "type": "integer"
+                          }
+                        },
+                        "required": [
+                          "item_id",
+                          "version"
+                        ],
+                        "type": "object"
+                      },
+                      "minItems": 1,
+                      "type": "array"
+                    }
+                  },
+                  "required": [
+                    "kind",
+                    "processor",
+                    "sources"
+                  ],
+                  "type": "object"
+                },
+                "fields": {
+                  "items": {
+                    "description": "One field of a node or an edge: the declared name, the value type and the value. The type must be the one the field was declared with.",
+                    "oneOf": [
+                      {
+                        "additionalProperties": false,
+                        "properties": {
+                          "name": {
+                            "description": "The name of a declared field of a type.",
+                            "maxLength": 128,
+                            "minLength": 1,
+                            "type": "string"
+                          },
+                          "type": {
+                            "const": "text"
+                          },
+                          "value": {
+                            "type": "string"
+                          }
+                        },
+                        "required": [
+                          "name",
+                          "type",
+                          "value"
+                        ],
+                        "type": "object"
+                      },
+                      {
+                        "additionalProperties": false,
+                        "properties": {
+                          "name": {
+                            "description": "The name of a declared field of a type.",
+                            "maxLength": 128,
+                            "minLength": 1,
+                            "type": "string"
+                          },
+                          "type": {
+                            "const": "integer"
+                          },
+                          "value": {
+                            "type": "integer"
+                          }
+                        },
+                        "required": [
+                          "name",
+                          "type",
+                          "value"
+                        ],
+                        "type": "object"
+                      },
+                      {
+                        "additionalProperties": false,
+                        "properties": {
+                          "name": {
+                            "description": "The name of a declared field of a type.",
+                            "maxLength": 128,
+                            "minLength": 1,
+                            "type": "string"
+                          },
+                          "type": {
+                            "const": "number"
+                          },
+                          "value": {
+                            "type": "number"
+                          }
+                        },
+                        "required": [
+                          "name",
+                          "type",
+                          "value"
+                        ],
+                        "type": "object"
+                      },
+                      {
+                        "additionalProperties": false,
+                        "properties": {
+                          "name": {
+                            "description": "The name of a declared field of a type.",
+                            "maxLength": 128,
+                            "minLength": 1,
+                            "type": "string"
+                          },
+                          "type": {
+                            "const": "boolean"
+                          },
+                          "value": {
+                            "type": "boolean"
+                          }
+                        },
+                        "required": [
+                          "name",
+                          "type",
+                          "value"
+                        ],
+                        "type": "object"
+                      },
+                      {
+                        "additionalProperties": false,
+                        "properties": {
+                          "name": {
+                            "description": "The name of a declared field of a type.",
+                            "maxLength": 128,
+                            "minLength": 1,
+                            "type": "string"
+                          },
+                          "type": {
+                            "const": "time"
+                          },
+                          "value": {
+                            "description": "A moment as an RFC 3339 timestamp, such as 2026-01-02T03:04:05Z.",
+                            "maxLength": 64,
+                            "minLength": 1,
+                            "type": "string"
+                          }
+                        },
+                        "required": [
+                          "name",
+                          "type",
+                          "value"
+                        ],
+                        "type": "object"
+                      }
+                    ]
+                  },
+                  "maxItems": 64,
+                  "type": "array"
+                },
+                "key": {
+                  "description": "The caller's own name for a node of a declared type. A type and a key together address at most one current node, the way a path addresses at most one current text or media item. At most 256 bytes of UTF-8.",
+                  "maxLength": 256,
+                  "minLength": 1,
+                  "type": "string"
+                },
+                "type": {
+                  "description": "The name of a node type or an edge type in this space. `text` and `media` are the two built-in node types and cannot be declared.",
+                  "maxLength": 128,
+                  "minLength": 1,
+                  "type": "string"
+                }
+              },
+              "required": [
+                "type",
+                "key"
+              ],
+              "type": "object"
+            },
+            "maxItems": 200,
+            "type": "array"
+          },
+          "operation_id": {
+            "description": "Caller-supplied identifier that makes a retried write return its original receipt.",
+            "maxLength": 128,
+            "minLength": 1,
+            "type": "string"
+          }
+        },
+        "type": "object"
+      },
+      "name": "graph_write"
+    },
+    {
+      "description": "Read one node or edge. Name a node by {type, key}, or a node or an edge by {id}. The reply carries the item: its item_id, kind (node or edge), type, a node's key or an edge's two ends (from and to, as item_ids), its version, and its fields as {name, type, value}. sources_total counts what it was drawn from and sources carries the first five citations, each with its state (current, stale or source_deleted) and where the source is now; item_lineage lists the rest. Pass version with {id} to read an earlier version; latest_version and deleted then say where the item stands now. A type that is not declared is refused with type_not_found and the declared node types. Nothing current at the address is not_found; an {id} whose item was deleted answers deleted with the version the deletion left. A text or a media item is not a node: read it with text_read or media_stat.",
+      "input_schema": {
+        "additionalProperties": false,
+        "description": "Read a node by identifier or by type and key, optionally at an earlier version (version needs the identifier). An identifier may also name an edge.",
+        "properties": {
+          "at_least": {
+            "description": "Log position. 0 is the empty log; every accepted write appends one record.",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "node": {
+            "description": "How a call names a node or an edge end: by identifier, which reaches any current item (a node, an edge, a text or a media item), or by type and key, which reaches a node of a declared type.",
+            "oneOf": [
+              {
+                "additionalProperties": false,
+                "description": "An item named by the identifier the server minted for it.",
+                "properties": {
+                  "id": {
+                    "description": "Opaque identifier the server mints for an item.",
+                    "maxLength": 64,
+                    "minLength": 1,
+                    "type": "string"
+                  }
+                },
+                "required": [
+                  "id"
+                ],
+                "type": "object"
+              },
+              {
+                "additionalProperties": false,
+                "description": "A node named by its type and the caller's key.",
+                "properties": {
+                  "key": {
+                    "description": "The caller's own name for a node of a declared type. A type and a key together address at most one current node, the way a path addresses at most one current text or media item. At most 256 bytes of UTF-8.",
+                    "maxLength": 256,
+                    "minLength": 1,
+                    "type": "string"
+                  },
+                  "type": {
+                    "description": "The name of a node type or an edge type in this space. `text` and `media` are the two built-in node types and cannot be declared.",
+                    "maxLength": 128,
+                    "minLength": 1,
+                    "type": "string"
+                  }
+                },
+                "required": [
+                  "type",
+                  "key"
+                ],
+                "type": "object"
+              }
+            ]
+          },
+          "version": {
+            "description": "Per-item version. A new item starts at 1 and each accepted mutation increments it.",
+            "minimum": 1,
+            "type": "integer"
+          }
+        },
+        "required": [
+          "node"
+        ],
+        "type": "object"
+      },
+      "name": "node_read"
+    },
+    {
+      "description": "List the current nodes of one declared node type in key order. key_prefix keeps only the keys that start with it. Each row carries the node's item_id, key and version; read a row with node_read. total counts every current node of the type, with or without a prefix. The reply always carries total and partial; when partial is true, next is the cursor to pass for the following page. A limit above 200 is refused with limit_too_large rather than truncated. A type that is not a declared node type is refused with type_not_found and the declared node types; a declared type with no nodes answers an empty page. Text and media items are listed with item_list.",
+      "input_schema": {
+        "additionalProperties": false,
+        "description": "List the current nodes of one declared type in key order, optionally only the keys with a prefix. An absent limit means 50; more than 200 is refused, never truncated. cursor is the next of the page before.",
+        "properties": {
+          "at_least": {
+            "description": "Log position. 0 is the empty log; every accepted write appends one record.",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "cursor": {
+            "description": "The caller's own name for a node of a declared type. A type and a key together address at most one current node, the way a path addresses at most one current text or media item. At most 256 bytes of UTF-8.",
+            "maxLength": 256,
+            "minLength": 1,
+            "type": "string"
+          },
+          "key_prefix": {
+            "maxLength": 256,
+            "type": "string"
+          },
+          "limit": {
+            "minimum": 1,
+            "type": "integer"
+          },
+          "type": {
+            "description": "The name of a node type or an edge type in this space. `text` and `media` are the two built-in node types and cannot be declared.",
+            "maxLength": 128,
+            "minLength": 1,
+            "type": "string"
+          }
+        },
+        "required": [
+          "type"
+        ],
+        "type": "object"
+      },
+      "name": "node_list"
+    },
+    {
+      "description": "Follow edges from one item, step by step. from names the starting item: a node by {type, key}, or a node, a text or a media item by {id}. direction says which edges to follow at each item: out (the default) for edges leaving it, in for edges arriving at it, both for either. edge_types keeps only edges of the named types. depth is how many steps to take (default 1, at most 3) and limit how many edges to return (default 50, at most 200); more of either is refused with limit_too_large. The reply lists the edges followed (item_id, type, from, to) and the items reached (item_id, type, a node's key or a text's path, version), each with depth: the step it was reached at, 1 for the starting item's own edges. An item is reached once, so a walk stops even where edges form a ring. When the limit stops the walk, partial is true and stopped_at names the step it stopped in; every step before it is complete. An edge type that is not declared is refused with type_not_found and the declared edge types. Read what a walk reached with node_read or text_read.",
+      "input_schema": {
+        "additionalProperties": false,
+        "description": "Walk from one item along current edges, breadth first, never reaching an item twice. An absent direction means out; an absent depth means 1 and more than 3 is refused; an absent limit means 50 edges and more than 200 is refused.",
+        "properties": {
+          "at_least": {
+            "description": "Log position. 0 is the empty log; every accepted write appends one record.",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "depth": {
+            "minimum": 1,
+            "type": "integer"
+          },
+          "direction": {
+            "description": "Which edges a walk follows from each item it reaches: the ones leaving it, the ones arriving at it, or both.",
+            "enum": [
+              "out",
+              "in",
+              "both"
+            ],
+            "type": "string"
+          },
+          "edge_types": {
+            "items": {
+              "description": "The name of a node type or an edge type in this space. `text` and `media` are the two built-in node types and cannot be declared.",
+              "maxLength": 128,
+              "minLength": 1,
+              "type": "string"
+            },
+            "maxItems": 64,
+            "minItems": 1,
+            "type": "array"
+          },
+          "from": {
+            "description": "How a call names a node or an edge end: by identifier, which reaches any current item (a node, an edge, a text or a media item), or by type and key, which reaches a node of a declared type.",
+            "oneOf": [
+              {
+                "additionalProperties": false,
+                "description": "An item named by the identifier the server minted for it.",
+                "properties": {
+                  "id": {
+                    "description": "Opaque identifier the server mints for an item.",
+                    "maxLength": 64,
+                    "minLength": 1,
+                    "type": "string"
+                  }
+                },
+                "required": [
+                  "id"
+                ],
+                "type": "object"
+              },
+              {
+                "additionalProperties": false,
+                "description": "A node named by its type and the caller's key.",
+                "properties": {
+                  "key": {
+                    "description": "The caller's own name for a node of a declared type. A type and a key together address at most one current node, the way a path addresses at most one current text or media item. At most 256 bytes of UTF-8.",
+                    "maxLength": 256,
+                    "minLength": 1,
+                    "type": "string"
+                  },
+                  "type": {
+                    "description": "The name of a node type or an edge type in this space. `text` and `media` are the two built-in node types and cannot be declared.",
+                    "maxLength": 128,
+                    "minLength": 1,
+                    "type": "string"
+                  }
+                },
+                "required": [
+                  "type",
+                  "key"
+                ],
+                "type": "object"
+              }
+            ]
+          },
+          "limit": {
+            "minimum": 1,
+            "type": "integer"
+          }
+        },
+        "required": [
+          "from"
+        ],
+        "type": "object"
+      },
+      "name": "graph_walk"
     },
     {
       "description": "Start here: what this store offers you now, with every tool on this face, the limits in force and whether each way of reading works. The reply names the service, you (tenant, subject and the verbs your token grants), the position it reflects, each tool with the first sentence of its description, the limits (text body, media and range bytes, citations per item, page sizes) and the nine access paths with a status each: ready answers and reflects every committed write; stale answers but may miss writes after its watermark; degraded refuses until repaired; unsupported has no provider installed and is refused with unsupported. If a tool listed here is not loaded in your session yet, search your tools for its bare name. It needs only the read verb and carries nothing that was stored.",

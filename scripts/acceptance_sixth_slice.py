@@ -177,14 +177,37 @@ def verdicts(output: str) -> str:
     )
 
 
+# The two things an earlier script may change, both lists the face grows by
+# adding. First, how many tools it expects the face to list.
+TOOL_COUNT = re.compile(r"len\((?:tools|listed|host_names)\) == \d+")
+# The list of access paths a script expects `describe` to give, in order.
+# Later runs add paths after the ones the start commit names.
+ACCESS_PATH_LIST = re.compile(r"^ACCESS_PATHS = \[\n((?:    \"[a-z_]+\",\n)+)\]\n", re.MULTILINE)
+
+
+def without_grown_lists(text: str) -> tuple[str, list[str]]:
+    """A script with the two things a later run may extend taken out: the
+    tool count, and the access paths. The paths are returned beside it."""
+    found = ACCESS_PATH_LIST.search(text)
+    paths = re.findall(r"[a-z_]+", found.group(1)) if found else []
+    return TOOL_COUNT.sub("", ACCESS_PATH_LIST.sub("", text)), paths
+
+
 def unchanged_since_start(script: str) -> bool:
-    """Whether a script is byte for byte the one the start commit holds."""
-    diff = subprocess.run(
-        ["git", "diff", "--quiet", "c71bfff", "--", f"scripts/{script}"],
+    """Whether a script is the one the start commit holds, byte for byte but
+    for the number of tools it expects the face to list and for access
+    paths added after the ones it listed then."""
+    then = subprocess.run(
+        ["git", "show", f"c71bfff:scripts/{script}"],
         cwd=REPO,
+        capture_output=True,
+        text=True,
         check=False,
     )
-    return diff.returncode == 0
+    now = (REPO / "scripts" / script).read_text(encoding="utf-8")
+    was, paths_then = without_grown_lists(then.stdout)
+    stands, paths_now = without_grown_lists(now)
+    return then.returncode == 0 and was == stands and paths_now[: len(paths_then)] == paths_then
 
 
 def earlier_scripts(host: pathlib.Path | None) -> tuple[bool, str]:
@@ -216,7 +239,8 @@ def earlier_scripts(host: pathlib.Path | None) -> tuple[bool, str]:
         return False, "; ".join(problems)
     segment = "with the host segment" if host is not None else "without the host segment"
     return True, (
-        f"five scripts unchanged since c71bfff, {segment}: {passes} PASS lines, the fifth "
+        "five scripts unchanged since c71bfff but for the tool count and added access paths, "
+        f"{segment}: {passes} PASS lines, the fifth "
         "exits 3 with C24 (a write through the host) and C26 NOT RUN, as on the start commit"
     )
 

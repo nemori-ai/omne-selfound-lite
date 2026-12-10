@@ -147,11 +147,14 @@
       "additionalProperties": false
     },
     "ItemDeleteRequest": {
-      "description": "Logically delete the item at a path. The deletion is the item's last version; earlier versions stay readable by item id and version.",
+      "description": "Logically delete one item: the text or media item at a path, or the node or edge an item_id names. Supply exactly one of path and item_id. The deletion is the item's last version; earlier versions stay readable by item id and version. An item that current edges still end at is refused with has_edges.",
       "type": "object",
       "properties": {
         "path": {
           "$ref": "common.schema.json#/$defs/Path"
+        },
+        "item_id": {
+          "$ref": "common.schema.json#/$defs/ItemId"
         },
         "based_on": {
           "$ref": "common.schema.json#/$defs/Version"
@@ -160,13 +163,10 @@
           "$ref": "common.schema.json#/$defs/OperationId"
         }
       },
-      "required": [
-        "path"
-      ],
       "additionalProperties": false
     },
     "VersionEntry": {
-      "description": "One version of an item: where in the log it was committed, how the item changed, the path it had then, and who changed it.",
+      "description": "One version of an item: where in the log it was committed, how the item changed, the path it had then, and who changed it. A text or a media item always has the path; a node or an edge has none.",
       "type": "object",
       "properties": {
         "version": {
@@ -201,7 +201,6 @@
         "version",
         "position",
         "change",
-        "path",
         "initiated_by",
         "intent",
         "occurred_at"
@@ -247,7 +246,9 @@
               "type": "string",
               "enum": [
                 "text",
-                "media"
+                "media",
+                "node",
+                "edge"
               ]
             },
             "entries": {

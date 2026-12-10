@@ -15,7 +15,7 @@
 use std::fs::OpenOptions;
 use std::path::Path as FsPath;
 
-use engram_contract::{Position, Receipt, TenantId};
+use engram_contract::{Position, TenantId};
 use engram_data::ports::{Lease, LogStore};
 use engram_data::record::LogRecord;
 use engram_data::seal::seal;
@@ -51,26 +51,24 @@ fn hand_over(log: &FileLog) {
 /// A valid record at `position` whose operation id names it, so a test can
 /// tell records apart without decoding effects.
 fn record(position: u64, padding: usize) -> LogRecord {
-    let mut record = LogRecord {
+    LogRecord {
         position,
         operation_id: Some(
             engram_contract::OperationId::try_from(format!("op-{position}")).unwrap(),
         ),
         fingerprint: "x".repeat(padding),
+        domain: "default".to_owned(),
+        schema_version: 0,
         batch: Vec::new(),
         attribution: Vec::new(),
         effects: Vec::new(),
-        receipt: Receipt {
-            position: Position::from(position),
-            operation_id: None,
-            item_id: engram_contract::ItemId::try_from("item").unwrap(),
-            version: engram_contract::Version::from(std::num::NonZeroU64::new(1).unwrap()),
-            warnings: Vec::new(),
-        },
-        checksum: String::new(),
-    };
-    record.checksum = record.computed_checksum();
-    record
+        receipt: engram_data::record::RecordedReceipt::item(
+            Position::from(position),
+            None,
+            engram_contract::ItemId::try_from("item").unwrap(),
+            engram_contract::Version::from(std::num::NonZeroU64::new(1).unwrap()),
+        ),
+    }
 }
 
 fn append(log: &FileLog, count: u64) {
@@ -243,7 +241,12 @@ fn scanned(dir: &FsPath, from: u64, limit: usize) -> Vec<u64> {
     std::fs::read_to_string(log_file(dir))
         .unwrap()
         .lines()
-        .map(|line| serde_json::from_str::<LogRecord>(line).unwrap().position)
+        .map(|line| {
+            engram_data::seal::SealedRecord::from_line(line.as_bytes().to_vec())
+                .unwrap()
+                .position()
+                .0
+        })
         .filter(|position| *position >= from)
         .take(limit)
         .collect()
@@ -334,7 +337,7 @@ fn an_append_drops_a_torn_line_before_it_lands() {
     let third = seal(&record(3, 0));
     wait(log.append(&tenant(), &lease(&log), head, std::slice::from_ref(&third))).unwrap();
     let mut expected = whole;
-    expected.extend_from_slice(third.bytes());
+    expected.extend_from_slice(&third.line());
     expected.push(b'\n');
     assert_eq!(std::fs::read(log_file(dir.path())).unwrap(), expected);
     assert_eq!(positions(&FileLog::new(dir.path()), 1, 10), [1, 2, 3]);
@@ -419,41 +422,70 @@ fn a_group_lands_whole_or_not_at_all() {
     assert_eq!(positions(&FileLog::new(dir.path()), 1, 10), [1, 2, 3, 4, 5]);
 }
 
-/// The file log keeps format-1 records, one to a line, and says so: a
-/// record of another format, or one whose bytes hold a newline, is refused
-/// and leaves the log as it was. Writing whatever bytes it is handed turns
-/// this red.
+/// The file log keeps one record to a line, and says so: a record whose
+/// bytes hold a line break is refused, whatever its format, and leaves the
+/// log as it was. Writing whatever bytes it is handed turns this red.
 #[test]
-fn a_record_that_is_not_one_line_of_format_one_is_refused() {
+fn a_record_that_does_not_fit_on_one_line_is_refused() {
     use engram_data::ports::LogError;
     use engram_data::seal::SealedRecord;
     let dir = tempfile::tempdir().unwrap();
     let log = FileLog::new(dir.path());
     append(&log, 2);
     let good = seal(&record(3, 0));
-    let other_format = SealedRecord::restore(
-        2,
-        good.position().clone(),
-        good.operation().cloned(),
-        good.bytes().to_vec(),
-        good.checksum(),
-    );
-    let mut broken = good.bytes().to_vec();
-    broken.insert(5, b'\n');
-    let two_lines = SealedRecord::restore(
-        1,
-        good.position().clone(),
-        good.operation().cloned(),
-        broken,
-        good.checksum(),
-    );
-    for refused in [other_format, two_lines] {
-        let answer = wait(log.append(&tenant(), &lease(&log), Position::from(2), &[refused]));
+    for format in [1, good.format()] {
+        let mut broken = good.bytes().to_vec();
+        broken.insert(5, b'\n');
+        let two_lines = SealedRecord::restore(
+            format,
+            good.position().clone(),
+            good.operation().cloned(),
+            broken,
+            good.checksum(),
+        );
+        let answer = wait(log.append(&tenant(), &lease(&log), Position::from(2), &[two_lines]));
         assert!(matches!(answer, Err(LogError::Corrupt(_))), "{answer:?}");
     }
     assert_every_window(&log, 2);
     append(&log, 1);
     assert_every_window(&log, 3);
+}
+
+/// A log the earlier releases wrote goes on under this program: the lines
+/// that were there stay as they are, byte for byte, the new record lands
+/// after them as a line with a header, and a read gives back both kinds,
+/// each passing the check its own format has. Rewriting the old lines, or
+/// reading a new line as an old one, turns this red.
+#[test]
+fn old_lines_followed_by_new_ones_read_back_each_by_its_own_check() {
+    const OLD: &str = include_str!("../../engram-data/tests/fixtures/third-slice-log.jsonl");
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::create_dir_all(log_file(dir.path()).parent().unwrap()).unwrap();
+    std::fs::write(log_file(dir.path()), OLD).unwrap();
+
+    let log = FileLog::new(dir.path());
+    let lease = lease(&log);
+    let head = wait(log.head(&tenant())).unwrap();
+    assert_eq!(head.0, 8, "the earlier release left eight records");
+    wait(log.append(&tenant(), &lease, head, &[seal(&record(9, 0))])).unwrap();
+
+    let written = std::fs::read_to_string(log_file(dir.path())).unwrap();
+    assert!(written.starts_with(OLD), "the old lines were rewritten");
+    let added = &written[OLD.len()..];
+    assert!(
+        added.starts_with("{\"format\":2,\"position\":9,"),
+        "{added}"
+    );
+    assert_eq!(added.matches('\n').count(), 1, "one record, one line");
+
+    let back = wait(FileLog::new(dir.path()).read(&tenant(), Position::from(1), 20)).unwrap();
+    let formats: Vec<u32> = back.iter().map(engram_data::SealedRecord::format).collect();
+    assert_eq!(formats, [1, 1, 1, 1, 1, 1, 1, 1, 2]);
+    for (stored, position) in back.iter().zip(1u64..) {
+        let record = stored.open().unwrap();
+        assert_eq!(record.position, position);
+        assert_eq!(record.domain, "default");
+    }
 }
 
 /// A log file that is there and cannot be read is an error, not an empty

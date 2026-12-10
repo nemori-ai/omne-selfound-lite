@@ -157,6 +157,11 @@ fn collect_ops(record: &crate::record::LogRecord, ops: &mut Vec<IndexOp>) {
                 });
                 continue;
             }
+            // A declaration, a node and an edge have no text to find.
+            RecordedEffect::PutType { .. }
+            | RecordedEffect::PutKeyedNode { .. }
+            | RecordedEffect::PutEdge { .. }
+            | RecordedEffect::DeleteStructure { .. } => continue,
         };
         let RecordedValue::Text { body, derivations } = value else {
             continue;

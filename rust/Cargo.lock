@@ -705,6 +705,8 @@ version = "0.1.0"
 dependencies = [
  "engram-contract",
  "engram-data",
+ "engram-kernel",
+ "serde_json",
  "tokio",
 ]
 
@@ -758,6 +760,8 @@ name = "engram-kernel"
 version = "0.1.0"
 dependencies = [
  "engram-contract",
+ "serde",
+ "serde_json",
 ]
 
 [[package]]
@@ -811,6 +815,7 @@ version = "0.1.0"
 dependencies = [
  "axum",
  "engram-boundary",
+ "engram-conformance",
  "engram-contract",
  "engram-data",
  "engram-index-tantivy",

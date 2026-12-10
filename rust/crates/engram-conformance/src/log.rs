@@ -20,7 +20,7 @@
 
 use std::time::Duration;
 
-use engram_contract::{ItemId, OperationId, Position, Receipt, TenantId, Version};
+use engram_contract::{ItemId, OperationId, Position, TenantId, Version};
 use engram_data::ports::{Lease, LogError, LogStore};
 use engram_data::record::LogRecord;
 use engram_data::seal::{SealedRecord, seal};
@@ -36,23 +36,22 @@ fn operation(name: &str) -> OperationId {
 /// A record at `position`, valid as the log sees one, carrying `operation`
 /// and `padding` bytes that make records differ in length.
 fn record(position: u64, operation_id: Option<&str>, padding: usize) -> SealedRecord {
-    let mut record = LogRecord {
+    let record = LogRecord {
         position,
         operation_id: operation_id.map(operation),
         fingerprint: "x".repeat(padding),
+        domain: "default".to_owned(),
+        schema_version: 0,
         batch: Vec::new(),
         attribution: Vec::new(),
         effects: Vec::new(),
-        receipt: Receipt {
-            position: Position::from(position),
-            operation_id: None,
-            item_id: ItemId::try_from("item").unwrap(),
-            version: Version::from(std::num::NonZeroU64::new(1).unwrap()),
-            warnings: Vec::new(),
-        },
-        checksum: String::new(),
+        receipt: engram_data::record::RecordedReceipt::item(
+            Position::from(position),
+            None,
+            ItemId::try_from("item").unwrap(),
+            Version::from(std::num::NonZeroU64::new(1).unwrap()),
+        ),
     };
-    record.checksum = record.computed_checksum();
     seal(&record)
 }
 

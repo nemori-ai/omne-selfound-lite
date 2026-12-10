@@ -71,7 +71,16 @@
         "not_writer",
         "writer_busy",
         "upload_not_found",
-        "upload_incomplete"
+        "upload_incomplete",
+        "type_not_found",
+        "type_conflict",
+        "evolution_not_relaxing",
+        "field_undeclared",
+        "field_type",
+        "field_missing",
+        "endpoint_not_found",
+        "endpoint_type",
+        "has_edges"
       ]
     },
     "Origin": {
@@ -89,13 +98,25 @@
       "required": ["code", "message"],
       "additionalProperties": false
     },
+    "ElementRef": {
+      "description": "One element of a graph write: which of the call's two lists it is in and its place in that list, counted from 0.",
+      "type": "object",
+      "properties": {
+        "list": { "type": "string", "enum": ["nodes", "edges"] },
+        "index": { "type": "integer", "minimum": 0 }
+      },
+      "required": ["list", "index"],
+      "additionalProperties": false
+    },
     "Violation": {
-      "description": "A named reason a mutation was rejected.",
+      "description": "A named reason a mutation was rejected. element says which element of a graph write the reason is about. details carries what a caller needs to put it right, such as the names that would have been accepted.",
       "type": "object",
       "properties": {
         "code": { "$ref": "#/$defs/ErrorCode" },
         "message": { "type": "string" },
-        "path": { "$ref": "#/$defs/Path" }
+        "path": { "$ref": "#/$defs/Path" },
+        "element": { "$ref": "#/$defs/ElementRef" },
+        "details": { "type": "object", "additionalProperties": { "type": "string" } }
       },
       "required": ["code", "message"],
       "additionalProperties": false

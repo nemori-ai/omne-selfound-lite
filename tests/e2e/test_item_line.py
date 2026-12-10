@@ -10,7 +10,7 @@ import hashlib
 import json
 
 import pytest
-from support import Daemon, Mcp, build_binary
+from support import Daemon, Mcp, build_binary, last_log_record, log_line, split_log_line
 from test_media_line import content_call, digest_of, put_bytes
 
 
@@ -376,8 +376,9 @@ def test_history_needs_only_a_read_grant(daemon):
 
 
 def _checksum(record: dict) -> str:
-    """The record checksum as the daemon computes it: SHA-256 over the compact
-    JSON of the record with an empty checksum, fields in their stored order."""
+    """The checksum a format 1 record carries inside itself: SHA-256 over the
+    compact JSON of the record with an empty checksum, fields in their stored
+    order. The crafted-record tests below write such records."""
     copy = dict(record, checksum="")
     text = json.dumps(copy, ensure_ascii=False, separators=(",", ":"))
     return hashlib.sha256(text.encode()).hexdigest()
@@ -397,34 +398,37 @@ def test_a_past_value_that_cannot_be_vouched_for_is_refused(daemon, client, tmp_
     address = {"item_id": receipt["item_id"], "version": 1}
     log = tmp_path / "tenant-a" / "log.jsonl"
     lines = log.read_text().splitlines()
-    first = json.loads(lines[0])
-    assert _checksum(first) == first["checksum"], "the test must reproduce the checksum"
+    header, text = split_log_line(lines[0])
+    assert log_line(header, text, resum=True) == lines[0], "the test must reproduce the line"
 
-    def with_first_record(record: dict) -> None:
-        log.write_text(
-            "\n".join([json.dumps(record, ensure_ascii=False, separators=(",", ":")), *lines[1:]])
-            + "\n"
-        )
+    def compact(record: dict) -> str:
+        return json.dumps(record, ensure_ascii=False, separators=(",", ":"))
+
+    def with_first_line(line: str) -> None:
+        log.write_text("\n".join([line, *lines[1:]]) + "\n")
 
     def restore() -> None:
         log.write_text("\n".join(lines) + "\n")
 
-    tampered = json.loads(lines[0])
-    tampered["effects"][0]["value"]["body"] = "a body that was never written"
-    other_item = json.loads(lines[0])
-    other_item["effects"][0]["item_id"] = "another-item"
-    other_item["checksum"] = _checksum(other_item)
-    moved_on = json.loads(lines[0])
-    moved_on["position"] = 2
-    # Only the position is wrong: a broken checksum would hide the position check.
-    moved_on["checksum"] = _checksum(moved_on)
+    # The record's bytes changed and the checksum beside them left alone.
+    changed = json.loads(text)
+    changed["effects"][0]["value"]["body"] = "a body that was never written"
+    tampered = log_line(header, compact(changed), resum=False)
+    # The next two keep a valid checksum: a broken one would hide the check
+    # each of them is there to show.
+    elsewhere = json.loads(text)
+    elsewhere["effects"][0]["item_id"] = "another-item"
+    other_item = log_line(header, compact(elsewhere), resum=True)
+    later = json.loads(text)
+    later["position"] = 2
+    moved_on = log_line(dict(header, position=2), compact(later), resum=True)
 
     for damage, record in (
         ("checksum", tampered),
         ("no such item in the record", other_item),
         ("position", moved_on),
     ):
-        with_first_record(record)
+        with_first_line(record)
         assert error_code(client, "text_read", address) == "maintenance", damage
         # The current version is served from the materialized state.
         current = client.call("text_read", {"item_id": receipt["item_id"]})
@@ -663,31 +667,41 @@ def test_media_tombstones_answer_by_kind_and_keep_their_bytes(tmp_path):
 
 
 def _last_record(tmp_path) -> dict:
-    lines = (tmp_path / "tenant-a" / "log.jsonl").read_text().splitlines()
-    return json.loads(lines[-1])
+    return last_log_record(tmp_path)
 
 
 @pytest.mark.data_files
 def test_the_tools_write_the_spelling_the_log_tests_assume(client, tmp_path):
-    """The records item_move and item_delete append have exactly the shape
-    the crafted-record tests write, field for field."""
+    """The line a write leaves: a header with the checksum of the record's
+    bytes, and a record that names its domain and schema version. Its
+    effects have exactly the shape the crafted-record tests write, field for
+    field."""
     receipt = write(client, "a.md", "body")
     moved = client.call("item_move", {"from": "a.md", "to": "b.md"})
     assert moved["outcome"] == "applied", moved
+    line = (tmp_path / "tenant-a" / "log.jsonl").read_text().splitlines()[-1]
+    header, text = split_log_line(line)
+    assert list(header) == ["format", "position", "operation_id", "checksum"]
+    assert (header["format"], header["position"], header["operation_id"]) == (2, 2, None)
+    assert header["checksum"] == "sha256:" + hashlib.sha256(text.encode()).hexdigest()
     record = _last_record(tmp_path)
-    assert list(record) == [
-        "position",
-        "operation_id",
-        "fingerprint",
-        "batch",
+    assert sorted(record) == [
         "attribution",
+        "batch",
+        "domain",
         "effects",
+        "fingerprint",
+        "operation_id",
+        "position",
         "receipt",
-        "checksum",
+        "schema_version",
     ]
-    assert record["batch"][0]["kind"] == "item_move"
-    assert record["batch"][0]["path"] == "a.md"
-    assert record["batch"][0]["payload"] == {"form": "move", "to": "b.md"}
+    assert (record["position"], record["domain"], record["schema_version"]) == (2, "default", 0)
+    asked = record["batch"][0]
+    assert asked["kind"] == "item_move"
+    assert asked["target"]["by"] == "path"
+    assert asked["target"]["path"] == "a.md"
+    assert asked["payload"] == {"form": "move", "to": "b.md"}
     assert record["effects"] == [
         {
             "op": "put_node",
@@ -698,7 +712,6 @@ def test_the_tools_write_the_spelling_the_log_tests_assume(client, tmp_path):
         }
     ]
     assert record["attribution"][0]["intent"] == "tool:item_move"
-    assert _checksum(record) == record["checksum"]
 
     deleted = client.call("item_delete", {"path": "b.md"})
     assert deleted["outcome"] == "applied", deleted
@@ -708,7 +721,9 @@ def test_the_tools_write_the_spelling_the_log_tests_assume(client, tmp_path):
     assert record["effects"] == [
         {"op": "delete_node", "item_id": receipt["item_id"], "path": "b.md", "version": 3}
     ]
-    assert record["receipt"]["version"] == 3
+    assert record["receipt"]["settled"] == [
+        {"as": "item", "item_id": receipt["item_id"], "version": 3}
+    ]
 
 
 @pytest.mark.data_files

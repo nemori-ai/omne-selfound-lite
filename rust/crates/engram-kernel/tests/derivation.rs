@@ -28,10 +28,15 @@ use std::num::NonZeroU64;
 
 use engram_contract::{Digest, ErrorCode, ItemId, Path, Version};
 use engram_kernel::{
-    ActiveModel, AtomicOp, Attribution, Batch, ByteSpan, Citation, CitationClaim, Derivation,
-    DerivationClaim, Envelope, History, ItemValue, ItemView, Limits, MutationKind, Need, NodeValue,
-    Payload, Policy, RangeUnit, SourceRange, Step, Supplied, Verdict, Violation, start,
+    ActiveModel, AtomicOp, Attribution, Batch, ByteSpan, Citation, Derivation, Envelope, History,
+    ItemValue, ItemView, Limits, Need, NodeValue, Policy, RangeUnit, SourceRange, Step, Supplied,
+    Target, Verdict, Violation, start,
 };
+use serde_json::{Value, json};
+
+/// A citation and a claim as a request carries them: data.
+type CitationClaim = Value;
+type DerivationClaim = Value;
 
 fn model(sources_per_item: u64) -> ActiveModel {
     ActiveModel {
@@ -69,41 +74,45 @@ fn range(unit: RangeUnit, start: u64, end: u64) -> SourceRange {
 }
 
 fn cite(item: &str, at_version: u64) -> CitationClaim {
-    CitationClaim {
-        item_id: id(item),
-        version: version(at_version),
-        range: None,
-        at: None,
-    }
+    json!({"item_id": item, "version": at_version, "range": null, "at": null})
 }
 
 fn cite_range(item: &str, at_version: u64, source: SourceRange) -> CitationClaim {
-    CitationClaim {
-        range: Some(source),
-        ..cite(item, at_version)
-    }
+    let unit = match source.unit() {
+        RangeUnit::Bytes => "bytes",
+        RangeUnit::Ms => "ms",
+        RangeUnit::Pages => "pages",
+    };
+    let mut cited = cite(item, at_version);
+    cited["range"] = json!({"unit": unit, "start": source.start(), "end": source.end()});
+    cited
 }
 
 fn cite_at(item: &str, at_version: u64, at: ByteSpan) -> CitationClaim {
-    CitationClaim {
-        at: Some(at),
-        ..cite(item, at_version)
-    }
+    let mut cited = cite(item, at_version);
+    cited["at"] = json!({"start": at.start(), "end": at.end()});
+    cited
 }
 
 fn claim(sources: Vec<CitationClaim>) -> DerivationClaim {
-    DerivationClaim {
-        kind: "transcript".to_owned(),
-        processor: "agent-a".to_owned(),
-        sources,
-    }
+    json!({"kind": "transcript", "processor": "agent-a", "sources": Value::Array(sources)})
 }
 
-fn envelope(kind: MutationKind, at: &str, payload: Payload) -> Envelope {
+fn envelope(
+    kind: &str,
+    at: &str,
+    mut payload: Value,
+    derivation: Option<DerivationClaim>,
+) -> Envelope {
+    if let Some(derivation) = derivation {
+        payload["derivation"] = derivation;
+    }
     Envelope {
-        kind,
-        item_id: id(&format!("minted-for-{at}")),
-        path: path(at),
+        kind: kind.to_owned(),
+        target: Target::Path {
+            path: path(at),
+            item_id: id(&format!("minted-for-{at}")),
+        },
         payload,
         based_on: None,
         attribution: Attribution {
@@ -117,23 +126,19 @@ fn envelope(kind: MutationKind, at: &str, payload: Payload) -> Envelope {
 
 fn write(at: &str, body: &str, derivation: Option<DerivationClaim>) -> Envelope {
     envelope(
-        MutationKind::TextPut,
+        "text_put",
         at,
-        Payload::Text {
-            body: body.to_owned(),
-            derivation,
-        },
+        json!({"form": "text", "body": body}),
+        derivation,
     )
 }
 
 fn append(at: &str, addition: &str, derivation: Option<DerivationClaim>) -> Envelope {
     envelope(
-        MutationKind::TextAppend,
+        "text_append",
         at,
-        Payload::TextAppend {
-            addition: addition.to_owned(),
-            derivation,
-        },
+        json!({"form": "text_append", "addition": addition}),
+        derivation,
     )
 }
 
@@ -251,6 +256,7 @@ fn run(limit: u64, envelopes: Vec<Envelope>, world: &World) -> Run {
                             }
                         }
                     }
+                    other => panic!("a text write needs a path or a cited version: {other:?}"),
                 };
                 step = session.step(supplied);
             }
@@ -283,9 +289,9 @@ fn written(verdict: Verdict) -> (String, Vec<Derivation>) {
     match effects.into_iter().next().unwrap() {
         AtomicOp::PutNode(node) => match node.value {
             NodeValue::Text { body, derivations } => (body, derivations),
-            other @ NodeValue::Media { .. } => panic!("expected text, got {other:?}"),
+            other => panic!("expected text, got {other:?}"),
         },
-        other @ AtomicOp::DeleteNode { .. } => panic!("expected a put, got {other:?}"),
+        other => panic!("expected a put, got {other:?}"),
     }
 }
 
@@ -814,9 +820,10 @@ fn a_move_carries_the_provenance_unchanged() {
     let kept = vec![stored("summary", "t", span(0, 2))];
     let world = sources().at("d.md", text("d", 1, "abc", kept.clone()));
     let mover = envelope(
-        MutationKind::ItemMove,
+        "item_move",
         "d.md",
-        Payload::Move { to: path("e.md") },
+        json!({"form": "move", "to": "e.md"}),
+        None,
     );
     let (_, derivations) = written(run(8, vec![mover], &world).verdict);
     assert_eq!(derivations, kept);

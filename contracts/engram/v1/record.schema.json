@@ -1,0 +1,494 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://omne.selfound/contracts/engram/v1/record.schema.json",
+  "$defs": {
+    "LogRecord": {
+      "description": "A log record of format 2: one accepted batch. It names the domain the batch was judged in and the schema version it was judged against; the checksum over its bytes is kept beside the bytes, not inside them.",
+      "type": "object",
+      "properties": {
+        "position": { "type": "integer", "minimum": 0 },
+        "operation_id": {
+          "oneOf": [{ "$ref": "common.schema.json#/$defs/OperationId" }, { "type": "null" }]
+        },
+        "fingerprint": { "type": "string" },
+        "domain": { "type": "string" },
+        "schema_version": { "type": "integer", "minimum": 0 },
+        "batch": {
+          "type": "array",
+          "items": { "$ref": "#/$defs/CanonicalEnvelope" }
+        },
+        "attribution": {
+          "type": "array",
+          "items": { "$ref": "#/$defs/AttributionRecord" }
+        },
+        "effects": {
+          "type": "array",
+          "items": { "$ref": "#/$defs/RecordedEffect" }
+        },
+        "receipt": { "$ref": "#/$defs/RecordedReceipt" }
+      },
+      "required": [
+        "position",
+        "operation_id",
+        "fingerprint",
+        "domain",
+        "schema_version",
+        "batch",
+        "attribution",
+        "effects",
+        "receipt"
+      ]
+    },
+    "CanonicalEnvelope": {
+      "description": "One envelope of a batch as it was asked, without attribution: the kind by its registered name, what it addresses, the payload as the data it was, and the version it was based on.",
+      "type": "object",
+      "properties": {
+        "kind": { "type": "string" },
+        "target": { "$ref": "#/$defs/RecordedTarget" },
+        "payload": {},
+        "based_on": {
+          "oneOf": [{ "$ref": "common.schema.json#/$defs/Version" }, { "type": "null" }]
+        }
+      },
+      "required": ["kind", "target", "payload", "based_on"]
+    },
+    "RecordedTarget": {
+      "description": "What an envelope addressed. A path target also names the identifier the item has, or would have taken had the write created it.",
+      "oneOf": [
+        {
+          "type": "object",
+          "properties": {
+            "by": { "const": "path" },
+            "path": { "$ref": "common.schema.json#/$defs/Path" },
+            "item_id": { "$ref": "common.schema.json#/$defs/ItemId" }
+          },
+          "required": ["by", "path", "item_id"]
+        },
+        {
+          "type": "object",
+          "properties": {
+            "by": { "const": "type" },
+            "name": { "type": "string" }
+          },
+          "required": ["by", "name"]
+        },
+        {
+          "type": "object",
+          "properties": {
+            "by": { "const": "key" },
+            "type": { "type": "string" },
+            "key": { "type": "string" },
+            "item_id": { "$ref": "common.schema.json#/$defs/ItemId" }
+          },
+          "required": ["by", "type", "key", "item_id"]
+        },
+        {
+          "type": "object",
+          "properties": {
+            "by": { "const": "ends" },
+            "type": { "type": "string" },
+            "from": { "$ref": "#/$defs/RecordedRef" },
+            "to": { "$ref": "#/$defs/RecordedRef" },
+            "item_id": { "$ref": "common.schema.json#/$defs/ItemId" }
+          },
+          "required": ["by", "type", "from", "to", "item_id"]
+        },
+        {
+          "type": "object",
+          "properties": {
+            "by": { "const": "item" },
+            "item_id": { "$ref": "common.schema.json#/$defs/ItemId" }
+          },
+          "required": ["by", "item_id"]
+        }
+      ]
+    },
+    "RecordedItemRef": {
+      "description": "An end of an edge named by the identifier of an item.",
+      "type": "object",
+      "properties": {
+        "id": { "$ref": "common.schema.json#/$defs/ItemId" }
+      },
+      "required": ["id"]
+    },
+    "RecordedKeyRef": {
+      "description": "An end of an edge named by a node's type and key.",
+      "type": "object",
+      "properties": {
+        "type": { "type": "string" },
+        "key": { "type": "string" }
+      },
+      "required": ["type", "key"]
+    },
+    "RecordedRef": {
+      "description": "How an envelope named an end of an edge.",
+      "oneOf": [{ "$ref": "#/$defs/RecordedItemRef" }, { "$ref": "#/$defs/RecordedKeyRef" }]
+    },
+    "RecordedFieldValue": {
+      "description": "The value of one field of a node or an edge, under the field's number, with the value type it was declared as.",
+      "oneOf": [
+        {
+          "type": "object",
+          "properties": {
+            "field": { "type": "integer", "minimum": 0 },
+            "type": { "const": "text" },
+            "value": { "type": "string" }
+          },
+          "required": ["field", "type", "value"]
+        },
+        {
+          "type": "object",
+          "properties": {
+            "field": { "type": "integer", "minimum": 0 },
+            "type": { "const": "integer" },
+            "value": { "type": "integer" }
+          },
+          "required": ["field", "type", "value"]
+        },
+        {
+          "type": "object",
+          "properties": {
+            "field": { "type": "integer", "minimum": 0 },
+            "type": { "const": "number" },
+            "value": { "type": "number" }
+          },
+          "required": ["field", "type", "value"]
+        },
+        {
+          "type": "object",
+          "properties": {
+            "field": { "type": "integer", "minimum": 0 },
+            "type": { "const": "boolean" },
+            "value": { "type": "boolean" }
+          },
+          "required": ["field", "type", "value"]
+        },
+        {
+          "type": "object",
+          "properties": {
+            "field": { "type": "integer", "minimum": 0 },
+            "type": { "const": "time" },
+            "value": { "type": "string" }
+          },
+          "required": ["field", "type", "value"]
+        }
+      ]
+    },
+    "RecordedSettled": {
+      "description": "What one envelope of an accepted batch came to: an item at the version it now has, or a type as it stands, at the schema version it stands at. An envelope that found its request already standing is settled too, at the version that stood.",
+      "oneOf": [
+        {
+          "type": "object",
+          "properties": {
+            "as": { "const": "item" },
+            "item_id": { "$ref": "common.schema.json#/$defs/ItemId" },
+            "version": { "$ref": "common.schema.json#/$defs/Version" }
+          },
+          "required": ["as", "item_id", "version"]
+        },
+        {
+          "type": "object",
+          "properties": {
+            "as": { "const": "type" },
+            "name": { "type": "string" },
+            "schema_version": { "type": "integer", "minimum": 0 },
+            "type": { "$ref": "#/$defs/RecordedType" }
+          },
+          "required": ["as", "name", "schema_version", "type"]
+        }
+      ]
+    },
+    "RecordedReceipt": {
+      "description": "What an accepted batch returned: where it sits in the log, the operation id it was asked under, and what each of its envelopes came to, in the order asked. Each tool's own receipt is read off this one.",
+      "type": "object",
+      "properties": {
+        "position": { "$ref": "common.schema.json#/$defs/Position" },
+        "operation_id": {
+          "oneOf": [{ "$ref": "common.schema.json#/$defs/OperationId" }, { "type": "null" }]
+        },
+        "settled": {
+          "type": "array",
+          "items": { "$ref": "#/$defs/RecordedSettled" }
+        },
+        "warnings": {
+          "type": "array",
+          "items": { "$ref": "common.schema.json#/$defs/Warning" }
+        }
+      },
+      "required": ["position", "operation_id", "settled", "warnings"]
+    },
+    "RecordedFieldType": {
+      "description": "The value type of a declared field.",
+      "type": "string",
+      "enum": ["text", "integer", "number", "boolean", "time"]
+    },
+    "RecordedField": {
+      "description": "One field of a declared type, under the number it was given.",
+      "type": "object",
+      "properties": {
+        "number": { "type": "integer", "minimum": 0 },
+        "name": { "type": "string" },
+        "value": { "$ref": "#/$defs/RecordedFieldType" },
+        "required": { "type": "boolean" }
+      },
+      "required": ["number", "name", "value", "required"]
+    },
+    "RecordedTypeKind": {
+      "description": "Whether a declared type is a node type or an edge type.",
+      "type": "string",
+      "enum": ["node", "edge"]
+    },
+    "RecordedType": {
+      "description": "A declared type as it stands: its number, kind, name and fields, and for an edge type the numbers of the node types its ends may have.",
+      "type": "object",
+      "properties": {
+        "number": { "type": "integer", "minimum": 0 },
+        "kind": { "$ref": "#/$defs/RecordedTypeKind" },
+        "name": { "type": "string" },
+        "fields": {
+          "type": "array",
+          "items": { "$ref": "#/$defs/RecordedField" }
+        },
+        "from": {
+          "type": "array",
+          "items": { "type": "integer", "minimum": 0 }
+        },
+        "to": {
+          "type": "array",
+          "items": { "type": "integer", "minimum": 0 }
+        }
+      },
+      "required": ["number", "kind", "name", "fields", "from", "to"]
+    },
+    "RecordedSpan": {
+      "description": "A closed byte interval.",
+      "type": "object",
+      "properties": {
+        "start": { "type": "integer", "minimum": 0 },
+        "end": { "type": "integer", "minimum": 0 }
+      },
+      "required": ["start", "end"]
+    },
+    "RecordedUnit": {
+      "description": "The unit a source range is counted in.",
+      "type": "string",
+      "enum": ["bytes", "ms", "pages"]
+    },
+    "RecordedRange": {
+      "description": "A closed interval of a source, counted in a unit.",
+      "type": "object",
+      "properties": {
+        "unit": { "$ref": "#/$defs/RecordedUnit" },
+        "start": { "type": "integer", "minimum": 0 },
+        "end": { "type": "integer", "minimum": 0 }
+      },
+      "required": ["unit", "start", "end"]
+    },
+    "RecordedCitation": {
+      "description": "One cited source: an item at one version, optionally a range of it, and the part of the citing value it supports.",
+      "type": "object",
+      "properties": {
+        "item_id": { "$ref": "common.schema.json#/$defs/ItemId" },
+        "version": { "$ref": "common.schema.json#/$defs/Version" },
+        "range": {
+          "oneOf": [{ "$ref": "#/$defs/RecordedRange" }, { "type": "null" }]
+        },
+        "at": {
+          "oneOf": [{ "$ref": "#/$defs/RecordedSpan" }, { "type": "null" }]
+        }
+      },
+      "required": ["item_id", "version", "range", "at"]
+    },
+    "RecordedDerivation": {
+      "description": "Provenance as the log keeps it on a value. span is the part of a text body it covers; each at is relative to the whole body.",
+      "type": "object",
+      "properties": {
+        "kind": { "type": "string" },
+        "processor": { "type": "string" },
+        "span": {
+          "oneOf": [{ "$ref": "#/$defs/RecordedSpan" }, { "type": "null" }]
+        },
+        "citations": {
+          "type": "array",
+          "items": { "$ref": "#/$defs/RecordedCitation" }
+        }
+      },
+      "required": ["kind", "processor", "span", "citations"]
+    },
+    "AttributionRecord": {
+      "description": "Who asked for an envelope and why, as recorded. It never enters a fingerprint.",
+      "type": "object",
+      "properties": {
+        "initiated_by": { "type": "string" },
+        "intent": { "type": "string" },
+        "occurred_at": { "type": "string" },
+        "parent_tx": { "type": ["string", "null"] }
+      },
+      "required": ["initiated_by", "intent", "occurred_at", "parent_tx"]
+    },
+    "RecordedValue": {
+      "description": "The value a put leaves on an item. A text that is not derived writes no derivations.",
+      "oneOf": [
+        {
+          "type": "object",
+          "properties": {
+            "kind": { "const": "text" },
+            "body": { "type": "string" },
+            "derivations": {
+              "type": "array",
+              "items": { "$ref": "#/$defs/RecordedDerivation" }
+            }
+          },
+          "required": ["kind", "body"]
+        },
+        {
+          "type": "object",
+          "properties": {
+            "kind": { "const": "media" },
+            "media_type": { "type": "string" },
+            "size": { "type": "integer", "minimum": 0 },
+            "digest": { "type": "string" },
+            "title": { "type": ["string", "null"] }
+          },
+          "required": ["kind", "media_type", "size", "digest", "title"]
+        }
+      ]
+    },
+    "RecordedEffect": {
+      "description": "One effect of an accepted batch. A put writes a whole item; a move is a put that gives an item another path. A delete leaves the item's tombstone version and names the path it had. A type put leaves a declared type as it stands, with the schema version and the counters after it. A keyed node put and an edge put write a whole node or edge of a declared type, by the numbers of the type and of its fields; a structure delete leaves the tombstone version of a node or an edge.",
+      "oneOf": [
+        {
+          "type": "object",
+          "properties": {
+            "op": { "const": "put_node" },
+            "item_id": { "$ref": "common.schema.json#/$defs/ItemId" },
+            "path": { "$ref": "common.schema.json#/$defs/Path" },
+            "version": { "$ref": "common.schema.json#/$defs/Version" },
+            "value": { "$ref": "#/$defs/RecordedValue" }
+          },
+          "required": ["op", "item_id", "path", "version", "value"]
+        },
+        {
+          "type": "object",
+          "properties": {
+            "op": { "const": "delete_node" },
+            "item_id": { "$ref": "common.schema.json#/$defs/ItemId" },
+            "path": { "$ref": "common.schema.json#/$defs/Path" },
+            "version": { "$ref": "common.schema.json#/$defs/Version" }
+          },
+          "required": ["op", "item_id", "path", "version"]
+        },
+        {
+          "type": "object",
+          "properties": {
+            "op": { "const": "put_type" },
+            "type": { "$ref": "#/$defs/RecordedType" },
+            "schema_version": { "type": "integer", "minimum": 0 },
+            "next_type": { "type": "integer", "minimum": 0 },
+            "next_field": { "type": "integer", "minimum": 0 }
+          },
+          "required": ["op", "type", "schema_version", "next_type", "next_field"]
+        },
+        {
+          "type": "object",
+          "properties": {
+            "op": { "const": "put_keyed_node" },
+            "item_id": { "$ref": "common.schema.json#/$defs/ItemId" },
+            "type": { "type": "integer", "minimum": 0 },
+            "key": { "type": "string" },
+            "version": { "$ref": "common.schema.json#/$defs/Version" },
+            "schema_version": { "type": "integer", "minimum": 0 },
+            "fields": {
+              "type": "array",
+              "items": { "$ref": "#/$defs/RecordedFieldValue" }
+            },
+            "derivations": {
+              "type": "array",
+              "items": { "$ref": "#/$defs/RecordedDerivation" }
+            }
+          },
+          "required": ["op", "item_id", "type", "key", "version", "schema_version", "fields"]
+        },
+        {
+          "type": "object",
+          "properties": {
+            "op": { "const": "put_edge" },
+            "item_id": { "$ref": "common.schema.json#/$defs/ItemId" },
+            "type": { "type": "integer", "minimum": 0 },
+            "from": { "$ref": "common.schema.json#/$defs/ItemId" },
+            "to": { "$ref": "common.schema.json#/$defs/ItemId" },
+            "version": { "$ref": "common.schema.json#/$defs/Version" },
+            "schema_version": { "type": "integer", "minimum": 0 },
+            "fields": {
+              "type": "array",
+              "items": { "$ref": "#/$defs/RecordedFieldValue" }
+            },
+            "derivations": {
+              "type": "array",
+              "items": { "$ref": "#/$defs/RecordedDerivation" }
+            }
+          },
+          "required": ["op", "item_id", "type", "from", "to", "version", "schema_version", "fields"]
+        },
+        {
+          "type": "object",
+          "properties": {
+            "op": { "const": "delete_structure" },
+            "item_id": { "$ref": "common.schema.json#/$defs/ItemId" },
+            "version": { "$ref": "common.schema.json#/$defs/Version" }
+          },
+          "required": ["op", "item_id", "version"]
+        }
+      ]
+    },
+    "RecordV1": {
+      "description": "A log record of format 1: one accepted batch as the first releases wrote it, one compact JSON object per line. The record carries its own position, its operation id and a checksum over itself with the checksum left empty. Written lines are never rewritten; this shape is frozen.",
+      "type": "object",
+      "properties": {
+        "position": { "type": "integer", "minimum": 0 },
+        "operation_id": {
+          "oneOf": [{ "$ref": "common.schema.json#/$defs/OperationId" }, { "type": "null" }]
+        },
+        "fingerprint": { "type": "string" },
+        "batch": {
+          "type": "array",
+          "items": { "$ref": "#/$defs/RecordV1Envelope" }
+        },
+        "attribution": {
+          "type": "array",
+          "items": { "$ref": "#/$defs/AttributionRecord" }
+        },
+        "effects": {
+          "type": "array",
+          "items": { "$ref": "#/$defs/RecordedEffect" }
+        },
+        "receipt": { "$ref": "common.schema.json#/$defs/Receipt" },
+        "checksum": { "type": "string" }
+      },
+      "required": [
+        "position",
+        "operation_id",
+        "fingerprint",
+        "batch",
+        "attribution",
+        "effects",
+        "receipt",
+        "checksum"
+      ]
+    },
+    "RecordV1Envelope": {
+      "description": "One envelope of a format 1 batch: the kind, the item and its path, and the payload, an object whose form names one of text, text_append, media, move and delete.",
+      "type": "object",
+      "properties": {
+        "kind": { "type": "string" },
+        "item_id": { "$ref": "common.schema.json#/$defs/ItemId" },
+        "path": { "$ref": "common.schema.json#/$defs/Path" },
+        "payload": {},
+        "based_on": {
+          "oneOf": [{ "$ref": "common.schema.json#/$defs/Version" }, { "type": "null" }]
+        }
+      },
+      "required": ["kind", "item_id", "path", "payload", "based_on"]
+    }
+  }
+}

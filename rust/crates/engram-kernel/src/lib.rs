@@ -17,19 +17,82 @@ pub struct Batch {
     pub envelopes: Vec<Envelope>,
 }
 
-/// One mutation as the host frames it for the kernel.
+/// One mutation as the host frames it for the kernel: a kind by its
+/// registered name, what it addresses, and its payload as data. The host
+/// builds nothing else; the kind's entry in the registry reads the payload.
 #[derive(Clone, Debug)]
 pub struct Envelope {
+    pub kind: String,
+    pub target: Target,
+    pub payload: serde_json::Value,
+    pub based_on: Option<Version>,
+    pub attribution: Attribution,
+}
+
+impl Envelope {
+    /// The path this envelope is about, when it is about one.
+    pub fn path(&self) -> Option<&Path> {
+        match &self.target {
+            Target::Path { path, .. } => Some(path),
+            Target::Type { .. }
+            | Target::Key { .. }
+            | Target::Ends { .. }
+            | Target::Item { .. } => None,
+        }
+    }
+}
+
+/// What an envelope addresses.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Target {
+    /// The item at a path. `item_id` is the identifier the host minted for
+    /// the case that the write creates the item; an item already at the
+    /// path keeps its own.
+    Path { path: Path, item_id: ItemId },
+    /// A type of the domain, by its name.
+    Type { name: String },
+    /// The node a declared type and a key name. `item_id` is minted for the
+    /// case that the write creates the node.
+    Key {
+        node_type: String,
+        key: String,
+        item_id: ItemId,
+    },
+    /// The edge of a declared type between two ends. `item_id` is minted
+    /// for the case that the write creates the edge.
+    Ends {
+        edge_type: String,
+        from: Ref,
+        to: Ref,
+        item_id: ItemId,
+    },
+    /// A current item by its identifier.
+    Item { item_id: ItemId },
+}
+
+/// How an envelope names an end of an edge: any current item by its
+/// identifier, or a node by its type and key.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Ref {
+    Item(ItemId),
+    Key { node_type: String, key: String },
+}
+
+/// An envelope whose kind was found in the registry and whose payload was
+/// read as that kind's.
+#[derive(Clone, Debug)]
+pub(crate) struct Resolved {
     pub kind: MutationKind,
     pub item_id: ItemId,
     pub path: Path,
     pub payload: Payload,
     pub based_on: Option<Version>,
+    #[expect(dead_code, reason = "attribution is recorded by the host, not judged")]
     pub attribution: Attribution,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum MutationKind {
+pub(crate) enum MutationKind {
     TextPut,
     TextAppend,
     MediaPut,
@@ -38,10 +101,16 @@ pub enum MutationKind {
     ItemMove,
     /// Delete the item at the envelope's path, leaving its tombstone.
     ItemDelete,
+    /// Declare a type or relax one. It has no item and no path.
+    TypeDeclare,
+    /// Write the node a declared type and a key name.
+    NodePut,
+    /// Write the edge of a declared type between two ends.
+    EdgePut,
 }
 
 #[derive(Clone, Debug)]
-pub enum Payload {
+pub(crate) enum Payload {
     Text {
         body: String,
         derivation: Option<DerivationClaim>,
@@ -66,7 +135,7 @@ pub enum Payload {
 /// not what the item stores: a citation's `at` here is relative to this
 /// call's text, and the kernel turns the claim into a [`Derivation`].
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub struct DerivationClaim {
+pub(crate) struct DerivationClaim {
     pub kind: String,
     /// Who did the processing, as the writer says. Not verified.
     pub processor: String,
@@ -76,7 +145,7 @@ pub struct DerivationClaim {
 /// One source a claim names: an item at one exact version, optionally a
 /// range of it, optionally the part of this call's text it supports.
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub struct CitationClaim {
+pub(crate) struct CitationClaim {
     pub item_id: ItemId,
     pub version: Version,
     pub range: Option<SourceRange>,
@@ -223,12 +292,41 @@ pub enum Need {
         item_id: ItemId,
         version: Version,
     },
+    /// The types of a domain as they stand.
+    Schema {
+        domain: DomainId,
+    },
+    /// The current node a declared type and a key name.
+    NodeByKey {
+        domain: DomainId,
+        type_number: u64,
+        key: String,
+    },
+    /// The current edge of a declared type between two items.
+    EdgeByEnds {
+        domain: DomainId,
+        type_number: u64,
+        from: ItemId,
+        to: ItemId,
+    },
+    /// The current item of an identifier, whatever it is.
+    ItemById {
+        item_id: ItemId,
+    },
+    /// How many current edges end at an item.
+    EdgeCount {
+        item_id: ItemId,
+    },
 }
 
 /// What the host answers for a need.
 #[derive(Clone, Debug)]
 pub enum Supplied {
     Item(Option<ItemView>),
+    /// The schema the host holds for the domain it was asked about.
+    Schema(Schema),
+    /// How many there are of what was asked about.
+    Count(u64),
     /// The host could not produce the answer. The session refuses rather
     /// than guessing.
     Missing,
@@ -245,12 +343,15 @@ pub struct ItemView {
     pub value: ItemValue,
 }
 
-/// The value an item holds. A move carries it to the new path unchanged,
-/// so media brings its metadata.
-#[derive(Clone, Debug)]
+/// The value an item holds: one of four kinds. A move carries a text or a
+/// media value to the new path unchanged, so media brings its metadata. A
+/// node and an edge name their declared type by its number and carry their
+/// fields by the fields' numbers.
+#[derive(Clone, Debug, PartialEq)]
 pub enum ItemValue {
     Text {
         body: String,
+        /// In commit order; empty for a text that is not derived.
         derivations: Vec<Derivation>,
     },
     Media {
@@ -259,6 +360,30 @@ pub enum ItemValue {
         digest: Digest,
         title: Option<String>,
     },
+    Node {
+        type_number: u64,
+        key: String,
+        fields: Vec<(u64, FieldValue)>,
+        derivations: Vec<Derivation>,
+    },
+    Edge {
+        type_number: u64,
+        from: ItemId,
+        to: ItemId,
+        fields: Vec<(u64, FieldValue)>,
+        derivations: Vec<Derivation>,
+    },
+}
+
+/// The value of one field of a node or an edge.
+#[derive(Clone, Debug, PartialEq)]
+pub enum FieldValue {
+    Text(String),
+    Integer(i64),
+    Number(f64),
+    Boolean(bool),
+    /// An RFC 3339 timestamp, kept as it was given.
+    Time(String),
 }
 
 /// The session's next step: another need, or the final verdict.
@@ -278,6 +403,9 @@ pub enum Verdict {
         effects: Vec<AtomicOp>,
         warnings: Vec<Warning>,
         settled: Vec<Settled>,
+        /// Each type a declaration of the batch left standing, in the
+        /// order asked, with the schema version it stands at.
+        declared: Vec<TypeStanding>,
     },
     Reject {
         violations: Vec<Violation>,
@@ -286,9 +414,22 @@ pub enum Verdict {
 
 #[derive(Clone, Debug)]
 pub struct Violation {
+    /// Which envelope of the batch was refused, counted from 0.
+    pub index: usize,
     pub code: ErrorCode,
-    pub path: Path,
+    /// The path the refused envelope was about, when it was about one.
+    pub path: Option<Path>,
     pub message: String,
+    /// What a caller needs to put the request right, such as the names
+    /// that would have been accepted.
+    pub details: Vec<(String, String)>,
+}
+
+/// A type as a declaration left it, and the schema version it stands at.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct TypeStanding {
+    pub decl: TypeDecl,
+    pub schema_version: u64,
 }
 
 /// Where one envelope leaves its item.
@@ -300,7 +441,7 @@ pub struct Settled {
 
 /// The effects a verdict can carry: a whole node written, or a node
 /// deleted. A move is a put at another path.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq)]
 pub enum AtomicOp {
     PutNode(Node),
     /// The item's tombstone: its last version, at the path it had.
@@ -309,9 +450,30 @@ pub enum AtomicOp {
         path: Path,
         version: Version,
     },
+    /// A type as it stands after a declaration, with the schema version
+    /// and the counters the declaration leaves.
+    PutType {
+        decl: TypeDecl,
+        schema_version: u64,
+        next_type: u64,
+        next_field: u64,
+    },
+    /// A whole node or edge written: its value, the version it takes and
+    /// the schema version it was judged against.
+    PutStruct {
+        item_id: ItemId,
+        version: Version,
+        schema_version: u64,
+        value: ItemValue,
+    },
+    /// The tombstone of a node or an edge: its last version.
+    DeleteStruct {
+        item_id: ItemId,
+        version: Version,
+    },
 }
 
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq)]
 pub struct Node {
     pub item_id: ItemId,
     pub path: Path,
@@ -319,20 +481,8 @@ pub struct Node {
     pub version: Version,
 }
 
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub enum NodeValue {
-    Text {
-        body: String,
-        /// In commit order; empty for a text that is not derived.
-        derivations: Vec<Derivation>,
-    },
-    Media {
-        media_type: String,
-        size: u64,
-        digest: Digest,
-        title: Option<String>,
-    },
-}
+/// The value an effect writes: the same four kinds an item holds.
+pub type NodeValue = ItemValue;
 
 /// Limits come from the host's declaration, not from the request.
 #[derive(Clone, Debug)]
@@ -368,4 +518,10 @@ pub struct ActiveModel {
 pub type AcceptedReceipt = Receipt;
 
 pub mod decide;
+mod kinds;
+mod schema;
+mod structure;
 pub use decide::{Session, start};
+pub use kinds::{ContentNeed, canonical_request, content_needs, kind_names};
+pub use schema::{BUILT_IN, FIELDS_PER_TYPE, FieldDecl, FieldType, Schema, TypeDecl, TypeKind};
+pub use structure::KEY_BYTES;

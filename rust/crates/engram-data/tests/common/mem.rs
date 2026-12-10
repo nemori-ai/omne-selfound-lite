@@ -28,6 +28,7 @@ use tokio::sync::{OwnedRwLockReadGuard, RwLock};
 use super::lineage::{Claim, Unit};
 use super::picture::{Picture, picture};
 use super::{Model, Op, PATHS, wire};
+use engram_conformance::writes::{CitationClaim, DerivationClaim, MutationKind, Payload, Typed};
 use engram_contract::{
     Digest, ItemId, OperationId, Path, Position, Receipt, SubmitResult, TenantId, Version,
 };
@@ -39,8 +40,8 @@ use engram_data::record::LogRecord;
 use engram_data::seal::SealedRecord;
 use engram_data::{IdSource, Projector, Source, Stores, Writer, WriterLimits, catch_up};
 use engram_kernel::{
-    ActiveModel, Attribution, Batch, ByteSpan, CitationClaim, DerivationClaim, Envelope, History,
-    Limits, MutationKind, Payload, Policy, RangeUnit, SourceRange,
+    ActiveModel, Attribution, Batch, ByteSpan, Envelope, History, Limits, Policy, RangeUnit,
+    SourceRange,
 };
 
 pub(crate) fn tenant() -> TenantId {
@@ -178,13 +179,31 @@ impl MemLog {
         self.sealed.lock().unwrap().len()
     }
 
-    /// Change the record at `index` in place, as someone editing the stored
-    /// bytes would: the record's own checksum is left as `change` leaves it.
+    /// Change the record at `index` and seal it again, as a writer that
+    /// wrote something else would have: every checksum still holds, so what
+    /// a test sees is how the content is judged.
     pub(crate) fn tamper(&self, index: usize, change: impl FnOnce(&mut LogRecord)) {
         let mut sealed = self.sealed.lock().unwrap();
-        let mut record: LogRecord = serde_json::from_slice(sealed[index].bytes()).unwrap();
+        let mut record = sealed[index].open().unwrap();
         change(&mut record);
-        sealed[index] = SealedRecord::headerless(serde_json::to_vec(&record).unwrap()).unwrap();
+        sealed[index] = engram_data::seal(&record);
+    }
+
+    /// Change one byte of the record at `index` and leave its checksum as
+    /// it was, as a damaged disk would.
+    pub(crate) fn damage(&self, index: usize) {
+        let mut sealed = self.sealed.lock().unwrap();
+        let stored = &sealed[index];
+        let mut bytes = stored.bytes().to_vec();
+        let last = bytes.len() - 2;
+        bytes[last] ^= 1;
+        sealed[index] = SealedRecord::restore(
+            stored.format(),
+            Position::from(stored.position().0),
+            stored.operation().cloned(),
+            bytes,
+            stored.checksum(),
+        );
     }
 
     /// Append a record a test crafted, sealed as a writer would seal it.
@@ -932,14 +951,14 @@ impl Driver {
         based_on: Option<u64>,
         intent: &str,
     ) -> Envelope {
-        Envelope {
+        Envelope::from(Typed {
             kind,
             item_id: item_id(&self.writer.mint_item_id()),
             path: path(at),
             payload,
             based_on: based_on.map(version),
             attribution: attribution("agent-a", intent),
-        }
+        })
     }
 
     pub(crate) fn submit(&self, envelope: Envelope) -> SubmitResult {
@@ -1100,13 +1119,18 @@ impl Driver {
     }
 
     pub(crate) fn delete(&self, at: &str, based_on: Option<u64>) -> SubmitResult {
-        self.submit(self.envelope(
+        self.submit(self.delete_envelope(at, based_on))
+    }
+
+    /// A deletion by path as an envelope, for a test that submits it itself.
+    pub(crate) fn delete_envelope(&self, at: &str, based_on: Option<u64>) -> Envelope {
+        self.envelope(
             MutationKind::ItemDelete,
             at,
             Payload::Delete,
             based_on,
             "tool:item_delete",
-        ))
+        )
     }
 }
 

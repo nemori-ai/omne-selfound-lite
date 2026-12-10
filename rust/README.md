@@ -7,18 +7,18 @@
 | crate | 管什么 |
 | --- | --- |
 | `crates/engram-contract` | [契约](../contracts/README.md)生成的线上类型 |
-| `crates/engram-kernel` | 纯的裁决内核：一批写入是否合规、产出哪些效果 |
+| `crates/engram-kernel` | 纯的裁决内核：变更种类的注册表；一批写入是否合规、产出哪些效果 |
 | `crates/engram-data` | 四个异步的存储端口；键的编排与折叠；每个租户的写者任务与成组提交；搭配的校验；读面、血缘、检索与自述 |
-| `crates/engram-conformance` | 端口的符合性套件：每个角色一组用例，适配器在自己的测试里调用 |
+| `crates/engram-conformance` | 端口的符合性套件：每个角色一组用例，适配器在自己的测试里调用；测试里写信封用的有名字的形 |
 | `crates/engram-store-fs` | 文件目录后端：日志、现行状态与内容三个角色；文本物化成的文件 |
 | `crates/engram-store-sqlite` | SQLite 后端：日志与现行状态两个角色，同一台主机上的几个进程可以共用 |
 | `crates/engram-index-tantivy` | 关键词检索的旁路索引 |
 | `crates/engram-boundary` | 令牌、授权与内容端点（整传、区间读、分片上传） |
 | `crates/engram-mcp` | MCP 面：工具、会话说明与派发 |
 | `crates/engramd` | 守护进程：解析启动配置、读搭配并照计划装配、监听回环；导入、重建与检查的子命令 |
-| `tools/contract-gen` | 从契约生成线上类型与内联的工具 Schema |
+| `tools/contract-gen` | 从契约生成线上类型、日志记录的类型与内联的工具 Schema |
 
-线上类型不手写：改 `contracts/engram/v1/*.schema.json`，跑 `cargo run -p contract-gen`，把生成物一起提交。
+线上类型与日志记录的类型不手写：改 `contracts/engram/v1/*.schema.json`，跑 `cargo run -p contract-gen`，把生成物一起提交。
 
 数据面不认识具体的后端，适配器不认识键。加一种后端：实现它担任的角色的端口，在自己的测试里调用那个角色的符合性套件，发布一份后端声明，在 `engramd` 的装配里加一支。漏掉套件的调用，或声明与实现的端口对不上，`python3 scripts/check.py --tier t1` 会红。
 

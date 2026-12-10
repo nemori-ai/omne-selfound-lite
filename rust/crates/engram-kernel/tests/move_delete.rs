@@ -18,9 +18,9 @@ use std::num::NonZeroU64;
 use engram_contract::{Digest, ErrorCode, ItemId, Path, Version};
 use engram_kernel::{
     ActiveModel, AtomicOp, Attribution, Batch, Envelope, History, ItemValue, ItemView, Limits,
-    MutationKind, Need, NodeValue, Payload, Policy, Settled, Step, Supplied, Verdict, Violation,
-    start,
+    Need, NodeValue, Policy, Settled, Step, Supplied, Target, Verdict, Violation, start,
 };
+use serde_json::{Value, json};
 
 fn model() -> ActiveModel {
     ActiveModel {
@@ -45,11 +45,13 @@ fn version(value: u64) -> Version {
     Version::from(NonZeroU64::new(value).unwrap())
 }
 
-fn envelope(kind: MutationKind, at: &str, payload: Payload, based_on: Option<u64>) -> Envelope {
+fn envelope(kind: &str, at: &str, payload: Value, based_on: Option<u64>) -> Envelope {
     Envelope {
-        kind,
-        item_id: ItemId::try_from(format!("minted-for-{at}")).unwrap(),
-        path: path(at),
+        kind: kind.to_owned(),
+        target: Target::Path {
+            path: path(at),
+            item_id: ItemId::try_from(format!("minted-for-{at}")).unwrap(),
+        },
         payload,
         based_on: based_on.map(version),
         attribution: Attribution {
@@ -63,27 +65,19 @@ fn envelope(kind: MutationKind, at: &str, payload: Payload, based_on: Option<u64
 
 fn move_item(from: &str, to: &str, based_on: Option<u64>) -> Envelope {
     envelope(
-        MutationKind::ItemMove,
+        "item_move",
         from,
-        Payload::Move { to: path(to) },
+        json!({"form": "move", "to": to}),
         based_on,
     )
 }
 
 fn delete(at: &str, based_on: Option<u64>) -> Envelope {
-    envelope(MutationKind::ItemDelete, at, Payload::Delete, based_on)
+    envelope("item_delete", at, json!({"form": "delete"}), based_on)
 }
 
 fn write(at: &str, body: &str) -> Envelope {
-    envelope(
-        MutationKind::TextPut,
-        at,
-        Payload::Text {
-            body: body.to_owned(),
-            derivation: None,
-        },
-        None,
-    )
+    envelope("text_put", at, json!({"form": "text", "body": body}), None)
 }
 
 fn text_item(id: &str, at: u64, body: &str) -> ItemView {
@@ -118,6 +112,12 @@ fn run(envelopes: Vec<Envelope>, world: &[(&str, ItemView)]) -> Run {
         match step {
             Step::Need(needs) => {
                 assert_eq!(needs.len(), 1, "one need at a time");
+                // A deletion also asks how many edges end at the item; in
+                // these tests there are none.
+                if matches!(&needs[0], Need::EdgeCount { .. }) {
+                    step = session.step(Supplied::Count(0));
+                    continue;
+                }
                 let Need::ItemByPath { path, .. } = &needs[0] else {
                     panic!("these batches cite nothing, got {needs:?}");
                 };
@@ -381,12 +381,9 @@ fn a_move_frees_its_source_and_fills_its_target_within_the_batch() {
                 move_item("a.md", "b.md", None),
                 write("a.md", "a new item"),
                 envelope(
-                    MutationKind::TextAppend,
+                    "text_append",
                     "b.md",
-                    Payload::TextAppend {
-                        addition: " more".to_owned(),
-                        derivation: None,
-                    },
+                    json!({"form": "text_append", "addition": " more"}),
                     None,
                 ),
             ],
@@ -462,6 +459,10 @@ fn an_unanswered_need_refuses_its_envelope_and_the_session_goes_on() {
     let verdict = loop {
         match step {
             Step::Need(needs) => {
+                if matches!(&needs[0], Need::EdgeCount { .. }) {
+                    step = session.step(Supplied::Count(0));
+                    continue;
+                }
                 let Need::ItemByPath { path, .. } = &needs[0] else {
                     panic!("these batches cite nothing, got {needs:?}");
                 };
@@ -481,5 +482,5 @@ fn an_unanswered_need_refuses_its_envelope_and_the_session_goes_on() {
     let violations = refused(verdict);
     assert_eq!(violations.len(), 1);
     assert_eq!(violations[0].code, ErrorCode::Internal);
-    assert_eq!(violations[0].path, path("a.md"));
+    assert_eq!(violations[0].path, Some(path("a.md")));
 }

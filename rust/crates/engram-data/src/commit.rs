@@ -10,24 +10,25 @@
 use std::collections::HashMap;
 
 use engram_contract::{
-    ErrorCode, ItemId, OperationId, Path, Position, Receipt, SubmitResult, TenantId, Version,
-    Violation as WireViolation,
+    ElementRef, ElementRefList, ErrorCode, ItemId, OperationId, Path, Position, Receipt,
+    SubmitResult, TenantId, Version, Violation as WireViolation,
 };
 use engram_kernel::{
-    ActiveModel, AtomicOp, Batch, ItemValue, ItemView, Need, NodeValue, Step, Supplied, Verdict,
-    start,
+    ActiveModel, AtomicOp, Batch, ContentNeed, ItemValue, ItemView, Need, NodeValue, Step,
+    Supplied, TypeStanding, Verdict, content_needs, start,
 };
 
 use crate::fold::fold;
 use crate::offset;
 use crate::ports::{ContentError, ContentStore, LogError, LogStore, StateError, StateView, Write};
-use crate::read::{ReadError, current_value, past_value, value_in};
+use crate::read::{ReadError, current_value, past_structure, past_value, value_in};
 use crate::record::{
-    AttributionRecord, LogRecord, RecordedDerivation, RecordedEffect, RecordedValue,
-    canonical_batch, fingerprint,
+    AttributionRecord, LogRecord, RecordedDerivation, RecordedEffect, RecordedReceipt,
+    RecordedSettled, RecordedValue, canonical_batch, fingerprint, recorded_type,
 };
 use crate::seal::read_opened;
 use crate::state::{self, Change, VersionRow};
+use crate::structure;
 
 /// Mints the item ids the kernel refuses to invent.
 pub trait IdSource: Send + Sync {
@@ -53,14 +54,101 @@ pub(crate) struct Deciding<'a> {
     pub model: &'a ActiveModel,
 }
 
+/// What a write request comes to, whatever it writes. Each tool reads its
+/// own result off this one: an item write its receipt, a declaration the
+/// type it left standing.
+#[derive(Clone, Debug)]
+pub enum Answer {
+    /// Accepted and in the log.
+    Applied {
+        receipt: RecordedReceipt,
+    },
+    /// The same request under the same operation id, answered before.
+    Replayed {
+        receipt: RecordedReceipt,
+    },
+    /// Everything it asks for already stood; nothing was appended.
+    Unchanged {
+        settled: Vec<RecordedSettled>,
+        position: Position,
+    },
+    Rejected {
+        violations: Vec<WireViolation>,
+    },
+    Conflict {
+        code: ErrorCode,
+        message: String,
+        details: HashMap<String, String>,
+    },
+    NotServable {
+        code: ErrorCode,
+        message: String,
+    },
+}
+
+/// The item a write of one item settled on: the first envelope's.
+fn first_item(settled: &[RecordedSettled]) -> Option<(ItemId, Version)> {
+    settled.iter().find_map(|settled| match settled {
+        RecordedSettled::Item { item_id, version } => Some((item_id.clone(), version.clone())),
+        RecordedSettled::Type { .. } => None,
+    })
+}
+
+fn item_receipt(receipt: RecordedReceipt) -> Option<Receipt> {
+    let (item_id, version) = first_item(&receipt.settled)?;
+    Some(Receipt {
+        position: receipt.position,
+        operation_id: receipt.operation_id,
+        item_id,
+        version,
+        warnings: receipt.warnings,
+    })
+}
+
+/// The answer as the tools that write one item give it.
+impl From<Answer> for SubmitResult {
+    fn from(answer: Answer) -> Self {
+        let no_item = || Self::NotServable {
+            code: ErrorCode::Internal,
+            message: "the write settled no item".to_owned(),
+        };
+        match answer {
+            Answer::Applied { receipt } => {
+                item_receipt(receipt).map_or_else(no_item, |receipt| Self::Applied { receipt })
+            }
+            Answer::Replayed { receipt } => {
+                item_receipt(receipt).map_or_else(no_item, |receipt| Self::Replayed { receipt })
+            }
+            Answer::Unchanged { settled, position } => {
+                first_item(&settled).map_or_else(no_item, |(item_id, version)| Self::Unchanged {
+                    item_id,
+                    version,
+                    position,
+                })
+            }
+            Answer::Rejected { violations } => Self::Rejected { violations },
+            Answer::Conflict {
+                code,
+                message,
+                details,
+            } => Self::Conflict {
+                code,
+                message,
+                details,
+            },
+            Answer::NotServable { code, message } => Self::NotServable { code, message },
+        }
+    }
+}
+
 /// What became of one batch before anything is written.
 pub(crate) enum Settled {
     /// Answered from what is durable already: it stands whatever becomes of
     /// the group.
-    Answered(SubmitResult),
+    Answered(Answer),
     /// Decided against a state that includes the group's earlier writes: it
     /// is true only once those have landed.
-    Decided(SubmitResult),
+    Decided(Answer),
     /// Accepted with effects, ready to commit.
     Accepted(Accepted),
 }
@@ -84,7 +172,14 @@ impl Deciding<'_> {
         state: &dyn StateView,
         pending: &[LogRecord],
     ) -> Settled {
-        let request = fingerprint(&batch.envelopes);
+        let request = match fingerprint(&batch.envelopes) {
+            Ok(request) => request,
+            Err(unreadable) => {
+                return Settled::Answered(Answer::Rejected {
+                    violations: vec![on_the_wire(unreadable, batch)],
+                });
+            }
+        };
         if let Some(operation) = &operation {
             if let Some(answered) = self.answered_before(operation, &request).await {
                 return Settled::Answered(answered);
@@ -97,50 +192,79 @@ impl Deciding<'_> {
             }
         }
         if let Some(violation) = self.verify_content(batch).await {
-            return Settled::Answered(SubmitResult::Rejected {
+            return Settled::Answered(Answer::Rejected {
                 violations: vec![violation],
             });
         }
 
         let (effects, settled) = match self.decide(batch, state, pending).await {
             Verdict::Accept {
-                effects, settled, ..
-            } => (effects, settled),
+                effects,
+                settled,
+                declared,
+                ..
+            } => (effects, came_to(settled, declared)),
             Verdict::Reject { violations } => {
-                return Settled::Decided(SubmitResult::Rejected {
-                    violations: violations.into_iter().map(on_the_wire).collect(),
+                return Settled::Decided(Answer::Rejected {
+                    violations: violations
+                        .into_iter()
+                        .map(|violation| on_the_wire(violation, batch))
+                        .collect(),
                 });
             }
         };
-        // The receipt names the item the batch's first envelope settled on.
-        let Some(first) = settled.into_iter().next() else {
-            return Settled::Answered(SubmitResult::NotServable {
+        if settled.is_empty() {
+            return Settled::Answered(Answer::NotServable {
                 code: ErrorCode::Internal,
                 message: "an accepted batch settled no envelope".to_owned(),
             });
-        };
+        }
         // Where the state this batch was decided against stands.
         let stands_at = state.watermark().0 + offset::wire(pending.len());
         if effects.is_empty() {
             // Already in the target state: no record, and the operation id
             // stays off the books.
-            return Settled::Decided(SubmitResult::Unchanged {
-                item_id: first.item_id,
-                version: first.version,
+            return Settled::Decided(Answer::Unchanged {
+                settled,
                 position: Position::from(stands_at),
             });
         }
-        let receipt = Receipt {
+        let receipt = RecordedReceipt {
             position: Position::from(stands_at + 1),
             operation_id: operation,
-            item_id: first.item_id,
-            version: first.version,
+            settled,
             warnings: Vec::new(),
         };
-        let record = record_of(request, batch, &effects, &receipt);
+        let schema_version = match state::schema_version(state).await {
+            Ok(version) => version,
+            Err(error) => {
+                return Settled::Answered(Answer::NotServable {
+                    code: ErrorCode::Maintenance,
+                    message: format!("cannot read the schema version: {error:?}"),
+                });
+            }
+        };
+        let Some(effects) = effects
+            .iter()
+            .map(recorded_effect)
+            .collect::<Option<Vec<_>>>()
+        else {
+            return Settled::Answered(Answer::NotServable {
+                code: ErrorCode::Internal,
+                message: "an accepted batch carries an effect that cannot be recorded".to_owned(),
+            });
+        };
+        let record = record_of(
+            self.model,
+            schema_version,
+            request,
+            batch,
+            effects,
+            &receipt,
+        );
         match fold(state, &record).await {
             Ok(writes) => Settled::Accepted(Accepted { record, writes }),
-            Err(error) => Settled::Answered(SubmitResult::NotServable {
+            Err(error) => Settled::Answered(Answer::NotServable {
                 code: ErrorCode::Internal,
                 message: format!("an accepted batch does not fold: {error:?}"),
             }),
@@ -166,6 +290,26 @@ impl Deciding<'_> {
                         Some(Need::ItemVersion { item_id, version }) => {
                             committed.at_version(item_id, version).await
                         }
+                        Some(Need::Schema { .. }) => match state::schema(state).await {
+                            Ok(schema) => Supplied::Schema(schema),
+                            Err(error) => Supplied::Unreadable(format!("{error:?}")),
+                        },
+                        Some(Need::NodeByKey {
+                            type_number, key, ..
+                        }) => committed.node(*type_number, key).await,
+                        Some(Need::EdgeByEnds {
+                            type_number,
+                            from,
+                            to,
+                            ..
+                        }) => committed.edge(*type_number, from, to).await,
+                        Some(Need::ItemById { item_id }) => committed.by_id(item_id).await,
+                        Some(Need::EdgeCount { item_id }) => {
+                            match structure::edge_count(state, item_id).await {
+                                Ok(count) => Supplied::Count(count),
+                                Err(error) => unreadable(&error),
+                            }
+                        }
                         None => Supplied::Missing,
                     };
                     reply = session.step(supplied);
@@ -178,15 +322,11 @@ impl Deciding<'_> {
     /// What an operation id that is already in the log answers: the
     /// recorded receipt for the same request, a conflict for another. `None`
     /// when the log does not know the id.
-    async fn answered_before(
-        &self,
-        operation: &OperationId,
-        request: &str,
-    ) -> Option<SubmitResult> {
+    async fn answered_before(&self, operation: &OperationId, request: &str) -> Option<Answer> {
         match self.recorded(operation).await {
             Ok(Some(record)) => Some(same_or_conflict(operation, request, &record)),
             Ok(None) => None,
-            Err(error) => Some(SubmitResult::NotServable {
+            Err(error) => Some(Answer::NotServable {
                 code: ErrorCode::Maintenance,
                 message: format!("cannot read receipts: {error:?}"),
             }),
@@ -217,15 +357,15 @@ impl Deciding<'_> {
     /// the decision runs.
     async fn verify_content(&self, batch: &Batch) -> Option<WireViolation> {
         let tenant = self.tenant;
-        for envelope in &batch.envelopes {
-            let engram_kernel::Payload::Media { digest, size, .. } = &envelope.payload else {
-                continue;
-            };
-            let violation = |code, message: &str| WireViolation {
-                code,
-                message: message.to_owned(),
-                path: Some(envelope.path.clone()),
-            };
+        let needed = batch.envelopes.iter().flat_map(|envelope| {
+            content_needs(envelope)
+                .into_iter()
+                .map(move |need| (envelope, need))
+        });
+        for (envelope, ContentNeed { digest, size }) in needed {
+            let (digest, size) = (&digest, &size);
+            let violation =
+                |code, message: &str| violation_at(envelope.path(), code, message.to_owned());
             let Some(content) = self.content else {
                 return Some(violation(
                     ErrorCode::Unsupported,
@@ -260,13 +400,22 @@ impl Deciding<'_> {
     }
 }
 
-/// The log record of an accepted batch, with its checksum filled in. The
-/// receipt inside it is the one issued before any warning could be known.
-fn record_of(request: String, batch: &Batch, effects: &[AtomicOp], receipt: &Receipt) -> LogRecord {
-    let mut record = LogRecord {
+/// The log record of an accepted batch. The receipt inside it is the one
+/// issued before any warning could be known.
+fn record_of(
+    model: &ActiveModel,
+    schema_version: u64,
+    request: String,
+    batch: &Batch,
+    effects: Vec<RecordedEffect>,
+    receipt: &RecordedReceipt,
+) -> LogRecord {
+    LogRecord {
         position: receipt.position.0,
         operation_id: receipt.operation_id.clone(),
         fingerprint: request,
+        domain: model.domain.clone(),
+        schema_version,
         batch: canonical_batch(&batch.envelopes),
         attribution: batch
             .envelopes
@@ -278,42 +427,94 @@ fn record_of(request: String, batch: &Batch, effects: &[AtomicOp], receipt: &Rec
                 parent_tx: envelope.attribution.parent_tx.clone(),
             })
             .collect(),
-        effects: effects.iter().map(recorded_effect).collect(),
+        effects,
         receipt: receipt.clone(),
-        checksum: String::new(),
+    }
+}
+
+/// What each envelope of an accepted batch came to, items first.
+fn came_to(
+    settled: Vec<engram_kernel::Settled>,
+    declared: Vec<TypeStanding>,
+) -> Vec<RecordedSettled> {
+    settled
+        .into_iter()
+        .map(|settled| RecordedSettled::Item {
+            item_id: settled.item_id,
+            version: settled.version,
+        })
+        .chain(declared.into_iter().map(|standing| RecordedSettled::Type {
+            type_: recorded_type(&standing.decl),
+            name: standing.decl.name,
+            schema_version: standing.schema_version,
+        }))
+        .collect()
+}
+
+/// Which element of a graph write an envelope is: the list it came from and
+/// its place in that list. Envelopes of other kinds are no element.
+fn element_of(batch: &Batch, index: usize) -> Option<ElementRef> {
+    let kind = batch.envelopes.get(index)?.kind.as_str();
+    let list = match kind {
+        "node_put" => ElementRefList::Nodes,
+        "edge_put" => ElementRefList::Edges,
+        _ => return None,
     };
-    record.checksum = record.computed_checksum();
-    record
+    let place = batch.envelopes[..index]
+        .iter()
+        .filter(|earlier| earlier.kind == kind)
+        .count();
+    Some(ElementRef {
+        list,
+        index: offset::wire(place),
+    })
 }
 
 /// A kernel violation in the shape a caller receives.
-fn on_the_wire(violation: engram_kernel::Violation) -> WireViolation {
+fn on_the_wire(violation: engram_kernel::Violation, batch: &Batch) -> WireViolation {
     WireViolation {
         code: violation.code,
         message: violation.message,
-        path: Some(violation.path),
+        path: violation.path,
+        element: element_of(batch, violation.index),
+        details: violation.details.into_iter().collect(),
     }
 }
 
 fn io_violation(envelope: &engram_kernel::Envelope, error: &ContentError) -> WireViolation {
+    violation_at(
+        envelope.path(),
+        ErrorCode::Maintenance,
+        format!("the content store failed: {error:?}"),
+    )
+}
+
+/// A violation about the item at one path, with nothing more to say.
+fn violation_at(
+    path: Option<&engram_contract::Path>,
+    code: ErrorCode,
+    message: String,
+) -> WireViolation {
     WireViolation {
-        code: ErrorCode::Maintenance,
-        message: format!("the content store failed: {error:?}"),
-        path: Some(envelope.path.clone()),
+        code,
+        message,
+        path: path.cloned(),
+        element: None,
+        details: HashMap::new(),
     }
 }
 
 /// The answer to an operation id that `record` already carries: its receipt
 /// when the request is the same one, a conflict when it is another.
-fn same_or_conflict(operation: &OperationId, request: &str, record: &LogRecord) -> SubmitResult {
+fn same_or_conflict(operation: &OperationId, request: &str, record: &LogRecord) -> Answer {
     if record.fingerprint == request {
-        return SubmitResult::Replayed {
+        return Answer::Replayed {
             receipt: record.receipt.clone(),
         };
     }
     let mut details = HashMap::new();
     details.insert("operation_id".to_owned(), operation.to_string());
-    SubmitResult::Conflict {
+    Answer::Conflict {
         code: ErrorCode::InvalidRequest,
         message: "the operation id already names another request".to_owned(),
         details,
@@ -359,6 +560,9 @@ impl Committed<'_> {
     /// from the current state; an older one from the log at the position its
     /// row names, and a log that cannot produce it is a store failure.
     async fn at_version(&self, item_id: &ItemId, version: &Version) -> Supplied {
+        if let Some(answer) = self.structure_version(item_id, version).await {
+            return answer;
+        }
         let row = match state::version_row(self.view, item_id, version).await {
             Ok(Some(row)) if row.change != Change::Deleted => row,
             Ok(_) => return Supplied::Item(None),
@@ -391,6 +595,113 @@ impl Committed<'_> {
 }
 
 impl Committed<'_> {
+    /// The current node or edge of an identifier, as the kernel sees it.
+    /// The error is why the current state could not say.
+    async fn structure(&self, item_id: &ItemId) -> Result<Option<ItemView>, String> {
+        match structure::entry(self.view, item_id).await {
+            Ok(Some(entry)) if entry.deleted => Ok(None),
+            Ok(Some(entry)) => structure::view_of(item_id, &entry)
+                .map(Some)
+                .ok_or_else(|| {
+                    format!(
+                        "item {} does not read back as a node or an edge",
+                        String::from(item_id.clone())
+                    )
+                }),
+            Ok(None) => Ok(None),
+            Err(error) => Err(unread(&error)),
+        }
+    }
+
+    /// The current node a type and a key name.
+    async fn node(&self, type_number: u64, key: &str) -> Supplied {
+        match structure::node_at(self.view, type_number, key).await {
+            Ok(Some(item_id)) => match self.structure(&item_id).await {
+                Ok(view) => Supplied::Item(view),
+                Err(reason) => Supplied::Unreadable(reason),
+            },
+            Ok(None) => Supplied::Item(None),
+            Err(error) => unreadable(&error),
+        }
+    }
+
+    /// The current edge of a type between two items.
+    async fn edge(&self, type_number: u64, from: &ItemId, to: &ItemId) -> Supplied {
+        match structure::edge_at(self.view, type_number, from, to).await {
+            Ok(Some(item_id)) => match self.structure(&item_id).await {
+                Ok(view) => Supplied::Item(view),
+                Err(reason) => Supplied::Unreadable(reason),
+            },
+            Ok(None) => Supplied::Item(None),
+            Err(error) => unreadable(&error),
+        }
+    }
+
+    /// The current item of an identifier, whatever it is: a node or an
+    /// edge, or a text or a media item.
+    async fn by_id(&self, item_id: &ItemId) -> Supplied {
+        match self.structure(item_id).await {
+            Ok(Some(view)) => return Supplied::Item(Some(view)),
+            Ok(None) => {}
+            Err(reason) => return Supplied::Unreadable(reason),
+        }
+        let entry = match state::item(self.view, item_id).await {
+            Ok(Some(entry)) if !entry.deleted => entry,
+            Ok(_) => return Supplied::Item(None),
+            Err(error) => return unreadable(&error),
+        };
+        let value = current_value(self.view, item_id, &entry).await;
+        match value.ok().as_ref().and_then(kernel_value) {
+            Some(value) => Supplied::Item(Some(ItemView {
+                item_id: item_id.clone(),
+                version: entry.version,
+                value,
+            })),
+            None => Supplied::Missing,
+        }
+    }
+
+    /// The committed value of a node or an edge at one version: the current
+    /// entry when that is the version asked for, else the record at the
+    /// position its row names. `None` when the identifier is not a node's
+    /// or an edge's.
+    async fn structure_version(&self, item_id: &ItemId, version: &Version) -> Option<Supplied> {
+        let entry = match structure::entry(self.view, item_id).await {
+            Ok(Some(entry)) => entry,
+            Ok(None) => return None,
+            Err(error) => return Some(unreadable(&error)),
+        };
+        let row = match structure::row(self.view, item_id, version).await {
+            Ok(Some(row)) if row.change != Change::Deleted => row,
+            Ok(_) => return Some(Supplied::Item(None)),
+            Err(error) => return Some(unreadable(&error)),
+        };
+        let held = if entry.version.get() == version.get() {
+            Some(entry)
+        } else {
+            let at = row.position.0;
+            match self.pending.iter().find(|record| record.position == at) {
+                Some(record) => structure::entry_in(record, item_id, version),
+                None => match past_structure(self.log, self.tenant, item_id, &row).await {
+                    Ok(entry) => Some(entry),
+                    Err(error) => return Some(Supplied::Unreadable(error.message)),
+                },
+            }
+        };
+        Some(match held.as_ref().and_then(structure::kernel_value) {
+            Some(value) => Supplied::Item(Some(ItemView {
+                item_id: item_id.clone(),
+                version: version.clone(),
+                value,
+            })),
+            None => Supplied::Unreadable(format!(
+                "version {} of item {} does not read back as a node or an edge",
+                version.get(),
+                String::from(item_id.clone())
+            )),
+        })
+    }
+
     /// The value of a version that is no longer the current one: in the
     /// record at the position its row names. A record of this group is not
     /// in the log yet and is read where it waits.
@@ -410,8 +721,12 @@ impl Committed<'_> {
     }
 }
 
+fn unread(error: &StateError) -> String {
+    format!("the current state cannot be read: {error:?}")
+}
+
 fn unreadable(error: &StateError) -> Supplied {
-    Supplied::Unreadable(format!("the current state cannot be read: {error:?}"))
+    Supplied::Unreadable(unread(error))
 }
 
 /// A recorded value as the kernel sees it. A value that does not read back,
@@ -439,8 +754,21 @@ fn kernel_value(value: &RecordedValue) -> Option<ItemValue> {
     })
 }
 
-fn recorded_effect(effect: &AtomicOp) -> RecordedEffect {
-    match effect {
+/// An effect as a record keeps it. A put at a path carries a text or a
+/// media value; a node or an edge there is not a record this program writes.
+fn recorded_effect(effect: &AtomicOp) -> Option<RecordedEffect> {
+    Some(match effect {
+        AtomicOp::PutType {
+            decl,
+            schema_version,
+            next_type,
+            next_field,
+        } => RecordedEffect::PutType {
+            type_: recorded_type(decl),
+            schema_version: *schema_version,
+            next_type: *next_type,
+            next_field: *next_field,
+        },
         AtomicOp::DeleteNode {
             item_id,
             path,
@@ -470,7 +798,50 @@ fn recorded_effect(effect: &AtomicOp) -> RecordedEffect {
                     digest: digest.to_string(),
                     title: title.clone(),
                 },
+                NodeValue::Node { .. } | NodeValue::Edge { .. } => return None,
             },
         },
-    }
+        AtomicOp::PutStruct {
+            item_id,
+            version,
+            schema_version,
+            value,
+        } => match value {
+            ItemValue::Node {
+                type_number,
+                key,
+                fields,
+                derivations,
+            } => RecordedEffect::PutKeyedNode {
+                item_id: item_id.clone(),
+                type_: *type_number,
+                key: key.clone(),
+                version: version.clone(),
+                schema_version: *schema_version,
+                fields: structure::recorded_fields(fields),
+                derivations: derivations.iter().map(RecordedDerivation::from).collect(),
+            },
+            ItemValue::Edge {
+                type_number,
+                from,
+                to,
+                fields,
+                derivations,
+            } => RecordedEffect::PutEdge {
+                item_id: item_id.clone(),
+                type_: *type_number,
+                from: from.clone(),
+                to: to.clone(),
+                version: version.clone(),
+                schema_version: *schema_version,
+                fields: structure::recorded_fields(fields),
+                derivations: derivations.iter().map(RecordedDerivation::from).collect(),
+            },
+            ItemValue::Text { .. } | ItemValue::Media { .. } => return None,
+        },
+        AtomicOp::DeleteStruct { item_id, version } => RecordedEffect::DeleteStructure {
+            item_id: item_id.clone(),
+            version: version.clone(),
+        },
+    })
 }

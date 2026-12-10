@@ -215,6 +215,11 @@ def test_describe_names_the_backends_this_run_is_assembled_from(tmp_path):
         "semantic_search": None,
         "lineage": state,
         "media_range": "files",
+        # The reads of structure answer from current state.
+        "by_key": state,
+        "by_type": state,
+        "adjacency": state,
+        "types": state,
     }
     # The backend named for the log is where the log is.
     holds_log = {"file": tmp_path / "tenant-a" / "log.jsonl", "sqlite": tmp_path / "engram.db"}
@@ -404,3 +409,50 @@ def test_rebuild_index_rebuilds_the_index_the_composition_names(tmp_path):
         assert page["coverage"]["readiness"] == "ready"
     finally:
         server.stop()
+
+
+@pytest.mark.data_files
+@pytest.mark.parametrize("written_by", ["this program", "an earlier release"])
+def test_one_changed_byte_in_the_log_stops_the_start_and_names_the_record(tmp_path, written_by):
+    """C23: a record whose bytes are not the ones that were written is damage,
+    never content. One character of the second record is changed, in a log
+    this program wrote and in one an earlier release wrote; the daemon does
+    not start, and says which record it is. Put back, the same directory
+    serves again.
+    """
+    build_binary()
+    if written_by == "this program":
+        first = Daemon(tmp_path)
+        try:
+            client = Mcp(first.address)
+            for name in ("a", "b", "c"):
+                client.call("text_write", {"path": f"notes/{name}.md", "body": f"body of {name}"})
+        finally:
+            first.stop()
+        data, path = tmp_path, "notes/c.md"
+    else:
+        data = tmp_path / "data"
+        shutil.copytree(FIXTURES / "third-slice-data" / "data", data)
+        path = None
+
+    log = data / "tenant-a" / "log.jsonl"
+    intact = log.read_bytes()
+    lines = intact.decode().splitlines()
+    marker = '"intent":"'
+    at = lines[1].index(marker) + len(marker)
+    lines[1] = lines[1][:at] + "x" + lines[1][at + 1 :]
+    log.write_text("\n".join(lines) + "\n")
+    assert len(log.read_bytes()) == len(intact), "one byte changed, none added"
+
+    with pytest.raises(RuntimeError, match="log line 2 is corrupt"):
+        Daemon(data)
+
+    log.write_bytes(intact)
+    again = Daemon(data)
+    try:
+        client = Mcp(again.address)
+        if path is not None:
+            assert client.call("text_read", {"path": path})["item"]["body"] == "body of c"
+        assert client.call("item_list", {})["total"] >= 1
+    finally:
+        again.stop()
