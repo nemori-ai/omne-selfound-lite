@@ -261,6 +261,14 @@ def test_a_failed_projection_is_visible_and_recovers(tmp_path):
                 {"query": "needle", "at_least": written["receipt"]["position"]},
             )
             assert behind["outcome"] == "not_caught_up"
+            # The index still holds the first version of a.md. Once the item
+            # has moved on, that candidate is not served: the index proposes,
+            # the current state decides.
+            assert [hit["path"] for hit in page["hits"]] == ["a.md"]
+            client.call("text_write", {"path": "a.md", "body": "fresh needle"})
+            moved_on = client.call("search", {"query": "needle"})
+            assert moved_on["outcome"] == "served"
+            assert moved_on["hits"] == []
             client.call("text_write", {"path": "c.md", "body": "third needle"})
             client.call("text_write", {"path": "d.md", "body": "fourth needle"})
             is_error, payload = client.call_raw("search", {"query": "needle"})
@@ -281,6 +289,7 @@ def _search_page(client):
     return client.call("search", {"query": "needle", "limit": 50})
 
 
+@pytest.mark.data_files
 def test_deleting_the_index_and_restarting_reproduces_the_hits(tmp_path):
     build_binary()
     server = Daemon(tmp_path)
@@ -307,6 +316,7 @@ def test_deleting_the_index_and_restarting_reproduces_the_hits(tmp_path):
         server.stop()
 
 
+@pytest.mark.data_files
 def test_rebuild_index_reports_each_tenant(tmp_path):
     build_binary()
     server = Daemon(tmp_path)

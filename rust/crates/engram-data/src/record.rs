@@ -388,6 +388,21 @@ pub fn sha256_hex(bytes: &[u8]) -> String {
     format!("{:x}", Sha256::digest(bytes))
 }
 
+/// SHA-256 of bytes handed over a piece at a time, for bytes too many to
+/// hold at once. The pieces hash as their concatenation.
+#[derive(Debug, Default)]
+pub struct Sha256Hex(Sha256);
+
+impl Sha256Hex {
+    pub fn update(&mut self, bytes: &[u8]) {
+        self.0.update(bytes);
+    }
+
+    pub fn finish(self) -> String {
+        format!("{:x}", self.0.finalize())
+    }
+}
+
 /// A named failure mapped to the wire code the caller will see.
 pub fn maintenance(message: impl Into<String>) -> (ErrorCode, String) {
     (ErrorCode::Maintenance, message.into())

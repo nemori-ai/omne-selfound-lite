@@ -1,0 +1,616 @@
+//! The writer: one task per tenant that makes every commit.
+//!
+//! A request does not commit; it hands its batch to the tenant's writer and
+//! waits for the answer. The writer takes what is queued, up to one group,
+//! and commits the group as one: each batch is settled in turn against the
+//! current state with the group's earlier writes laid over it, all the
+//! records are appended at once, all their writes are applied at once with
+//! the new watermark, and only then is anyone answered. The append is the
+//! commit point. A caller that stops waiting changes nothing: its batch is
+//! committed all the same, and asking again under the same operation id
+//! gets the receipt.
+//!
+//! The writer holds the tenant's lease on the log and looks after it between
+//! groups: it renews the lease it holds, and asks for the tenant when it
+//! holds none, so a tenant whose writer is gone is taken over without
+//! anyone having to write first. Without the lease every batch is refused
+//! as `not_writer`. Whether a writer still is the writer is never decided
+//! by its own clock: the log checks the lease in the append itself.
+
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::time::Duration;
+
+use engram_contract::{
+    ErrorCode, OperationId, Position, SubmitResult, TenantId, Warning, WarningCode,
+};
+use engram_kernel::{ActiveModel, Batch};
+use tokio::sync::mpsc::error::TrySendError;
+use tokio::sync::{mpsc, oneshot};
+use tokio::time::Instant;
+
+use crate::commit::{Deciding, IdSource, Settled};
+use crate::fold::catch_up;
+use crate::offset;
+use crate::overlay::Overlay;
+use crate::ports::{
+    AcquireError, ContentStore, Lease, LogError, LogStore, StateError, StateStore, StateView, Write,
+};
+use crate::project::Projector;
+use crate::record::LogRecord;
+use crate::seal::seal;
+
+/// The bounds a writer keeps.
+#[derive(Clone, Copy, Debug)]
+pub struct WriterLimits {
+    /// The most batches committed together.
+    pub group: usize,
+    /// The most batches waiting for the writer.
+    pub queue: usize,
+    /// How long a batch waits for room in a full queue before it is refused
+    /// as `writer_busy`.
+    pub wait: Duration,
+    /// How long a lease lasts when it is not renewed.
+    pub lease: Duration,
+    /// How often the writer looks after its lease between groups: renews
+    /// the one it holds, asks for the tenant when it holds none.
+    pub renew: Duration,
+}
+
+impl Default for WriterLimits {
+    fn default() -> Self {
+        Self {
+            group: 64,
+            queue: 1024,
+            wait: Duration::from_secs(5),
+            lease: Duration::from_secs(10),
+            renew: Duration::from_secs(3),
+        }
+    }
+}
+
+/// The storage roles a writer commits through.
+#[derive(Clone)]
+pub struct Stores {
+    pub log: Arc<dyn LogStore>,
+    pub states: Arc<dyn StateStore>,
+    /// The content role, when the composition has one. Without it a batch
+    /// that registers media is refused by name.
+    pub content: Option<Arc<dyn ContentStore>>,
+    /// The keyword side-band, advanced after each group when there is one.
+    pub projector: Option<Arc<Projector>>,
+}
+
+// The ports are trait objects with no Debug of their own.
+impl std::fmt::Debug for Stores {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Stores")
+            .field("projector", &self.projector.is_some())
+            .finish_non_exhaustive()
+    }
+}
+
+/// One tenant's writer, as a request sees it: a queue to hand a batch to.
+pub struct Writer {
+    queue: mpsc::Sender<Message>,
+    /// Whether the task holds the tenant's lease, as of its last group.
+    holds_lease: Arc<AtomicBool>,
+    wait: Duration,
+    model: ActiveModel,
+    ids: Arc<dyn IdSource>,
+}
+
+// The id source is a trait object with no Debug of its own.
+impl std::fmt::Debug for Writer {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Writer").finish_non_exhaustive()
+    }
+}
+
+enum Message {
+    Batch(Job),
+    /// Give the lease up and refuse every batch from here on.
+    Stop(oneshot::Sender<()>),
+}
+
+struct Job {
+    operation: Option<OperationId>,
+    batch: Batch,
+    answer: oneshot::Sender<SubmitResult>,
+}
+
+fn not_servable(code: ErrorCode, message: impl Into<String>) -> SubmitResult {
+    SubmitResult::NotServable {
+        code,
+        message: message.into(),
+    }
+}
+
+impl Writer {
+    /// Start the tenant's writer on the running runtime.
+    ///
+    /// It asks for the tenant's lease at once, so a log that was left
+    /// mid-append is mended before anything is served. A tenant another
+    /// writer holds is not an error: this writer refuses batches as
+    /// `not_writer` and asks again when one comes. A log that cannot be
+    /// mended is an error, and no writer is started over it.
+    pub async fn start(
+        tenant: TenantId,
+        stores: Stores,
+        model: ActiveModel,
+        ids: Arc<dyn IdSource>,
+        limits: WriterLimits,
+    ) -> Result<Self, LogError> {
+        let (queue, inbox) = mpsc::channel(limits.queue.max(1));
+        let mut task = Task {
+            tenant,
+            stores,
+            model: model.clone(),
+            limits,
+            holder: format!("{}-{}", std::process::id(), uuid::Uuid::new_v4()),
+            lease: None,
+            holds_lease: Arc::new(AtomicBool::new(false)),
+            stopped: false,
+        };
+        let holds_lease = Arc::clone(&task.holds_lease);
+        match task.acquire().await {
+            Ok(()) | Err(AcquireError::Held { .. }) => {}
+            Err(AcquireError::Log(error)) => return Err(error),
+        }
+        tokio::spawn(task.run(inbox));
+        Ok(Self {
+            queue,
+            holds_lease,
+            wait: limits.wait,
+            model,
+            ids,
+        })
+    }
+
+    pub fn model(&self) -> &ActiveModel {
+        &self.model
+    }
+
+    pub fn mint_item_id(&self) -> String {
+        self.ids.item_id()
+    }
+
+    /// Whether this process is the tenant's writer, as far as it knows: it
+    /// was granted the lease and has not since been refused under it. A
+    /// writer that was taken over learns so at its next append.
+    pub fn holds_lease(&self) -> bool {
+        self.holds_lease.load(Ordering::SeqCst)
+    }
+
+    /// Commit one batch, or say why not. The answer comes once the batch's
+    /// group is durable; dropping this future does not take the batch back.
+    pub async fn submit(&self, operation: Option<OperationId>, batch: &Batch) -> SubmitResult {
+        if batch.envelopes.is_empty() {
+            return not_servable(
+                ErrorCode::InvalidRequest,
+                "a batch carries at least one envelope",
+            );
+        }
+        let (answer, answered) = oneshot::channel();
+        let job = Message::Batch(Job {
+            operation,
+            batch: batch.clone(),
+            answer,
+        });
+        let gone = || not_servable(ErrorCode::Internal, "the tenant's writer is not running");
+        match self.queue.try_send(job) {
+            Ok(()) => {}
+            Err(TrySendError::Closed(_)) => return gone(),
+            Err(TrySendError::Full(job)) => {
+                match tokio::time::timeout(self.wait, self.queue.send(job)).await {
+                    Ok(Ok(())) => {}
+                    Ok(Err(_)) => return gone(),
+                    Err(_) => {
+                        return not_servable(
+                            ErrorCode::WriterBusy,
+                            format!(
+                                "the writer's queue stayed full for {} ms",
+                                self.wait.as_millis()
+                            ),
+                        );
+                    }
+                }
+            }
+        }
+        answered.await.unwrap_or_else(|_| gone())
+    }
+
+    /// Give the tenant's lease up. Batches already queued are committed
+    /// first; every batch after this is refused as `not_writer`.
+    pub async fn shutdown(&self) {
+        let (done, stopped) = oneshot::channel();
+        if self.queue.send(Message::Stop(done)).await.is_ok() {
+            let _ = stopped.await;
+        }
+    }
+}
+
+/// The task behind a [`Writer`]: the only place a tenant's commits are made.
+struct Task {
+    tenant: TenantId,
+    stores: Stores,
+    model: ActiveModel,
+    limits: WriterLimits,
+    /// Who this writer is to the log's lease.
+    holder: String,
+    lease: Option<Lease>,
+    /// What [`Writer::holds_lease`] reads: whether `lease` is set.
+    holds_lease: Arc<AtomicBool>,
+    stopped: bool,
+}
+
+/// One batch of a group, settled and waiting for the group to land.
+enum Outcome {
+    /// Stands whatever becomes of the group.
+    Answered(SubmitResult),
+    /// True once the group's earlier records have landed.
+    Decided(SubmitResult),
+    /// The batch's own record is in the group, at this index.
+    Accepted(usize),
+}
+
+/// A group, settled: what each batch answers, and what is to be committed.
+#[derive(Default)]
+struct Group {
+    outcomes: Vec<Outcome>,
+    records: Vec<LogRecord>,
+    writes: Vec<Write>,
+}
+
+impl Group {
+    /// The answers when the group's records are in the log.
+    fn landed(self, warnings: &[Warning]) -> Vec<SubmitResult> {
+        let Self {
+            outcomes, records, ..
+        } = self;
+        outcomes
+            .into_iter()
+            .map(|outcome| match outcome {
+                Outcome::Answered(answer) | Outcome::Decided(answer) => answer,
+                Outcome::Accepted(index) => {
+                    let mut receipt = records[index].receipt.clone();
+                    receipt.warnings.extend_from_slice(warnings);
+                    SubmitResult::Applied { receipt }
+                }
+            })
+            .collect()
+    }
+
+    /// The answers when the group's records did not land: nobody gets a
+    /// receipt, and nothing decided against them stands.
+    fn lost(self, refusal: &SubmitResult) -> Vec<SubmitResult> {
+        self.outcomes
+            .into_iter()
+            .map(|outcome| match outcome {
+                Outcome::Answered(answer) => answer,
+                Outcome::Decided(_) | Outcome::Accepted(_) => refusal.clone(),
+            })
+            .collect()
+    }
+}
+
+impl Task {
+    /// The writer's loop: take a group, commit it, answer it; between
+    /// groups, look after the lease. Only the order is here; each step is a
+    /// function below.
+    async fn run(mut self, mut inbox: mpsc::Receiver<Message>) {
+        let period = self.limits.renew.max(Duration::from_millis(1));
+        let mut due = Instant::now() + period;
+        loop {
+            // Checked before each group too, so a writer that is never idle
+            // still renews.
+            if Instant::now() >= due {
+                self.look_after_the_lease().await;
+                due = Instant::now() + period;
+            }
+            let Ok(message) = tokio::time::timeout_at(due, inbox.recv()).await else {
+                continue;
+            };
+            let Some(first) = message else {
+                break;
+            };
+            let (jobs, stop) = self.take_group(first, &mut inbox);
+            if !jobs.is_empty() {
+                let answers = match self.commit(&jobs).await {
+                    Ok(answers) => answers,
+                    Err(refusal) => vec![refusal; jobs.len()],
+                };
+                for (job, answer) in jobs.into_iter().zip(answers) {
+                    // A caller that stopped waiting is not an error.
+                    let _ = job.answer.send(answer);
+                }
+            }
+            if let Some(done) = stop {
+                self.step_down().await;
+                let _ = done.send(());
+            }
+        }
+        self.step_down().await;
+    }
+
+    /// What is queued already, up to one group, starting with `first`. It
+    /// never waits for more. A stop ends the group and is handed back.
+    fn take_group(
+        &self,
+        first: Message,
+        inbox: &mut mpsc::Receiver<Message>,
+    ) -> (Vec<Job>, Option<oneshot::Sender<()>>) {
+        let mut jobs = Vec::new();
+        let mut next = Some(first);
+        while let Some(message) = next {
+            match message {
+                Message::Batch(job) => jobs.push(job),
+                Message::Stop(done) => return (jobs, Some(done)),
+            }
+            next = (jobs.len() < self.limits.group.max(1))
+                .then(|| inbox.try_recv().ok())
+                .flatten();
+        }
+        (jobs, None)
+    }
+
+    /// Commit one group: settle every batch, append the records, apply the
+    /// writes, advance the side-band. `Err` is the one refusal every batch
+    /// of the group gets when the group could not even be settled.
+    async fn commit(&mut self, jobs: &[Job]) -> Result<Vec<SubmitResult>, SubmitResult> {
+        let lease = self.standing().await?;
+        let head = self.stores.log.head(&self.tenant).await.map_err(|error| {
+            not_servable(
+                ErrorCode::Maintenance,
+                format!("cannot read the log head: {error:?}"),
+            )
+        })?;
+        let group = {
+            let view = self.caught_up_view(&head).await?;
+            self.settle(jobs, view.as_ref()).await
+            // The view goes here: the apply below must not wait on it.
+        };
+        if group.records.is_empty() {
+            return Ok(group.landed(&[]));
+        }
+        #[cfg(debug_assertions)]
+        crate::crash::pause_at("before_append").await;
+
+        if let Err(refusal) = self.append(&lease, &head, &group.records).await {
+            return Ok(group.lost(&refusal));
+        }
+
+        #[cfg(debug_assertions)]
+        crate::crash::hold_at("after_append").await;
+
+        // The records are durable: from here on a failure is a warning.
+        let through = Position::from(head.0 + offset::wire(group.records.len()));
+        let mut warnings = Vec::new();
+        warnings.extend(self.apply(&head, &through, &group.writes).await);
+        warnings.extend(self.advance(&through).await);
+        Ok(group.landed(&warnings))
+    }
+
+    /// Append the group's records after `head`, all or none. The refusal of
+    /// an append that did not land says why; a lease that is no longer the
+    /// tenant's is forgotten, so the next group asks for it again.
+    async fn append(
+        &mut self,
+        lease: &Lease,
+        head: &Position,
+        records: &[LogRecord],
+    ) -> Result<(), SubmitResult> {
+        let sealed: Vec<_> = records.iter().map(seal).collect();
+        match self
+            .stores
+            .log
+            .append(&self.tenant, lease, head.clone(), &sealed)
+            .await
+        {
+            Ok(_) => Ok(()),
+            Err(LogError::NotWriter) => {
+                self.hold(None);
+                Err(not_servable(
+                    ErrorCode::NotWriter,
+                    "this process is no longer the tenant's writer",
+                ))
+            }
+            Err(error) => Err(not_servable(
+                ErrorCode::Maintenance,
+                format!("cannot append the record: {error:?}"),
+            )),
+        }
+    }
+
+    /// Apply the group's writes and its last position as the watermark. A
+    /// state that does not take them is behind the log, which the next
+    /// group finds out and mends before it is decided.
+    async fn apply(
+        &self,
+        head: &Position,
+        through: &Position,
+        writes: &[Write],
+    ) -> Option<Warning> {
+        let from = Position::from(head.0 + 1);
+        self.stores
+            .states
+            .apply(&self.tenant, from, through.clone(), writes)
+            .await
+            .err()
+            .map(|error| Warning {
+                code: WarningCode::try_from("state_behind").expect("the code is non-empty"),
+                message: format!("the current state did not take the record: {error:?}"),
+            })
+    }
+
+    /// Bring the keyword side-band up to the group, when there is one.
+    async fn advance(&self, through: &Position) -> Option<Warning> {
+        let projector = self.stores.projector.as_ref()?;
+        projector
+            .after_commit(&self.tenant, self.stores.log.as_ref(), through)
+            .await
+    }
+
+    /// Settle each batch in turn. A later batch is decided against what the
+    /// earlier ones of the group did: their writes are laid over the view
+    /// and their records are at hand.
+    async fn settle(&self, jobs: &[Job], view: &dyn StateView) -> Group {
+        let deciding = Deciding {
+            tenant: &self.tenant,
+            log: self.stores.log.as_ref(),
+            content: self.stores.content.as_deref(),
+            model: &self.model,
+        };
+        let mut state = Overlay::new(view);
+        let mut group = Group::default();
+        for job in jobs {
+            let settled = deciding
+                .settle(job.operation.clone(), &job.batch, &state, &group.records)
+                .await;
+            group.outcomes.push(match settled {
+                Settled::Answered(answer) => Outcome::Answered(answer),
+                Settled::Decided(answer) => Outcome::Decided(answer),
+                Settled::Accepted(accepted) => {
+                    state.stage(&accepted.writes);
+                    group.writes.extend(accepted.writes);
+                    group.records.push(accepted.record);
+                    Outcome::Accepted(group.records.len() - 1)
+                }
+            });
+        }
+        group
+    }
+
+    /// The lease this writer commits under, asked for when it has none.
+    async fn standing(&mut self) -> Result<Lease, SubmitResult> {
+        if self.stopped {
+            return Err(not_servable(
+                ErrorCode::NotWriter,
+                "this writer gave the tenant up",
+            ));
+        }
+        if self.lease.is_none() {
+            self.acquire().await.map_err(|error| match error {
+                AcquireError::Held { .. } => not_servable(
+                    ErrorCode::NotWriter,
+                    "another writer holds this tenant; writes go to it",
+                ),
+                AcquireError::Log(error) => not_servable(
+                    ErrorCode::Maintenance,
+                    format!("cannot take the tenant's lease: {error:?}"),
+                ),
+            })?;
+        }
+        self.lease
+            .clone()
+            .ok_or_else(|| not_servable(ErrorCode::Internal, "the lease just granted is not held"))
+    }
+
+    /// Ask the log for the tenant's lease and keep it.
+    async fn acquire(&mut self) -> Result<(), AcquireError> {
+        let lease = self
+            .stores
+            .log
+            .acquire(&self.tenant, &self.holder, self.limits.lease)
+            .await?;
+        self.hold(Some(lease));
+        Ok(())
+    }
+
+    /// What the writer does about its lease when no group is being
+    /// committed. Holding one, it renews it. A renewal the log refuses
+    /// means another writer has the tenant: this one forgets its lease and
+    /// refuses batches from here on. A renewal that fails for any other
+    /// reason changes nothing: the lease stands or falls at the next append,
+    /// where the log checks it. Holding none, it asks for the tenant, and
+    /// on getting it makes ready to commit before a batch asks it to.
+    async fn look_after_the_lease(&mut self) {
+        if self.stopped {
+            return;
+        }
+        let Some(lease) = self.lease.clone() else {
+            if self.acquire().await.is_ok() {
+                self.make_ready().await;
+            }
+            return;
+        };
+        match self
+            .stores
+            .log
+            .renew(&self.tenant, &lease, self.limits.lease)
+            .await
+        {
+            Ok(renewed) => {
+                self.hold(Some(renewed));
+            }
+            Err(LogError::NotWriter) => {
+                self.hold(None);
+            }
+            Err(_) => {}
+        }
+    }
+
+    /// After taking a tenant over: redo the current state up to the log
+    /// head and bring the side-band along. A failure here is not the
+    /// takeover's: the first group does both again before it is decided.
+    async fn make_ready(&self) {
+        let Ok(head) = self.stores.log.head(&self.tenant).await else {
+            return;
+        };
+        if self.caught_up_view(&head).await.is_ok() {
+            self.advance(&head).await;
+        }
+    }
+
+    /// Keep or forget the lease, and say so to whoever asks the writer.
+    fn hold(&mut self, lease: Option<Lease>) -> Option<Lease> {
+        self.holds_lease.store(lease.is_some(), Ordering::SeqCst);
+        std::mem::replace(&mut self.lease, lease)
+    }
+
+    /// A view of current state that stands at the log head. A state left
+    /// behind, by a failed apply or by a writer before this one, is redone
+    /// from the log first; while that cannot be done, a batch is refused as
+    /// not caught up.
+    async fn caught_up_view(&self, head: &Position) -> Result<Box<dyn StateView>, SubmitResult> {
+        let unreadable = |error: StateError| {
+            not_servable(
+                ErrorCode::Maintenance,
+                format!("the current state cannot be read: {error:?}"),
+            )
+        };
+        let states = self.stores.states.as_ref();
+        let view = states.view(&self.tenant).await.map_err(unreadable)?;
+        if view.watermark().0 == head.0 {
+            return Ok(view);
+        }
+        drop(view);
+        let behind = |detail: String| {
+            not_servable(
+                ErrorCode::NotCaughtUp,
+                format!(
+                    "the current state is behind the log head {}: {detail}",
+                    head.0
+                ),
+            )
+        };
+        catch_up(&self.tenant, self.stores.log.as_ref(), states)
+            .await
+            .map_err(|error| behind(format!("{error:?}")))?;
+        let view = states.view(&self.tenant).await.map_err(unreadable)?;
+        if view.watermark().0 == head.0 {
+            Ok(view)
+        } else {
+            Err(behind(format!("it stands at {}", view.watermark().0)))
+        }
+    }
+
+    /// Give the lease up and commit nothing more.
+    async fn step_down(&mut self) {
+        self.stopped = true;
+        if let Some(lease) = self.hold(None) {
+            // A lease that cannot be released runs out by itself.
+            let _ = self.stores.log.release(&self.tenant, &lease).await;
+        }
+    }
+}

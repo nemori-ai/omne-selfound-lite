@@ -2,7 +2,8 @@
 //!
 //! Property guarded: V-4 (versions are contiguous: one row per accepted
 //! change, numbered 1 to n) and V-6 (the list is rebuilt from the log alone;
-//! a snapshot is a cache). Each test names what turns it red.
+//! the current state is a cache of that fold). Each test names what turns it
+//! red.
 
 #![expect(
     clippy::unwrap_used,
@@ -13,15 +14,16 @@ mod common;
 
 use std::sync::atomic::Ordering;
 
-use common::mem::{Rig, Stored, applied, attribution, item_id, path, tenant, version};
+use common::mem::{MemStates, Rig, applied, attribution, item_id, path, tenant, version, wait};
+use common::picture::{Picture, picture};
 use common::{Change as ModelChange, Model, Outcome, SEEDS, STEPS, Vocabulary, generate, wire};
 use engram_contract::{Position, SubmitResult};
-use engram_data::current::{Change, CurrentState, STATE_FORMAT, VersionRow};
-use engram_data::ports::LoadError;
-use engram_data::{ItemKind, load};
+use engram_data::ports::{LoadError, StateStore};
+use engram_data::state::{Change, VersionRow};
+use engram_data::{ItemKind, catch_up};
 use engram_kernel::{Batch, Envelope, MutationKind, Payload};
 
-fn rows(state: &CurrentState, id: &str) -> Vec<VersionRow> {
+fn rows(state: &Picture, id: &str) -> Vec<VersionRow> {
     state.history[&item_id(id)].rows.clone()
 }
 
@@ -84,7 +86,7 @@ fn two_envelopes_in_one_record_keep_their_own_attribution() {
     let rig = Rig::new();
     let envelope = |at: &str, who: &str| Envelope {
         kind: MutationKind::TextPut,
-        item_id: item_id(&rig.committer.mint_item_id()),
+        item_id: item_id(&rig.writer.mint_item_id()),
         path: path(at),
         payload: Payload::Text {
             body: format!("by {who}"),
@@ -93,13 +95,12 @@ fn two_envelopes_in_one_record_keep_their_own_attribution() {
         based_on: None,
         attribution: attribution(who, &format!("intent of {who}")),
     };
-    let result = rig.committer.submit(
-        &tenant(),
+    let result = wait(rig.writer.submit(
         None,
         &Batch {
             envelopes: vec![envelope("a.md", "alice"), envelope("b.md", "bob")],
         },
-    );
+    ));
     applied(result);
 
     let state = rig.snapshot();
@@ -201,72 +202,122 @@ fn refolding_the_log_reproduces_the_running_state() {
             rig.drive(&model, &[], op);
             model.apply(op);
         }
-        assert_eq!(
-            serde_json::to_value(rig.refold()).unwrap(),
-            serde_json::to_value(rig.snapshot()).unwrap(),
-            "seed {seed}"
-        );
+        assert!(rig.refold().raw == rig.snapshot().raw, "seed {seed}");
     }
 }
 
-fn written_rig() -> (Rig, CurrentState) {
+fn written_rig() -> Rig {
     let rig = Rig::new();
     applied(rig.write("notes/a.md", "one", None));
     applied(rig.append("notes/a.md", " two"));
     applied(rig.media_write("media/a.bin", 0, None));
-    let state = rig.snapshot();
-    (rig, state)
+    rig
 }
 
-/// A snapshot written by an older program is discarded and the state is
-/// folded again from position 1. Restoring "a foreign format is a
-/// maintenance error" turns this red.
+/// A state behind the log is caught up from its own watermark, not from
+/// position 1, and ends as the state the running process holds. Folding
+/// again what was folded before, or stopping short of the head, turns this
+/// red.
 #[test]
-fn a_snapshot_of_another_format_is_discarded_and_refolded() {
-    let (rig, expected) = written_rig();
-    let mut old = expected.clone();
-    old.format = STATE_FORMAT - 1;
-    old.history.clear();
-    *rig.states.stored.lock().unwrap() = Stored::Snapshot(Box::new(old));
-
-    let loaded = load(&tenant(), rig.log.as_ref(), rig.states.as_ref()).unwrap();
+fn a_state_behind_the_log_is_caught_up_from_its_watermark() {
+    let rig = Rig::new();
+    applied(rig.write("notes/a.md", "one", None));
+    let behind = MemStates::default();
     assert_eq!(
-        serde_json::to_value(&loaded).unwrap(),
-        serde_json::to_value(&expected).unwrap()
+        wait(catch_up(&tenant(), rig.log.as_ref(), &behind))
+            .unwrap()
+            .0,
+        1
     );
-    // The discarded snapshot is replaced by a current one.
-    match &*rig.states.stored.lock().unwrap() {
-        Stored::Snapshot(saved) => assert_eq!(saved.format, STATE_FORMAT),
-        _ => panic!("the refolded state was not saved"),
+    applied(rig.append("notes/a.md", " two"));
+    applied(rig.media_write("media/a.bin", 0, None));
+
+    assert_eq!(
+        wait(catch_up(&tenant(), rig.log.as_ref(), &behind))
+            .unwrap()
+            .0,
+        3
+    );
+    assert_eq!(
+        behind.applies.load(Ordering::SeqCst),
+        2,
+        "one apply per redo, the second for positions 2 and 3 only"
+    );
+    let view = wait(behind.view(&tenant())).unwrap();
+    assert_eq!(wait(picture(view.as_ref())).raw, rig.snapshot().raw);
+}
+
+/// The log is the commit point. A write whose record is appended and whose
+/// writes the state then refuses is still applied: its receipt warns that
+/// the state is behind, and nothing reads it yet. The next write redoes it
+/// from the log before deciding, and while the state cannot be caught up a
+/// write is refused as not caught up with nothing appended. Answering the
+/// first write as failed, or deciding the next one against the state that
+/// is behind, turns this red.
+#[test]
+fn a_write_the_state_did_not_take_is_redone_before_the_next_one() {
+    let rig = Rig::new();
+    applied(rig.write("notes/a.md", "one", None));
+
+    rig.states.failing.store(true, Ordering::SeqCst);
+    let receipt = applied(rig.write("notes/a.md", "two", Some(1)));
+    assert_eq!(receipt.position.0, 2, "the record is in the log");
+    let warnings: Vec<String> = receipt
+        .warnings
+        .iter()
+        .map(|warning| warning.code.to_string())
+        .collect();
+    assert_eq!(warnings, ["state_behind"]);
+    assert_eq!(rig.log.len(), 2, "the record is in the log");
+    assert_eq!(rig.view().watermark().0, 1, "the state did not take it");
+
+    // Still broken: the next write cannot be decided, and appends nothing.
+    match rig.write("notes/a.md", "three", Some(2)) {
+        SubmitResult::NotServable { code, .. } => {
+            assert_eq!(code, engram_contract::ErrorCode::NotCaughtUp);
+        }
+        other => panic!("expected not servable, got {other:?}"),
     }
-}
+    assert_eq!(rig.log.len(), 2, "a refused write appends nothing");
 
-/// A snapshot that does not parse is a lost cache, not a stopped tenant.
-/// Propagating the store's corrupt error turns this red.
-#[test]
-fn an_unparseable_snapshot_is_discarded_and_refolded() {
-    let (rig, expected) = written_rig();
-    *rig.states.stored.lock().unwrap() = Stored::Unparseable;
-    let saves = rig.states.saves.load(Ordering::SeqCst);
-
-    let loaded = load(&tenant(), rig.log.as_ref(), rig.states.as_ref()).unwrap();
-    assert_eq!(
-        serde_json::to_value(&loaded).unwrap(),
-        serde_json::to_value(&expected).unwrap()
-    );
-    assert_eq!(rig.states.saves.load(Ordering::SeqCst), saves + 1);
-}
-
-/// A snapshot ahead of the log is a deviation the loader does not guess
-/// about. Treating it like a foreign format would hide a lost log tail.
-#[test]
-fn a_snapshot_ahead_of_the_log_is_still_refused() {
-    let (rig, state) = written_rig();
-    let mut ahead = state;
-    ahead.watermark = Position::from(99u64);
-    *rig.states.stored.lock().unwrap() = Stored::Snapshot(Box::new(ahead));
+    // Mended: the write is decided against the state the log folds to, so a
+    // base of version 2 holds and version 1 is stale.
+    rig.states.failing.store(false, Ordering::SeqCst);
     assert!(matches!(
-        load(&tenant(), rig.log.as_ref(), rig.states.as_ref()),
+        rig.write("notes/a.md", "stale", Some(1)),
+        SubmitResult::Rejected { .. }
+    ));
+    let next = applied(rig.write("notes/a.md", "three", Some(2)));
+    assert_eq!((next.position.0, next.version.get()), (3, 3));
+    assert!(next.warnings.is_empty(), "{:?}", next.warnings);
+    assert_eq!(rig.refold().raw, rig.snapshot().raw);
+}
+
+/// A state already at the log head is left alone: a redo that has nothing to
+/// do applies nothing.
+#[test]
+fn a_state_at_the_log_head_is_not_folded_again() {
+    let rig = written_rig();
+    let applies = rig.states.applies.load(Ordering::SeqCst);
+    let before = rig.snapshot().raw;
+    assert_eq!(
+        wait(catch_up(&tenant(), rig.log.as_ref(), rig.states.as_ref()))
+            .unwrap()
+            .0,
+        3
+    );
+    assert_eq!(rig.states.applies.load(Ordering::SeqCst), applies);
+    assert_eq!(rig.snapshot().raw, before);
+}
+
+/// A state ahead of the log is a deviation the redo does not guess about:
+/// that is a lost log tail, not a stale cache.
+#[test]
+fn a_state_ahead_of_the_log_is_refused() {
+    let rig = written_rig();
+    rig.states.set_watermark(99);
+    assert!(matches!(
+        wait(catch_up(&tenant(), rig.log.as_ref(), rig.states.as_ref())),
         Err(LoadError::Maintenance(_))
     ));
 }
@@ -276,10 +327,8 @@ fn a_snapshot_ahead_of_the_log_is_still_refused() {
 /// red.
 #[test]
 fn a_record_that_skips_a_version_stops_the_fold() {
-    let (rig, _) = written_rig();
-    {
-        let mut records = rig.log.records.lock().unwrap();
-        let record = &mut records[1];
+    let rig = written_rig();
+    rig.log.tamper(1, |record| {
         for effect in &mut record.effects {
             if let engram_data::RecordedEffect::PutNode {
                 version: stored, ..
@@ -289,13 +338,8 @@ fn a_record_that_skips_a_version_stops_the_fold() {
             }
         }
         record.checksum = record.computed_checksum();
-    }
-    let error = load(
-        &tenant(),
-        rig.log.as_ref(),
-        &common::mem::MemStates::default(),
-    )
-    .unwrap_err();
+    });
+    let error = wait(catch_up(&tenant(), rig.log.as_ref(), &MemStates::default())).unwrap_err();
     match error {
         LoadError::Maintenance(message) => assert!(message.contains("version"), "{message}"),
         other => panic!("expected maintenance, got {other:?}"),
@@ -329,13 +373,12 @@ fn one_record_can_carry_two_versions_of_one_item() {
         None,
         "tool:text_append",
     );
-    let receipt = applied(rig.committer.submit(
-        &tenant(),
+    let receipt = applied(wait(rig.writer.submit(
         None,
         &Batch {
             envelopes: vec![write, append],
         },
-    ));
+    )));
 
     let refolded = rig.refold();
     let rows = rows(&refolded, &receipt.item_id.to_string());
@@ -362,8 +405,7 @@ fn one_record_can_carry_two_versions_of_one_item() {
 // folded again: what is pinned is how the fold reads them.
 
 fn push(rig: &Rig, effect: engram_data::RecordedEffect, intent: &str) {
-    let mut records = rig.log.records.lock().unwrap();
-    let position = wire(records.len()) + 1;
+    let position = wire(rig.log.len()) + 1;
     let (item, version) = match &effect {
         engram_data::RecordedEffect::PutNode {
             item_id, version, ..
@@ -394,7 +436,7 @@ fn push(rig: &Rig, effect: engram_data::RecordedEffect, intent: &str) {
         checksum: String::new(),
     };
     record.checksum = record.computed_checksum();
-    records.push(record);
+    rig.log.push(&record);
 }
 
 fn moved(id: &str, to: &str, at: u64, body: &str) -> engram_data::RecordedEffect {
@@ -512,11 +554,7 @@ fn records_that_break_the_version_list_stop_the_fold() {
         for (effect, intent) in records(&id) {
             push(&rig, effect, intent);
         }
-        let error = load(
-            &tenant(),
-            rig.log.as_ref(),
-            &common::mem::MemStates::default(),
-        );
+        let error = wait(catch_up(&tenant(), rig.log.as_ref(), &MemStates::default()));
         assert!(
             matches!(error, Err(LoadError::Maintenance(_))),
             "{name}: {error:?}"

@@ -9,10 +9,14 @@ description = "File-directory implementations of the engram log and state ports.
 engram-contract.workspace = true
 engram-data.workspace = true
 fs2.workspace = true
+serde.workspace = true
 serde_json.workspace = true
 uuid.workspace = true
+async-trait.workspace = true
+tokio = { workspace = true, features = ["rt", "sync"] }
 
 [dev-dependencies]
+engram-conformance.workspace = true
 engram-kernel.workspace = true
 tempfile.workspace = true
 

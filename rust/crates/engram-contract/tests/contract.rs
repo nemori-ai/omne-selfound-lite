@@ -16,7 +16,7 @@ use engram_contract::{
 };
 use serde_json::{Value, json};
 
-const ERROR_CODES: [&str; 22] = [
+const ERROR_CODES: [&str; 26] = [
     "invalid_request",
     "no_grant",
     "not_found",
@@ -39,6 +39,10 @@ const ERROR_CODES: [&str; 22] = [
     "internal",
     "source_not_found",
     "too_many_sources",
+    "not_writer",
+    "writer_busy",
+    "upload_not_found",
+    "upload_incomplete",
 ];
 
 const DIGEST: &str = "sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
@@ -486,13 +490,25 @@ fn describe_results_round_trip() {
         "tools_note": "Every tool listed here is served now.",
         "limits": {
             "text_body_bytes": 1, "media_bytes": 2, "range_bytes": 3,
-            "sources_per_item": 4, "list_limit": 5, "search_limit": 6
+            "sources_per_item": 4, "list_limit": 5, "search_limit": 6,
+            "group_batches": 7, "media_put_bytes": 8, "part_bytes": 9,
+            "upload_seconds": 10
         },
         "access_paths": [
-            {"name": "by_path", "status": "ready"},
-            {"name": "keyword_search", "status": "stale", "watermark": 2, "head": 4},
+            {"name": "by_path", "status": "ready", "provider": "main"},
+            {
+                "name": "keyword_search", "status": "stale", "provider": "words",
+                "watermark": 2, "head": 4
+            },
             {"name": "semantic_search", "status": "unsupported", "note": "none installed"}
-        ]
+        ],
+        "composition": {
+            "log": {"name": "main", "kind": "sqlite"},
+            "state": {"name": "main", "kind": "sqlite"},
+            "content": {"name": "files", "kind": "file"},
+            "sidebands": [{"name": "words", "kind": "tantivy"}]
+        },
+        "writer": true
     });
     let parsed: DescribeResult = serde_json::from_value(served.clone()).unwrap();
     assert_eq!(serde_json::to_value(parsed).unwrap(), served);
@@ -500,6 +516,15 @@ fn describe_results_round_trip() {
     let behind = json!({"outcome": "not_caught_up", "watermark": 3, "requested": 9});
     let parsed: DescribeResult = serde_json::from_value(behind.clone()).unwrap();
     assert_eq!(serde_json::to_value(parsed).unwrap(), behind);
+
+    // A deployment without a content role says so by leaving it out.
+    let mut without_content = served.clone();
+    without_content["composition"]
+        .as_object_mut()
+        .unwrap()
+        .remove("content");
+    let parsed: DescribeResult = serde_json::from_value(without_content.clone()).unwrap();
+    assert_eq!(serde_json::to_value(parsed).unwrap(), without_content);
 
     let mut unknown = served;
     unknown["access_paths"][0]["status"] = json!("half");

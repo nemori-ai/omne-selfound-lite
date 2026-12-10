@@ -10,8 +10,8 @@
 
 use engram_contract::{ItemId, Path, Version};
 
-use crate::current::{Change, CurrentState, ItemKind, StoredItem, VersionRow};
-use crate::offset;
+use crate::ports::{StateError, StateView};
+use crate::state::{self, ItemEntry, ItemKind, VersionRow};
 
 #[derive(Clone, Debug)]
 pub enum Address {
@@ -23,13 +23,13 @@ pub enum Address {
 }
 
 #[derive(Debug)]
-pub enum Located<'a> {
+pub enum Located {
     /// The item's current version; its value is in the current state.
-    Live(&'a StoredItem),
+    Live { item_id: ItemId, entry: ItemEntry },
     /// An earlier version; its value is in the log at the row's position.
     Past {
-        item_id: &'a ItemId,
-        row: &'a VersionRow,
+        item_id: ItemId,
+        row: VersionRow,
         kind: ItemKind,
         latest: Version,
         /// Whether the latest version is a tombstone.
@@ -37,54 +37,59 @@ pub enum Located<'a> {
     },
     /// The version a deletion left. It has no value.
     Tombstone {
-        item_id: &'a ItemId,
-        row: &'a VersionRow,
+        item_id: ItemId,
+        row: VersionRow,
         kind: ItemKind,
     },
     /// Nothing in this tenant answers to the address.
     Absent,
 }
 
-pub fn locate<'a>(state: &'a CurrentState, address: &Address) -> Located<'a> {
+pub async fn locate(view: &dyn StateView, address: &Address) -> Result<Located, StateError> {
     match address {
-        Address::Path(path) => match state.item_at(path) {
-            Some((_, item)) => Located::Live(item),
-            None => Located::Absent,
-        },
-        Address::Item { item_id, version } => {
-            let Some((item_id, history)) = state.history.get_key_value(item_id) else {
-                return Located::Absent;
+        Address::Path(path) => {
+            let Some(reference) = state::at_path(view, path).await? else {
+                return Ok(Located::Absent);
             };
-            let Some(last) = history.rows.last() else {
-                return Located::Absent;
-            };
-            let deleted = last.change == Change::Deleted;
-            let wanted = version.as_ref().unwrap_or(&last.version).get();
-            if wanted == last.version.get() {
-                if deleted {
-                    return Located::Tombstone {
-                        item_id,
-                        row: last,
-                        kind: history.kind,
-                    };
-                }
-                return match state.items.get(item_id) {
-                    Some(item) => Located::Live(item),
-                    None => Located::Absent,
-                };
-            }
-            // Rows are numbered 1 to n, so a version past the last one has no
-            // row and is absent.
-            match offset::index(wanted - 1).and_then(|row| history.rows.get(row)) {
-                Some(row) => Located::Past {
-                    item_id,
-                    row,
-                    kind: history.kind,
-                    latest: last.version.clone(),
-                    deleted,
+            Ok(match state::item(view, &reference.item_id).await? {
+                Some(entry) if !entry.deleted => Located::Live {
+                    item_id: reference.item_id,
+                    entry,
                 },
-                None => Located::Absent,
+                _ => Located::Absent,
+            })
+        }
+        Address::Item { item_id, version } => {
+            let Some(entry) = state::item(view, item_id).await? else {
+                return Ok(Located::Absent);
+            };
+            let wanted = version.as_ref().unwrap_or(&entry.version);
+            if wanted.get() == entry.version.get() && !entry.deleted {
+                return Ok(Located::Live {
+                    item_id: item_id.clone(),
+                    entry,
+                });
             }
+            // Versions run from 1 to the latest, so a version past the
+            // latest has no row and is absent.
+            let Some(row) = state::version_row(view, item_id, wanted).await? else {
+                return Ok(Located::Absent);
+            };
+            Ok(if wanted.get() == entry.version.get() {
+                Located::Tombstone {
+                    item_id: item_id.clone(),
+                    row,
+                    kind: entry.kind,
+                }
+            } else {
+                Located::Past {
+                    item_id: item_id.clone(),
+                    row,
+                    kind: entry.kind,
+                    latest: entry.version,
+                    deleted: entry.deleted,
+                }
+            })
         }
     }
 }

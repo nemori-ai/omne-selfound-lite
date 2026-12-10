@@ -67,7 +67,11 @@
         "maintenance",
         "internal",
         "source_not_found",
-        "too_many_sources"
+        "too_many_sources",
+        "not_writer",
+        "writer_busy",
+        "upload_not_found",
+        "upload_incomplete"
       ]
     },
     "Origin": {
@@ -76,7 +80,7 @@
       "enum": ["original", "derived"]
     },
     "Warning": {
-      "description": "A non-fatal note attached to a receipt, such as a snapshot that could not be written or an index that fell behind. Known codes include snapshot_failed and index_behind.",
+      "description": "A non-fatal note attached to a receipt, such as a current state that has not taken the record yet or an index that fell behind. Known codes include state_behind and index_behind.",
       "type": "object",
       "properties": {
         "code": { "type": "string", "minLength": 1 },

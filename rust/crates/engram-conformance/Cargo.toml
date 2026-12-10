@@ -1,0 +1,14 @@
+[package]
+name = "engram-conformance"
+version = "0.1.0"
+edition.workspace = true
+rust-version.workspace = true
+description = "Conformance suites every engram storage adapter runs for the roles it takes."
+
+[dependencies]
+engram-contract.workspace = true
+engram-data.workspace = true
+tokio = { workspace = true, features = ["rt"] }
+
+[lints]
+workspace = true

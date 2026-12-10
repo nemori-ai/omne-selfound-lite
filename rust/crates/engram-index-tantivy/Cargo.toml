@@ -10,13 +10,17 @@ engram-contract.workspace = true
 engram-data.workspace = true
 serde.workspace = true
 serde_json.workspace = true
+async-trait.workspace = true
+tokio = { workspace = true, features = ["rt"] }
 tantivy = "0.27.0"
 charabia = "0.10.0"
 zhconv = "0.4.2"
 unicode-normalization = "0.1.26"
 
 [dev-dependencies]
+engram-conformance.workspace = true
 tempfile.workspace = true
+tokio = { workspace = true, features = ["rt"] }
 
 [lints]
 workspace = true

@@ -6,10 +6,13 @@ client: no in-process shortcuts, no fakes.
 
 from __future__ import annotations
 
+import atexit
+import hashlib
 import http.client
 import json
 import os
 import pathlib
+import re
 import subprocess
 
 REPO = pathlib.Path(__file__).resolve().parents[2]
@@ -34,6 +37,53 @@ TOOLS = [
     "item_lineage",
     "describe",
 ]
+
+# The storage compositions the suites can run on. `file` is the minimal one:
+# no composition file is given. The others are written to a file beside the
+# data root and named to the daemon.
+COMPOSITIONS: dict[str, dict | None] = {
+    "file": None,
+    "sqlite": {
+        "backends": [
+            {"name": "main", "kind": "sqlite"},
+            {"name": "files", "kind": "file"},
+            {"name": "keywords", "kind": "tantivy"},
+        ],
+        "roles": {
+            "log": ["main"],
+            "state": ["main"],
+            "content": ["files"],
+            "sideband": ["keywords"],
+        },
+    },
+}
+# The composition every daemon of this run starts on, unless a test names one.
+COMPOSITION = os.environ.get("ENGRAM_E2E_COMPOSITION", "file")
+assert COMPOSITION in COMPOSITIONS, f"ENGRAM_E2E_COMPOSITION is {COMPOSITION!r}"
+
+
+def composition_env(
+    data_root: pathlib.Path, name: str, *, keyword_index: bool = True
+) -> dict[str, str]:
+    """The environment that starts a daemon at `data_root` on composition `name`.
+
+    The minimal composition needs none. For the others the composition is
+    written beside the data root, not inside it. `ENGRAM_KEYWORD_INDEX` is an
+    input of the minimal composition only, so with the index off the file
+    leaves the side-band out, which is what the switch means.
+    """
+    composition = COMPOSITIONS[name]
+    if composition is None:
+        return {}
+    if not keyword_index:
+        composition = {
+            "backends": [entry for entry in composition["backends"] if entry["kind"] != "tantivy"],
+            "roles": {**composition["roles"], "sideband": []},
+        }
+    file = data_root.parent / f"{data_root.name}.composition.json"
+    file.write_text(json.dumps(composition), encoding="utf-8")
+    return {"ENGRAM_COMPOSITION": str(file)}
+
 
 TOKENS = {
     "token-a": {"tenant": "tenant-a", "subject": "agent-a", "verbs": ["read", "write"]},
@@ -64,6 +114,15 @@ class Daemon:
             }
         )
         env.update(extra_env or {})
+        if "ENGRAM_COMPOSITION" not in env:
+            env.update(
+                composition_env(
+                    data_root,
+                    COMPOSITION,
+                    keyword_index=env.get("ENGRAM_KEYWORD_INDEX") != "off",
+                )
+            )
+        self.data_root = data_root
         self.process = subprocess.Popen(
             [str(BINARY)],
             stdout=subprocess.PIPE,
@@ -81,6 +140,9 @@ class Daemon:
             self.process.kill()
             raise RuntimeError(f"the daemon did not start: {line!r} {stderr!r}")
         self.address = line.split(" ", 1)[1]
+        # A test that fails before it stops its daemon must not leave it
+        # running: a daemon that is left renews its leases for good.
+        atexit.register(self.stop)
 
     def stop(self) -> None:
         if self.process.poll() is None:
@@ -102,6 +164,9 @@ class Mcp:
         self.token = token
         self.session: str | None = None
         self.next_id = 1
+        # How long one request may take; a test that holds a request up on
+        # purpose raises it.
+        self.timeout = 10.0
         self.initialize()
 
     def _post(self, payload: dict, *, auth: bool = True) -> tuple[int, dict, str]:
@@ -115,7 +180,7 @@ class Mcp:
         if self.session:
             headers["Mcp-Session-Id"] = self.session
             headers["MCP-Protocol-Version"] = "2025-06-18"
-        connection = http.client.HTTPConnection(self.host, self.port, timeout=10)
+        connection = http.client.HTTPConnection(self.host, self.port, timeout=self.timeout)
         connection.request("POST", "/mcp", body=json.dumps(payload), headers=headers)
         response = connection.getresponse()
         body = response.read().decode()
@@ -179,3 +244,41 @@ class Mcp:
         is_error, payload = self.call_raw(name, arguments)
         assert not is_error, f"{name} refused: {payload}"
         return payload
+
+
+# --- data directories earlier programs wrote ----------------------------------
+
+FIXTURES = REPO / "tests" / "e2e" / "fixtures"
+# Each holds `data/` as its program left it, `reads.json` (every read that
+# program's successor answered on it) and `digests.json` (its logs' digests).
+OLD_DIRECTORIES = ["third-slice-data", "fifth-slice-data"]
+
+_DAEMON_ADDRESS = re.compile(r"http://127\.0\.0\.1:\d+")
+
+
+def without_address(reply: dict) -> dict:
+    """A reply with the daemon's own address taken out: the port is new on every start."""
+    return json.loads(_DAEMON_ADDRESS.sub("http://daemon", json.dumps(reply)))
+
+
+def log_digests(data: pathlib.Path) -> dict[str, str]:
+    """SHA-256 of each tenant's log file under a data directory."""
+    return {
+        tenant.name: hashlib.sha256((tenant / "log.jsonl").read_bytes()).hexdigest()
+        for tenant in sorted(data.iterdir())
+        if (tenant / "log.jsonl").exists()
+    }
+
+
+def replay_recorded_reads(address: str, reads: list[dict]) -> list[str]:
+    """Issue every recorded read again; one line per answer that differs."""
+    clients: dict[str, Mcp] = {}
+    differences = []
+    for read in reads:
+        token = read["token"]
+        if token not in clients:
+            clients[token] = Mcp(address, token)
+        is_error, reply = clients[token].call_raw(read["tool"], read["arguments"])
+        if is_error != read["is_error"] or without_address(reply) != without_address(read["reply"]):
+            differences.append(f"{read['tool']} {json.dumps(read['arguments'], sort_keys=True)}")
+    return differences

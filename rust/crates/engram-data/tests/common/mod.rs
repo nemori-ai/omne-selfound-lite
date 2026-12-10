@@ -5,7 +5,7 @@
 //! the item currently there. A text version carries the provenance records
 //! it was written with; who cites whom and what state a citation is in are
 //! computed from those two tables on demand (see [`lineage`]). The model
-//! knows nothing about logs, snapshots or locks, so agreeing with it step by
+//! knows nothing about logs, keys or locks, so agreeing with it step by
 //! step is evidence about the implementation and not about a shared mistake.
 //!
 //! No randomness crate is involved: a fixed linear congruential generator
@@ -18,6 +18,7 @@
 
 pub(crate) mod lineage;
 pub(crate) mod mem;
+pub(crate) mod picture;
 
 use std::collections::BTreeMap;
 
@@ -55,12 +56,12 @@ impl Lcg {
         self.0 >> 33
     }
 
-    fn below(&mut self, bound: u64) -> u64 {
+    pub(crate) fn below(&mut self, bound: u64) -> u64 {
         self.next() % bound
     }
 
     /// An index into a collection of `count` elements.
-    fn index(&mut self, count: usize) -> usize {
+    pub(crate) fn index(&mut self, count: usize) -> usize {
         usize::try_from(self.below(wire(count))).expect("a value below a usize fits in a usize")
     }
 }

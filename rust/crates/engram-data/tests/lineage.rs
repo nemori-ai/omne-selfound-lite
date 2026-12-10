@@ -19,14 +19,14 @@ mod common;
 use std::collections::BTreeSet;
 
 use common::lineage::CitationState as ModelState;
-use common::mem::{Rig, applied, item_id, path, tenant, version};
+use common::mem::{Rig, applied, item_id, path, version, wait};
 use common::{Model, Outcome, SEEDS, STEPS, Vocabulary, generate};
 use engram_contract::{
     CitationState, ItemLineageResult, LineageDirection, Origin, Position, TextReadResult,
 };
-use engram_data::current::{Change, VersionRow};
 use engram_data::lineage::{citation_state, item_lineage};
-use engram_data::{Address, Source, read_text};
+use engram_data::state::{Change, ItemEntry, ItemKind, VersionRow};
+use engram_data::{Address, keys, read_text};
 use engram_kernel::{CitationClaim, DerivationClaim};
 
 fn row(at: u64, change: Change) -> VersionRow {
@@ -41,30 +41,48 @@ fn row(at: u64, change: Change) -> VersionRow {
     }
 }
 
-fn rows(changes: &[Change]) -> Vec<VersionRow> {
-    changes
+/// The state of a citation of version `cited` of a source that went through
+/// `changes`: judged from the cited row and the source's entry as a fold of
+/// those changes leaves it.
+fn judged(cited: u64, changes: &[Change]) -> Option<CitationState> {
+    let rows: Vec<VersionRow> = changes
         .iter()
         .enumerate()
         .map(|(index, change)| row(u64::try_from(index).unwrap() + 1, *change))
-        .collect()
+        .collect();
+    let last = rows.last().unwrap();
+    let written = rows
+        .iter()
+        .rev()
+        .find(|row| matches!(row.change, Change::Created | Change::Written))
+        .unwrap();
+    let source = ItemEntry {
+        kind: ItemKind::Text,
+        path: path("a.md"),
+        version: last.version.clone(),
+        deleted: last.change == Change::Deleted,
+        written: written.version.clone(),
+        media: None,
+        derivations: Vec::new(),
+    };
+    let index = usize::try_from(cited - 1).unwrap();
+    citation_state(rows.get(index), &source)
 }
 
 // ---- Table three: the state of one citation.
 
 #[test]
 fn nothing_after_the_cited_version_is_current() {
-    let list = rows(&[Change::Created, Change::Written]);
     assert_eq!(
-        citation_state(&version(2), &list),
+        judged(2, &[Change::Created, Change::Written]),
         Some(CitationState::Current)
     );
 }
 
 #[test]
 fn only_moves_after_the_cited_version_is_current() {
-    let list = rows(&[Change::Created, Change::Moved, Change::Moved]);
     assert_eq!(
-        citation_state(&version(1), &list),
+        judged(1, &[Change::Created, Change::Moved, Change::Moved]),
         Some(CitationState::Current)
     );
 }
@@ -80,10 +98,7 @@ fn a_write_after_the_cited_version_is_stale() {
             Change::Moved,
         ],
     ] {
-        assert_eq!(
-            citation_state(&version(1), &rows(&later)),
-            Some(CitationState::Stale)
-        );
+        assert_eq!(judged(1, &later), Some(CitationState::Stale));
     }
 }
 
@@ -95,7 +110,7 @@ fn a_deleted_source_is_source_deleted_whether_or_not_it_was_written_first() {
         vec![Change::Created, Change::Moved, Change::Deleted],
     ] {
         assert_eq!(
-            citation_state(&version(1), &rows(&later)),
+            judged(1, &later),
             Some(CitationState::SourceDeleted),
             "{later:?}"
         );
@@ -104,34 +119,12 @@ fn a_deleted_source_is_source_deleted_whether_or_not_it_was_written_first() {
 
 #[test]
 fn a_citation_admission_never_accepts_has_no_state() {
-    let list = rows(&[Change::Created, Change::Deleted]);
-    assert_eq!(
-        citation_state(&version(3), &list),
-        None,
-        "past the last version"
-    );
-    assert_eq!(
-        citation_state(&version(2), &list),
-        None,
-        "the tombstone itself"
-    );
-    assert_eq!(citation_state(&version(1), &[]), None, "no such item");
+    let list = [Change::Created, Change::Deleted];
+    assert_eq!(judged(3, &list), None, "past the last version");
+    assert_eq!(judged(2, &list), None, "the tombstone itself");
 }
 
 // ---- Table four, over the real commit path.
-
-fn source(rig: &Rig) -> Source<'_> {
-    Source {
-        tenant: rig_tenant(),
-        state: rig.state.as_ref(),
-        log: rig.log.as_ref(),
-    }
-}
-
-fn rig_tenant() -> &'static engram_contract::TenantId {
-    static TENANT: std::sync::OnceLock<engram_contract::TenantId> = std::sync::OnceLock::new();
-    TENANT.get_or_init(tenant)
-}
 
 fn cite(item: &engram_contract::ItemId, at: u64) -> CitationClaim {
     CitationClaim {
@@ -165,7 +158,15 @@ fn lineage(
     cursor: Option<&str>,
     limit: Option<u64>,
 ) -> ItemLineageResult {
-    item_lineage(&source(rig), address, direction, cursor, limit, None).unwrap()
+    wait(item_lineage(
+        &rig.reader().source(),
+        address,
+        direction,
+        cursor,
+        limit,
+        None,
+    ))
+    .unwrap()
 }
 
 fn source_states(result: &ItemLineageResult) -> Vec<(String, u64, CitationState)> {
@@ -644,14 +645,14 @@ fn a_limit_over_the_ceiling_and_a_foreign_cursor_are_refused() {
         (None, Some("sx"), engram_contract::ErrorCode::InvalidRequest),
     ] {
         for direction in [LineageDirection::Sources, LineageDirection::Derived] {
-            let error = item_lineage(
-                &source(&rig),
+            let error = wait(item_lineage(
+                &rig.reader().source(),
                 &by_item(&s, None),
                 direction,
                 cursor,
                 limit,
                 None,
-            )
+            ))
             .unwrap_err();
             assert_eq!(error.code, code, "{limit:?} {cursor:?} {direction:?}");
         }
@@ -667,14 +668,14 @@ fn a_cursor_from_the_other_direction_is_refused() {
         ("s0", LineageDirection::Derived),
         ("d0/item-1", LineageDirection::Sources),
     ] {
-        let error = item_lineage(
-            &source(&rig),
+        let error = wait(item_lineage(
+            &rig.reader().source(),
             &by_item(&s, None),
             direction,
             Some(cursor),
             None,
             None,
-        )
+        ))
         .unwrap_err();
         assert_eq!(
             error.code,
@@ -688,27 +689,27 @@ fn a_cursor_from_the_other_direction_is_refused() {
 fn a_position_ahead_of_the_watermark_is_not_caught_up() {
     let rig = Rig::new();
     let (s, _) = derived_from_version_one(&rig);
-    let result = item_lineage(
-        &source(&rig),
+    let result = wait(item_lineage(
+        &rig.reader().source(),
         &by_item(&s, None),
         LineageDirection::Derived,
         None,
         None,
         Some(&Position::from(99u64)),
-    )
+    ))
     .unwrap();
     assert!(matches!(result, ItemLineageResult::NotCaughtUp { .. }));
 
     // A token equal to the watermark has been reached.
-    let reached = rig.state.read().unwrap().watermark.clone();
-    let result = item_lineage(
-        &source(&rig),
+    let reached = rig.view().watermark();
+    let result = wait(item_lineage(
+        &rig.reader().source(),
         &by_item(&s, None),
         LineageDirection::Derived,
         None,
         None,
         Some(&reached),
-    )
+    ))
     .unwrap();
     assert!(
         matches!(result, ItemLineageResult::Served { .. }),
@@ -727,7 +728,12 @@ fn a_text_read_says_whether_it_is_derived_and_how_many_sources_it_cites() {
         "+",
         Some(claim("note", vec![cite(&d, 1), cite(&d, 1)])),
     ));
-    let read = read_text(&source(&rig), &Address::Path(path("d.md")), None).unwrap();
+    let read = wait(read_text(
+        &rig.reader().source(),
+        &Address::Path(path("d.md")),
+        None,
+    ))
+    .unwrap();
     let TextReadResult::Served {
         origin,
         sources_total,
@@ -739,7 +745,12 @@ fn a_text_read_says_whether_it_is_derived_and_how_many_sources_it_cites() {
     assert_eq!((origin, sources_total), (Origin::Derived, 3));
 
     applied(rig.write("d.md", "plain", None));
-    let first = read_text(&source(&rig), &by_item(&d, Some(1)), None).unwrap();
+    let first = wait(read_text(
+        &rig.reader().source(),
+        &by_item(&d, Some(1)),
+        None,
+    ))
+    .unwrap();
     let TextReadResult::Served {
         origin,
         sources_total,
@@ -753,7 +764,12 @@ fn a_text_read_says_whether_it_is_derived_and_how_many_sources_it_cites() {
         (Origin::Derived, 1),
         "version 1 keeps its provenance"
     );
-    let now = read_text(&source(&rig), &Address::Path(path("d.md")), None).unwrap();
+    let now = wait(read_text(
+        &rig.reader().source(),
+        &Address::Path(path("d.md")),
+        None,
+    ))
+    .unwrap();
     let TextReadResult::Served {
         origin,
         sources_total,
@@ -838,12 +854,24 @@ fn a_citation_whose_source_has_no_history_is_a_maintenance_error() {
     let rig = Rig::new();
     let (s, _) = derived_from_version_one(&rig);
     // The cited version 1 becomes a tombstone in the middle of the list.
-    rig.state.write().unwrap().history.get_mut(&s).unwrap().rows[0].change = Change::Deleted;
+    rig.states.rewrite(&keys::version(&s, 1), |stored| {
+        let mut row: VersionRow = serde_json::from_slice(stored).unwrap();
+        row.change = Change::Deleted;
+        serde_json::to_vec(&row).unwrap()
+    });
     for (address, direction) in [
         (Address::Path(path("d.md")), LineageDirection::Sources),
         (by_item(&s, None), LineageDirection::Derived),
     ] {
-        let error = item_lineage(&source(&rig), &address, direction, None, None, None).unwrap_err();
+        let error = wait(item_lineage(
+            &rig.reader().source(),
+            &address,
+            direction,
+            None,
+            None,
+            None,
+        ))
+        .unwrap_err();
         assert_eq!(
             error.code,
             engram_contract::ErrorCode::Maintenance,
@@ -891,9 +919,7 @@ fn a_write_between_pages_neither_repeats_nor_skips_the_remaining_rows() {
     assert_eq!(seen, all[..3]);
 
     // The first citer drops out: it is overwritten without provenance.
-    let gone = rig.state.read().unwrap().items[&item_id(&seen[0].0)]
-        .path
-        .to_string();
+    let gone = rig.snapshot().items[&item_id(&seen[0].0)].path.to_string();
     applied(rig.write(&gone, "plain", None));
 
     let rest = derived_rows(&lineage(

@@ -96,6 +96,21 @@
           "type": "integer",
           "minimum": 0
         },
+        "media_put_bytes": {
+          "description": "The largest media object one whole PUT to the content endpoint may carry. A larger one is sent in parts. Absent when no backend holds media bytes.",
+          "type": "integer",
+          "minimum": 0
+        },
+        "part_bytes": {
+          "description": "The size of each part of an upload in parts, except the last. Absent when no backend holds media bytes.",
+          "type": "integer",
+          "minimum": 1
+        },
+        "upload_seconds": {
+          "description": "How long an upload in parts that nobody touches is kept before its parts are dropped. Absent when no backend holds media bytes.",
+          "type": "integer",
+          "minimum": 0
+        },
         "range_bytes": {
           "description": "The largest byte range one media_read may resolve.",
           "type": "integer",
@@ -115,6 +130,11 @@
           "description": "The largest page search returns.",
           "type": "integer",
           "minimum": 0
+        },
+        "group_batches": {
+          "description": "The most writes the writer commits together in one durable step.",
+          "type": "integer",
+          "minimum": 1
         }
       },
       "required": [
@@ -123,7 +143,8 @@
         "range_bytes",
         "sources_per_item",
         "list_limit",
-        "search_limit"
+        "search_limit",
+        "group_batches"
       ],
       "additionalProperties": false
     },
@@ -153,7 +174,7 @@
       ]
     },
     "AccessPath": {
-      "description": "One way of reading and whether it works now. watermark and head appear when the path is stale: the position it has caught up to and the log head. note says why a path is degraded or unsupported.",
+      "description": "One way of reading and whether it works now. watermark and head appear when the path is stale: the position it has caught up to and the log head. note says why a path is degraded or unsupported. provider names the backend of the composition that serves the path; a path nothing serves has none.",
       "type": "object",
       "properties": {
         "name": {
@@ -161,6 +182,10 @@
         },
         "status": {
           "$ref": "#/$defs/AccessPathStatus"
+        },
+        "provider": {
+          "description": "The name of the backend that serves this path.",
+          "type": "string"
         },
         "watermark": {
           "$ref": "common.schema.json#/$defs/Position"
@@ -175,6 +200,50 @@
       "required": [
         "name",
         "status"
+      ],
+      "additionalProperties": false
+    },
+    "BackendInfo": {
+      "description": "One backend of the storage composition: the name the deployment gave it and the kind of backend it is.",
+      "type": "object",
+      "properties": {
+        "name": {
+          "type": "string"
+        },
+        "kind": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "name",
+        "kind"
+      ],
+      "additionalProperties": false
+    },
+    "CompositionInfo": {
+      "description": "Which backend takes each storage role in this deployment. log and state always have one. content is absent when the deployment takes no media. sidebands are the backends that provide derived ways of reading, the preferred one first.",
+      "type": "object",
+      "properties": {
+        "log": {
+          "$ref": "#/$defs/BackendInfo"
+        },
+        "state": {
+          "$ref": "#/$defs/BackendInfo"
+        },
+        "content": {
+          "$ref": "#/$defs/BackendInfo"
+        },
+        "sidebands": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/BackendInfo"
+          }
+        }
+      },
+      "required": [
+        "log",
+        "state",
+        "sidebands"
       ],
       "additionalProperties": false
     },
@@ -214,6 +283,13 @@
               "items": {
                 "$ref": "#/$defs/AccessPath"
               }
+            },
+            "composition": {
+              "$ref": "#/$defs/CompositionInfo"
+            },
+            "writer": {
+              "description": "Whether this process is the caller's tenant's writer now. A process that is not the writer serves reads and refuses writes as not_writer.",
+              "type": "boolean"
             }
           },
           "required": [
@@ -224,7 +300,9 @@
             "tools",
             "tools_note",
             "limits",
-            "access_paths"
+            "access_paths",
+            "composition",
+            "writer"
           ],
           "additionalProperties": false
         },

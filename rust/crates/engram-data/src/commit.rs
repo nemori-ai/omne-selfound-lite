@@ -1,31 +1,33 @@
-//! The commit coordinator: one tenant, one writer, one append per batch.
+//! Deciding one batch: what it answers, and the record and writes it would
+//! commit.
 //!
-//! Order is the design: take the writer lock, repair the tail, answer a
-//! replay, run the kernel, append the record, materialize, snapshot. A
-//! snapshot that fails does not undo the commit; the receipt carries a
-//! warning instead. A verdict with no effects means the requested state
-//! already held: it is answered as unchanged before anything is written.
+//! Nothing here is durable and nothing here writes. The writer task settles
+//! each batch of a group in turn, against the current state with the
+//! group's earlier writes laid over it, and commits the group afterwards.
+//! A verdict with no effects means the requested state already held: it is
+//! answered as unchanged and leaves no record.
 
 use std::collections::HashMap;
-use std::sync::{Arc, RwLock};
 
 use engram_contract::{
-    ItemId, OperationId, Path, Position, Receipt, SubmitResult, TenantId, Version,
-    Violation as WireViolation, Warning, WarningCode,
+    ErrorCode, ItemId, OperationId, Path, Position, Receipt, SubmitResult, TenantId, Version,
+    Violation as WireViolation,
 };
 use engram_kernel::{
     ActiveModel, AtomicOp, Batch, ItemValue, ItemView, Need, NodeValue, Step, Supplied, Verdict,
     start,
 };
 
-use crate::current::{Change, CurrentState};
-use crate::ports::{ContentError, ContentStore, LogStore, StateStore};
-use crate::project::Projector;
-use crate::read::{current_value, past_value};
+use crate::fold::fold;
+use crate::offset;
+use crate::ports::{ContentError, ContentStore, LogError, LogStore, StateError, StateView, Write};
+use crate::read::{ReadError, current_value, past_value, value_in};
 use crate::record::{
     AttributionRecord, LogRecord, RecordedDerivation, RecordedEffect, RecordedValue,
     canonical_batch, fingerprint,
 };
+use crate::seal::read_opened;
+use crate::state::{self, Change, VersionRow};
 
 /// Mints the item ids the kernel refuses to invent.
 pub trait IdSource: Send + Sync {
@@ -41,190 +43,128 @@ impl IdSource for UuidIds {
     }
 }
 
-pub struct Committer {
-    log: Arc<dyn LogStore>,
-    states: Arc<dyn StateStore>,
-    content: Arc<dyn ContentStore>,
-    model: ActiveModel,
-    state: Arc<RwLock<CurrentState>>,
-    ids: Arc<dyn IdSource>,
-    projector: Option<Arc<Projector>>,
+/// What one batch is settled against: the tenant's durable log and content,
+/// and the model the kernel decides by.
+pub(crate) struct Deciding<'a> {
+    pub tenant: &'a TenantId,
+    pub log: &'a dyn LogStore,
+    /// The content role, when the composition has one.
+    pub content: Option<&'a dyn ContentStore>,
+    pub model: &'a ActiveModel,
 }
 
-// The ports are trait objects with no Debug of their own.
-impl std::fmt::Debug for Committer {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.debug_struct("Committer").finish_non_exhaustive()
-    }
+/// What became of one batch before anything is written.
+pub(crate) enum Settled {
+    /// Answered from what is durable already: it stands whatever becomes of
+    /// the group.
+    Answered(SubmitResult),
+    /// Decided against a state that includes the group's earlier writes: it
+    /// is true only once those have landed.
+    Decided(SubmitResult),
+    /// Accepted with effects, ready to commit.
+    Accepted(Accepted),
 }
 
-impl Committer {
-    pub fn new(
-        log: Arc<dyn LogStore>,
-        states: Arc<dyn StateStore>,
-        content: Arc<dyn ContentStore>,
-        model: ActiveModel,
-        state: Arc<RwLock<CurrentState>>,
-        ids: Arc<dyn IdSource>,
-    ) -> Self {
-        Self {
-            log,
-            states,
-            content,
-            model,
-            state,
-            ids,
-            projector: None,
-        }
-    }
+/// An accepted batch: its record, which carries the receipt, and the writes
+/// the record folds into.
+pub(crate) struct Accepted {
+    pub record: LogRecord,
+    pub writes: Vec<Write>,
+}
 
-    /// Attach the keyword projector. Without one the write path is unchanged.
-    pub fn set_projector(&mut self, projector: Arc<Projector>) {
-        self.projector = Some(projector);
-    }
-
-    pub fn model(&self) -> &ActiveModel {
-        &self.model
-    }
-
-    pub fn mint_item_id(&self) -> String {
-        self.ids.item_id()
-    }
-
-    pub fn submit(
+impl Deciding<'_> {
+    /// Settle one batch. `state` is the current state with the writes of
+    /// `pending` laid over it; `pending` are the group's records so far,
+    /// which are not in the log yet. The batch's record, if it gets one,
+    /// takes the position after them.
+    pub(crate) async fn settle(
         &self,
-        tenant: &TenantId,
         operation: Option<OperationId>,
         batch: &Batch,
-    ) -> SubmitResult {
-        if batch.envelopes.is_empty() {
-            return SubmitResult::NotServable {
-                code: engram_contract::ErrorCode::InvalidRequest,
-                message: "a batch carries at least one envelope".to_owned(),
-            };
-        }
-
+        state: &dyn StateView,
+        pending: &[LogRecord],
+    ) -> Settled {
         let request = fingerprint(&batch.envelopes);
-        let guard = match self.log.write_lock(tenant) {
-            Ok(guard) => guard,
-            Err(error) => {
-                return SubmitResult::NotServable {
-                    code: engram_contract::ErrorCode::Maintenance,
-                    message: format!("cannot take the writer lock: {error:?}"),
-                };
+        if let Some(operation) = &operation {
+            if let Some(answered) = self.answered_before(operation, &request).await {
+                return Settled::Answered(answered);
             }
-        };
-
-        let head = match self.log.repair_tail(tenant) {
-            Ok(head) => head,
-            Err(error) => {
-                return SubmitResult::NotServable {
-                    code: engram_contract::ErrorCode::Maintenance,
-                    message: format!("cannot repair the log tail: {error:?}"),
-                };
+            if let Some(earlier) = pending
+                .iter()
+                .find(|record| record.operation_id.as_ref() == Some(operation))
+            {
+                return Settled::Decided(same_or_conflict(operation, &request, earlier));
             }
-        };
-
-        if let Some(operation) = &operation
-            && let Some(answered) = self.answered_before(tenant, operation, &request)
-        {
-            return answered;
         }
-
-        if let Some(violation) = self.verify_content(tenant, batch) {
-            return SubmitResult::Rejected {
+        if let Some(violation) = self.verify_content(batch).await {
+            return Settled::Answered(SubmitResult::Rejected {
                 violations: vec![violation],
-            };
+            });
         }
 
-        let Ok(state) = self.state.read() else {
-            return SubmitResult::NotServable {
-                code: engram_contract::ErrorCode::Internal,
-                message: "the current state lock is poisoned".to_owned(),
-            };
-        };
-        let verdict = self.decide(tenant, batch, &state);
-        drop(state);
-
-        let (effects, settled, violations) = match verdict {
+        let (effects, settled) = match self.decide(batch, state, pending).await {
             Verdict::Accept {
                 effects, settled, ..
-            } => (effects, settled, Vec::new()),
-            Verdict::Reject { violations } => (Vec::new(), Vec::new(), violations),
+            } => (effects, settled),
+            Verdict::Reject { violations } => {
+                return Settled::Decided(SubmitResult::Rejected {
+                    violations: violations.into_iter().map(on_the_wire).collect(),
+                });
+            }
         };
-        if !violations.is_empty() {
-            return SubmitResult::Rejected {
-                violations: violations.into_iter().map(on_the_wire).collect(),
-            };
-        }
-
         // The receipt names the item the batch's first envelope settled on.
         let Some(first) = settled.into_iter().next() else {
-            return SubmitResult::NotServable {
-                code: engram_contract::ErrorCode::Internal,
+            return Settled::Answered(SubmitResult::NotServable {
+                code: ErrorCode::Internal,
                 message: "an accepted batch settled no envelope".to_owned(),
-            };
+            });
         };
+        // Where the state this batch was decided against stands.
+        let stands_at = state.watermark().0 + offset::wire(pending.len());
         if effects.is_empty() {
-            // Already in the target state: no record, no snapshot, and the
-            // operation id stays off the books.
-            return SubmitResult::Unchanged {
+            // Already in the target state: no record, and the operation id
+            // stays off the books.
+            return Settled::Decided(SubmitResult::Unchanged {
                 item_id: first.item_id,
                 version: first.version,
-                position: head,
-            };
+                position: Position::from(stands_at),
+            });
         }
-        let position = Position::from(head.0 + 1);
-        let mut receipt = Receipt {
-            position: position.clone(),
+        let receipt = Receipt {
+            position: Position::from(stands_at + 1),
             operation_id: operation,
             item_id: first.item_id,
             version: first.version,
             warnings: Vec::new(),
         };
-
-        let record = sealed_record(request, batch, &effects, &receipt);
-
-        if let Err(error) = self.log.append(tenant, head, &record) {
-            return SubmitResult::NotServable {
-                code: engram_contract::ErrorCode::Maintenance,
-                message: format!("cannot append the record: {error:?}"),
-            };
+        let record = record_of(request, batch, &effects, &receipt);
+        match fold(state, &record).await {
+            Ok(writes) => Settled::Accepted(Accepted { record, writes }),
+            Err(error) => Settled::Answered(SubmitResult::NotServable {
+                code: ErrorCode::Internal,
+                message: format!("an accepted batch does not fold: {error:?}"),
+            }),
         }
-
-        {
-            let Ok(mut state) = self.state.write() else {
-                return SubmitResult::NotServable {
-                    code: engram_contract::ErrorCode::Internal,
-                    message: "the current state lock is poisoned".to_owned(),
-                };
-            };
-            state.apply(&record);
-        }
-
-        receipt.warnings = self.derive_after_commit(tenant, &position);
-
-        let _ = &guard;
-        SubmitResult::Applied { receipt }
     }
 
     /// The kernel's verdict on a batch, every need answered from committed
     /// state: the current state, and the log for older versions.
-    fn decide(&self, tenant: &TenantId, batch: &Batch, state: &CurrentState) -> Verdict {
+    async fn decide(&self, batch: &Batch, state: &dyn StateView, pending: &[LogRecord]) -> Verdict {
         let committed = Committed {
-            state,
-            log: self.log.as_ref(),
-            tenant,
+            view: state,
+            log: self.log,
+            tenant: self.tenant,
+            pending,
         };
-        let mut session = start(&self.model, batch);
+        let mut session = start(self.model, batch);
         let mut reply = session.step(Supplied::Missing);
         loop {
             match reply {
                 Step::Need(needs) => {
                     let supplied = match needs.first() {
-                        Some(Need::ItemByPath { path, .. }) => committed.at_path(path),
+                        Some(Need::ItemByPath { path, .. }) => committed.at_path(path).await,
                         Some(Need::ItemVersion { item_id, version }) => {
-                            committed.at_version(item_id, version)
+                            committed.at_version(item_id, version).await
                         }
                         None => Supplied::Missing,
                     };
@@ -235,58 +175,48 @@ impl Committer {
         }
     }
 
-    /// What an operation id that is already on the books answers: the recorded
-    /// receipt for the same request, a conflict for another. `None` when the
-    /// id is new.
-    fn answered_before(
+    /// What an operation id that is already in the log answers: the
+    /// recorded receipt for the same request, a conflict for another. `None`
+    /// when the log does not know the id.
+    async fn answered_before(
         &self,
-        tenant: &TenantId,
         operation: &OperationId,
         request: &str,
     ) -> Option<SubmitResult> {
-        match self.log.receipt(tenant, operation) {
-            Ok(Some((recorded, receipt))) => {
-                if recorded == request {
-                    return Some(SubmitResult::Replayed { receipt });
-                }
-                let mut details = HashMap::new();
-                details.insert("operation_id".to_owned(), operation.to_string());
-                Some(SubmitResult::Conflict {
-                    code: engram_contract::ErrorCode::InvalidRequest,
-                    message: "the operation id already names another request".to_owned(),
-                    details,
-                })
-            }
+        match self.recorded(operation).await {
+            Ok(Some(record)) => Some(same_or_conflict(operation, request, &record)),
             Ok(None) => None,
             Err(error) => Some(SubmitResult::NotServable {
-                code: engram_contract::ErrorCode::Maintenance,
+                code: ErrorCode::Maintenance,
                 message: format!("cannot read receipts: {error:?}"),
             }),
         }
     }
 
-    /// Bring the derived stores up to a record that is already durable: save
-    /// the snapshot and advance the index. A failure is a warning on the
-    /// receipt, never a failed write.
-    fn derive_after_commit(&self, tenant: &TenantId, position: &Position) -> Vec<Warning> {
-        let mut warnings = Vec::new();
-        if let Err(error) = self.states.save(tenant, &self.snapshot()) {
-            warnings.push(Warning {
-                code: WarningCode::try_from("snapshot_stale").expect("the code is non-empty"),
-                message: format!("the current state was not saved: {error:?}"),
-            });
-        }
-        if let Some(projector) = &self.projector
-            && let Some(warning) = projector.after_commit(tenant, self.log.as_ref(), position)
-        {
-            warnings.push(warning);
-        }
-        warnings
+    /// The record an operation id is on the books under: the log says where
+    /// it sits, and the record there must carry this id.
+    async fn recorded(&self, operation: &OperationId) -> Result<Option<LogRecord>, LogError> {
+        let Some(position) = self.log.position_of(self.tenant, operation).await? else {
+            return Ok(None);
+        };
+        let at = position.0;
+        let record = read_opened(self.log, self.tenant, position, 1)
+            .await?
+            .into_iter()
+            .next()
+            .filter(|record| record.operation_id.as_ref() == Some(operation))
+            .ok_or_else(|| {
+                LogError::Maintenance(format!(
+                    "the record at {at} does not carry the operation id it is indexed under"
+                ))
+            })?;
+        Ok(Some(record))
     }
 
     /// Media bytes must already be stored and must match their digest before
     /// the decision runs.
-    fn verify_content(&self, tenant: &TenantId, batch: &Batch) -> Option<WireViolation> {
+    async fn verify_content(&self, batch: &Batch) -> Option<WireViolation> {
+        let tenant = self.tenant;
         for envelope in &batch.envelopes {
             let engram_kernel::Payload::Media { digest, size, .. } = &envelope.payload else {
                 continue;
@@ -296,52 +226,43 @@ impl Committer {
                 message: message.to_owned(),
                 path: Some(envelope.path.clone()),
             };
-            match self.content.size(tenant, digest) {
+            let Some(content) = self.content else {
+                return Some(violation(
+                    ErrorCode::Unsupported,
+                    "this deployment has no content role, so it takes no media",
+                ));
+            };
+            match content.size(tenant, digest).await {
                 Ok(None) => {
                     return Some(violation(
-                        engram_contract::ErrorCode::ContentMissing,
+                        ErrorCode::ContentMissing,
                         "the digest has no bytes",
                     ));
                 }
                 Ok(Some(stored)) if stored != *size => {
                     return Some(violation(
-                        engram_contract::ErrorCode::ContentCorrupt,
+                        ErrorCode::ContentCorrupt,
                         "the stored size differs from the declared size",
                     ));
                 }
                 Ok(Some(_)) => {}
                 Err(error) => return Some(io_violation(envelope, &error)),
             }
-            match self.content.verify(tenant, digest) {
+            match content.verify(tenant, digest).await {
                 Ok(()) => {}
                 Err(ContentError::Corrupt(detail)) => {
-                    return Some(violation(
-                        engram_contract::ErrorCode::ContentCorrupt,
-                        &detail,
-                    ));
+                    return Some(violation(ErrorCode::ContentCorrupt, &detail));
                 }
                 Err(error) => return Some(io_violation(envelope, &error)),
             }
         }
         None
     }
-
-    fn snapshot(&self) -> CurrentState {
-        match self.state.read() {
-            Ok(state) => state.clone(),
-            Err(_) => CurrentState::default(),
-        }
-    }
 }
 
 /// The log record of an accepted batch, with its checksum filled in. The
 /// receipt inside it is the one issued before any warning could be known.
-fn sealed_record(
-    request: String,
-    batch: &Batch,
-    effects: &[AtomicOp],
-    receipt: &Receipt,
-) -> LogRecord {
+fn record_of(request: String, batch: &Batch, effects: &[AtomicOp], receipt: &Receipt) -> LogRecord {
     let mut record = LogRecord {
         position: receipt.position.0,
         operation_id: receipt.operation_id.clone(),
@@ -376,30 +297,57 @@ fn on_the_wire(violation: engram_kernel::Violation) -> WireViolation {
 
 fn io_violation(envelope: &engram_kernel::Envelope, error: &ContentError) -> WireViolation {
     WireViolation {
-        code: engram_contract::ErrorCode::Maintenance,
+        code: ErrorCode::Maintenance,
         message: format!("the content store failed: {error:?}"),
         path: Some(envelope.path.clone()),
     }
 }
 
-/// What the kernel asks about, answered from committed state: the current
-/// state for paths and current versions, the log for older versions.
+/// The answer to an operation id that `record` already carries: its receipt
+/// when the request is the same one, a conflict when it is another.
+fn same_or_conflict(operation: &OperationId, request: &str, record: &LogRecord) -> SubmitResult {
+    if record.fingerprint == request {
+        return SubmitResult::Replayed {
+            receipt: record.receipt.clone(),
+        };
+    }
+    let mut details = HashMap::new();
+    details.insert("operation_id".to_owned(), operation.to_string());
+    SubmitResult::Conflict {
+        code: ErrorCode::InvalidRequest,
+        message: "the operation id already names another request".to_owned(),
+        details,
+    }
+}
+
+/// What the kernel asks about, answered from the state a batch is decided
+/// against: one view for paths and current versions; for older versions the
+/// record that wrote them, among the group's pending records or in the log.
 struct Committed<'a> {
-    state: &'a CurrentState,
+    view: &'a dyn StateView,
     log: &'a dyn LogStore,
     tenant: &'a TenantId,
+    pending: &'a [LogRecord],
 }
 
 impl Committed<'_> {
     /// The current item at a path.
-    fn at_path(&self, path: &Path) -> Supplied {
-        let Some((reference, item)) = self.state.item_at(path) else {
-            return Supplied::Item(None);
+    async fn at_path(&self, path: &Path) -> Supplied {
+        let reference = match state::at_path(self.view, path).await {
+            Ok(Some(reference)) => reference,
+            Ok(None) => return Supplied::Item(None),
+            Err(error) => return unreadable(&error),
         };
-        match current_value(item).ok().as_ref().and_then(kernel_value) {
+        let entry = match state::item(self.view, &reference.item_id).await {
+            Ok(Some(entry)) => entry,
+            Ok(None) => return Supplied::Missing,
+            Err(error) => return unreadable(&error),
+        };
+        let value = current_value(self.view, &reference.item_id, &entry).await;
+        match value.ok().as_ref().and_then(kernel_value) {
             Some(value) => Supplied::Item(Some(ItemView {
-                item_id: reference.item_id.clone(),
-                version: reference.version.clone(),
+                item_id: reference.item_id,
+                version: reference.version,
                 value,
             })),
             None => Supplied::Missing,
@@ -410,22 +358,19 @@ impl Committed<'_> {
     /// version and a tombstone are all "no value". The current version comes
     /// from the current state; an older one from the log at the position its
     /// row names, and a log that cannot produce it is a store failure.
-    fn at_version(&self, item_id: &ItemId, version: &Version) -> Supplied {
-        let row = self.state.history.get(item_id).and_then(|history| {
-            history
-                .rows
-                .iter()
-                .find(|row| row.version.get() == version.get())
-        });
-        let Some(row) = row else {
-            return Supplied::Item(None);
+    async fn at_version(&self, item_id: &ItemId, version: &Version) -> Supplied {
+        let row = match state::version_row(self.view, item_id, version).await {
+            Ok(Some(row)) if row.change != Change::Deleted => row,
+            Ok(_) => return Supplied::Item(None),
+            Err(error) => return unreadable(&error),
         };
-        if row.change == Change::Deleted {
-            return Supplied::Item(None);
-        }
-        let value = match self.state.items.get(item_id) {
-            Some(item) if item.version.get() == version.get() => current_value(item),
-            _ => past_value(self.log, self.tenant, item_id, row),
+        let current = match state::item(self.view, item_id).await {
+            Ok(entry) => entry.filter(|entry| entry.version.get() == version.get()),
+            Err(error) => return unreadable(&error),
+        };
+        let value = match &current {
+            Some(entry) => current_value(self.view, item_id, entry).await,
+            None => self.past_value(item_id, &row).await,
         };
         match value {
             Ok(value) => match kernel_value(&value) {
@@ -443,6 +388,30 @@ impl Committed<'_> {
             Err(error) => Supplied::Unreadable(error.message),
         }
     }
+}
+
+impl Committed<'_> {
+    /// The value of a version that is no longer the current one: in the
+    /// record at the position its row names. A record of this group is not
+    /// in the log yet and is read where it waits.
+    async fn past_value(
+        &self,
+        item_id: &ItemId,
+        row: &VersionRow,
+    ) -> Result<RecordedValue, ReadError> {
+        match self
+            .pending
+            .iter()
+            .find(|record| record.position == row.position.0)
+        {
+            Some(record) => value_in(record, item_id, row),
+            None => past_value(self.log, self.tenant, item_id, row).await,
+        }
+    }
+}
+
+fn unreadable(error: &StateError) -> Supplied {
+    Supplied::Unreadable(format!("the current state cannot be read: {error:?}"))
 }
 
 /// A recorded value as the kernel sees it. A value that does not read back,

@@ -131,6 +131,10 @@ def test_history_is_bounded_and_pages_do_not_skip_or_repeat(client):
     assert client.call("item_history", {**item, "limit": 200})["total"] == 7
     assert error_code(client, "item_history", {**item, "limit": 0}) == "invalid_request"
 
+    # A page that holds exactly what there is has nothing after it.
+    exact = client.call("item_history", {**item, "limit": 7})
+    assert (len(exact["entries"]), exact["partial"], "next" in exact) == (7, False, False)
+
     first = client.call("item_history", {**item, "limit": 3})
     assert [entry["version"] for entry in first["entries"]] == [7, 6, 5]
     assert (first["total"], first["partial"], first["next"]) == (7, True, 5)
@@ -288,6 +292,7 @@ def _observe(client, item_id: str) -> tuple:
     return history["entries"], history["latest_version"], bodies
 
 
+@pytest.mark.data_files
 def test_the_version_list_survives_a_lost_or_outdated_snapshot(tmp_path):
     """C12: delete the snapshot, or hand the daemon an older format; nothing changes."""
     build_binary()
@@ -315,24 +320,24 @@ def test_the_version_list_survives_a_lost_or_outdated_snapshot(tmp_path):
     assert restart_and_observe() == before
     assert log.read_bytes() == log_bytes
 
-    # An older program's snapshot: the third run's format 2, then format 1
-    # with no version list.
+    # An older program's checkpoint: an earlier format number, then format 1
+    # without the entries this program's checkpoint keeps.
     state = json.loads(snapshot.read_text())
-    assert state["format"] == 3
+    assert state["format"] == 4
     state["format"] = 2
     snapshot.write_text(json.dumps(state))
     assert restart_and_observe() == before
 
     state = json.loads(snapshot.read_text())
     state["format"] = 1
-    del state["history"]
+    del state["entries"]
     snapshot.write_text(json.dumps(state))
     assert restart_and_observe() == before
 
     snapshot.write_text("{ not json")
     assert restart_and_observe() == before
     assert log.read_bytes() == log_bytes
-    assert json.loads(snapshot.read_text())["format"] == 3
+    assert json.loads(snapshot.read_text())["format"] == 4
 
 
 # --- tenants and verbs -------------------------------------------------------
@@ -378,6 +383,7 @@ def _checksum(record: dict) -> str:
     return hashlib.sha256(text.encode()).hexdigest()
 
 
+@pytest.mark.data_files
 def test_a_past_value_that_cannot_be_vouched_for_is_refused(daemon, client, tmp_path):
     """V-7: the record at a version's position must sit there, match its
     checksum and carry that item's version. Otherwise the read is refused as
@@ -479,6 +485,7 @@ def _append_records(log, effects_by_record: list[tuple[str, str, dict, dict]]) -
     log.write_text("\n".join(lines) + "\n")
 
 
+@pytest.mark.data_files
 def test_move_and_delete_records_fold_read_and_search(tmp_path):
     """C1, C3, C5, C7, C8 and C11 on the read side, with crafted records."""
     build_binary()
@@ -574,6 +581,7 @@ def test_move_and_delete_records_fold_read_and_search(tmp_path):
         server.stop()
 
 
+@pytest.mark.data_files
 def test_media_tombstones_answer_by_kind_and_keep_their_bytes(tmp_path):
     """C8 and C10 after a delete: a media tombstone is deleted for the media
     reads and wrong_kind for the text read; its earlier version still names
@@ -659,6 +667,7 @@ def _last_record(tmp_path) -> dict:
     return json.loads(lines[-1])
 
 
+@pytest.mark.data_files
 def test_the_tools_write_the_spelling_the_log_tests_assume(client, tmp_path):
     """The records item_move and item_delete append have exactly the shape
     the crafted-record tests write, field for field."""
@@ -702,6 +711,7 @@ def test_the_tools_write_the_spelling_the_log_tests_assume(client, tmp_path):
     assert record["receipt"]["version"] == 3
 
 
+@pytest.mark.data_files
 def test_moving_onto_itself_is_unchanged_and_writes_nothing(client, tmp_path):
     """C4: the requested state already holds; the reply says so and the log
     does not grow."""
@@ -728,6 +738,7 @@ def test_a_read_grant_cannot_move_or_delete(daemon):
     assert writer.call("text_read", {"path": "notes/a.md"})["item"]["version"] == 1
 
 
+@pytest.mark.data_files
 def test_moves_and_deletes_replay_by_operation_id(client, tmp_path):
     """C15: the same operation id returns the original receipt and appends
     nothing; reused for another request it conflicts."""

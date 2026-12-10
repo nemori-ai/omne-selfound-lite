@@ -1,8 +1,8 @@
 //! In-memory ports and a rig that runs the real commit path on them.
 //!
 //! The property tests commit thousands of records per run. The file backend
-//! syncs every append and every snapshot, which would turn seconds into
-//! minutes, so these tests use ports that keep the same contract in memory.
+//! syncs every append, which would turn seconds into minutes, so these tests
+//! use ports that keep the same contract in memory.
 //! The file backend's own contract tests and the end-to-end suite cover the
 //! real directories.
 
@@ -17,20 +17,27 @@
 
 use std::collections::BTreeMap;
 use std::num::NonZeroU64;
-use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Arc, Mutex, RwLock};
+use std::ops::Bound;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, SystemTime};
+
+use async_trait::async_trait;
+use tokio::sync::{OwnedRwLockReadGuard, RwLock};
 
 use super::lineage::{Claim, Unit};
+use super::picture::{Picture, picture};
 use super::{Model, Op, PATHS, wire};
 use engram_contract::{
     Digest, ItemId, OperationId, Path, Position, Receipt, SubmitResult, TenantId, Version,
 };
-use engram_data::current::CurrentState;
 use engram_data::ports::{
-    ContentError, ContentStore, Fingerprint, LogError, LogStore, StateError, StateStore, WriteLock,
+    AcquireError, Applied, Begun, ContentError, ContentStore, Direction, KeyRange, Lease, LogError,
+    LogStore, StateError, StateStore, StateView, Upload, UploadId, Write,
 };
 use engram_data::record::LogRecord;
-use engram_data::{Committer, IdSource, load};
+use engram_data::seal::SealedRecord;
+use engram_data::{IdSource, Projector, Source, Stores, Writer, WriterLimits, catch_up};
 use engram_kernel::{
     ActiveModel, Attribution, Batch, ByteSpan, CitationClaim, DerivationClaim, Envelope, History,
     Limits, MutationKind, Payload, Policy, RangeUnit, SourceRange,
@@ -52,100 +59,566 @@ pub(crate) fn version(value: u64) -> Version {
     Version::from(NonZeroU64::new(value).unwrap())
 }
 
-struct NoLock;
-impl WriteLock for NoLock {}
-
-#[derive(Default)]
-pub(crate) struct MemLog {
-    pub records: Mutex<Vec<LogRecord>>,
+/// Run a future to its end on this thread. The tests stay synchronous; only
+/// the ports are awaited.
+pub(crate) fn wait<F: Future>(future: F) -> F::Output {
+    thread_local! {
+        static RUNTIME: tokio::runtime::Runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_time()
+            .build()
+            .expect("a current-thread runtime builds");
+    }
+    RUNTIME.with(|runtime| runtime.block_on(future))
 }
 
-impl LogStore for MemLog {
-    fn head(&self, _tenant: &TenantId) -> Result<Position, LogError> {
-        Ok(Position::from(wire(self.records.lock().unwrap().len())))
-    }
-    fn append(
-        &self,
-        tenant: &TenantId,
-        expected: Position,
-        record: &LogRecord,
-    ) -> Result<Position, LogError> {
-        let head = self.head(tenant)?;
-        if expected.0 != head.0 || record.position != head.0 + 1 {
-            return Err(LogError::Maintenance(format!(
-                "append at {} expecting {} on a log at {}",
-                record.position, expected.0, head.0
-            )));
+/// A deliberate defect of the log's lease, used to show that a check notices
+/// a backend that breaks the port's contract.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum LogFault {
+    /// An append lands whatever lease it is shown.
+    AppendIgnoresLease,
+    /// A lease is granted while another holder's has not run out.
+    AcquireIgnoresHolder,
+    /// A takeover keeps the epoch it found.
+    EpochStandsStill,
+    /// A release leaves the lease held.
+    ReleaseKeepsLease,
+}
+
+/// Poll a future once: its output if it is done, `None` if it waits. What
+/// the future did on that poll stays done.
+pub(crate) async fn poll_once<F: Future + Unpin>(future: &mut F) -> Option<F::Output> {
+    std::future::poll_fn(|context| {
+        std::task::Poll::Ready(match std::pin::Pin::new(&mut *future).poll(context) {
+            std::task::Poll::Ready(output) => Some(output),
+            std::task::Poll::Pending => None,
+        })
+    })
+    .await
+}
+
+/// Run futures together on this task and give their outputs in order. Each
+/// is polled in order before anything else runs, so on the tests' single
+/// thread what they hand to another task arrives together and in order.
+pub(crate) async fn all<F: Future>(futures: Vec<F>) -> Vec<F::Output> {
+    let mut running: Vec<_> = futures.into_iter().map(Box::pin).collect();
+    let mut outputs: Vec<Option<F::Output>> = running.iter().map(|_| None).collect();
+    std::future::poll_fn(|context| {
+        let mut waiting = false;
+        for (future, output) in running.iter_mut().zip(outputs.iter_mut()) {
+            if output.is_none() {
+                match future.as_mut().poll(context) {
+                    std::task::Poll::Ready(done) => *output = Some(done),
+                    std::task::Poll::Pending => waiting = true,
+                }
+            }
         }
-        self.records.lock().unwrap().push(record.clone());
-        Ok(Position::from(record.position))
+        if waiting {
+            std::task::Poll::Pending
+        } else {
+            std::task::Poll::Ready(())
+        }
+    })
+    .await;
+    outputs.into_iter().map(Option::unwrap).collect()
+}
+
+/// The reference log: sealed records as it was given them, and the lease
+/// with the port's contract and nothing else. The fields are the log of
+/// the tests' own tenant; any other tenant has a log of its own inside.
+#[derive(Default)]
+pub(crate) struct MemLog {
+    pub sealed: Mutex<Vec<SealedRecord>>,
+    lease: Mutex<Option<Granted>>,
+    fault: Option<LogFault>,
+    /// The logs of the other tenants, by tenant id.
+    others: Mutex<BTreeMap<String, Arc<MemLog>>>,
+    /// Whether this is one of those: the log of one other tenant.
+    inner: bool,
+    /// How many appends landed.
+    pub appends: AtomicU64,
+    /// While set, every append fails as a store would, and nothing lands.
+    pub failing: AtomicBool,
+    /// An append waits for this before it lands: a test that holds it keeps
+    /// the writer busy.
+    pub gate: tokio::sync::Mutex<()>,
+    /// The holder whose renewals do not reach the log, as those of a
+    /// process cut off from its store would not.
+    cut_off: Mutex<Option<String>>,
+    /// How many renewals were granted.
+    pub renewals: AtomicU64,
+}
+
+/// The lease a log last granted, and whether it was given up since.
+struct Granted {
+    lease: Lease,
+    released: bool,
+}
+
+impl MemLog {
+    /// A log with one defect.
+    pub(crate) fn faulty(fault: LogFault) -> Self {
+        Self {
+            fault: Some(fault),
+            ..Self::default()
+        }
     }
-    fn read(
-        &self,
-        _tenant: &TenantId,
-        from: Position,
-        limit: usize,
-    ) -> Result<Vec<LogRecord>, LogError> {
-        Ok(self
-            .records
+
+    /// Every record, opened. A test that damaged one sees the failure here.
+    pub(crate) fn records(&self) -> Vec<LogRecord> {
+        self.sealed
             .lock()
             .unwrap()
             .iter()
-            .filter(|record| record.position >= from.0)
+            .map(|sealed| sealed.open().unwrap())
+            .collect()
+    }
+
+    pub(crate) fn len(&self) -> usize {
+        self.sealed.lock().unwrap().len()
+    }
+
+    /// Change the record at `index` in place, as someone editing the stored
+    /// bytes would: the record's own checksum is left as `change` leaves it.
+    pub(crate) fn tamper(&self, index: usize, change: impl FnOnce(&mut LogRecord)) {
+        let mut sealed = self.sealed.lock().unwrap();
+        let mut record: LogRecord = serde_json::from_slice(sealed[index].bytes()).unwrap();
+        change(&mut record);
+        sealed[index] = SealedRecord::headerless(serde_json::to_vec(&record).unwrap()).unwrap();
+    }
+
+    /// Append a record a test crafted, sealed as a writer would seal it.
+    pub(crate) fn push(&self, record: &LogRecord) {
+        self.sealed.lock().unwrap().push(engram_data::seal(record));
+    }
+
+    /// The epoch of the lease the log last granted; 0 before the first.
+    pub(crate) fn epoch(&self) -> u64 {
+        self.lease
+            .lock()
+            .unwrap()
+            .as_ref()
+            .map_or(0, |granted| granted.lease.epoch())
+    }
+
+    /// Make the lease held now run out, as time passing would.
+    pub(crate) fn expire_lease(&self) {
+        if let Some(granted) = self.lease.lock().unwrap().as_mut() {
+            granted.lease = Lease::granted(
+                granted.lease.holder(),
+                granted.lease.epoch(),
+                SystemTime::UNIX_EPOCH,
+            );
+        }
+    }
+
+    /// Cut the writer that holds the lease now off from the log: from here
+    /// on its renewals fail as a store that cannot be reached would fail
+    /// them, until [`Self::reconnect`].
+    pub(crate) fn cut_the_holder_off(&self) {
+        let holder = self
+            .lease
+            .lock()
+            .unwrap()
+            .as_ref()
+            .map(|granted| granted.lease.holder().to_owned());
+        *self.cut_off.lock().unwrap() = holder;
+    }
+
+    pub(crate) fn reconnect(&self) {
+        *self.cut_off.lock().unwrap() = None;
+    }
+
+    /// The log of another tenant than the tests' own, made when first
+    /// asked for. `None` when this log is the one that holds `tenant`.
+    fn other(&self, tenant: &TenantId) -> Option<Arc<Self>> {
+        if self.inner || tenant.as_str() == self::tenant().as_str() {
+            return None;
+        }
+        Some(Arc::clone(
+            self.others
+                .lock()
+                .unwrap()
+                .entry(tenant.to_string())
+                .or_insert_with(|| {
+                    Arc::new(Self {
+                        fault: self.fault,
+                        inner: true,
+                        ..Self::default()
+                    })
+                }),
+        ))
+    }
+
+    /// Whether `lease` is the grant the tenant stands under.
+    fn stands(&self, lease: &Lease) -> bool {
+        self.lease
+            .lock()
+            .unwrap()
+            .as_ref()
+            .is_some_and(|granted| !granted.released && granted.lease.same_grant(lease))
+    }
+}
+
+#[async_trait]
+impl LogStore for MemLog {
+    async fn head(&self, tenant: &TenantId) -> Result<Position, LogError> {
+        if let Some(other) = self.other(tenant) {
+            return other.head(tenant).await;
+        }
+        Ok(Position::from(wire(self.sealed.lock().unwrap().len())))
+    }
+    async fn acquire(
+        &self,
+        tenant: &TenantId,
+        holder: &str,
+        ttl: Duration,
+    ) -> Result<Lease, AcquireError> {
+        if let Some(other) = self.other(tenant) {
+            return other.acquire(tenant, holder, ttl).await;
+        }
+        let now = SystemTime::now();
+        let mut current = self.lease.lock().unwrap();
+        let mut epoch = 0;
+        if let Some(granted) = current.as_ref() {
+            epoch = granted.lease.epoch();
+            if !granted.released && granted.lease.expires() > now {
+                if self.fault == Some(LogFault::AcquireIgnoresHolder) {
+                    return Ok(Lease::granted(holder, epoch, now + ttl));
+                }
+                return if granted.lease.holder() == holder {
+                    Ok(granted.lease.clone())
+                } else {
+                    Err(AcquireError::Held {
+                        expires: granted.lease.expires(),
+                    })
+                };
+            }
+        }
+        if self.fault != Some(LogFault::EpochStandsStill) || epoch == 0 {
+            epoch += 1;
+        }
+        let lease = Lease::granted(holder, epoch, now + ttl);
+        *current = Some(Granted {
+            lease: lease.clone(),
+            released: false,
+        });
+        Ok(lease)
+    }
+    async fn renew(
+        &self,
+        tenant: &TenantId,
+        lease: &Lease,
+        ttl: Duration,
+    ) -> Result<Lease, LogError> {
+        if let Some(other) = self.other(tenant) {
+            return other.renew(tenant, lease, ttl).await;
+        }
+        if self.cut_off.lock().unwrap().as_deref() == Some(lease.holder()) {
+            return Err(LogError::Io("the log cannot be reached".to_owned()));
+        }
+        if !self.stands(lease) {
+            return Err(LogError::NotWriter);
+        }
+        let renewed = Lease::granted(lease.holder(), lease.epoch(), SystemTime::now() + ttl);
+        self.renewals.fetch_add(1, Ordering::SeqCst);
+        *self.lease.lock().unwrap() = Some(Granted {
+            lease: renewed.clone(),
+            released: false,
+        });
+        Ok(renewed)
+    }
+    async fn release(&self, tenant: &TenantId, lease: &Lease) -> Result<(), LogError> {
+        if let Some(other) = self.other(tenant) {
+            return other.release(tenant, lease).await;
+        }
+        let mut current = self.lease.lock().unwrap();
+        match current.as_mut() {
+            None => Ok(()),
+            Some(granted) if granted.released => Ok(()),
+            Some(granted) if granted.lease.same_grant(lease) => {
+                granted.released = self.fault != Some(LogFault::ReleaseKeepsLease);
+                Ok(())
+            }
+            Some(_) => Err(LogError::NotWriter),
+        }
+    }
+    async fn append(
+        &self,
+        tenant: &TenantId,
+        lease: &Lease,
+        expected: Position,
+        records: &[SealedRecord],
+    ) -> Result<Position, LogError> {
+        if let Some(other) = self.other(tenant) {
+            return other.append(tenant, lease, expected, records).await;
+        }
+        let _open = self.gate.lock().await;
+        if self.failing.load(Ordering::SeqCst) {
+            return Err(LogError::Io("injected".to_owned()));
+        }
+        // The lease is checked under the same lock the records land under.
+        let mut sealed = self.sealed.lock().unwrap();
+        if !self.stands(lease) && self.fault != Some(LogFault::AppendIgnoresLease) {
+            return Err(LogError::NotWriter);
+        }
+        let head = wire(sealed.len());
+        let follows = records
+            .iter()
+            .zip(head + 1..)
+            .all(|(record, position)| record.position().0 == position);
+        if expected.0 != head || !follows {
+            return Err(LogError::Maintenance(format!(
+                "append expecting {} on a log at {head}",
+                expected.0
+            )));
+        }
+        sealed.extend_from_slice(records);
+        self.appends.fetch_add(1, Ordering::SeqCst);
+        Ok(Position::from(wire(sealed.len())))
+    }
+    async fn read(
+        &self,
+        tenant: &TenantId,
+        from: Position,
+        limit: usize,
+    ) -> Result<Vec<SealedRecord>, LogError> {
+        if let Some(other) = self.other(tenant) {
+            return other.read(tenant, from, limit).await;
+        }
+        Ok(self
+            .sealed
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|record| record.position().0 >= from.0)
             .take(limit)
             .cloned()
             .collect())
     }
-    fn receipt(
+    async fn position_of(
         &self,
-        _tenant: &TenantId,
+        tenant: &TenantId,
         operation: &OperationId,
-    ) -> Result<Option<(Fingerprint, Receipt)>, LogError> {
+    ) -> Result<Option<Position>, LogError> {
+        if let Some(other) = self.other(tenant) {
+            return other.position_of(tenant, operation).await;
+        }
         Ok(self
-            .records
+            .sealed
             .lock()
             .unwrap()
             .iter()
-            .find(|record| record.operation_id.as_ref() == Some(operation))
-            .map(|record| (record.fingerprint.clone(), record.receipt.clone())))
-    }
-    fn repair_tail(&self, tenant: &TenantId) -> Result<Position, LogError> {
-        self.head(tenant)
-    }
-    fn write_lock(&self, _tenant: &TenantId) -> Result<Box<dyn WriteLock>, LogError> {
-        Ok(Box::new(NoLock))
+            .find(|record| record.operation() == Some(operation))
+            .map(|record| record.position().clone()))
     }
 }
 
-/// What a snapshot store answers on load.
-#[derive(Default)]
-pub(crate) enum Stored {
-    #[default]
-    Nothing,
-    Snapshot(Box<CurrentState>),
-    /// A file that is there but does not parse as the current shape.
-    Unparseable,
+/// A deliberate defect of the state backend, used to show that a check
+/// notices a backend that breaks the port's contract.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum StateFault {
+    /// An apply leaves the keys it was told to delete.
+    DeleteSkipped,
+    /// A scan leaves out the greatest key of its range.
+    ScanDropsLast,
+    /// A descending scan answers in ascending order.
+    ScanIgnoresDirection,
+    /// A scan takes the end of its range in.
+    ScanIncludesEnd,
+    /// A put of a key that has a value keeps the old one.
+    PutKeepsOld,
+    /// An apply writes its keys and leaves the watermark where it was.
+    WatermarkNotWritten,
+    /// A view reads the table as it is when asked, not as it was when the
+    /// view was opened.
+    ViewReadsLive,
 }
 
+/// The reference state backend: one ordered map and its watermark per
+/// tenant, with the port's contract and nothing else. A view holds the read
+/// lock, so an apply waits for the views opened before it.
 #[derive(Default)]
 pub(crate) struct MemStates {
-    pub stored: Mutex<Stored>,
-    pub saves: AtomicU64,
+    tables: Mutex<BTreeMap<String, Arc<RwLock<MemTable>>>>,
+    fault: Option<StateFault>,
+    /// How many applies took effect.
+    pub applies: AtomicU64,
+    /// While set, every apply fails as a store would.
+    pub failing: AtomicBool,
 }
 
-impl StateStore for MemStates {
-    fn load(&self, _tenant: &TenantId) -> Result<Option<CurrentState>, StateError> {
-        match &*self.stored.lock().unwrap() {
-            Stored::Nothing => Ok(None),
-            Stored::Snapshot(snapshot) => Ok(Some((**snapshot).clone())),
-            Stored::Unparseable => Err(StateError::Corrupt(
-                "the snapshot does not parse".to_owned(),
-            )),
+#[derive(Default)]
+struct MemTable {
+    watermark: u64,
+    entries: BTreeMap<Vec<u8>, Vec<u8>>,
+}
+
+impl MemStates {
+    /// A backend with one defect.
+    pub(crate) fn faulty(fault: StateFault) -> Self {
+        Self {
+            fault: Some(fault),
+            ..Self::default()
         }
     }
-    fn save(&self, _tenant: &TenantId, snapshot: &CurrentState) -> Result<(), StateError> {
-        *self.stored.lock().unwrap() = Stored::Snapshot(Box::new(snapshot.clone()));
-        self.saves.fetch_add(1, Ordering::SeqCst);
+
+    fn table(&self, tenant: &TenantId) -> Arc<RwLock<MemTable>> {
+        Arc::clone(
+            self.tables
+                .lock()
+                .unwrap()
+                .entry(tenant.to_string())
+                .or_default(),
+        )
+    }
+
+    /// Claim a watermark the entries were never folded to.
+    pub(crate) fn set_watermark(&self, watermark: u64) {
+        self.table(&tenant()).blocking_write().watermark = watermark;
+    }
+
+    /// Change the value under `key` in place, as a damaged store would.
+    pub(crate) fn rewrite(&self, key: &[u8], change: impl FnOnce(&[u8]) -> Vec<u8>) {
+        let table = self.table(&tenant());
+        let mut table = table.blocking_write();
+        let changed = change(table.entries.get(key).unwrap());
+        table.entries.insert(key.to_vec(), changed);
+    }
+}
+
+struct MemView {
+    table: OwnedRwLockReadGuard<MemTable>,
+    fault: Option<StateFault>,
+}
+
+/// The view of a backend with [`StateFault::ViewReadsLive`]: it holds the
+/// table, not a moment of it.
+struct LiveView {
+    table: Arc<RwLock<MemTable>>,
+    opened_at: u64,
+}
+
+#[async_trait]
+impl StateView for LiveView {
+    fn watermark(&self) -> Position {
+        Position::from(self.opened_at)
+    }
+    async fn get(&self, key: &[u8]) -> Result<Option<Vec<u8>>, StateError> {
+        Ok(self.table.read().await.entries.get(key).cloned())
+    }
+    async fn scan(
+        &self,
+        range: &KeyRange,
+        direction: Direction,
+        limit: usize,
+    ) -> Result<Vec<(Vec<u8>, Vec<u8>)>, StateError> {
+        let now = MemView {
+            table: Arc::clone(&self.table).read_owned().await,
+            fault: None,
+        };
+        now.scan(range, direction, limit).await
+    }
+}
+
+#[async_trait]
+impl StateView for MemView {
+    fn watermark(&self) -> Position {
+        Position::from(self.table.watermark)
+    }
+    async fn get(&self, key: &[u8]) -> Result<Option<Vec<u8>>, StateError> {
+        Ok(self.table.entries.get(key).cloned())
+    }
+    async fn scan(
+        &self,
+        range: &KeyRange,
+        direction: Direction,
+        limit: usize,
+    ) -> Result<Vec<(Vec<u8>, Vec<u8>)>, StateError> {
+        if range.start >= range.end {
+            return Ok(Vec::new());
+        }
+        let end = match self.fault {
+            Some(StateFault::ScanIncludesEnd) => Bound::Included(range.end.as_slice()),
+            _ => Bound::Excluded(range.end.as_slice()),
+        };
+        let mut within: Vec<(Vec<u8>, Vec<u8>)> = self
+            .table
+            .entries
+            .range::<[u8], _>((Bound::Included(range.start.as_slice()), end))
+            .map(|(key, value)| (key.clone(), value.clone()))
+            .collect();
+        if self.fault == Some(StateFault::ScanDropsLast) {
+            within.pop();
+        }
+        if direction == Direction::Descending
+            && self.fault != Some(StateFault::ScanIgnoresDirection)
+        {
+            within.reverse();
+        }
+        within.truncate(limit);
+        Ok(within)
+    }
+}
+
+#[async_trait]
+impl StateStore for MemStates {
+    async fn view(&self, tenant: &TenantId) -> Result<Box<dyn StateView>, StateError> {
+        if self.fault == Some(StateFault::ViewReadsLive) {
+            let table = self.table(tenant);
+            let opened_at = table.read().await.watermark;
+            return Ok(Box::new(LiveView { table, opened_at }));
+        }
+        let table = self.table(tenant).read_owned().await;
+        Ok(Box::new(MemView {
+            table,
+            fault: self.fault,
+        }))
+    }
+    async fn apply(
+        &self,
+        tenant: &TenantId,
+        from: Position,
+        through: Position,
+        writes: &[Write],
+    ) -> Result<Applied, StateError> {
+        if self.failing.load(Ordering::SeqCst) {
+            return Err(StateError::Io("injected".to_owned()));
+        }
+        let table = self.table(tenant);
+        let mut table = table.write().await;
+        let watermark = Position::from(table.watermark);
+        if through.0 <= watermark.0 {
+            return Ok(Applied::Before);
+        }
+        if from.0 > watermark.0 + 1 {
+            return Err(StateError::Gap { watermark });
+        }
+        if from.0 <= watermark.0 {
+            return Err(StateError::Straddles { watermark });
+        }
+        for write in writes {
+            match (write, self.fault) {
+                (Write::Put(key, value), Some(StateFault::PutKeepsOld)) => {
+                    table.entries.entry(key.clone()).or_insert(value.clone());
+                }
+                (Write::Put(key, value), _) => {
+                    table.entries.insert(key.clone(), value.clone());
+                }
+                (Write::Delete(_), Some(StateFault::DeleteSkipped)) => {}
+                (Write::Delete(key), _) => {
+                    table.entries.remove(key);
+                }
+            }
+        }
+        if self.fault != Some(StateFault::WatermarkNotWritten) {
+            table.watermark = through.0;
+        }
+        self.applies.fetch_add(1, Ordering::SeqCst);
+        Ok(Applied::Now)
+    }
+    async fn reset(&self, tenant: &TenantId) -> Result<(), StateError> {
+        *self.table(tenant).write().await = MemTable::default();
         Ok(())
     }
 }
@@ -179,27 +652,38 @@ impl MemContent {
     }
 }
 
+#[async_trait]
 impl ContentStore for MemContent {
-    fn has(&self, tenant: &TenantId, digest: &Digest, size: u64) -> Result<bool, ContentError> {
-        Ok(self.size(tenant, digest)? == Some(size))
+    async fn has(
+        &self,
+        tenant: &TenantId,
+        digest: &Digest,
+        size: u64,
+    ) -> Result<bool, ContentError> {
+        Ok(self.size(tenant, digest).await? == Some(size))
     }
-    fn put(&self, _tenant: &TenantId, digest: &Digest, bytes: &[u8]) -> Result<(), ContentError> {
+    async fn put(
+        &self,
+        _tenant: &TenantId,
+        digest: &Digest,
+        bytes: &[u8],
+    ) -> Result<(), ContentError> {
         self.sizes
             .lock()
             .unwrap()
             .insert(digest.to_string(), wire(bytes.len()));
         Ok(())
     }
-    fn size(&self, _tenant: &TenantId, digest: &Digest) -> Result<Option<u64>, ContentError> {
+    async fn size(&self, _tenant: &TenantId, digest: &Digest) -> Result<Option<u64>, ContentError> {
         Ok(self.sizes.lock().unwrap().get(digest.as_str()).copied())
     }
-    fn verify(&self, tenant: &TenantId, digest: &Digest) -> Result<(), ContentError> {
-        match self.size(tenant, digest)? {
+    async fn verify(&self, tenant: &TenantId, digest: &Digest) -> Result<(), ContentError> {
+        match self.size(tenant, digest).await? {
             Some(_) => Ok(()),
             None => Err(ContentError::Missing),
         }
     }
-    fn read_range(
+    async fn read_range(
         &self,
         _tenant: &TenantId,
         _digest: &Digest,
@@ -208,6 +692,53 @@ impl ContentStore for MemContent {
     ) -> Result<Vec<u8>, ContentError> {
         Err(ContentError::Missing)
     }
+    // This store stands in for bytes that are already there; nothing is
+    // sent to it in parts.
+    async fn begin_upload(
+        &self,
+        _tenant: &TenantId,
+        _digest: &Digest,
+        _size: u64,
+    ) -> Result<Begun, ContentError> {
+        Err(no_uploads())
+    }
+    async fn upload(&self, _tenant: &TenantId, _upload: &UploadId) -> Result<Upload, ContentError> {
+        Err(no_uploads())
+    }
+    async fn put_part(
+        &self,
+        _tenant: &TenantId,
+        _upload: &UploadId,
+        _part: u64,
+        _bytes: &[u8],
+    ) -> Result<(), ContentError> {
+        Err(no_uploads())
+    }
+    async fn complete_upload(
+        &self,
+        _tenant: &TenantId,
+        _upload: &UploadId,
+    ) -> Result<(), ContentError> {
+        Err(no_uploads())
+    }
+    async fn abort_upload(
+        &self,
+        _tenant: &TenantId,
+        _upload: &UploadId,
+    ) -> Result<(), ContentError> {
+        Err(no_uploads())
+    }
+    async fn expire_uploads(
+        &self,
+        _tenant: &TenantId,
+        _now: SystemTime,
+    ) -> Result<u64, ContentError> {
+        Err(no_uploads())
+    }
+}
+
+fn no_uploads() -> ContentError {
+    ContentError::Io("this test store takes no uploads".to_owned())
 }
 
 /// Item ids in minting order, so a failure message names the same ids on
@@ -249,12 +780,41 @@ pub(crate) fn attribution(who: &str, intent: &str) -> Attribution {
     }
 }
 
+/// What one read holds: a view of the state, opened once, and the log.
+pub(crate) struct Reader {
+    tenant: TenantId,
+    view: Box<dyn StateView>,
+    log: Arc<MemLog>,
+}
+
+impl Reader {
+    pub(crate) fn source(&self) -> Source<'_> {
+        Source {
+            tenant: &self.tenant,
+            view: self.view.as_ref(),
+            log: self.log.as_ref(),
+        }
+    }
+}
+
+/// A caller of one tenant's writer: the requests a test sends, built the
+/// way the face builds them. It does not care what the writer commits to.
+pub(crate) struct Driver {
+    pub writer: Writer,
+}
+
 /// The real commit path over in-memory ports.
 pub(crate) struct Rig {
     pub log: Arc<MemLog>,
     pub states: Arc<MemStates>,
-    pub state: Arc<RwLock<CurrentState>>,
-    pub committer: Committer,
+    driver: Driver,
+}
+
+impl std::ops::Deref for Rig {
+    type Target = Driver;
+    fn deref(&self) -> &Driver {
+        &self.driver
+    }
 }
 
 impl Default for Rig {
@@ -270,24 +830,98 @@ impl Rig {
 
     /// A rig whose items may carry at most `sources_per_item` citations.
     pub(crate) fn with_limit(sources_per_item: u64) -> Self {
-        let log = Arc::new(MemLog::default());
-        let states = Arc::new(MemStates::default());
-        let current = load(&tenant(), log.as_ref(), states.as_ref()).unwrap();
-        let state = Arc::new(RwLock::new(current));
-        let committer = Committer::new(
-            Arc::<MemLog>::clone(&log),
-            Arc::<MemStates>::clone(&states),
-            Arc::new(MemContent::with_fixtures(super::MEDIA_COUNT)),
-            model_with_limit(sources_per_item),
-            Arc::clone(&state),
-            Arc::new(SeqIds::default()),
+        Self::on(MemStates::default(), sources_per_item)
+    }
+
+    /// A rig whose current state is kept by `states`.
+    pub(crate) fn on(states: MemStates, sources_per_item: u64) -> Self {
+        Self::over(
+            Arc::new(MemLog::default()),
+            Arc::new(states),
+            sources_per_item,
+            WriterLimits::default(),
+        )
+    }
+
+    /// A rig whose writer advances a keyword side-band after each group.
+    pub(crate) fn indexed(projector: Arc<Projector>) -> Self {
+        Self::build(
+            Arc::new(MemLog::default()),
+            Arc::new(MemStates::default()),
+            1024,
+            WriterLimits::default(),
+            Some(projector),
+        )
+    }
+
+    /// A rig over a log and a state that may be shared with another rig, as
+    /// two processes share a store.
+    pub(crate) fn over(
+        log: Arc<MemLog>,
+        states: Arc<MemStates>,
+        sources_per_item: u64,
+        limits: WriterLimits,
+    ) -> Self {
+        Self::build(log, states, sources_per_item, limits, None)
+    }
+
+    fn build(
+        log: Arc<MemLog>,
+        states: Arc<MemStates>,
+        sources_per_item: u64,
+        limits: WriterLimits,
+        projector: Option<Arc<Projector>>,
+    ) -> Self {
+        // A rig that joins a log already written mints from a range of its
+        // own, as two processes never mint the same id.
+        let first_id = wire(log.len()) * 1000;
+        let driver = Driver::start(
+            Stores {
+                log: Arc::<MemLog>::clone(&log),
+                states: Arc::<MemStates>::clone(&states),
+                content: Some(Arc::new(MemContent::with_fixtures(super::MEDIA_COUNT))),
+                projector,
+            },
+            sources_per_item,
+            limits,
+            first_id,
         );
         Self {
             log,
             states,
-            state,
-            committer,
+            driver,
         }
+    }
+}
+
+impl Driver {
+    /// Start a tenant on `stores` the way a process does: the writer first,
+    /// then the state caught up with the log. Item ids are minted in order
+    /// from `first_id`, so two drivers given the same requests mint the
+    /// same ids.
+    pub(crate) fn start(
+        stores: Stores,
+        sources_per_item: u64,
+        limits: WriterLimits,
+        first_id: u64,
+    ) -> Self {
+        let writer = wait(async {
+            let (log, states) = (Arc::clone(&stores.log), Arc::clone(&stores.states));
+            let writer = Writer::start(
+                tenant(),
+                stores,
+                model_with_limit(sources_per_item),
+                Arc::new(SeqIds(AtomicU64::new(first_id))),
+                limits,
+            )
+            .await
+            .unwrap();
+            // What a start does before it serves; a state the log cannot be
+            // folded into is the next write's business to report.
+            let _ = catch_up(&tenant(), log.as_ref(), states.as_ref()).await;
+            writer
+        });
+        Self { writer }
     }
 
     pub(crate) fn envelope(
@@ -300,7 +934,7 @@ impl Rig {
     ) -> Envelope {
         Envelope {
             kind,
-            item_id: item_id(&self.committer.mint_item_id()),
+            item_id: item_id(&self.writer.mint_item_id()),
             path: path(at),
             payload,
             based_on: based_on.map(version),
@@ -309,13 +943,47 @@ impl Rig {
     }
 
     pub(crate) fn submit(&self, envelope: Envelope) -> SubmitResult {
-        self.committer.submit(
-            &tenant(),
+        wait(self.writer.submit(
             None,
             &Batch {
                 envelopes: vec![envelope],
             },
+        ))
+    }
+
+    /// A text write as an envelope, for a test that submits it itself.
+    pub(crate) fn text(&self, at: &str, body: &str, based_on: Option<u64>) -> Envelope {
+        self.envelope(
+            MutationKind::TextPut,
+            at,
+            Payload::Text {
+                body: body.to_owned(),
+                derivation: None,
+            },
+            based_on,
+            "tool:text_write",
         )
+    }
+
+    /// Hand several one-envelope batches to the writer at once, each under
+    /// its operation id, and give their answers in order. They reach the
+    /// writer's queue together, so they are one group when they fit in one.
+    pub(crate) fn together(&self, batches: Vec<(Option<&str>, Envelope)>) -> Vec<SubmitResult> {
+        let batches: Vec<(Option<OperationId>, Batch)> = batches
+            .into_iter()
+            .map(|(operation, envelope)| {
+                (
+                    operation.map(|name| OperationId::try_from(name).unwrap()),
+                    Batch {
+                        envelopes: vec![envelope],
+                    },
+                )
+            })
+            .collect();
+        wait(all(batches
+            .iter()
+            .map(|(operation, batch)| self.writer.submit(operation.clone(), batch))
+            .collect()))
     }
 
     pub(crate) fn write(&self, at: &str, body: &str, based_on: Option<u64>) -> SubmitResult {
@@ -440,14 +1108,35 @@ impl Rig {
             "tool:item_delete",
         ))
     }
+}
 
-    /// The state a restarted process would fold from this log alone.
-    pub(crate) fn refold(&self) -> CurrentState {
-        load(&tenant(), self.log.as_ref(), &MemStates::default()).unwrap()
+impl Rig {
+    /// What a read of the rig's state reads from. It holds a view, so it is
+    /// dropped before the next write.
+    pub(crate) fn reader(&self) -> Reader {
+        Reader {
+            tenant: tenant(),
+            view: self.view(),
+            log: Arc::clone(&self.log),
+        }
     }
 
-    pub(crate) fn snapshot(&self) -> CurrentState {
-        self.state.read().unwrap().clone()
+    /// One view of the rig's current state, as a read opens it.
+    pub(crate) fn view(&self) -> Box<dyn StateView> {
+        wait(self.states.view(&tenant())).unwrap()
+    }
+
+    /// The state a restarted process would fold from this log alone.
+    pub(crate) fn refold(&self) -> Picture {
+        let fresh = MemStates::default();
+        wait(catch_up(&tenant(), self.log.as_ref(), &fresh)).unwrap();
+        let view = wait(fresh.view(&tenant())).unwrap();
+        wait(picture(view.as_ref()))
+    }
+
+    /// The rig's current state, read back whole.
+    pub(crate) fn snapshot(&self) -> Picture {
+        wait(picture(self.view().as_ref()))
     }
 }
 

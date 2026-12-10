@@ -1,0 +1,268 @@
+//! Sealing: a record becomes bytes in one place, and bytes a record.
+//!
+//! Property guarded: I-52 and S-9. A sealed record's checksum covers the
+//! bytes that were written; a line an earlier program wrote opens as it was
+//! written and seals back to the very same bytes; a byte changed anywhere is
+//! a named corruption, never content. The expected bytes are the log files
+//! the third and the fifth run's programs wrote, not anything this code
+//! computes.
+//!
+//! What turns these red: sealing through any other serialization (the old
+//! lines stop being byte-identical); opening without the outer checksum, or
+//! without the record's own (a changed byte is served); trusting the
+//! envelope's position over the record's (a moved record is served).
+
+#![expect(
+    clippy::unwrap_used,
+    reason = "in a test helper a failed unwrap is the failing assertion"
+)]
+
+mod common;
+
+use common::mem::{MemLog, tenant, wait};
+use engram_contract::{OperationId, Position};
+use engram_data::ports::{LogError, LogStore};
+use engram_data::seal::{SealError, SealedRecord, WRITTEN_FORMAT, read_opened, seal};
+
+/// The fifth run's two tenant logs. Copies of the files under
+/// `tests/e2e/fixtures/fifth-slice-data/data/`, kept inside the crate because
+/// the mutation runs build it from a copy of this workspace alone.
+const FIFTH_RUN_A: &str = include_str!("fixtures/fifth-slice-log-a.jsonl");
+const FIFTH_RUN_B: &str = include_str!("fixtures/fifth-slice-log-b.jsonl");
+const THIRD_RUN: &str = include_str!("fixtures/third-slice-log.jsonl");
+
+/// Every line of the logs earlier programs wrote.
+fn old_lines() -> Vec<&'static str> {
+    [THIRD_RUN, FIFTH_RUN_A, FIFTH_RUN_B]
+        .into_iter()
+        .flat_map(str::lines)
+        .collect()
+}
+
+fn first_line() -> SealedRecord {
+    SealedRecord::headerless(old_lines()[0].as_bytes().to_vec()).unwrap()
+}
+
+/// The same record with one of its five parts replaced.
+fn with(
+    sealed: &SealedRecord,
+    format: u32,
+    position: u64,
+    operation: Option<OperationId>,
+    bytes: Vec<u8>,
+) -> SealedRecord {
+    SealedRecord::restore(
+        format,
+        Position::from(position),
+        operation,
+        bytes,
+        sealed.checksum(),
+    )
+}
+
+#[test]
+fn every_old_line_opens_and_seals_back_to_its_own_bytes() {
+    let lines = old_lines();
+    assert!(lines.len() >= 30, "the fixtures hold {} lines", lines.len());
+    let mut with_operation = 0;
+    for line in lines {
+        let framed = SealedRecord::headerless(line.as_bytes().to_vec()).unwrap();
+        assert_eq!(framed.format(), 1);
+        let record = framed.open().unwrap();
+        assert_eq!(framed.position().0, record.position);
+        assert_eq!(framed.operation(), record.operation_id.as_ref());
+        with_operation += usize::from(record.operation_id.is_some());
+
+        let sealed = seal(&record);
+        assert_eq!(sealed.bytes(), line.as_bytes(), "the spelling changed");
+        assert_eq!(sealed.format(), WRITTEN_FORMAT);
+        assert_eq!(sealed.position().0, framed.position().0);
+        assert_eq!(sealed.operation(), framed.operation());
+        assert_eq!(sealed.checksum(), framed.checksum());
+    }
+    assert!(with_operation > 0, "some lines carry an operation id");
+}
+
+#[test]
+fn one_changed_byte_is_a_named_corruption_wherever_it_is() {
+    let sealed = first_line();
+    let position = sealed.position().0;
+    let bytes = sealed.bytes();
+    // Flip a byte inside a string value so the line still parses as JSON:
+    // the damage must be caught by a checksum, not by the parser.
+    let inside = bytes
+        .windows(8)
+        .position(|window| window == b"\"body\":\"")
+        .unwrap()
+        + 8;
+    for at in [inside, bytes.len() / 2, bytes.len() - 3] {
+        let mut changed = bytes.to_vec();
+        changed[at] = if changed[at] == b'x' { b'y' } else { b'x' };
+
+        // Stored bytes changed under a stored checksum.
+        let stored = with(
+            &sealed,
+            1,
+            position,
+            sealed.operation().cloned(),
+            changed.clone(),
+        );
+        assert!(
+            matches!(stored.open(), Err(SealError::Corrupt(_))),
+            "byte {at} under the stored checksum"
+        );
+        assert!(!stored.intact());
+
+        // A line changed in a file that keeps no checksum beside it: only
+        // the record's own checksum can tell.
+        if let Ok(framed) = SealedRecord::headerless(changed) {
+            assert!(
+                matches!(framed.open(), Err(SealError::Corrupt(_))),
+                "byte {at} in a headerless line"
+            );
+        }
+    }
+}
+
+#[test]
+fn a_record_that_disagrees_with_its_envelope_is_refused() {
+    let sealed = first_line();
+    let position = sealed.position().0;
+    let bytes = sealed.bytes().to_vec();
+    assert!(sealed.intact(), "the record itself is sound");
+
+    let moved = with(
+        &sealed,
+        1,
+        position + 1,
+        sealed.operation().cloned(),
+        bytes.clone(),
+    );
+    assert!(matches!(moved.open(), Err(SealError::Corrupt(_))));
+
+    let renamed = with(
+        &sealed,
+        1,
+        position,
+        Some(OperationId::try_from("another-operation").unwrap()),
+        bytes,
+    );
+    assert!(matches!(renamed.open(), Err(SealError::Corrupt(_))));
+}
+
+#[test]
+fn a_format_this_program_does_not_know_is_named_not_guessed() {
+    let sealed = first_line();
+    let newer = with(
+        &sealed,
+        WRITTEN_FORMAT + 1,
+        sealed.position().0,
+        sealed.operation().cloned(),
+        sealed.bytes().to_vec(),
+    );
+    assert_eq!(
+        newer.format(),
+        WRITTEN_FORMAT + 1,
+        "a stored format is given back"
+    );
+    assert_eq!(
+        newer.open().unwrap_err(),
+        SealError::UnknownFormat(WRITTEN_FORMAT + 1)
+    );
+    assert!(
+        SealError::UnknownFormat(9).to_string().contains("format 9"),
+        "the message says which format"
+    );
+}
+
+#[test]
+fn a_line_that_is_not_a_record_does_not_frame() {
+    for line in [&b"not json"[..], b"{\"position\":\"one\"}", b"[]", b""] {
+        assert!(
+            matches!(
+                SealedRecord::headerless(line.to_vec()),
+                Err(SealError::Corrupt(_))
+            ),
+            "{:?}",
+            String::from_utf8_lossy(line)
+        );
+    }
+}
+
+/// A log holding the fifth run's first tenant, line by line.
+fn old_log() -> (MemLog, usize) {
+    let log = MemLog::default();
+    let lines: Vec<&str> = FIFTH_RUN_A.lines().collect();
+    for line in &lines {
+        log.sealed
+            .lock()
+            .unwrap()
+            .push(SealedRecord::headerless(line.as_bytes().to_vec()).unwrap());
+    }
+    (log, lines.len())
+}
+
+#[test]
+fn reading_opened_records_answers_the_positions_asked_for() {
+    let (log, count) = old_log();
+    for (from, limit, expected) in [
+        (0u64, 3usize, vec![1u64, 2, 3]),
+        (1, 3, vec![1, 2, 3]),
+        (5, 2, vec![5, 6]),
+        (20, 100, vec![20, 21]),
+        (22, 5, vec![]),
+    ] {
+        let positions: Vec<u64> = wait(read_opened(&log, &tenant(), Position::from(from), limit))
+            .unwrap()
+            .iter()
+            .map(|record| record.position)
+            .collect();
+        assert_eq!(positions, expected, "from {from} limit {limit}");
+    }
+    assert_eq!(count, 21);
+}
+
+#[test]
+fn a_damaged_or_misplaced_record_fails_the_whole_read_by_name() {
+    let (log, _) = old_log();
+    log.tamper(3, |record| record.fingerprint.push('x'));
+    assert!(matches!(
+        wait(read_opened(&log, &tenant(), Position::from(2u64), 5)),
+        Err(LogError::Corrupt(_))
+    ));
+    assert_eq!(
+        wait(read_opened(&log, &tenant(), Position::from(1u64), 3))
+            .unwrap()
+            .len(),
+        3,
+        "records before the damage still read"
+    );
+
+    // A log that answers with the wrong record: position 6 where 5 was asked.
+    let (log, _) = old_log();
+    log.sealed.lock().unwrap().remove(4);
+    assert!(matches!(
+        wait(read_opened(&log, &tenant(), Position::from(4u64), 3)),
+        Err(LogError::Maintenance(_))
+    ));
+    assert!(wait(log.head(&tenant())).is_ok());
+}
+
+/// A digest taken a piece at a time is the digest of the pieces put
+/// together, however they are cut. A backend hashes an object it cannot
+/// hold at once this way, so a difference here is a stored object that
+/// fails its own check.
+#[test]
+fn a_digest_taken_in_pieces_is_the_digest_of_the_whole() {
+    use engram_data::record::{Sha256Hex, sha256_hex};
+    let bytes: Vec<u8> = (0..=250_u8).cycle().take(10_000).collect();
+    for piece in [1, 7, 4096, 10_000, 20_000] {
+        let mut hasher = Sha256Hex::default();
+        for chunk in bytes.chunks(piece) {
+            hasher.update(chunk);
+        }
+        assert_eq!(hasher.finish(), sha256_hex(&bytes), "pieces of {piece}");
+    }
+    assert_eq!(Sha256Hex::default().finish(), sha256_hex(b""));
+    assert_ne!(sha256_hex(b"a"), sha256_hex(b""));
+}

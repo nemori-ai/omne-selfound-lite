@@ -4,12 +4,21 @@
 //! watermark and analysis identifier live in the commit payload, so content
 //! and mark are written atomically. The body is never stored: a hit is a
 //! passage address, and the read face fetches the text from current state.
+//!
+//! The directory's writer lock is held while the index is being changed and
+//! at no other time. Which process may change it is not this crate's to
+//! say: the tenant's writer does, and when another process becomes the
+//! writer it finds the lock free. Any process on the host may search; one
+//! that did not make the last commit loads it before it answers.
 
 use std::collections::HashMap;
 use std::path::PathBuf;
-use std::sync::Mutex;
+use std::sync::{Arc, Mutex};
+
+use async_trait::async_trait;
 
 use engram_contract::{ItemId, Origin, Position, TenantId, Version};
+use engram_data::composition::{BackendDeclaration, Capability, Cost, Role};
 use engram_data::offset;
 use engram_data::{
     Candidate, CandidatePage, IndexError, IndexMark, IndexOp, KeywordIndex, KeywordQuery,
@@ -26,24 +35,42 @@ pub mod analysis;
 
 pub use analysis::ANALYSIS_ID;
 
+/// What this backend says about itself: a side-band that provides keyword
+/// search from an index it builds, in a directory the processes of one host
+/// can share.
+pub const DECLARATION: BackendDeclaration = BackendDeclaration {
+    kind: "tantivy",
+    roles: &[Role::Sideband],
+    guarantees: &[],
+    capabilities: &[(Capability::KeywordSearch, Cost::Index)],
+    shared_across_processes: true,
+    conformance: &[Role::Sideband],
+};
+
 const WRITER_BUDGET_BYTES: usize = 20_000_000;
 
+#[derive(Clone)]
 pub struct TantivyIndex {
+    indexes: Arc<Indexes>,
+}
+
+struct Indexes {
     root: PathBuf,
     tenants: Mutex<HashMap<String, TenantHandle>>,
 }
 
 struct TenantHandle {
     index: Index,
-    writer: Mutex<IndexWriter>,
     reader: IndexReader,
+    /// The commit the reader was last loaded at, as the directory named it.
+    loaded: String,
 }
 
 // The per-tenant handles hold tantivy writers and readers, which have no Debug.
 impl std::fmt::Debug for TantivyIndex {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("TantivyIndex")
-            .field("root", &self.root)
+            .field("root", &self.indexes.root)
             .finish_non_exhaustive()
     }
 }
@@ -51,15 +78,36 @@ impl std::fmt::Debug for TantivyIndex {
 impl TantivyIndex {
     pub fn new(root: impl Into<PathBuf>) -> Self {
         Self {
-            root: root.into(),
-            tenants: Mutex::new(HashMap::new()),
+            indexes: Arc::new(Indexes {
+                root: root.into(),
+                tenants: Mutex::new(HashMap::new()),
+            }),
         }
     }
 
+    /// Run index work on the blocking pool: tantivy reads and commits block.
+    async fn run<T: Send + 'static>(
+        &self,
+        tenant: &TenantId,
+        work: impl FnOnce(&Indexes, &TenantId) -> Result<T, IndexError> + Send + 'static,
+    ) -> Result<T, IndexError> {
+        let indexes = Arc::clone(&self.indexes);
+        let tenant = tenant.clone();
+        tokio::task::spawn_blocking(move || work(&indexes, &tenant))
+            .await
+            .unwrap_or_else(|error| {
+                Err(IndexError::Io(format!(
+                    "the index task did not finish: {error}"
+                )))
+            })
+    }
+}
+
+impl Indexes {
     fn with_tenant<T>(
         &self,
         tenant: &TenantId,
-        action: impl FnOnce(&TenantHandle) -> Result<T, IndexError>,
+        action: impl FnOnce(&mut TenantHandle) -> Result<T, IndexError>,
     ) -> Result<T, IndexError> {
         let key = tenant.to_string();
         let mut tenants = self
@@ -71,7 +119,7 @@ impl TantivyIndex {
             tenants.insert(key.clone(), handle);
         }
         let handle = tenants
-            .get(&key)
+            .get_mut(&key)
             .ok_or_else(|| IndexError::Corrupt("the tenant handle vanished".to_owned()))?;
         action(handle)
     }
@@ -102,11 +150,12 @@ impl TenantHandle {
         index
             .tokenizers()
             .register("engram", TextAnalyzer::from(GramTokenizer));
-        let writer = index
-            .writer_with_num_threads(1, WRITER_BUDGET_BYTES)
-            .map_err(|error| IndexError::Io(error.to_string()))?;
-        // Every commit here reloads the reader itself, so no watcher thread
-        // is started. A watcher outlives a dropped handle and keeps touching
+        // The commit is read before the reader is made: a commit that lands
+        // in between is then loaded once more than needed, never missed.
+        let loaded = commit_of(&index)?;
+        // The reader is loaded by hand, after a commit here and before a
+        // search when another process committed, so no watcher thread is
+        // started. A watcher outlives a dropped handle and keeps touching
         // the directory, which made removing it during a reset fail now and
         // then ("Directory not empty").
         let reader = index
@@ -116,10 +165,56 @@ impl TenantHandle {
             .map_err(|error| IndexError::Io(error.to_string()))?;
         Ok(Self {
             index,
-            writer: Mutex::new(writer),
             reader,
+            loaded,
         })
     }
+
+    /// A writer for one piece of work. It takes the directory's writer
+    /// lock, and [`Self::commit`] gives the lock back.
+    fn writer(&self) -> Result<IndexWriter, IndexError> {
+        self.index
+            .writer_with_num_threads(1, WRITER_BUDGET_BYTES)
+            .map_err(io)
+    }
+
+    /// Commit what `writer` holds under `mark`, let the writer go, and load
+    /// the reader at the new commit.
+    fn commit(&mut self, mut writer: IndexWriter, mark: &IndexMark) -> Result<(), IndexError> {
+        let mut prepared = writer.prepare_commit().map_err(io)?;
+        prepared.set_payload(&payload(mark));
+        prepared.commit().map_err(io)?;
+        // A writer that is dropped abandons the merges its commit started,
+        // and the index would grow by a segment with every commit.
+        writer.wait_merging_threads().map_err(io)?;
+        self.load()
+    }
+
+    /// Load the reader at the commit the directory holds now.
+    fn load(&mut self) -> Result<(), IndexError> {
+        let now = commit_of(&self.index)?;
+        self.reader.reload().map_err(io)?;
+        self.loaded = now;
+        Ok(())
+    }
+
+    /// Load the reader again when the directory holds another commit than
+    /// the one it was loaded at: another process changed the index. A
+    /// first failure is tried once more, since the other process may be
+    /// clearing away the files of the commit before.
+    fn refresh(&mut self) -> Result<(), IndexError> {
+        if commit_of(&self.index)? == self.loaded {
+            return Ok(());
+        }
+        self.load().or_else(|_| self.load())
+    }
+}
+
+/// What names a commit of an index: its meta as the directory holds it,
+/// with the segments, the stamp and the mark.
+fn commit_of(index: &Index) -> Result<String, IndexError> {
+    let metas = index.load_metas().map_err(io)?;
+    serde_json::to_string(&metas).map_err(|error| IndexError::Corrupt(error.to_string()))
 }
 
 fn schema() -> Schema {
@@ -214,11 +309,64 @@ fn payload(mark: &IndexMark) -> String {
     .to_string()
 }
 
+#[async_trait]
 impl KeywordIndex for TantivyIndex {
     fn analysis(&self) -> String {
         ANALYSIS_ID.to_owned()
     }
 
+    async fn mark(&self, tenant: &TenantId) -> Result<Option<IndexMark>, IndexError> {
+        self.run(tenant, Indexes::mark).await
+    }
+
+    async fn apply(
+        &self,
+        tenant: &TenantId,
+        ops: &[IndexOp],
+        mark: &IndexMark,
+    ) -> Result<(), IndexError> {
+        let ops = ops.to_vec();
+        let mark = mark.clone();
+        self.run(tenant, move |indexes, tenant| {
+            indexes.apply(tenant, &ops, &mark)
+        })
+        .await
+    }
+
+    async fn reset(&self, tenant: &TenantId, fingerprint: &str) -> Result<(), IndexError> {
+        let fingerprint = fingerprint.to_owned();
+        self.run(tenant, move |indexes, tenant| {
+            indexes.reset(tenant, &fingerprint)
+        })
+        .await
+    }
+
+    async fn search(
+        &self,
+        tenant: &TenantId,
+        query: &KeywordQuery,
+    ) -> Result<CandidatePage, IndexError> {
+        let query = query.clone();
+        self.run(tenant, move |indexes, tenant| {
+            indexes.search(tenant, &query)
+        })
+        .await
+    }
+
+    fn spans(&self, query: &str, passage: &str) -> Vec<(u64, u64)> {
+        let wanted: Vec<String> = analysis::query_terms(query);
+        let mut found: Vec<(u64, u64)> = analysis::grams(passage)
+            .into_iter()
+            .filter(|(term, _, _)| wanted.iter().any(|want| want == term))
+            .map(|(_, start, end)| (offset::wire(start), offset::wire(end) - 1))
+            .collect();
+        found.sort_unstable();
+        found.dedup();
+        found
+    }
+}
+
+impl Indexes {
     fn mark(&self, tenant: &TenantId) -> Result<Option<IndexMark>, IndexError> {
         self.with_tenant(tenant, |handle| mark_of(&handle.index))
     }
@@ -230,10 +378,7 @@ impl KeywordIndex for TantivyIndex {
         mark: &IndexMark,
     ) -> Result<(), IndexError> {
         self.with_tenant(tenant, |handle| {
-            let mut writer = handle
-                .writer
-                .lock()
-                .map_err(|_| IndexError::Corrupt("the writer lock is poisoned".to_owned()))?;
+            let writer = handle.writer()?;
             let schema = handle.index.schema();
             let item = schema.get_field("item_id").map_err(io)?;
             let path = schema.get_field("path").map_err(io)?;
@@ -259,11 +404,7 @@ impl KeywordIndex for TantivyIndex {
                         .map_err(io)?;
                 }
             }
-            let mut prepared = writer.prepare_commit().map_err(io)?;
-            prepared.set_payload(&payload(mark));
-            prepared.commit().map_err(io)?;
-            handle.reader.reload().map_err(io)?;
-            Ok(())
+            handle.commit(writer, mark)
         })
     }
 
@@ -282,7 +423,7 @@ impl KeywordIndex for TantivyIndex {
             Some(handle) => handle,
             None => TenantHandle::open(&directory)?,
         };
-        let handle = if handle.index.schema() == schema() {
+        let mut handle = if handle.index.schema() == schema() {
             handle
         } else {
             // The reader started no watcher, so once the handle is dropped
@@ -293,21 +434,13 @@ impl KeywordIndex for TantivyIndex {
                 .map_err(|error| IndexError::Io(error.to_string()))?;
             TenantHandle::open(&directory)?
         };
-        {
-            let mut writer = handle
-                .writer
-                .lock()
-                .map_err(|_| IndexError::Corrupt("the writer lock is poisoned".to_owned()))?;
-            writer.delete_all_documents().map_err(io)?;
-            let mark = IndexMark {
-                watermark: Position::from(0u64),
-                fingerprint: fingerprint.to_owned(),
-            };
-            let mut prepared = writer.prepare_commit().map_err(io)?;
-            prepared.set_payload(&payload(&mark));
-            prepared.commit().map_err(io)?;
-        }
-        handle.reader.reload().map_err(io)?;
+        let writer = handle.writer()?;
+        writer.delete_all_documents().map_err(io)?;
+        let mark = IndexMark {
+            watermark: Position::from(0u64),
+            fingerprint: fingerprint.to_owned(),
+        };
+        handle.commit(writer, &mark)?;
         tenants.insert(key, handle);
         Ok(())
     }
@@ -318,6 +451,7 @@ impl KeywordIndex for TantivyIndex {
             return Err(IndexError::NoTerms);
         }
         self.with_tenant(tenant, |handle| {
+            handle.refresh()?;
             let searcher = handle.reader.searcher();
             let schema = handle.index.schema();
             let terms = schema.get_field("terms").map_err(io)?;
@@ -406,18 +540,6 @@ impl KeywordIndex for TantivyIndex {
                 total: offset::wire(total),
             })
         })
-    }
-
-    fn spans(&self, query: &str, passage: &str) -> Vec<(u64, u64)> {
-        let wanted: Vec<String> = analysis::query_terms(query);
-        let mut found: Vec<(u64, u64)> = analysis::grams(passage)
-            .into_iter()
-            .filter(|(term, _, _)| wanted.iter().any(|want| want == term))
-            .map(|(_, start, end)| (offset::wire(start), offset::wire(end) - 1))
-            .collect();
-        found.sort_unstable();
-        found.dedup();
-        found
     }
 }
 

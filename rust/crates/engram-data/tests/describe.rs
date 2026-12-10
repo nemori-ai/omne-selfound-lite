@@ -16,20 +16,20 @@
 
 mod common;
 
-use std::sync::{Arc, Mutex, RwLock};
+use std::sync::{Arc, Mutex};
 
-use common::mem::{MemLog, Rig, applied, tenant};
+use common::mem::{MemLog, Rig, applied, tenant, wait};
 use engram_contract::{
     AccessPath, AccessPathName, AccessPathStatus, CallerInfo, CallerVerb, DescribeResult, Position,
     ServiceInfo, ServiceLimits, TenantId, ToolSummary,
 };
-use engram_data::current::CurrentState;
+use engram_data::ReadError;
+use engram_data::composition::{Composition, Plan, validate};
 use engram_data::describe::{TOOLS_NOTE, Wiring, describe};
 use engram_data::ports::{
     CandidatePage, IndexError, IndexMark, IndexOp, KeywordIndex, KeywordQuery,
 };
 use engram_data::project::{Projector, Readiness, readiness};
-use engram_data::{ReadError, Source};
 
 const CONTENT: &str = "http://127.0.0.1:9";
 
@@ -37,6 +37,8 @@ const CONTENT: &str = "http://127.0.0.1:9";
 struct FakeIndex {
     mark: Mutex<Option<IndexMark>>,
     failing: Mutex<bool>,
+    /// How many applies took effect.
+    applied: Mutex<u64>,
 }
 
 impl FakeIndex {
@@ -48,14 +50,15 @@ impl FakeIndex {
     }
 }
 
+#[async_trait::async_trait]
 impl KeywordIndex for FakeIndex {
     fn analysis(&self) -> String {
         "fake".to_owned()
     }
-    fn mark(&self, _tenant: &TenantId) -> Result<Option<IndexMark>, IndexError> {
+    async fn mark(&self, _tenant: &TenantId) -> Result<Option<IndexMark>, IndexError> {
         Ok(self.mark.lock().unwrap().clone())
     }
-    fn apply(
+    async fn apply(
         &self,
         _tenant: &TenantId,
         _ops: &[IndexOp],
@@ -65,16 +68,17 @@ impl KeywordIndex for FakeIndex {
             return Err(IndexError::Io("injected".to_owned()));
         }
         *self.mark.lock().unwrap() = Some(mark.clone());
+        *self.applied.lock().unwrap() += 1;
         Ok(())
     }
-    fn reset(&self, _tenant: &TenantId, fingerprint: &str) -> Result<(), IndexError> {
+    async fn reset(&self, _tenant: &TenantId, fingerprint: &str) -> Result<(), IndexError> {
         *self.mark.lock().unwrap() = Some(IndexMark {
             watermark: Position::from(0u64),
             fingerprint: fingerprint.to_owned(),
         });
         Ok(())
     }
-    fn search(
+    async fn search(
         &self,
         _tenant: &TenantId,
         _query: &KeywordQuery,
@@ -101,11 +105,42 @@ fn limits() -> ServiceLimits {
     ServiceLimits {
         text_body_bytes: 11,
         media_bytes: 22,
+        media_put_bytes: Some(23),
+        part_bytes: std::num::NonZeroU64::new(24),
+        upload_seconds: Some(25),
         range_bytes: 33,
         sources_per_item: 44,
         list_limit: 55,
         search_limit: 66,
+        group_batches: std::num::NonZeroU64::new(77).unwrap(),
     }
+}
+
+/// What a composition under test has beyond a log and a state.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Parts {
+    /// Content, and the keyword side-band.
+    All,
+    /// Neither content nor a side-band.
+    Bare,
+}
+
+/// The plan a process with these parts was assembled from: the minimal
+/// composition with or without its content role and keyword side-band.
+fn plan_of(parts: Parts) -> Plan {
+    let mut composition = Composition::minimal();
+    if parts != Parts::Bare {
+        composition = composition.with_keyword_index();
+    }
+    if parts == Parts::Bare {
+        composition.roles.content.clear();
+    }
+    let adapters = [
+        engram_store_fs::DECLARATION,
+        engram_store_sqlite::DECLARATION,
+        engram_index_tantivy::DECLARATION,
+    ];
+    validate(&composition, &adapters).unwrap()
 }
 
 fn caller() -> CallerInfo {
@@ -141,21 +176,46 @@ fn ask(
     content_base: Option<&str>,
     at_least: Option<&Position>,
 ) -> Result<DescribeResult, ReadError> {
-    let tenant = tenant();
-    let source = Source {
-        tenant: &tenant,
-        state: &rig.state,
-        log: rig.log.as_ref(),
-    };
+    let reader = rig.reader();
+    let source = reader.source();
+    let plan = plan_of(Parts::All);
+    said_on(
+        &source,
+        &plan,
+        keyword,
+        content_base,
+        Standing::Writer,
+        at_least,
+    )
+}
+
+/// Whether the describing process holds the tenant's lease.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Standing {
+    Writer,
+    NotWriter,
+}
+
+/// The description of a process assembled from `plan`.
+fn said_on(
+    source: &engram_data::Source<'_>,
+    plan: &Plan,
+    keyword: Option<&Projector>,
+    content_base: Option<&str>,
+    standing: Standing,
+    at_least: Option<&Position>,
+) -> Result<DescribeResult, ReadError> {
     let service = service();
     let limits = limits();
     let wiring = Wiring {
         service: &service,
         limits: &limits,
+        plan,
         keyword,
         content_base,
+        writer: standing == Standing::Writer,
     };
-    describe(&source, &caller(), &wiring, &tools(), at_least)
+    wait(describe(source, &caller(), &wiring, &tools(), at_least))
 }
 
 fn paths(result: DescribeResult) -> Vec<AccessPath> {
@@ -182,10 +242,10 @@ fn keyword_of(rig: &Rig, projector: &Projector) -> AccessPath {
 /// Three failed advances in a row: the projector's degraded line.
 fn strike(projector: &Projector, index: &FakeIndex, log: &MemLog, times: usize) {
     *index.failing.lock().unwrap() = true;
-    let head = Position::from(u64::try_from(log.records.lock().unwrap().len()).unwrap());
+    let head = Position::from(u64::try_from(log.len()).unwrap());
     for _ in 0..times {
         assert!(
-            projector.after_commit(&tenant(), log, &head).is_some(),
+            wait(projector.after_commit(&tenant(), log, &head)).is_some(),
             "a failed advance is a warning"
         );
     }
@@ -385,7 +445,7 @@ fn the_keyword_status_is_the_answer_readiness_gives_a_search() {
     let projector = Projector::new(Arc::<FakeIndex>::clone(&index));
     let mut seen = Vec::new();
     let mut check = |label: &str| {
-        let decided = readiness(&projector, &store.snapshot(), &tenant());
+        let decided = wait(readiness(&projector, &store.view().watermark(), &tenant()));
         let expected = match decided {
             Ok(Readiness::Ready) => AccessPathStatus::Ready,
             Ok(Readiness::Stale) => AccessPathStatus::Stale,
@@ -411,7 +471,7 @@ fn the_keyword_status_is_the_answer_readiness_gives_a_search() {
     );
 }
 
-// --- the position gate and a broken state ----------------------------------
+// --- the position gate -------------------------------------------------------
 
 #[test]
 fn a_view_not_reached_yet_is_not_caught_up() {
@@ -431,29 +491,212 @@ fn a_view_not_reached_yet_is_not_caught_up() {
     ));
 }
 
+/// The writer advances the keyword side-band once per group, to the group's
+/// last position, after the group is durable. An index that does not
+/// advance does not undo the group: every receipt of it carries the warning
+/// and the records stay. Leaving the side-band out of the commit, or
+/// advancing it once per batch, turns this red.
 #[test]
-fn an_unreadable_state_fails_whole_as_maintenance() {
-    let state = Arc::new(RwLock::new(CurrentState::default()));
-    let poisoned = Arc::clone(&state);
-    let _ = std::thread::spawn(move || {
-        let _guard = poisoned.write().unwrap();
-        panic!("poison the lock");
-    })
-    .join();
-    let tenant = tenant();
-    let log = MemLog::default();
-    let source = Source {
-        tenant: &tenant,
-        state: &state,
-        log: &log,
+fn the_writer_advances_the_side_band_once_per_group() {
+    let index = Arc::new(FakeIndex::default());
+    let rig = Rig::indexed(Arc::new(Projector::new(Arc::<FakeIndex>::clone(&index))));
+    let group = |names: [&str; 3]| {
+        rig.together(
+            names
+                .iter()
+                .map(|name| (None, rig.text(name, "body", None)))
+                .collect(),
+        )
     };
-    let (service, limits) = (service(), limits());
-    let wiring = Wiring {
-        service: &service,
-        limits: &limits,
-        keyword: None,
-        content_base: Some(CONTENT),
+    let warnings = |answers: &[engram_contract::SubmitResult]| -> Vec<Vec<String>> {
+        answers
+            .iter()
+            .map(|answer| match answer {
+                engram_contract::SubmitResult::Applied { receipt } => receipt
+                    .warnings
+                    .iter()
+                    .map(|warning| warning.code.to_string())
+                    .collect(),
+                other => panic!("expected applied, got {other:?}"),
+            })
+            .collect()
     };
-    let error = describe(&source, &caller(), &wiring, &tools(), None).unwrap_err();
-    assert_eq!(error.code.to_string(), "maintenance");
+
+    let landed = group(["a.md", "b.md", "c.md"]);
+    assert_eq!(warnings(&landed), vec![Vec::<String>::new(); 3]);
+    assert_eq!(
+        *index.applied.lock().unwrap(),
+        1,
+        "one advance for the group"
+    );
+    let mark = index.mark.lock().unwrap().clone().unwrap();
+    assert_eq!(mark.watermark.0, 3, "through the group's last position");
+
+    *index.failing.lock().unwrap() = true;
+    let behind = group(["d.md", "e.md", "f.md"]);
+    assert_eq!(
+        warnings(&behind),
+        vec![vec!["index_behind".to_owned()]; 3],
+        "the group stands and says the index is behind"
+    );
+    assert_eq!(rig.log.len(), 6);
+    assert_eq!(rig.view().watermark().0, 6);
+}
+
+// --- who serves what -----------------------------------------------------------
+
+/// Each access path names the backend of the plan that serves it: the state
+/// for what is read from current state, the log for past versions, the
+/// content role for media, the keyword provider for keyword search; a path
+/// nothing serves names nobody. The composition is given role by role, and
+/// the description says whether this process is the tenant's writer. A
+/// description that works its providers out for itself, apart from the
+/// plan, turns this red.
+#[test]
+fn every_path_names_the_backend_of_the_plan_that_serves_it() {
+    let composition: Composition = serde_json::from_str(
+        r#"{
+            "backends": [
+                {"name": "ledger", "kind": "sqlite"},
+                {"name": "now", "kind": "file"},
+                {"name": "bytes", "kind": "file"},
+                {"name": "spare-words", "kind": "tantivy"},
+                {"name": "words", "kind": "tantivy"}
+            ],
+            "roles": {
+                "log": ["ledger"], "state": ["now"], "content": ["bytes"],
+                "sideband": ["words", "spare-words"]
+            }
+        }"#,
+    )
+    .unwrap();
+    let adapters = [
+        engram_store_fs::DECLARATION,
+        engram_store_sqlite::DECLARATION,
+        engram_index_tantivy::DECLARATION,
+    ];
+    let plan = validate(&composition, &adapters).unwrap();
+    let store = rig(1);
+    let index = Arc::new(FakeIndex::default());
+    index.caught_up_to(1);
+    let projector = Projector::new(Arc::<FakeIndex>::clone(&index));
+    let reader = store.reader();
+
+    let DescribeResult::Served {
+        access_paths,
+        composition,
+        writer,
+        ..
+    } = said_on(
+        &reader.source(),
+        &plan,
+        Some(&projector),
+        Some(CONTENT),
+        Standing::Writer,
+        None,
+    )
+    .unwrap()
+    else {
+        panic!("expected served");
+    };
+    let providers: Vec<(AccessPathName, Option<&str>)> = access_paths
+        .iter()
+        .map(|path| (path.name, path.provider.as_deref()))
+        .collect();
+    assert_eq!(
+        providers,
+        [
+            (AccessPathName::ByPath, Some("now")),
+            (AccessPathName::ByVersion, Some("ledger")),
+            (AccessPathName::History, Some("now")),
+            (AccessPathName::ByPrefix, Some("now")),
+            (AccessPathName::LiteralSearch, Some("now")),
+            (AccessPathName::KeywordSearch, Some("words")),
+            (AccessPathName::SemanticSearch, None),
+            (AccessPathName::Lineage, Some("now")),
+            (AccessPathName::MediaRange, Some("bytes")),
+        ]
+    );
+    let named =
+        |backend: &engram_contract::BackendInfo| (backend.name.clone(), backend.kind.clone());
+    assert_eq!(
+        named(&composition.log),
+        ("ledger".to_owned(), "sqlite".to_owned())
+    );
+    assert_eq!(
+        named(&composition.state),
+        ("now".to_owned(), "file".to_owned())
+    );
+    assert_eq!(
+        composition.content.as_ref().map(named),
+        Some(("bytes".to_owned(), "file".to_owned()))
+    );
+    assert_eq!(
+        composition.sidebands.iter().map(named).collect::<Vec<_>>(),
+        [
+            ("words".to_owned(), "tantivy".to_owned()),
+            ("spare-words".to_owned(), "tantivy".to_owned())
+        ]
+    );
+    assert!(writer);
+
+    // The same store, described by a process that is not the writer.
+    let DescribeResult::Served { writer, .. } = said_on(
+        &reader.source(),
+        &plan,
+        Some(&projector),
+        Some(CONTENT),
+        Standing::NotWriter,
+        None,
+    )
+    .unwrap() else {
+        panic!("expected served");
+    };
+    assert!(!writer);
+}
+
+/// A plan without a content role, or without a keyword provider, says so:
+/// the path is unsupported, names nobody, and the composition leaves the
+/// role out. A content endpoint that happens to be up does not make media
+/// readable when no backend holds the bytes.
+#[test]
+fn a_role_the_plan_leaves_out_serves_nothing() {
+    let store = rig(1);
+    let reader = store.reader();
+    let plan = plan_of(Parts::Bare);
+    let DescribeResult::Served {
+        access_paths,
+        composition,
+        ..
+    } = said_on(
+        &reader.source(),
+        &plan,
+        None,
+        Some(CONTENT),
+        Standing::Writer,
+        None,
+    )
+    .unwrap()
+    else {
+        panic!("expected served");
+    };
+    for name in [AccessPathName::MediaRange, AccessPathName::KeywordSearch] {
+        let path = access_paths.iter().find(|path| path.name == name).unwrap();
+        assert_eq!(path.status, AccessPathStatus::Unsupported, "{name:?}");
+        assert_eq!(path.provider, None, "{name:?}");
+        assert!(path.note.is_some(), "{name:?} says why");
+    }
+    assert!(composition.content.is_none());
+    assert!(composition.sidebands.is_empty());
+    assert_eq!(composition.log.name, "files");
+}
+
+/// The limits are the ones handed in, the new one among them.
+#[test]
+fn the_group_limit_is_reported() {
+    let DescribeResult::Served { limits, .. } = ask(&rig(0), None, Some(CONTENT), None).unwrap()
+    else {
+        panic!("expected served");
+    };
+    assert_eq!(limits.group_batches.get(), 77);
 }

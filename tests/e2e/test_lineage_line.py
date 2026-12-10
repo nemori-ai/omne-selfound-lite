@@ -90,6 +90,7 @@ def refusal(client, tool: str, arguments: dict) -> str:
 # --- C2: a derived write lands with its provenance ------------------------
 
 
+@pytest.mark.data_files
 def test_a_write_citing_a_text_range_and_a_media_range_is_applied(daemon, client, tmp_path):
     """C2 (write part): a text version with a byte range and a media version with a ms range."""
     note = applied(write(client, "notes/source.md", "the harbor at dawn"))
@@ -165,6 +166,7 @@ REFUSALS = {
 }
 
 
+@pytest.mark.data_files
 @pytest.mark.parametrize("name", list(REFUSALS))
 def test_a_citation_without_ground_is_refused_and_leaves_nothing(client, sources, tmp_path, name):
     """C3: each refusal is named, the log keeps its bytes and the target stays absent."""
@@ -199,6 +201,7 @@ def test_an_empty_source_list_is_an_invalid_request(client, tmp_path):
 # --- C4: the citation limit ------------------------------------------------
 
 
+@pytest.mark.data_files
 def test_the_citation_limit_counts_every_citation_on_the_item(tmp_path):
     """C4: limit 4 takes four; refuses five, and three plus an append of two."""
     server = start(tmp_path, ENGRAM_SOURCES_PER_ITEM=4)
@@ -228,6 +231,7 @@ def test_the_citation_limit_counts_every_citation_on_the_item(tmp_path):
 # --- C5 (write part): appends and overwrites --------------------------------
 
 
+@pytest.mark.data_files
 def test_appends_add_or_keep_records_and_a_plain_overwrite_clears_them(client, tmp_path):
     """C5 (write part): a claimed append adds a record over the addition, `at` made absolute."""
     source = applied(write(client, "notes/source.md", "source text"))
@@ -259,6 +263,7 @@ def test_appends_add_or_keep_records_and_a_plain_overwrite_clears_them(client, t
 # --- C11: replay ---------------------------------------------------------------
 
 
+@pytest.mark.data_files
 def test_a_claimed_write_replays_and_a_changed_citation_conflicts(client, tmp_path):
     """C11: same operation id and request replays without a record; another citation conflicts."""
     source = applied(write(client, "notes/source.md", "one"))
@@ -277,6 +282,7 @@ def test_a_claimed_write_replays_and_a_changed_citation_conflicts(client, tmp_pa
     assert log_bytes(tmp_path) == before
 
 
+@pytest.mark.data_files
 def test_the_third_runs_operation_ids_still_replay(tmp_path):
     """C11: every write the third run's program recorded replays on this program, log unchanged."""
     data = tmp_path / "data"
@@ -602,6 +608,7 @@ def test_search_filters_by_origin_and_counts_the_same_filter(client, mode):
     assert totals() == [5, 4, 1]
 
 
+@pytest.mark.data_files
 def test_the_third_runs_index_is_rebuilt_under_the_new_passage_rule(tmp_path):
     """C10 (index part): the third run's directory starts, its index is rebuilt, search works."""
     data = tmp_path / "data"

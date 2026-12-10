@@ -45,6 +45,7 @@ markers = [
     "integration: needs real stores or real processes",
     "e2e: walks a published face end to end",
     "slow: takes minutes or more",
+    "data_files: depends on the file backend's data directory (its files, or a start that names no composition); skipped on another composition",
 ]
 
 [tool.coverage.run]

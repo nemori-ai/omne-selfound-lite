@@ -334,7 +334,7 @@
       "name": "item_list"
     },
     {
-      "description": "Register media at a path. The bytes never travel through this call: upload them first with PUT /content/<digest>, then pass the same digest, its byte size and its media type here. The digest is checked against the stored bytes before the decision runs; missing bytes are refused with content_missing and mismatched bytes with content_corrupt. Paths are shared with text: a path already holding text is refused with path_occupied. A supplied operation_id makes a retried call return its original receipt.",
+      "description": "Register media at a path. The bytes never travel through this call: upload them first with PUT /content/<digest>, then pass the same digest, its byte size and its media type here. An object over the media_put_bytes limit that describe reports is sent in parts instead: POST /content/uploads with {digest, size} answers with upload_id, part_bytes and the parts already received; PUT /content/uploads/<upload_id>/parts/<n> sends part n, counted from 0; POST /content/uploads/<upload_id>/complete stores it. Beginning again after an interruption lists the parts that arrived. The digest is checked against the stored bytes before the decision runs; missing bytes are refused with content_missing and mismatched bytes with content_corrupt. Paths are shared with text: a path already holding text is refused with path_occupied. A supplied operation_id makes a retried call return its original receipt.",
       "input_schema": {
         "additionalProperties": false,
         "description": "Register media bytes already uploaded to the content endpoint. The bytes never travel through this request.",

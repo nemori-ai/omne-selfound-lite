@@ -6,7 +6,7 @@
 //! contract's own result JSON: no shape is invented here.
 
 use std::collections::BTreeMap;
-use std::sync::{Arc, RwLock};
+use std::sync::Arc;
 
 use engram_boundary::{BoundaryError, Principal, Tokens, Verb, authorize};
 use engram_contract::{
@@ -16,12 +16,14 @@ use engram_contract::{
     SearchRequestMode, ServiceInfo, ServiceLimits, TOOL_SCHEMAS, TextAppendRequest, TextPutRequest,
     TextReadRequest, ToolSummary,
 };
+use engram_data::composition::Plan;
 use engram_data::describe::{Wiring, describe};
 use engram_data::lineage::item_lineage;
+use engram_data::ports::UploadLimits;
 use engram_data::{
-    Address, Committer, CurrentState, KeywordRequest, LiteralQuery, LogStore, Projector, ReadError,
-    Source, list_items, list_versions, read_media_range, read_text_range, search_keyword,
-    search_literal, stat_media,
+    Address, KeywordRequest, LiteralQuery, LogStore, Projector, ReadError, Source, StateStore,
+    StateView, Writer, list_items, list_versions, read_media_range, read_text_range,
+    search_keyword, search_literal, stat_media,
 };
 use engram_kernel::{
     Attribution, Batch, ByteSpan, DerivationClaim, Envelope, MutationKind, Payload, RangeUnit,
@@ -35,20 +37,21 @@ use rmcp::model::{
 use rmcp::{RoleServer, ServerHandler};
 use serde_json::{Value, json};
 
-/// One tenant's services. A committer is tenant-scoped by construction.
+/// One tenant's services. A writer is tenant-scoped by construction.
 pub struct TenantRuntime {
-    pub committer: Committer,
-    pub state: Arc<RwLock<CurrentState>>,
+    pub writer: Writer,
+    /// The tenant's current state. Every read opens one view of it.
+    pub states: Arc<dyn StateStore>,
     /// The tenant's log, for reading the values of past versions.
     pub log: Arc<dyn LogStore>,
     pub projector: Option<Arc<Projector>>,
 }
 
-// The log is a trait object with no Debug of its own.
+// The state and the log are trait objects with no Debug of their own.
 impl std::fmt::Debug for TenantRuntime {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("TenantRuntime")
-            .field("committer", &self.committer)
+            .field("writer", &self.writer)
             .field("projector", &self.projector)
             .finish_non_exhaustive()
     }
@@ -58,22 +61,37 @@ impl std::fmt::Debug for TenantRuntime {
 #[derive(Debug)]
 pub struct Runtime {
     tenants: BTreeMap<String, Arc<TenantRuntime>>,
-    /// The loopback base URL the content endpoint is reachable at.
-    pub content_base: String,
+    /// The composition this process was assembled from. What `describe`
+    /// says is served, and by which backend, is read from it.
+    pub plan: Plan,
+    /// The content endpoint; `None` when the composition has no content
+    /// role and no endpoint is served.
+    pub content: Option<ContentFace>,
     /// The largest byte range one `media_read` may resolve.
     pub range_limit: u64,
+    /// The most writes a writer commits together.
+    pub group_limit: usize,
+}
+
+/// The content endpoint as this process serves it.
+#[derive(Clone, Debug)]
+pub struct ContentFace {
+    /// The base URL the endpoint is reachable at.
+    pub base: String,
+    /// The largest body one whole `PUT` may carry.
+    pub put_limit: u64,
+    /// The bounds on uploads in parts.
+    pub uploads: UploadLimits,
 }
 
 impl Runtime {
-    pub fn new(
-        tenants: BTreeMap<String, Arc<TenantRuntime>>,
-        content_base: String,
-        range_limit: u64,
-    ) -> Self {
+    pub fn new(tenants: BTreeMap<String, Arc<TenantRuntime>>, plan: Plan) -> Self {
         Self {
             tenants,
-            content_base,
-            range_limit,
+            plan,
+            content: None,
+            range_limit: 0,
+            group_limit: 1,
         }
     }
 
@@ -109,6 +127,38 @@ const EXPOSED_TOOLS: [&str; 13] = [
 pub struct EngramMcp {
     runtime: Arc<Runtime>,
     tokens: Tokens,
+}
+
+/// One view of the tenant's current state, for one read.
+async fn open_view(
+    runtime: &TenantRuntime,
+    tenant: &engram_contract::TenantId,
+) -> Result<Box<dyn StateView>, BoundaryError> {
+    runtime.states.view(tenant).await.map_err(|error| {
+        BoundaryError::Named(
+            ErrorCode::Maintenance,
+            format!("the current state cannot be read: {error:?}"),
+        )
+    })
+}
+
+async fn listing(
+    view: &dyn StateView,
+    request: &ItemListRequest,
+) -> Result<engram_contract::ItemListResult, ReadError> {
+    let prefix = request
+        .prefix
+        .as_ref()
+        .map_or_default(|prefix| String::from(prefix.clone()));
+    list_items(
+        view,
+        &prefix,
+        request.kind.map(kind_filter),
+        request.cursor.as_ref(),
+        request.limit.map(std::num::NonZero::get),
+        request.at_least.as_ref(),
+    )
+    .await
 }
 
 impl EngramMcp {
@@ -154,7 +204,7 @@ impl EngramMcp {
             .collect()
     }
 
-    fn dispatch(
+    async fn dispatch(
         &self,
         principal: &Principal,
         tool: &str,
@@ -174,14 +224,14 @@ impl EngramMcp {
         match verb {
             Verb::Write => {
                 let write = write_of(tool, arguments)?;
-                commit_one(&runtime, &tenant, &principal.subject, tool, write)
+                commit_one(&runtime, &principal.subject, tool, write).await
             }
-            Verb::Read => self.read(&runtime, principal, tool, arguments),
+            Verb::Read => self.read(&runtime, principal, tool, arguments).await,
         }
     }
 
     /// Answer one read tool from the tenant's committed state.
-    fn read(
+    async fn read(
         &self,
         runtime: &TenantRuntime,
         principal: &Principal,
@@ -189,87 +239,98 @@ impl EngramMcp {
         arguments: Value,
     ) -> Result<Value, BoundaryError> {
         let tenant = &principal.tenant;
+        // One view for the whole read: everything it takes from current
+        // state is the state at this view's watermark.
+        let view = open_view(runtime, tenant).await?;
+        let view = view.as_ref();
         let source = Source {
             tenant,
-            state: &runtime.state,
+            view,
             log: runtime.log.as_ref(),
         };
         match tool {
             "text_read" => {
                 let request: TextReadRequest = parse(arguments)?;
-                answered(read_text_range(
-                    &source,
-                    &address(request.path, request.item_id, request.version)?,
-                    request.start,
-                    request.end,
-                    request.at_least.as_ref(),
-                ))
+                answered(
+                    read_text_range(
+                        &source,
+                        &address(request.path, request.item_id, request.version)?,
+                        request.start,
+                        request.end,
+                        request.at_least.as_ref(),
+                    )
+                    .await,
+                )
             }
-            "search" => search(runtime, tenant, &parse(arguments)?),
+            "search" => search(runtime, view, tenant, &parse(arguments)?).await,
             "media_stat" => {
                 let request: MediaStatRequest = parse(arguments)?;
-                answered(stat_media(
-                    &source,
-                    &address(request.path, request.item_id, request.version)?,
-                    request.at_least.as_ref(),
-                ))
+                answered(
+                    stat_media(
+                        &source,
+                        &address(request.path, request.item_id, request.version)?,
+                        request.at_least.as_ref(),
+                    )
+                    .await,
+                )
             }
             "media_read" => {
                 let request: MediaRangeRequest = parse(arguments)?;
-                answered(read_media_range(
-                    &source,
-                    &address(request.path, request.item_id, request.version)?,
-                    request.start,
-                    request.end,
-                    request.at_least.as_ref(),
-                    &self.runtime.content_base,
-                    self.runtime.range_limit,
-                ))
+                let Some(content_base) = self.runtime.content.as_ref().map(|face| &face.base)
+                else {
+                    return Err(BoundaryError::Named(
+                        ErrorCode::Unsupported,
+                        "this deployment has no content role, so it serves no media bytes"
+                            .to_owned(),
+                    ));
+                };
+                answered(
+                    read_media_range(
+                        &source,
+                        &address(request.path, request.item_id, request.version)?,
+                        request.start,
+                        request.end,
+                        request.at_least.as_ref(),
+                        content_base,
+                        self.runtime.range_limit,
+                    )
+                    .await,
+                )
             }
-            "item_list" => {
-                let request: ItemListRequest = parse(arguments)?;
-                let state = current(runtime)?;
-                answered(list_items(
-                    &state,
-                    request
-                        .prefix
-                        .as_ref()
-                        .map_or_default(|prefix| String::from(prefix.clone()))
-                        .as_str(),
-                    request.kind.map(|kind| match kind {
-                        engram_contract::ItemListRequestKind::Text => engram_data::ItemKind::Text,
-                        engram_contract::ItemListRequestKind::Media => engram_data::ItemKind::Media,
-                    }),
-                    request.cursor.as_ref(),
-                    request.limit.map(std::num::NonZero::get),
-                    request.at_least.as_ref(),
-                ))
-            }
+            "item_list" => answered(listing(view, &parse(arguments)?).await),
             "item_history" => {
                 let request: ItemHistoryRequest = parse(arguments)?;
-                let state = current(runtime)?;
-                answered(list_versions(
-                    &state,
-                    &address(request.path, request.item_id, None)?,
-                    request.cursor.as_ref(),
-                    request.limit.map(std::num::NonZero::get),
-                    request.at_least.as_ref(),
-                ))
+                answered(
+                    list_versions(
+                        view,
+                        &address(request.path, request.item_id, None)?,
+                        request.cursor.as_ref(),
+                        request.limit.map(std::num::NonZero::get),
+                        request.at_least.as_ref(),
+                    )
+                    .await,
+                )
             }
             "item_lineage" => {
                 let request: ItemLineageRequest = parse(arguments)?;
-                answered(item_lineage(
-                    &source,
-                    &address(request.path, request.item_id, request.version)?,
-                    request.direction,
-                    request.cursor.as_deref(),
-                    request.limit.map(std::num::NonZero::get),
-                    request.at_least.as_ref(),
-                ))
+                answered(
+                    item_lineage(
+                        &source,
+                        &address(request.path, request.item_id, request.version)?,
+                        request.direction,
+                        request.cursor.as_deref(),
+                        request.limit.map(std::num::NonZero::get),
+                        request.at_least.as_ref(),
+                    )
+                    .await,
+                )
             }
             "describe" => {
                 let request: DescribeRequest = parse(arguments)?;
-                answered(self.describe(runtime, principal, &source, request.at_least.as_ref()))
+                answered(
+                    self.describe(runtime, principal, &source, request.at_least.as_ref())
+                        .await,
+                )
             }
             other => Err(unknown_tool(other)),
         }
@@ -278,21 +339,29 @@ impl EngramMcp {
     /// The self-description, from what this process actually assembled: the
     /// committer's limits, the tenant's projector, the content endpoint and
     /// the very tool list `tools/list` serves.
-    fn describe(
+    async fn describe(
         &self,
         runtime: &TenantRuntime,
         principal: &Principal,
         source: &Source<'_>,
         at_least: Option<&engram_contract::Position>,
     ) -> Result<engram_contract::DescribeResult, ReadError> {
-        let model_limits = &runtime.committer.model().limits;
+        let model_limits = &runtime.writer.model().limits;
+        let content = self.runtime.content.as_ref();
         let limits = ServiceLimits {
             text_body_bytes: model_limits.text_body_bytes,
             media_bytes: model_limits.media_bytes,
+            media_put_bytes: content.map(|face| face.put_limit),
+            part_bytes: content.and_then(|face| std::num::NonZeroU64::new(face.uploads.part_bytes)),
+            upload_seconds: content.map(|face| face.uploads.kept_for.as_secs()),
             range_bytes: self.runtime.range_limit,
             sources_per_item: model_limits.sources_per_item,
             list_limit: engram_data::read::MAX_LIMIT,
             search_limit: engram_data::search::MAX_LIMIT,
+            group_batches: std::num::NonZeroU64::new(engram_data::offset::wire(
+                self.runtime.group_limit,
+            ))
+            .unwrap_or(std::num::NonZeroU64::MIN),
         };
         let service = ServiceInfo {
             name: "engram".to_owned(),
@@ -302,8 +371,10 @@ impl EngramMcp {
         let wiring = Wiring {
             service: &service,
             limits: &limits,
+            plan: &self.runtime.plan,
             keyword: runtime.projector.as_deref(),
-            content_base: Some(self.runtime.content_base.as_str()),
+            content_base: content.map(|face| face.base.as_str()),
+            writer: runtime.writer.holds_lease(),
         };
         let caller = CallerInfo {
             tenant: principal.tenant.clone(),
@@ -324,7 +395,15 @@ impl EngramMcp {
                 summary: first_sentence(tool.description.as_deref().unwrap_or_default()).to_owned(),
             })
             .collect();
-        describe(source, &caller, &wiring, &tools, at_least)
+        describe(source, &caller, &wiring, &tools, at_least).await
+    }
+}
+
+/// The kind an `item_list` request filters by, as the read face names it.
+fn kind_filter(kind: engram_contract::ItemListRequestKind) -> engram_data::ItemKind {
+    match kind {
+        engram_contract::ItemListRequestKind::Text => engram_data::ItemKind::Text,
+        engram_contract::ItemListRequestKind::Media => engram_data::ItemKind::Media,
     }
 }
 
@@ -340,16 +419,6 @@ fn answered<T: serde::Serialize>(result: Result<T, ReadError>) -> Result<Value, 
     result
         .map(|served| to_value(&served))
         .map_err(|error| BoundaryError::Named(error.code, error.message))
-}
-
-/// The tenant's committed state, read-locked.
-fn current(
-    runtime: &TenantRuntime,
-) -> Result<std::sync::RwLockReadGuard<'_, CurrentState>, BoundaryError> {
-    runtime
-        .state
-        .read()
-        .map_err(|_| BoundaryError::InvalidRequest("the current state lock is poisoned".to_owned()))
 }
 
 fn unknown_tool(tool: &str) -> BoundaryError {
@@ -473,8 +542,9 @@ fn write_of(tool: &str, arguments: Value) -> Result<Write, BoundaryError> {
 }
 
 /// Run one search in the mode the request names; keyword is the default.
-fn search(
+async fn search(
     runtime: &TenantRuntime,
+    view: &dyn StateView,
     tenant: &engram_contract::TenantId,
     request: &SearchRequest,
 ) -> Result<Value, BoundaryError> {
@@ -485,19 +555,21 @@ fn search(
         ));
     }
     let limit = request.limit.map_or(10, std::num::NonZero::get);
-    let state = current(runtime)?;
     let result = match mode {
-        SearchRequestMode::Literal => search_literal(
-            &state,
-            &LiteralQuery {
-                text: request.query.to_string(),
-                prefix: request.prefix.clone(),
-                origin: request.origin,
-                cursor: request.cursor.clone(),
-                limit,
-            },
-            request.at_least.as_ref(),
-        ),
+        SearchRequestMode::Literal => {
+            search_literal(
+                view,
+                &LiteralQuery {
+                    text: request.query.to_string(),
+                    prefix: request.prefix.clone(),
+                    origin: request.origin,
+                    cursor: request.cursor.clone(),
+                    limit,
+                },
+                request.at_least.as_ref(),
+            )
+            .await
+        }
         SearchRequestMode::Keyword => {
             let Some(projector) = &runtime.projector else {
                 return Err(BoundaryError::Named(
@@ -506,7 +578,7 @@ fn search(
                 ));
             };
             search_keyword(
-                &state,
+                view,
                 projector,
                 tenant,
                 &KeywordRequest {
@@ -519,6 +591,7 @@ fn search(
                 },
                 request.at_least.as_ref(),
             )
+            .await
         }
     };
     answered(result)
@@ -566,29 +639,30 @@ struct Write {
 
 /// Frame a write as a one-envelope batch and hand it to the tenant's commit
 /// coordinator. The coordinator's answer travels back unchanged.
-fn commit_one(
+async fn commit_one(
     runtime: &TenantRuntime,
-    tenant: &engram_contract::TenantId,
     subject: &str,
     tool: &str,
     write: Write,
 ) -> Result<Value, BoundaryError> {
     let envelope = Envelope {
         kind: write.kind,
-        item_id: ItemId::try_from(runtime.committer.mint_item_id())
+        item_id: ItemId::try_from(runtime.writer.mint_item_id())
             .map_err(|error| BoundaryError::InvalidRequest(error.to_string()))?,
         path: write.path,
         payload: write.payload,
         based_on: write.based_on,
         attribution: attribution(subject, tool),
     };
-    let result = runtime.committer.submit(
-        tenant,
-        write.operation_id,
-        &Batch {
-            envelopes: vec![envelope],
-        },
-    );
+    let result = runtime
+        .writer
+        .submit(
+            write.operation_id,
+            &Batch {
+                envelopes: vec![envelope],
+            },
+        )
+        .await;
     Ok(to_value(&result))
 }
 
@@ -619,6 +693,7 @@ impl ServerHandler for EngramMcp {
             .with_instructions(INSTRUCTIONS)
     }
 
+    // Listing reads nothing, so the answer is ready at once.
     fn list_tools(
         &self,
         _request: Option<PaginatedRequestParams>,
@@ -632,21 +707,22 @@ impl ServerHandler for EngramMcp {
 
     // A refusal is a tool result the caller can read, so the protocol-level
     // answer is always `Ok`.
-    fn call_tool(
+    async fn call_tool(
         &self,
         request: CallToolRequestParams,
         context: rmcp::service::RequestContext<RoleServer>,
-    ) -> impl Future<Output = Result<CallToolResponse, ErrorData>> {
+    ) -> Result<CallToolResponse, ErrorData> {
         let arguments = Value::Object(request.arguments.unwrap_or_default());
-        let outcome = self
-            .principal(&context)
-            .and_then(|principal| self.dispatch(&principal, &request.name, arguments));
-        std::future::ready(Ok(match outcome {
+        let outcome = match self.principal(&context) {
+            Ok(principal) => self.dispatch(&principal, &request.name, arguments).await,
+            Err(error) => Err(error),
+        };
+        Ok(match outcome {
             Ok(result) => {
                 CallToolResult::success(vec![ContentBlock::text(result.to_string())]).into()
             }
             Err(error) => tool_error(&error),
-        }))
+        })
     }
 }
 
@@ -747,7 +823,27 @@ mod tests {
     }
 
     fn face(tokens: &str) -> EngramMcp {
-        let runtime = Runtime::new(BTreeMap::new(), "http://127.0.0.1:1".to_owned(), 1);
+        // No tool is called on this face, so the plan names a backend
+        // without saying anything of it.
+        let files = engram_data::composition::Planned {
+            name: "files".to_owned(),
+            path: None,
+            declaration: engram_data::composition::BackendDeclaration {
+                kind: "file",
+                roles: &[],
+                guarantees: &[],
+                capabilities: &[],
+                shared_across_processes: false,
+                conformance: &[],
+            },
+        };
+        let plan = Plan {
+            log: files.clone(),
+            state: files,
+            content: None,
+            sidebands: Vec::new(),
+        };
+        let runtime = Runtime::new(BTreeMap::new(), plan);
         EngramMcp::new(Arc::new(runtime), Tokens::from_json(tokens).unwrap())
     }
 

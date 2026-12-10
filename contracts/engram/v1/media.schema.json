@@ -188,6 +188,44 @@
           "additionalProperties": false
         }
       ]
+    },
+    "UploadBeginRequest": {
+      "description": "Begin sending media bytes to the content endpoint in parts, or go on with the upload begun earlier for the same digest and size. digest is of the whole object and size is its byte count.",
+      "type": "object",
+      "properties": {
+        "digest": { "$ref": "common.schema.json#/$defs/Digest" },
+        "size": { "type": "integer", "minimum": 0 }
+      },
+      "required": ["digest", "size"],
+      "additionalProperties": false
+    },
+    "UploadBeginResult": {
+      "description": "Where an upload stands. exists: the digest already has these bytes and nothing needs sending. in_progress: send every part not listed in received, then complete; part n is bytes n*part_bytes up to (n+1)*part_bytes of the object, the last part being what remains.",
+      "oneOf": [
+        {
+          "type": "object",
+          "properties": {
+            "outcome": { "const": "exists" }
+          },
+          "required": ["outcome"],
+          "additionalProperties": false
+        },
+        {
+          "type": "object",
+          "properties": {
+            "outcome": { "const": "in_progress" },
+            "upload_id": { "type": "string", "minLength": 1 },
+            "part_bytes": { "type": "integer", "minimum": 1 },
+            "parts": { "type": "integer", "minimum": 0 },
+            "received": {
+              "type": "array",
+              "items": { "type": "integer", "minimum": 0 }
+            }
+          },
+          "required": ["outcome", "upload_id", "part_bytes", "parts", "received"],
+          "additionalProperties": false
+        }
+      ]
     }
   }
 }

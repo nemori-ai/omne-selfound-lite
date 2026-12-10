@@ -5,18 +5,26 @@
 //! table, never from a request. With no configuration at all it keeps both
 //! under a home directory (see [`engramd::home`]); `engramd token` prints the
 //! generated token, and nothing else ever does.
+//!
+//! Which backends it runs on is the deployment's composition (see
+//! [`engramd::assemble`]). On a composition whose log and state other
+//! processes can see, a second process serves the same tenants read-only
+//! and takes a tenant over when its writer is gone; on any other, a tenant
+//! one process is serving is not served by a second.
 
 use std::collections::BTreeMap;
-use std::path::Path;
 use std::process::ExitCode;
-use std::sync::{Arc, RwLock};
+use std::sync::Arc;
+use std::time::Duration;
 
 use engram_boundary::{Tokens, content::ContentState, content_router};
-use engram_data::{Committer, KeywordIndex, LogStore, Projector, UuidIds, load};
-use engram_index_tantivy::TantivyIndex;
+use engram_data::composition::Composition;
+use engram_data::ports::{ContentStore, UploadLimits};
+use engram_data::{Projector, Stores, UuidIds, Writer, WriterLimits, catch_up};
 use engram_kernel::{ActiveModel, History, Limits, Policy};
-use engram_mcp::{EngramMcp, Runtime, TenantRuntime};
-use engram_store_fs::{FileContent, FileLog, FileState};
+use engram_mcp::{ContentFace, EngramMcp, Runtime, TenantRuntime};
+use engramd::assemble::{self, Assembled};
+use engramd::commands::{self, FilesWork};
 use engramd::home::{self, ProcessEnv, Startup};
 use rmcp::transport::streamable_http_server::session::local::LocalSessionManager;
 use rmcp::transport::streamable_http_server::{StreamableHttpServerConfig, StreamableHttpService};
@@ -25,7 +33,10 @@ use tokio::net::TcpListener;
 const DEFAULT_BIND: &str = "127.0.0.1:8787";
 const DEFAULT_TEXT_BODY_BYTES: u64 = 1_048_576;
 const DEFAULT_SOURCES_PER_ITEM: u64 = 1024;
-const DEFAULT_MEDIA_BYTES: u64 = 67_108_864;
+/// The largest media object: 16 GiB.
+const DEFAULT_MEDIA_BYTES: u64 = 17_179_869_184;
+/// The largest media object one whole `PUT` carries: 64 MiB.
+const DEFAULT_MEDIA_PUT_BYTES: u64 = 67_108_864;
 const DEFAULT_RANGE_BYTES: u64 = 16_777_216;
 
 #[tokio::main]
@@ -43,10 +54,14 @@ async fn run() -> Result<(), String> {
     let startup = home::resolve(&ProcessEnv).map_err(|error| error.to_string())?;
     match std::env::args().nth(1).as_deref() {
         Some("token") => return print_token(&startup),
-        Some("rebuild-index") => return rebuild_index(&startup),
+        Some("rebuild-index") => return commands::rebuild_index(&startup).await,
+        Some("import") => return commands::import(&startup).await,
+        Some("rebuild-files") => return commands::files(&startup, FilesWork::Rebuild).await,
+        Some("check-files") => return commands::files(&startup, FilesWork::Check).await,
         Some(other) => {
             return Err(format!(
-                "unknown subcommand {other:?}; known: token, rebuild-index"
+                "unknown subcommand {other:?}; known: token, rebuild-index, import, \
+                 rebuild-files, check-files"
             ));
         }
         None => {}
@@ -69,14 +84,23 @@ fn print_token(startup: &Startup) -> Result<(), String> {
 struct Settings {
     bind: String,
     model: ActiveModel,
-    media_bytes: u64,
+    /// The largest body of one whole `PUT` to the content endpoint.
+    media_put_bytes: u64,
     range_bytes: u64,
     keyword_index: bool,
+    writer: WriterLimits,
+    uploads: UploadLimits,
 }
 
 impl Settings {
     fn from_env() -> Result<Self, String> {
         let media_bytes = env_u64("ENGRAM_MEDIA_BYTES", DEFAULT_MEDIA_BYTES)?;
+        let defaults = UploadLimits::default();
+        let part_bytes = env_u64("ENGRAM_PART_BYTES", defaults.part_bytes)?;
+        if part_bytes == 0 {
+            return Err("ENGRAM_PART_BYTES is 0; a part holds at least one byte".to_owned());
+        }
+        let upload_seconds = env_u64("ENGRAM_UPLOAD_SECONDS", defaults.kept_for.as_secs())?;
         Ok(Self {
             bind: std::env::var("ENGRAM_BIND").unwrap_or_else(|_| DEFAULT_BIND.to_owned()),
             model: ActiveModel {
@@ -91,11 +115,44 @@ impl Settings {
                     media_bytes_immutable: true,
                 },
             },
-            media_bytes,
+            // One PUT never carries more than an object may hold.
+            media_put_bytes: env_u64("ENGRAM_MEDIA_PUT_BYTES", DEFAULT_MEDIA_PUT_BYTES)?
+                .min(media_bytes),
             range_bytes: env_u64("ENGRAM_RANGE_BYTES", DEFAULT_RANGE_BYTES)?,
             keyword_index: env_switch("ENGRAM_KEYWORD_INDEX")?.unwrap_or(true),
+            writer: writer_limits()?,
+            uploads: UploadLimits {
+                part_bytes,
+                total_bytes: media_bytes,
+                kept_for: Duration::from_secs(upload_seconds),
+            },
         })
     }
+}
+
+/// The writer's bounds, with the lease as long as the deployment says. The
+/// renewal interval keeps its proportion to the lease, so a tenant whose
+/// writer is gone is taken over within a lease and a third of one.
+fn writer_limits() -> Result<WriterLimits, String> {
+    let defaults = WriterLimits::default();
+    let Ok(raw) = std::env::var("ENGRAM_LEASE_SECONDS") else {
+        return Ok(defaults);
+    };
+    let seconds = raw
+        .parse::<u32>()
+        .ok()
+        .filter(|seconds| *seconds > 0)
+        .ok_or_else(|| {
+            format!(
+                "ENGRAM_LEASE_SECONDS is {raw:?}; it must be a whole number of seconds, 1 or more"
+            )
+        })?;
+    let lease = Duration::from_secs(u64::from(seconds));
+    Ok(WriterLimits {
+        lease,
+        renew: lease * 3 / 10,
+        ..defaults
+    })
 }
 
 async fn serve(startup: &Startup, tokens: &Tokens, settings: &Settings) -> Result<(), String> {
@@ -110,15 +167,44 @@ async fn serve(startup: &Startup, tokens: &Tokens, settings: &Settings) -> Resul
         .map_err(|error| format!("cannot read the bound address: {error}"))?;
     let content_base = format!("http://{address}");
 
-    let data_root = &startup.data_root;
-    let content = Arc::new(FileContent::new(data_root));
-    let tenants = tenants(data_root, tokens, settings, &content)?;
-    let runtime = Arc::new(Runtime::new(tenants, content_base, settings.range_bytes));
-    let content_state = ContentState {
-        tokens: tokens.clone(),
-        content: Arc::<FileContent>::clone(&content),
-        max_bytes: settings.media_bytes,
+    // The keyword switch is an input of the minimal composition only: a
+    // composition that is given says for itself which side-bands it has.
+    let minimal = if settings.keyword_index {
+        Composition::minimal().with_keyword_index()
+    } else {
+        Composition::minimal()
     };
+    let composition = assemble::load(&assemble::source(&ProcessEnv, startup), minimal)?;
+    let assembled = assemble::assemble(
+        assemble::plan(&composition)?,
+        &startup.data_root,
+        settings.uploads,
+    )?;
+    let limits = settings.writer;
+    let tenants = tenants(&assembled, tokens, settings, limits).await?;
+    let running: Vec<Arc<TenantRuntime>> = tenants.values().cloned().collect();
+    let mut runtime = Runtime::new(tenants, assembled.plan.clone());
+    runtime.range_limit = settings.range_bytes;
+    runtime.group_limit = limits.group;
+    // The content endpoint exists only when a backend holds the bytes.
+    let content_routes = assembled.content.as_ref().map(|content| {
+        runtime.content = Some(ContentFace {
+            base: content_base.clone(),
+            put_limit: settings.media_put_bytes,
+            uploads: settings.uploads,
+        });
+        tokio::spawn(sweep_uploads(
+            Arc::clone(content),
+            tokens.clone(),
+            settings.uploads.kept_for,
+        ));
+        content_router(ContentState {
+            tokens: tokens.clone(),
+            content: Arc::clone(content),
+            max_bytes: settings.media_put_bytes,
+        })
+    });
+    let runtime = Arc::new(runtime);
     let tokens = tokens.clone();
 
     let service: StreamableHttpService<EngramMcp, LocalSessionManager> = StreamableHttpService::new(
@@ -126,35 +212,85 @@ async fn serve(startup: &Startup, tokens: &Tokens, settings: &Settings) -> Resul
         Arc::new(LocalSessionManager::default()),
         StreamableHttpServerConfig::default(),
     );
-    let router = axum::Router::new()
-        .nest_service("/mcp", service)
-        .merge(content_router(content_state))
-        .layer(axum::extract::DefaultBodyLimit::max(
-            usize::try_from(settings.media_bytes).unwrap_or(usize::MAX),
-        ));
+    let mut router = axum::Router::new().nest_service("/mcp", service);
+    if let Some(content_routes) = content_routes {
+        router = router.merge(content_routes);
+    }
+    let largest_body = settings.media_put_bytes.max(settings.uploads.part_bytes);
+    let router = router.layer(axum::extract::DefaultBodyLimit::max(
+        usize::try_from(largest_body).unwrap_or(usize::MAX),
+    ));
     // Two lines, never a secret: where it listens, and where its
     // configuration came from.
     println!("LISTENING {address}");
     println!("{}", startup.origin());
-    axum::serve(listener, router)
-        .await
-        .map_err(|error| format!("the server stopped: {error}"))
+    tokio::select! {
+        served = axum::serve(listener, router) => {
+            served.map_err(|error| format!("the server stopped: {error}"))
+        }
+        () = asked_to_stop() => {
+            // Give every tenant up before going, so the next process can
+            // take over at once instead of waiting for a lease to run out.
+            for tenant in &running {
+                tenant.writer.shutdown().await;
+            }
+            Ok(())
+        }
+    }
 }
 
-/// One runtime per tenant the token table names, each folded from its log
-/// and, with the keyword index on, caught up before serving.
-fn tenants(
-    data_root: &Path,
+/// Drop the uploads in parts that nobody has touched for longer than they
+/// are kept: once now, for those a process before this one left, then a
+/// few times within every such period, for as long as the process runs.
+async fn sweep_uploads(content: Arc<dyn ContentStore>, tokens: Tokens, kept_for: Duration) {
+    let pause = (kept_for / 4).clamp(Duration::from_secs(1), Duration::from_secs(3600));
+    loop {
+        let mut seen = std::collections::BTreeSet::new();
+        for grant in tokens.grants() {
+            if seen.insert(grant.tenant.to_string()) {
+                // An upload that could not be dropped now is met again at
+                // the next pass.
+                let _ = content
+                    .expire_uploads(&grant.tenant, std::time::SystemTime::now())
+                    .await;
+            }
+        }
+        tokio::time::sleep(pause).await;
+    }
+}
+
+/// Resolves when the process is asked to stop: an interrupt or a terminate
+/// signal.
+async fn asked_to_stop() {
+    use tokio::signal::unix::{SignalKind, signal};
+    let mut terminate = signal(SignalKind::terminate()).ok();
+    let terminated = async {
+        match terminate.as_mut() {
+            Some(terminate) => {
+                terminate.recv().await;
+            }
+            None => std::future::pending().await,
+        }
+    };
+    tokio::select! {
+        _ = tokio::signal::ctrl_c() => {}
+        () = terminated => {}
+    }
+}
+
+/// One runtime per tenant the token table names, its state caught up with
+/// its log and, when the plan has a keyword index, the index too, before
+/// serving.
+async fn tenants(
+    assembled: &Assembled,
     tokens: &Tokens,
     settings: &Settings,
-    content: &Arc<FileContent>,
+    limits: WriterLimits,
 ) -> Result<BTreeMap<String, Arc<TenantRuntime>>, String> {
-    let log = Arc::new(FileLog::new(data_root));
-    let states = Arc::new(FileState::new(data_root));
-    let projector = settings.keyword_index.then(|| {
-        let index: Arc<dyn KeywordIndex> = Arc::new(TantivyIndex::new(data_root));
-        Arc::new(Projector::new(index))
-    });
+    let projector = assembled
+        .keyword
+        .as_ref()
+        .map(|index| Arc::new(Projector::new(Arc::clone(index))));
     let mut tenants = BTreeMap::new();
     for grant in tokens.grants() {
         let tenant = grant.tenant.clone();
@@ -162,41 +298,60 @@ fn tenants(
         if tenants.contains_key(&tenant_id) {
             continue;
         }
-        let current = load(&tenant, log.as_ref(), states.as_ref())
-            .map_err(|error| format!("cannot load tenant {tenant_id}: {error:?}"))?;
-        let state = Arc::new(RwLock::new(current));
-        let mut committer = Committer::new(
-            Arc::<FileLog>::clone(&log),
-            Arc::<FileState>::clone(&states),
-            Arc::<FileContent>::clone(content),
+        // The writer first: taking the tenant's lease mends a log that was
+        // left mid-append.
+        let writer = Writer::start(
+            tenant.clone(),
+            Stores {
+                log: Arc::clone(&assembled.log),
+                states: Arc::clone(&assembled.states),
+                content: assembled.content.clone(),
+                projector: projector.clone(),
+            },
             settings.model.clone(),
-            Arc::clone(&state),
             Arc::new(UuidIds),
-        );
-        if let Some(projector) = &projector {
-            committer.set_projector(Arc::clone(projector));
-            // Startup catch-up: serve only after the side-band has folded the
-            // whole log. A failure leaves it stale rather than blocking.
-            let _ = projector.project(&tenant, log.as_ref(), &current_head(&state));
+            limits,
+        )
+        .await
+        .map_err(|error| format!("cannot load tenant {tenant_id}: {error:?}"))?;
+        // A tenant another process is writing can be served here only off
+        // a log and a state that process's writes show up in.
+        if !writer.holds_lease() && !assembled.plan.shared_across_processes() {
+            return Err(format!(
+                "tenant {tenant_id} is being served by another process, and this composition \
+                 keeps its log on `{}` ({}) and its state on `{}` ({}), which one process \
+                 serves at a time",
+                assembled.plan.log.name,
+                assembled.plan.log.kind(),
+                assembled.plan.state.name,
+                assembled.plan.state.kind(),
+            ));
+        }
+        // Redo: bring the state up to the log before anything is served.
+        let head = catch_up(&tenant, assembled.log.as_ref(), assembled.states.as_ref())
+            .await
+            .map_err(|error| format!("cannot load tenant {tenant_id}: {error:?}"))?;
+        assembled.settled(&tenant).await?;
+        // Startup catch-up: serve only after the side-band has folded the
+        // whole log. A failure leaves it stale rather than blocking. The
+        // side-band is the writer's to advance; a process that is not the
+        // writer reads what the writer built.
+        if let Some(projector) = projector.as_ref().filter(|_| writer.holds_lease()) {
+            let _ = projector
+                .project(&tenant, assembled.log.as_ref(), &head)
+                .await;
         }
         tenants.insert(
             tenant_id,
             Arc::new(TenantRuntime {
-                committer,
-                state,
-                log: Arc::<FileLog>::clone(&log),
+                writer,
+                states: Arc::clone(&assembled.states),
+                log: Arc::clone(&assembled.log),
                 projector: projector.clone(),
             }),
         );
     }
     Ok(tenants)
-}
-
-fn current_head(state: &Arc<RwLock<engram_data::CurrentState>>) -> engram_contract::Position {
-    match state.read() {
-        Ok(state) => state.watermark.clone(),
-        Err(_) => engram_contract::Position::from(0u64),
-    }
 }
 
 /// An `on` or `off` variable; `None` when it is not set.
@@ -218,41 +373,4 @@ fn env_u64(name: &str, default: u64) -> Result<u64, String> {
             .map_err(|error| format!("{name} is not a byte count: {error}")),
         Err(_) => Ok(default),
     }
-}
-
-/// Reset every tenant's keyword index and fold the log again. A running
-/// daemon holds the index writer, so this fails by name rather than forcing
-/// a second writer into the same directory.
-fn rebuild_index(startup: &Startup) -> Result<(), String> {
-    let tokens = home::load_tokens(&startup.tokens).map_err(|error| error.to_string())?;
-    let data_root = &startup.data_root;
-    let log = FileLog::new(data_root);
-    let index: Arc<dyn KeywordIndex> = Arc::new(TantivyIndex::new(data_root));
-    let projector = Projector::new(index);
-    let mut seen = std::collections::BTreeSet::new();
-    for grant in tokens.grants() {
-        let tenant = grant.tenant.clone();
-        if !seen.insert(tenant.to_string()) {
-            continue;
-        }
-        let lock = log
-            .write_lock(&tenant)
-            .map_err(|error| format!("cannot take the writer lock for {tenant:?}: {error:?}"))?;
-        projector
-            .reset(&tenant)
-            .map_err(|error| format!("cannot reset the index for {tenant:?}: {error:?}"))?;
-        let head = log
-            .head(&tenant)
-            .map_err(|error| format!("cannot read the log head for {tenant:?}: {error:?}"))?;
-        projector
-            .project(&tenant, &log, &head)
-            .map_err(|error| format!("cannot rebuild the index for {tenant:?}: {error:?}"))?;
-        let mark = projector
-            .mark(&tenant)
-            .map_err(|error| format!("cannot read the mark for {tenant:?}: {error:?}"))?;
-        let watermark = mark.map_or(0, |mark| mark.watermark.0);
-        println!("{tenant:?} indexed through {watermark} of {}", head.0);
-        drop(lock);
-    }
-    Ok(())
 }

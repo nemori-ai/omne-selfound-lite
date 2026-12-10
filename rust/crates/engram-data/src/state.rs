@@ -1,0 +1,231 @@
+//! What current state holds, family by family, and how a read takes it out
+//! of a view.
+//!
+//! The key layout is in [`crate::keys`]; the values are here. Every read of
+//! current state goes through one of these functions, so a value that does
+//! not decode has one named outcome. Nothing here writes: values are put by
+//! [`crate::fold`], and by nothing else.
+
+use engram_contract::{ItemId, Path, Position, Version};
+use serde::de::DeserializeOwned;
+use serde::{Deserialize, Serialize};
+
+use crate::keys::{self, DEFAULT_DOMAIN};
+use crate::ports::{Direction, KeyRange, StateError, StateView};
+use crate::record::RecordedDerivation;
+
+/// How many entries one scan step asks a view for.
+pub(crate) const SCAN_PAGE: usize = 512;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ItemKind {
+    Text,
+    Media,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct StoredMedia {
+    pub media_type: String,
+    pub size: u64,
+    pub digest: String,
+    pub title: Option<String>,
+}
+
+/// How a version came to be.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Change {
+    Created,
+    Written,
+    Moved,
+    Deleted,
+}
+
+/// An item as current state keeps it, under its id. A text's body is kept
+/// beside it, under the body family. A deleted item keeps its entry as a
+/// tombstone: its kind, the path it had and the version the deletion left.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ItemEntry {
+    pub kind: ItemKind,
+    /// The item's path, or the path it had when it was deleted.
+    pub path: Path,
+    /// The item's latest version. Versions run from 1 to this without a gap.
+    pub version: Version,
+    pub deleted: bool,
+    /// The latest version that gave the item a value: its creation or its
+    /// last write. A move and a deletion leave it where it was.
+    pub written: Version,
+    pub media: Option<StoredMedia>,
+    /// The provenance of the current text, in commit order; empty for a text
+    /// that is not derived, for media and for a tombstone.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub derivations: Vec<RecordedDerivation>,
+}
+
+/// What a path points at now.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PathEntry {
+    pub item_id: ItemId,
+    pub version: Version,
+    pub kind: ItemKind,
+    /// Whether the item's current value carries provenance.
+    pub derived: bool,
+}
+
+/// One version of an item: where it was committed, how the item changed,
+/// the path it had then, and who asked. The value is in the log at
+/// `position`.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct VersionRow {
+    pub version: Version,
+    pub position: Position,
+    pub change: Change,
+    pub path: Path,
+    pub initiated_by: String,
+    pub intent: String,
+    pub occurred_at: String,
+}
+
+pub(crate) fn encode<T: Serialize>(value: &T) -> Vec<u8> {
+    serde_json::to_vec(value).expect("a state entry is serializable")
+}
+
+fn decode<T: DeserializeOwned>(family: &str, bytes: &[u8]) -> Result<T, StateError> {
+    serde_json::from_slice(bytes)
+        .map_err(|error| StateError::Corrupt(format!("a stored {family} does not decode: {error}")))
+}
+
+pub async fn item(view: &dyn StateView, item_id: &ItemId) -> Result<Option<ItemEntry>, StateError> {
+    match view.get(&keys::item(item_id)).await? {
+        Some(bytes) => decode("item entry", &bytes).map(Some),
+        None => Ok(None),
+    }
+}
+
+/// The current body of a text item.
+pub async fn body(view: &dyn StateView, item_id: &ItemId) -> Result<Option<String>, StateError> {
+    match view.get(&keys::body(item_id)).await? {
+        Some(bytes) => String::from_utf8(bytes)
+            .map(Some)
+            .map_err(|_| StateError::Corrupt("a stored text body is not UTF-8".to_owned())),
+        None => Ok(None),
+    }
+}
+
+pub async fn at_path(view: &dyn StateView, path: &Path) -> Result<Option<PathEntry>, StateError> {
+    match view.get(&keys::path(DEFAULT_DOMAIN, path)).await? {
+        Some(bytes) => decode("path entry", &bytes).map(Some),
+        None => Ok(None),
+    }
+}
+
+pub async fn version_row(
+    view: &dyn StateView,
+    item_id: &ItemId,
+    version: &Version,
+) -> Result<Option<VersionRow>, StateError> {
+    match view.get(&keys::version(item_id, version.get())).await? {
+        Some(bytes) => decode("version row", &bytes).map(Some),
+        None => Ok(None),
+    }
+}
+
+/// An item's version rows below `before`, newest first, at most `limit`.
+pub async fn versions_before(
+    view: &dyn StateView,
+    item_id: &ItemId,
+    before: Option<u64>,
+    limit: usize,
+) -> Result<Vec<VersionRow>, StateError> {
+    view.scan(
+        &keys::versions(item_id, before),
+        Direction::Descending,
+        limit,
+    )
+    .await?
+    .iter()
+    .map(|(_, bytes)| decode("version row", bytes))
+    .collect()
+}
+
+/// One page of a domain's paths under `prefix`, in path order, after `after`.
+/// A page shorter than [`SCAN_PAGE`] is the last one.
+pub(crate) async fn path_page(
+    view: &dyn StateView,
+    prefix: &str,
+    after: Option<&Path>,
+) -> Result<Vec<(Path, PathEntry)>, StateError> {
+    view.scan(
+        &keys::paths(DEFAULT_DOMAIN, prefix, after),
+        Direction::Ascending,
+        SCAN_PAGE,
+    )
+    .await?
+    .iter()
+    .map(|(key, bytes)| {
+        let path = keys::path_of(DEFAULT_DOMAIN, key)
+            .ok_or_else(|| StateError::Corrupt("a path key does not parse".to_owned()))?;
+        Ok((path, decode("path entry", bytes)?))
+    })
+    .collect()
+}
+
+/// One page of the items that cite `source`, in id order, after `after`.
+pub(crate) async fn citer_page(
+    view: &dyn StateView,
+    source: &ItemId,
+    after: Option<&ItemId>,
+) -> Result<Vec<ItemId>, StateError> {
+    view.scan(
+        &keys::citers(source, after),
+        Direction::Ascending,
+        SCAN_PAGE,
+    )
+    .await?
+    .iter()
+    .map(|(key, _)| {
+        keys::cited_of(key)
+            .map(|(_, citer)| citer)
+            .ok_or_else(|| StateError::Corrupt("a citation key does not parse".to_owned()))
+    })
+    .collect()
+}
+
+/// Every entry of a key range, page by page. For folds over a whole family:
+/// rebuilding a derived copy, or a test that reads the state back.
+pub async fn scan_all(
+    view: &dyn StateView,
+    range: KeyRange,
+) -> Result<Vec<(Vec<u8>, Vec<u8>)>, StateError> {
+    let mut range = range;
+    let mut entries = Vec::new();
+    loop {
+        let page = view.scan(&range, Direction::Ascending, SCAN_PAGE).await?;
+        let last = page.len() < SCAN_PAGE;
+        if let Some((key, _)) = page.last() {
+            let mut next = key.clone();
+            next.push(0);
+            range.start = next;
+        }
+        entries.extend(page);
+        if last {
+            return Ok(entries);
+        }
+    }
+}
+
+/// A scanned item entry, decoded. For the same folds as [`scan_all`].
+pub fn item_entry(bytes: &[u8]) -> Result<ItemEntry, StateError> {
+    decode("item entry", bytes)
+}
+
+/// A scanned version row, decoded.
+pub fn version_entry(bytes: &[u8]) -> Result<VersionRow, StateError> {
+    decode("version row", bytes)
+}
+
+/// A scanned path entry, decoded.
+pub fn path_entry(bytes: &[u8]) -> Result<PathEntry, StateError> {
+    decode("path entry", bytes)
+}

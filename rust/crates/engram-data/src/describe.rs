@@ -4,14 +4,15 @@
 //! and the tool list are handed in by the face; what is read from the store
 //! is the position and, for keyword search, the answer of the same
 //! [`readiness`] a keyword search is admitted by, so what this says and what
-//! a search does cannot disagree.
+//! a search does cannot disagree. Who serves each way of reading is read
+//! from the plan the process was assembled from, and from nowhere else.
 
 use engram_contract::{
-    AccessPath, AccessPathName, AccessPathStatus, CallerInfo, DescribeResult, ErrorCode, Position,
-    ServiceInfo, ServiceLimits, TenantId, ToolSummary,
+    AccessPath, AccessPathName, AccessPathStatus, BackendInfo, CallerInfo, CompositionInfo,
+    DescribeResult, Position, ServiceInfo, ServiceLimits, TenantId, ToolSummary,
 };
 
-use crate::current::CurrentState;
+use crate::composition::{Capability, Plan, Planned};
 use crate::project::{Projector, Readiness, readiness};
 use crate::read::{ReadError, Source, not_reached};
 
@@ -40,38 +41,53 @@ const ACCESS_PATHS: [AccessPathName; 9] = [
 pub struct Wiring<'a> {
     pub service: &'a ServiceInfo,
     pub limits: &'a ServiceLimits,
-    /// The keyword index, when a provider is installed.
+    /// The composition the process was assembled from.
+    pub plan: &'a Plan,
+    /// The keyword index, when the plan has a provider for it.
     pub keyword: Option<&'a Projector>,
     /// The base URL `media_read` hands out, when a content endpoint is served.
     pub content_base: Option<&'a str>,
+    /// Whether this process is the tenant's writer now.
+    pub writer: bool,
+}
+
+fn backend(planned: &Planned) -> BackendInfo {
+    BackendInfo {
+        name: planned.name.clone(),
+        kind: planned.kind().to_owned(),
+    }
+}
+
+/// The plan as the description gives it.
+fn composition(plan: &Plan) -> CompositionInfo {
+    CompositionInfo {
+        log: backend(&plan.log),
+        state: backend(&plan.state),
+        content: plan.content.as_ref().map(backend),
+        sidebands: plan.sidebands.iter().map(backend).collect(),
+    }
 }
 
 /// Describe the store to `caller` from `source`.
 ///
-/// # Errors
-/// `maintenance` when the current state cannot be read: the description
-/// fails whole rather than listing every path as broken.
-pub fn describe(
+pub async fn describe(
     source: &Source<'_>,
     caller: &CallerInfo,
     wiring: &Wiring<'_>,
     tools: &[ToolSummary],
     at_least: Option<&Position>,
 ) -> Result<DescribeResult, ReadError> {
-    let state = source.state.read().map_err(|_| {
-        ReadError::new(ErrorCode::Maintenance, "the current state lock is poisoned")
-    })?;
-    let position = state.watermark.clone();
+    let position = source.view.watermark();
     if let Some(requested) = not_reached(&position, at_least) {
         return Ok(DescribeResult::NotCaughtUp {
             requested,
             watermark: position,
         });
     }
-    let access_paths = ACCESS_PATHS
-        .iter()
-        .map(|&name| access_path(name, wiring, &state, source.tenant))
-        .collect();
+    let mut access_paths = Vec::with_capacity(ACCESS_PATHS.len());
+    for name in ACCESS_PATHS {
+        access_paths.push(access_path(name, wiring, &position, source.tenant).await);
+    }
     Ok(DescribeResult::Served {
         service: wiring.service.clone(),
         caller: caller.clone(),
@@ -80,26 +96,38 @@ pub fn describe(
         tools_note: TOOLS_NOTE.to_owned(),
         limits: wiring.limits.clone(),
         access_paths,
+        composition: composition(wiring.plan),
+        writer: wiring.writer,
     })
 }
 
-/// One row of totalization table seven.
-fn access_path(
+/// One row of totalization table seven, with the backend that serves it.
+async fn access_path(
     name: AccessPathName,
     wiring: &Wiring<'_>,
-    state: &CurrentState,
+    head: &Position,
     tenant: &TenantId,
 ) -> AccessPath {
+    let plan = wiring.plan;
     match name {
+        // Read from current state.
         AccessPathName::ByPath
-        | AccessPathName::ByVersion
         | AccessPathName::History
         | AccessPathName::ByPrefix
         | AccessPathName::LiteralSearch
-        | AccessPathName::Lineage => answered(name, AccessPathStatus::Ready),
-        AccessPathName::MediaRange => match wiring.content_base {
-            Some(_) => answered(name, AccessPathStatus::Ready),
-            None => noted(
+        | AccessPathName::Lineage => {
+            served_by(&plan.state, answered(name, AccessPathStatus::Ready))
+        }
+        // The value of a past version is in the log.
+        AccessPathName::ByVersion => served_by(&plan.log, answered(name, AccessPathStatus::Ready)),
+        AccessPathName::MediaRange => match (&plan.content, wiring.content_base) {
+            (Some(content), Some(_)) => served_by(content, answered(name, AccessPathStatus::Ready)),
+            (None, _) => noted(
+                name,
+                AccessPathStatus::Unsupported,
+                "this deployment has no content role",
+            ),
+            (Some(_), None) => noted(
                 name,
                 AccessPathStatus::Unsupported,
                 "no content endpoint is served",
@@ -110,30 +138,40 @@ fn access_path(
             AccessPathStatus::Unsupported,
             "no semantic index provider is installed",
         ),
-        AccessPathName::KeywordSearch => match wiring.keyword {
-            None => noted(
-                name,
-                AccessPathStatus::Unsupported,
-                "no keyword index provider is installed; literal search is available",
-            ),
-            Some(projector) => keyword(projector, state, tenant),
-        },
+        AccessPathName::KeywordSearch => {
+            match (plan.provider(Capability::KeywordSearch), wiring.keyword) {
+                (Some(provider), Some(projector)) => {
+                    served_by(provider, keyword(projector, head, tenant).await)
+                }
+                _ => noted(
+                    name,
+                    AccessPathStatus::Unsupported,
+                    "no keyword index provider is installed; literal search is available",
+                ),
+            }
+        }
+    }
+}
+
+/// `path`, served by `provider`.
+fn served_by(provider: &Planned, path: AccessPath) -> AccessPath {
+    AccessPath {
+        provider: Some(provider.name.clone()),
+        ..path
     }
 }
 
 /// The keyword row: the admission decision a keyword search would get now.
-fn keyword(projector: &Projector, state: &CurrentState, tenant: &TenantId) -> AccessPath {
+async fn keyword(projector: &Projector, head: &Position, tenant: &TenantId) -> AccessPath {
     let name = AccessPathName::KeywordSearch;
     let degraded = |detail: String| noted(name, AccessPathStatus::Degraded, &detail);
-    match readiness(projector, state, tenant) {
+    match readiness(projector, head, tenant).await {
         Ok(Readiness::Ready) => answered(name, AccessPathStatus::Ready),
-        Ok(Readiness::Stale) => match projector.mark(tenant) {
+        Ok(Readiness::Stale) => match projector.mark(tenant).await {
             Ok(mark) => AccessPath {
-                name,
-                status: AccessPathStatus::Stale,
                 watermark: Some(mark.map_or_else(|| Position::from(0u64), |mark| mark.watermark)),
-                head: Some(state.watermark.clone()),
-                note: None,
+                head: Some(head.clone()),
+                ..answered(name, AccessPathStatus::Stale)
             },
             Err(error) => degraded(format!("the keyword index mark is unreadable: {error:?}")),
         },
@@ -145,6 +183,7 @@ fn answered(name: AccessPathName, status: AccessPathStatus) -> AccessPath {
     AccessPath {
         name,
         status,
+        provider: None,
         watermark: None,
         head: None,
         note: None,
