@@ -36,9 +36,9 @@ mod types {
 
 pub use types::{
     AttributionRecord, CanonicalEnvelope, LogRecord, RecordV1, RecordedCitation,
-    RecordedDerivation, RecordedEffect, RecordedField, RecordedFieldType, RecordedFieldValue,
-    RecordedRange, RecordedReceipt, RecordedRef, RecordedSettled, RecordedSpan, RecordedTarget,
-    RecordedType, RecordedTypeKind, RecordedUnit, RecordedValue,
+    RecordedDerivation, RecordedEdit, RecordedEffect, RecordedField, RecordedFieldType,
+    RecordedFieldValue, RecordedHunk, RecordedRange, RecordedReceipt, RecordedRef, RecordedSettled,
+    RecordedSpan, RecordedTarget, RecordedType, RecordedTypeKind, RecordedUnit, RecordedValue,
 };
 
 impl From<ByteSpan> for RecordedSpan {

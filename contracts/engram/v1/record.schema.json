@@ -3,7 +3,7 @@
   "$id": "https://omne.selfound/contracts/engram/v1/record.schema.json",
   "$defs": {
     "LogRecord": {
-      "description": "A log record of format 2: one accepted batch. It names the domain the batch was judged in and the schema version it was judged against; the checksum over its bytes is kept beside the bytes, not inside them.",
+      "description": "A log record of format 2 or 3: one accepted batch. It names the domain the batch was judged in and the schema version it was judged against; the checksum over its bytes is kept beside the bytes, not inside them. Format 3 keeps a text version whole or as the parts it changed, and leaves out the members that hold nothing: an absent operation id, base version or warning list reads as none.",
       "type": "object",
       "properties": {
         "position": { "type": "integer", "minimum": 0 },
@@ -29,7 +29,6 @@
       },
       "required": [
         "position",
-        "operation_id",
         "fingerprint",
         "domain",
         "schema_version",
@@ -50,7 +49,7 @@
           "oneOf": [{ "$ref": "common.schema.json#/$defs/Version" }, { "type": "null" }]
         }
       },
-      "required": ["kind", "target", "payload", "based_on"]
+      "required": ["kind", "target", "payload"]
     },
     "RecordedTarget": {
       "description": "What an envelope addressed. A path target also names the identifier the item has, or would have taken had the write created it.",
@@ -215,7 +214,7 @@
           "items": { "$ref": "common.schema.json#/$defs/Warning" }
         }
       },
-      "required": ["position", "operation_id", "settled", "warnings"]
+      "required": ["position", "settled"]
     },
     "RecordedFieldType": {
       "description": "The value type of a declared field.",
@@ -326,8 +325,28 @@
       },
       "required": ["initiated_by", "intent", "occurred_at", "parent_tx"]
     },
+    "RecordedEdit": {
+      "description": "One replaced part of a text: old_len bytes at start of the version before became text. The parts of one patch are in order and do not overlap.",
+      "type": "object",
+      "properties": {
+        "start": { "type": "integer", "minimum": 0 },
+        "old_len": { "type": "integer", "minimum": 0 },
+        "text": { "type": "string" }
+      },
+      "required": ["start", "old_len", "text"]
+    },
+    "RecordedHunk": {
+      "description": "Where a text version differs from the version before: old_len bytes at start of the version before became new_len bytes.",
+      "type": "object",
+      "properties": {
+        "start": { "type": "integer", "minimum": 0 },
+        "old_len": { "type": "integer", "minimum": 0 },
+        "new_len": { "type": "integer", "minimum": 0 }
+      },
+      "required": ["start", "old_len", "new_len"]
+    },
     "RecordedValue": {
-      "description": "The value a put leaves on an item. A text that is not derived writes no derivations.",
+      "description": "The value a put leaves on an item. A text is kept whole, or as a patch: the parts of the version before that it replaced. Both fold to the same value. A whole text also says what it changed in the version before, when it changed parts of one. A patch names the position of the record that holds the version before; that may be the record the patch is in. A text that is not derived writes no derivations.",
       "oneOf": [
         {
           "type": "object",
@@ -337,9 +356,29 @@
             "derivations": {
               "type": "array",
               "items": { "$ref": "#/$defs/RecordedDerivation" }
+            },
+            "changed": {
+              "type": "array",
+              "items": { "$ref": "#/$defs/RecordedHunk" }
             }
           },
           "required": ["kind", "body"]
+        },
+        {
+          "type": "object",
+          "properties": {
+            "kind": { "const": "text_patch" },
+            "base": { "type": "integer", "minimum": 1 },
+            "edits": {
+              "type": "array",
+              "items": { "$ref": "#/$defs/RecordedEdit" }
+            },
+            "derivations": {
+              "type": "array",
+              "items": { "$ref": "#/$defs/RecordedDerivation" }
+            }
+          },
+          "required": ["kind", "base", "edits"]
         },
         {
           "type": "object",

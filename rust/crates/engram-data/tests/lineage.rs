@@ -38,6 +38,7 @@ fn row(at: u64, change: Change) -> VersionRow {
         initiated_by: "agent-a".to_owned(),
         intent: "test".to_owned(),
         occurred_at: "unix:1".to_owned(),
+        changed: None,
     }
 }
 
@@ -64,6 +65,8 @@ fn judged(cited: u64, changes: &[Change]) -> Option<CitationState> {
         written: written.version.clone(),
         media: None,
         derivations: Vec::new(),
+        patches: 0,
+        patch_bytes: 0,
     };
     let index = usize::try_from(cited - 1).unwrap();
     citation_state(rows.get(index), &source)

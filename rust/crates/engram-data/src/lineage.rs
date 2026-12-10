@@ -25,10 +25,10 @@ use crate::locate::{Address, Located, locate};
 use crate::offset;
 use crate::ports::StateView;
 use crate::read::{
-    DEFAULT_LIMIT, MAX_LIMIT, ReadError, Source, not_reached, past_structure, past_value,
+    DEFAULT_LIMIT, MAX_LIMIT, ReadError, Source, not_reached, past_derivations, past_structure,
 };
 use crate::record::{
-    RecordedCitation, RecordedDerivation, RecordedRange, RecordedSpan, RecordedUnit, RecordedValue,
+    RecordedCitation, RecordedDerivation, RecordedRange, RecordedSpan, RecordedUnit,
 };
 use crate::state::{self, Change, ItemEntry, ItemKind, SCAN_PAGE, VersionRow};
 use crate::structure::{self, StructEntry, StructKind, StructRow};
@@ -231,12 +231,7 @@ async fn provenance_of(
     Ok(match &located.held {
         Held::Now(derivations) => derivations.clone(),
         Held::Nothing => Vec::new(),
-        Held::At(row) => {
-            match past_value(source.log, source.tenant, &located.item_id, row).await? {
-                RecordedValue::Text { derivations, .. } => derivations,
-                RecordedValue::Media { .. } => Vec::new(),
-            }
-        }
+        Held::At(row) => past_derivations(source.log, source.tenant, &located.item_id, row).await?,
         Held::Kept(row) => {
             past_structure(source.log, source.tenant, &located.item_id, row)
                 .await?

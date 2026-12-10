@@ -74,6 +74,7 @@ fn the_earlier_logs_carry_every_variant_of_the_schema() {
                 effects.insert(match effect {
                     RecordedEffect::PutNode { value, .. } => match value {
                         RecordedValue::Text { .. } => "put text",
+                        RecordedValue::TextPatch { .. } => "put patch",
                         RecordedValue::Media { .. } => "put media",
                     },
                     RecordedEffect::DeleteNode { .. } => "delete",
@@ -152,9 +153,10 @@ fn a_format_one_record_omits_only_what_its_writer_omitted() {
 }
 
 /// A format 2 record names its domain and schema version, addresses by a
-/// target and keeps no checksum of its own.
+/// target and keeps no checksum of its own. It wrote the members that hold
+/// nothing; read back and written again, only those are gone.
 #[test]
-fn a_format_two_record_round_trips_and_cannot_drop_its_coordinates() {
+fn a_format_two_record_reads_as_it_was_and_cannot_drop_its_coordinates() {
     let record = json!({
         "position": 7,
         "operation_id": "op-1",
@@ -187,8 +189,13 @@ fn a_format_two_record_round_trips_and_cannot_drop_its_coordinates() {
         }
     });
     let parsed: LogRecord = serde_json::from_value(record.clone()).unwrap();
-    assert_eq!(serde_json::to_value(parsed).unwrap(), record);
-    for missing in ["domain", "schema_version", "operation_id", "batch"] {
+    let mut written = record.clone();
+    written["receipt"]
+        .as_object_mut()
+        .unwrap()
+        .remove("warnings");
+    assert_eq!(serde_json::to_value(parsed).unwrap(), written);
+    for missing in ["domain", "schema_version", "batch"] {
         let mut broken = record.clone();
         broken.as_object_mut().unwrap().remove(missing);
         assert!(
@@ -199,4 +206,83 @@ fn a_format_two_record_round_trips_and_cannot_drop_its_coordinates() {
     let mut elsewhere = record;
     elsewhere["batch"][0]["target"] = json!({"by": "nowhere"});
     assert!(serde_json::from_value::<LogRecord>(elsewhere).is_err());
+}
+
+/// A format 3 record keeps a text version whole, with what it changed, or
+/// as a patch on the record that holds the version before; and it leaves
+/// out the members that hold nothing. A patch that does not say what it is
+/// laid on, or what it replaces, is no patch.
+#[test]
+fn a_format_three_record_keeps_patches_and_leaves_out_what_holds_nothing() {
+    let record = json!({
+        "position": 9,
+        "fingerprint": "f",
+        "domain": "default",
+        "schema_version": 0,
+        "batch": [{
+            "kind": "text_append",
+            "target": {"by": "path", "path": "a.md", "item_id": "i2"},
+            "payload": {"form": "text_append", "addition": "!"}
+        }],
+        "attribution": [{
+            "initiated_by": "tester",
+            "intent": "write",
+            "occurred_at": "unix:1",
+            "parent_tx": null
+        }],
+        "effects": [
+            {
+                "op": "put_node",
+                "item_id": "i1",
+                "path": "a.md",
+                "version": 4,
+                "value": {
+                    "kind": "text_patch",
+                    "base": 7,
+                    "edits": [{"start": 2, "old_len": 0, "text": "!"}]
+                }
+            },
+            {
+                "op": "put_node",
+                "item_id": "i1",
+                "path": "a.md",
+                "version": 5,
+                "value": {
+                    "kind": "text",
+                    "body": "hi!?",
+                    "changed": [{"start": 3, "old_len": 0, "new_len": 1}]
+                }
+            }
+        ],
+        "receipt": {
+            "position": 9,
+            "settled": [{"as": "item", "item_id": "i1", "version": 5}]
+        }
+    });
+    let parsed: LogRecord = serde_json::from_value(record.clone()).unwrap();
+    assert_eq!(
+        (&parsed.operation_id, &parsed.batch[0].based_on),
+        (&None, &None),
+        "an absent member reads as none"
+    );
+    assert!(parsed.receipt.warnings.is_empty());
+    assert_eq!(serde_json::to_value(parsed).unwrap(), record);
+
+    for missing in ["base", "edits"] {
+        let mut broken = record.clone();
+        broken["effects"][0]["value"]
+            .as_object_mut()
+            .unwrap()
+            .remove(missing);
+        assert!(
+            serde_json::from_value::<LogRecord>(broken).is_err(),
+            "a patch without {missing} must be refused"
+        );
+    }
+    let mut nowhere = record;
+    nowhere["effects"][0]["value"]["base"] = json!(0);
+    assert!(
+        serde_json::from_value::<LogRecord>(nowhere).is_err(),
+        "a patch on position 0 must be refused: no record is there"
+    );
 }

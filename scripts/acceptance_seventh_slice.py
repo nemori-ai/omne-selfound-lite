@@ -339,8 +339,12 @@ def record_format(root: pathlib.Path) -> tuple[bool, str]:
         header, record_text = split_log_line(line)
         headers.append(header)
         records.append(json.loads(record_text))
+    # This run wrote format 2. A later run writes a later format, which names
+    # the domain and the schema version in the same members.
+    formats = [header["format"] for header in headers]
     formatted = (
-        [header["format"] for header in headers] == [2, 2, 2]
+        len(formats) == 3
+        and all(written >= 2 for written in formats)
         and [record["domain"] for record in records] == ["default"] * 3
         # Each record names the schema version its batch was judged against.
         and [record["schema_version"] for record in records] == [0, 0, 1]
@@ -381,7 +385,8 @@ def record_format(root: pathlib.Path) -> tuple[bool, str]:
     )
     holds = formatted and old[0] and bool(damage_noticed) and kinds_kept_in
     return holds, (
-        f"three new records carry format 2, the domain and schema versions 0, 0, 1: {formatted}; "
+        f"three new records carry format 2 or later ({formats}), the domain and schema "
+        f"versions 0, 0, 1: {formatted}; "
         f"directories written by earlier programs: {old[1]}; a changed byte stops the start "
         f"and names the record: {bool(damage_noticed)}; no outer layer names a kind of the "
         f"kernel, and the check that says so notices one that does: {kinds_kept_in}"

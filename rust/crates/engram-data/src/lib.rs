@@ -20,6 +20,7 @@ pub mod ports;
 pub mod project;
 pub mod read;
 pub mod record;
+pub mod revision;
 pub mod seal;
 pub mod search;
 pub mod state;

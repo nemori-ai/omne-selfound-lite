@@ -35,7 +35,7 @@ use std::time::Duration;
 use common::mem::{Driver, MemLog, MemStates, Rig, applied, path, poll_once, version, wait};
 use engram_conformance::writes::{CitationClaim, DerivationClaim, MutationKind, Payload};
 use engram_contract::{ErrorCode, ItemId, OperationId, Receipt, SubmitResult};
-use engram_data::{Stores, WriterLimits};
+use engram_data::{RecordedEffect, RecordedValue, Stores, WriterLimits};
 use engram_kernel::{Batch, Envelope, RangeUnit, SourceRange};
 
 fn appends(rig: &Rig) -> u64 {
@@ -252,12 +252,25 @@ fn a_later_batch_finds_the_item_an_earlier_one_wrote() {
         "the rejected batch has no record"
     );
     assert_eq!(body(&rig, "a.md").as_deref(), Some("three"));
-    // The appended body was built on the group's own first write.
+    // The append was built on the group's own first write: its record
+    // keeps what it added, at the end of that body, on that record.
     let second = &rig.log.records()[1];
-    assert!(
-        format!("{:?}", second.effects).contains("one two"),
-        "{:?}",
-        second.effects
+    let [
+        RecordedEffect::PutNode {
+            value: RecordedValue::TextPatch { base, edits, .. },
+            ..
+        },
+    ] = &second.effects[..]
+    else {
+        panic!("the append is not one patch: {:?}", second.effects);
+    };
+    assert_eq!(base.get(), 1, "laid on the first write's record");
+    assert_eq!(
+        edits
+            .iter()
+            .map(|edit| (edit.start, edit.old_len, edit.text.as_str()))
+            .collect::<Vec<_>>(),
+        [(3, 0, " two")]
     );
 }
 

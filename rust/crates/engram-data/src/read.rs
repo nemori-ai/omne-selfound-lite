@@ -17,7 +17,8 @@ use crate::lineage;
 use crate::locate::{Address, Located, locate};
 use crate::offset;
 use crate::ports::{LogStore, StateError, StateView};
-use crate::record::{LogRecord, RecordedEffect, RecordedValue};
+use crate::record::{LogRecord, RecordedDerivation, RecordedValue};
+use crate::revision::{Replay, Replayed, held};
 use crate::seal::read_opened;
 use crate::state::{self, Change, ItemEntry, ItemKind, SCAN_PAGE, VersionRow};
 use crate::structure::{self, StructEntry, StructKind, StructRow};
@@ -144,6 +145,7 @@ pub(crate) async fn current_value(
                 .await?
                 .ok_or_else(|| maintenance("a text item has no stored body"))?,
             derivations: entry.derivations.clone(),
+            changed: Vec::new(),
         }),
         ItemKind::Media => {
             let media = entry
@@ -216,26 +218,106 @@ async fn admit(
     Ok(Admitted::Found(Box::new(target)))
 }
 
+/// The record at one position of the log.
+async fn record_at(log: &dyn LogStore, tenant: &TenantId, at: u64) -> Result<LogRecord, ReadError> {
+    read_opened(log, tenant, Position::from(at), 1)
+        .await
+        .map_err(|error| maintenance(format!("cannot read the log at {at}: {error:?}")))?
+        .into_iter()
+        .next()
+        .ok_or_else(|| maintenance(format!("the log has no record at {at}")))
+}
+
 /// The value of a past version, from the log.
 ///
 /// The row says at which position the version was committed. The record
 /// there must sit at that position, match its checksum and carry this
 /// item's node at this version; anything else is refused by name. A read
-/// never answers with an empty value or with another version's value.
+/// never answers with an empty value or with another version's value. A
+/// text the record keeps as a patch is read back whole, from its keyframe.
 pub async fn past_value(
     log: &dyn LogStore,
     tenant: &TenantId,
     item_id: &ItemId,
     row: &VersionRow,
 ) -> Result<RecordedValue, ReadError> {
-    let at = row.position.0;
-    let record = read_opened(log, tenant, row.position.clone(), 1)
-        .await
-        .map_err(|error| maintenance(format!("cannot read the log at {at}: {error:?}")))?
-        .into_iter()
-        .next()
-        .ok_or_else(|| maintenance(format!("the log has no record at {at}")))?;
-    value_in(&record, item_id, row)
+    past_value_among(&[], log, tenant, item_id, row).await
+}
+
+/// [`past_value`] for a reader that holds records the log does not have
+/// yet: a record of `waiting` is read where it waits.
+pub(crate) async fn past_value_among(
+    waiting: &[LogRecord],
+    log: &dyn LogStore,
+    tenant: &TenantId,
+    item_id: &ItemId,
+    row: &VersionRow,
+) -> Result<RecordedValue, ReadError> {
+    let first = record_among(waiting, log, tenant, row.position.0).await?;
+    if let Some(media @ RecordedValue::Media { .. }) = held(&first, item_id, row.version.get()) {
+        return Ok(media.clone());
+    }
+    let (body, derivations) = text_from(waiting, log, tenant, first, item_id, &row.version).await?;
+    Ok(RecordedValue::Text {
+        body,
+        derivations,
+        changed: Vec::new(),
+    })
+}
+
+async fn record_among(
+    waiting: &[LogRecord],
+    log: &dyn LogStore,
+    tenant: &TenantId,
+    at: u64,
+) -> Result<LogRecord, ReadError> {
+    match waiting.iter().find(|record| record.position == at) {
+        Some(record) => Ok(record.clone()),
+        None => record_at(log, tenant, at).await,
+    }
+}
+
+/// One version of a text, whole, starting from the record that holds it:
+/// the keyframe before it and the patches between are read as they are
+/// asked for.
+pub(crate) async fn text_from(
+    waiting: &[LogRecord],
+    log: &dyn LogStore,
+    tenant: &TenantId,
+    first: LogRecord,
+    item_id: &ItemId,
+    version: &Version,
+) -> Result<(String, Vec<RecordedDerivation>), ReadError> {
+    let mut replay = Replay::of(item_id, version);
+    let mut record = first;
+    loop {
+        match replay.take(&record).map_err(maintenance)? {
+            Replayed::Whole { body, derivations } => return Ok((body, derivations)),
+            Replayed::Before(at) => record = record_among(waiting, log, tenant, at).await?,
+        }
+    }
+}
+
+/// The provenance of a past version of a text. Every record of a text
+/// version carries it, so this reads the one record the row names.
+pub(crate) async fn past_derivations(
+    log: &dyn LogStore,
+    tenant: &TenantId,
+    item_id: &ItemId,
+    row: &VersionRow,
+) -> Result<Vec<RecordedDerivation>, ReadError> {
+    let record = record_at(log, tenant, row.position.0).await?;
+    match held(&record, item_id, row.version.get()) {
+        Some(
+            RecordedValue::Text { derivations, .. } | RecordedValue::TextPatch { derivations, .. },
+        ) => Ok(derivations.clone()),
+        Some(RecordedValue::Media { .. }) => Ok(Vec::new()),
+        None => Err(maintenance(format!(
+            "record {} does not carry version {} of the item",
+            record.position,
+            row.version.get()
+        ))),
+    }
 }
 
 /// A past version of a node or an edge, from the log at the position its
@@ -261,34 +343,6 @@ pub async fn past_structure(
             String::from(item_id.clone())
         ))
     })
-}
-
-/// The value `record` gave the item at the row's version. The record is the
-/// one at the row's position, in the log or about to be.
-pub(crate) fn value_in(
-    record: &LogRecord,
-    item_id: &ItemId,
-    row: &VersionRow,
-) -> Result<RecordedValue, ReadError> {
-    record
-        .effects
-        .iter()
-        .find_map(|effect| match effect {
-            RecordedEffect::PutNode {
-                item_id: id,
-                version,
-                value,
-                ..
-            } if id == item_id && version.get() == row.version.get() => Some(value.clone()),
-            _ => None,
-        })
-        .ok_or_else(|| {
-            maintenance(format!(
-                "record {} does not carry version {} of the item",
-                record.position,
-                row.version.get()
-            ))
-        })
 }
 
 async fn value_of(source: &Source<'_>, target: &Target) -> Result<RecordedValue, ReadError> {
@@ -365,7 +419,10 @@ pub async fn read_text_range(
             actual: TextReadResultActual::Media,
         });
     }
-    let RecordedValue::Text { body, derivations } = value_of(source, &target).await? else {
+    let RecordedValue::Text {
+        body, derivations, ..
+    } = value_of(source, &target).await?
+    else {
         return Err(maintenance("a text version holds no text"));
     };
     let size = offset::wire(body.len());

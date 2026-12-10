@@ -118,6 +118,8 @@ fn limits() -> ServiceLimits {
         type_fields: std::num::NonZeroU64::new(83).unwrap(),
         walk_depth: std::num::NonZeroU64::new(84).unwrap(),
         walk_edges: std::num::NonZeroU64::new(85).unwrap(),
+        version_records: std::num::NonZeroU64::new(86).unwrap(),
+        edit_window: std::num::NonZeroU64::new(87).unwrap(),
     }
 }
 

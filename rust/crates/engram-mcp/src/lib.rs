@@ -384,6 +384,8 @@ impl EngramMcp {
             type_fields: positive(engram_data::offset::wire(engram_kernel::FIELDS_PER_TYPE)),
             walk_depth: positive(engram_data::walk::MAX_DEPTH),
             walk_edges: positive(engram_data::read::MAX_LIMIT),
+            version_records: positive(engram_data::revision::RECORDS_PER_VERSION),
+            edit_window: positive(engram_data::revision::EDIT_WINDOW),
         };
         let service = ServiceInfo {
             name: "engram".to_owned(),

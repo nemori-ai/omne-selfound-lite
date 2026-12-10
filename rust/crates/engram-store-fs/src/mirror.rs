@@ -24,6 +24,7 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use engram_data::record::{LogRecord, RecordedEffect, RecordedValue, Sha256Hex, sha256_hex};
+use engram_data::revision::{Replay, Replayed};
 use serde::{Deserialize, Serialize};
 
 const FILES: &str = "files";
@@ -298,7 +299,13 @@ impl Mirror {
     }
 
     /// Bring the copy from the record before `record` to `record`.
-    pub fn apply(&self, record: &LogRecord) -> io::Result<()> {
+    /// `earlier` reads the record at a position of the log: a text version
+    /// kept as a patch is read back whole through it.
+    pub fn apply(
+        &self,
+        record: &LogRecord,
+        earlier: &dyn Fn(u64) -> io::Result<LogRecord>,
+    ) -> io::Result<()> {
         for effect in &record.effects {
             match effect {
                 RecordedEffect::PutNode {
@@ -307,6 +314,26 @@ impl Mirror {
                     value: RecordedValue::Text { body, .. },
                     ..
                 } => self.put_text(item_id.as_str(), path.as_str(), body)?,
+                RecordedEffect::PutNode {
+                    item_id,
+                    path,
+                    version,
+                    value: RecordedValue::TextPatch { .. },
+                } => {
+                    let mut replay = Replay::of(item_id, version);
+                    let mut read;
+                    let mut holding = record;
+                    let body = loop {
+                        match replay.take(holding).map_err(io::Error::other)? {
+                            Replayed::Whole { body, .. } => break body,
+                            Replayed::Before(at) => {
+                                read = earlier(at)?;
+                                holding = &read;
+                            }
+                        }
+                    };
+                    self.put_text(item_id.as_str(), path.as_str(), &body)?;
+                }
                 // Media bytes live in the content store, once; a declared
                 // type, a node and an edge are not texts. None has a file here.
                 RecordedEffect::PutNode {

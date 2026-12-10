@@ -449,6 +449,7 @@ fn moved(id: &str, to: &str, at: u64, body: &str) -> engram_data::RecordedEffect
         value: engram_data::RecordedValue::Text {
             body: body.to_owned(),
             derivations: Vec::new(),
+            changed: Vec::new(),
         },
     }
 }

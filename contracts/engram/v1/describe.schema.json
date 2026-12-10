@@ -160,6 +160,16 @@
           "description": "The most edges one graph_walk returns.",
           "type": "integer",
           "minimum": 1
+        },
+        "version_records": {
+          "description": "The most log records a read of one version of a text takes. A version is kept whole or as the parts it changed, and is kept whole at least this often.",
+          "type": "integer",
+          "minimum": 1
+        },
+        "edit_window": {
+          "description": "How many versions back from the current one an edit of parts of a text may be based on. An older base is refused with base_too_old.",
+          "type": "integer",
+          "minimum": 1
         }
       },
       "required": [
@@ -174,7 +184,9 @@
         "node_key_bytes",
         "type_fields",
         "walk_depth",
-        "walk_edges"
+        "walk_edges",
+        "version_records",
+        "edit_window"
       ],
       "additionalProperties": false
     },

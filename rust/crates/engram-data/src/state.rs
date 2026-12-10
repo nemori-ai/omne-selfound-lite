@@ -14,6 +14,7 @@ use serde::{Deserialize, Serialize};
 use crate::keys::{self, DEFAULT_DOMAIN};
 use crate::ports::{Direction, KeyRange, StateError, StateView};
 use crate::record::{RecordedDerivation, RecordedType, kernel_type};
+use crate::revision::Gathered;
 
 /// How many entries one scan step asks a view for.
 pub(crate) const SCAN_PAGE: usize = 512;
@@ -62,7 +63,36 @@ pub struct ItemEntry {
     /// that is not derived, for media and for a tombstone.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub derivations: Vec<RecordedDerivation>,
+    /// How many of a text's versions since its last keyframe the log keeps
+    /// as patches. The next version's record is built from this.
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub patches: u64,
+    /// How many bytes those patches put in.
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub patch_bytes: u64,
 }
+
+impl ItemEntry {
+    /// What the text has gathered since its keyframe.
+    pub fn gathered(&self) -> Gathered {
+        Gathered {
+            patches: self.patches,
+            bytes: self.patch_bytes,
+        }
+    }
+}
+
+#[expect(
+    clippy::trivially_copy_pass_by_ref,
+    reason = "serde hands a skip predicate a reference"
+)]
+fn is_zero(count: &u64) -> bool {
+    *count == 0
+}
+
+/// One part a text version changed in the body of the version before:
+/// where the part started, how many bytes went and how many came.
+pub type Changed = [u64; 3];
 
 /// What a path points at now.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -76,7 +106,8 @@ pub struct PathEntry {
 
 /// One version of an item: where it was committed, how the item changed,
 /// the path it had then, and who asked. The value is in the log at
-/// `position`.
+/// `position`. A text's row also says which parts of the version before it
+/// changed; a row an earlier program wrote does not.
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct VersionRow {
     pub version: Version,
@@ -86,6 +117,8 @@ pub struct VersionRow {
     pub initiated_by: String,
     pub intent: String,
     pub occurred_at: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub changed: Option<Vec<Changed>>,
 }
 
 pub(crate) fn encode<T: Serialize>(value: &T) -> Vec<u8> {
@@ -171,6 +204,24 @@ pub async fn version_row(
         Some(bytes) => decode("version row", &bytes).map(Some),
         None => Ok(None),
     }
+}
+
+/// What each version of a text after `after` changed, oldest first, through
+/// its latest version `latest`. `None` when a row in between does not say:
+/// an earlier program wrote it.
+pub async fn changes_since(
+    view: &dyn StateView,
+    item_id: &ItemId,
+    after: u64,
+    latest: u64,
+) -> Result<Option<Vec<(u64, Vec<Changed>)>>, StateError> {
+    let wanted = usize::try_from(latest.saturating_sub(after)).unwrap_or(usize::MAX);
+    let mut rows = versions_before(view, item_id, Some(latest.saturating_add(1)), wanted).await?;
+    rows.reverse();
+    Ok(rows
+        .into_iter()
+        .map(|row| Some((row.version.get(), row.changed?)))
+        .collect())
 }
 
 /// An item's version rows below `before`, newest first, at most `limit`.
