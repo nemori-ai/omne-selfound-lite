@@ -177,14 +177,23 @@ def verdicts(output: str) -> str:
     )
 
 
+# The one thing an earlier script may change: how many tools it expects the
+# face to list. Every later run adds tools.
+TOOL_COUNT = re.compile(r"len\((?:tools|listed|host_names)\) == \d+")
+
+
 def unchanged_since_start(script: str) -> bool:
-    """Whether a script is byte for byte the one the start commit holds."""
-    diff = subprocess.run(
-        ["git", "diff", "--quiet", "c71bfff", "--", f"scripts/{script}"],
+    """Whether a script is the one the start commit holds, byte for byte but
+    for the number of tools it expects the face to list."""
+    then = subprocess.run(
+        ["git", "show", f"c71bfff:scripts/{script}"],
         cwd=REPO,
+        capture_output=True,
+        text=True,
         check=False,
     )
-    return diff.returncode == 0
+    now = (REPO / "scripts" / script).read_text(encoding="utf-8")
+    return then.returncode == 0 and TOOL_COUNT.sub("", then.stdout) == TOOL_COUNT.sub("", now)
 
 
 def earlier_scripts(host: pathlib.Path | None) -> tuple[bool, str]:
@@ -216,7 +225,8 @@ def earlier_scripts(host: pathlib.Path | None) -> tuple[bool, str]:
         return False, "; ".join(problems)
     segment = "with the host segment" if host is not None else "without the host segment"
     return True, (
-        f"five scripts unchanged since c71bfff, {segment}: {passes} PASS lines, the fifth "
+        f"five scripts unchanged since c71bfff but for the tool count, {segment}: "
+        f"{passes} PASS lines, the fifth "
         "exits 3 with C24 (a write through the host) and C26 NOT RUN, as on the start commit"
     )
 

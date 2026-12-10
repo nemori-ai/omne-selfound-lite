@@ -12,7 +12,8 @@
 
 use engram_contract::ErrorCode;
 use engram_kernel::{
-    ByteSpan, Citation, Derivation, Envelope, RangeUnit, SourceRange, Target, canonical_request,
+    ByteSpan, Citation, Derivation, Envelope, FieldDecl, FieldType, RangeUnit, SourceRange, Target,
+    TypeDecl, TypeKind, canonical_request,
 };
 use sha2::{Digest as _, Sha256};
 
@@ -35,8 +36,9 @@ mod types {
 
 pub use types::{
     AttributionRecord, CanonicalEnvelope, LogRecord, RecordV1, RecordedCitation,
-    RecordedDerivation, RecordedEffect, RecordedRange, RecordedSpan, RecordedTarget, RecordedUnit,
-    RecordedValue,
+    RecordedDerivation, RecordedEffect, RecordedField, RecordedFieldType, RecordedRange,
+    RecordedReceipt, RecordedSettled, RecordedSpan, RecordedTarget, RecordedType, RecordedTypeKind,
+    RecordedUnit, RecordedValue,
 };
 
 impl From<ByteSpan> for RecordedSpan {
@@ -166,7 +168,92 @@ pub fn upcast(old: RecordV1) -> LogRecord {
             .collect(),
         attribution: old.attribution,
         effects: old.effects,
-        receipt: old.receipt,
+        receipt: RecordedReceipt {
+            position: old.receipt.position,
+            operation_id: old.receipt.operation_id,
+            settled: vec![RecordedSettled::Item {
+                item_id: old.receipt.item_id,
+                version: old.receipt.version,
+            }],
+            warnings: old.receipt.warnings,
+        },
+    }
+}
+
+impl RecordedReceipt {
+    /// The receipt of a batch that settled on one item.
+    pub fn item(
+        position: engram_contract::Position,
+        operation_id: Option<engram_contract::OperationId>,
+        item_id: engram_contract::ItemId,
+        version: engram_contract::Version,
+    ) -> Self {
+        Self {
+            position,
+            operation_id,
+            settled: vec![RecordedSettled::Item { item_id, version }],
+            warnings: Vec::new(),
+        }
+    }
+}
+
+/// A declared type as a record and current state keep it.
+pub fn recorded_type(decl: &TypeDecl) -> RecordedType {
+    RecordedType {
+        number: decl.number,
+        kind: match decl.kind {
+            TypeKind::Node => RecordedTypeKind::Node,
+            TypeKind::Edge => RecordedTypeKind::Edge,
+        },
+        name: decl.name.clone(),
+        fields: decl
+            .fields
+            .iter()
+            .map(|field| RecordedField {
+                number: field.number,
+                name: field.name.clone(),
+                value: match field.value {
+                    FieldType::Text => RecordedFieldType::Text,
+                    FieldType::Integer => RecordedFieldType::Integer,
+                    FieldType::Number => RecordedFieldType::Number,
+                    FieldType::Boolean => RecordedFieldType::Boolean,
+                    FieldType::Time => RecordedFieldType::Time,
+                },
+                required: field.required,
+            })
+            .collect(),
+        from: decl.from.clone(),
+        to: decl.to.clone(),
+    }
+}
+
+/// A kept type as the kernel judges against it.
+pub fn kernel_type(kept: &RecordedType) -> TypeDecl {
+    TypeDecl {
+        number: kept.number,
+        kind: match kept.kind {
+            RecordedTypeKind::Node => TypeKind::Node,
+            RecordedTypeKind::Edge => TypeKind::Edge,
+        },
+        name: kept.name.clone(),
+        fields: kept
+            .fields
+            .iter()
+            .map(|field| FieldDecl {
+                number: field.number,
+                name: field.name.clone(),
+                value: match field.value {
+                    RecordedFieldType::Text => FieldType::Text,
+                    RecordedFieldType::Integer => FieldType::Integer,
+                    RecordedFieldType::Number => FieldType::Number,
+                    RecordedFieldType::Boolean => FieldType::Boolean,
+                    RecordedFieldType::Time => FieldType::Time,
+                },
+                required: field.required,
+            })
+            .collect(),
+        from: kept.from.clone(),
+        to: kept.to.clone(),
     }
 }
 
@@ -181,6 +268,7 @@ pub fn canonical_batch(envelopes: &[Envelope]) -> Vec<CanonicalEnvelope> {
                     item_id: item_id.clone(),
                     path: path.clone(),
                 },
+                Target::Type { name } => RecordedTarget::Type { name: name.clone() },
             },
             payload: envelope.payload.clone(),
             based_on: envelope.based_on.clone(),

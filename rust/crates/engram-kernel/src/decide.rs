@@ -18,11 +18,12 @@ use std::num::NonZeroU64;
 
 use engram_contract::{ErrorCode, ItemId, Path, Version};
 
-use crate::kinds;
+use crate::kinds::{self, Kind, Read};
+use crate::schema::{Change, declare};
 use crate::{
     ActiveModel, AtomicOp, Batch, ByteSpan, Citation, CitationClaim, Derivation, DerivationClaim,
-    ItemValue, ItemView, MutationKind, Need, Node, NodeValue, Payload, RangeUnit, Resolved,
-    Settled, SourceRange, Step, Supplied, Verdict, Violation,
+    ItemValue, ItemView, MutationKind, Need, Node, NodeValue, Payload, RangeUnit, Resolved, Schema,
+    Settled, SourceRange, Step, Supplied, TypeDecl, TypeStanding, Verdict, Violation,
 };
 
 /// Open a decision session over a batch.
@@ -30,8 +31,11 @@ pub fn start(model: &ActiveModel, batch: &Batch) -> Session {
     begin(model, batch.envelopes.iter().map(kinds::resolve).collect())
 }
 
+/// An envelope as its kind read it, with the entry that judges it.
+type Readable = (&'static Kind, Read);
+
 /// A session over envelopes already read, or already refused.
-fn begin(model: &ActiveModel, envelopes: Vec<Result<Resolved, Violation>>) -> Session {
+fn begin(model: &ActiveModel, envelopes: Vec<Result<Readable, Violation>>) -> Session {
     Session {
         model: model.clone(),
         envelopes,
@@ -39,8 +43,10 @@ fn begin(model: &ActiveModel, envelopes: Vec<Result<Resolved, Violation>>) -> Se
         awaiting: None,
         views: BTreeMap::new(),
         cited: BTreeMap::new(),
+        schema: None,
         effects: Vec::new(),
         settled: Vec::new(),
+        declared: Vec::new(),
         violations: Vec::new(),
     }
 }
@@ -49,7 +55,7 @@ fn begin(model: &ActiveModel, envelopes: Vec<Result<Resolved, Violation>>) -> Se
 pub struct Session {
     model: ActiveModel,
     /// Each envelope as its kind read it, or the reason it does not read.
-    envelopes: Vec<Result<Resolved, Violation>>,
+    envelopes: Vec<Result<Readable, Violation>>,
     /// Next envelope that still needs a decision.
     index: usize,
     /// What the host has been asked for, if anything.
@@ -59,8 +65,12 @@ pub struct Session {
     /// The committed value of each cited (item, version); `None` is no
     /// value. Written only from the host's answers.
     cited: BTreeMap<(ItemId, u64), Option<ItemView>>,
+    /// The domain's types: the host's answer first, then what this batch's
+    /// own declarations made of it.
+    schema: Option<Schema>,
     effects: Vec<AtomicOp>,
     settled: Vec<Settled>,
+    declared: Vec<TypeStanding>,
     violations: Vec<Violation>,
 }
 
@@ -75,6 +85,14 @@ pub(crate) enum Settles {
     },
     /// The requested state already holds.
     Unchanged { item_id: ItemId, version: Version },
+    /// A type as a declaration leaves it, with the counters after it.
+    Declared {
+        decl: TypeDecl,
+        next_type: u64,
+        next_field: u64,
+    },
+    /// A declaration that found everything it asks for already standing.
+    Standing(TypeDecl),
 }
 
 /// What the session waits on the host for.
@@ -82,6 +100,7 @@ pub(crate) enum Settles {
 pub(crate) enum Wanted {
     Path(Path),
     Version(ItemId, Version),
+    Schema,
 }
 
 impl Wanted {
@@ -94,6 +113,9 @@ impl Wanted {
             Self::Version(item_id, version) => Need::ItemVersion {
                 item_id: item_id.clone(),
                 version: version.clone(),
+            },
+            Self::Schema => Need::Schema {
+                domain: domain.to_owned(),
             },
         }
     }
@@ -116,9 +138,15 @@ impl Session {
                     self.cited.insert((item_id, version.get()), view);
                     None
                 }
-                (Supplied::Missing, _) => Some((
+                (Supplied::Schema(schema), Wanted::Schema) => {
+                    self.schema = Some(schema);
+                    None
+                }
+                (Supplied::Missing, _)
+                | (Supplied::Item(_), Wanted::Schema)
+                | (Supplied::Schema(_), Wanted::Path(_) | Wanted::Version(..)) => Some((
                     ErrorCode::Internal,
-                    "the host could not supply the current item".to_owned(),
+                    "the host could not supply what this write depends on".to_owned(),
                 )),
                 (Supplied::Unreadable(reason), _) => Some((
                     ErrorCode::Maintenance,
@@ -127,13 +155,15 @@ impl Session {
             };
             if let Some((code, message)) = refusal {
                 let path = match &self.envelopes[self.index] {
-                    Ok(envelope) => envelope.path.clone(),
+                    Ok((_, Read::Item(envelope))) => Some(envelope.path.clone()),
+                    Ok((_, Read::Type(_))) => None,
                     Err(refused) => refused.path.clone(),
                 };
                 self.violations.push(Violation {
                     code,
                     path,
                     message,
+                    details: Vec::new(),
                 });
                 self.index += 1;
             }
@@ -144,7 +174,7 @@ impl Session {
     fn advance(&mut self) -> Step {
         while self.index < self.envelopes.len() {
             let attempt = match &self.envelopes[self.index] {
-                Ok(envelope) => self.attempt(envelope),
+                Ok((kind, read)) => (kind.attempt)(self, read),
                 Err(refused) => Ok(Err(refused.clone())),
             };
             match attempt {
@@ -163,6 +193,7 @@ impl Session {
                 effects: std::mem::take(&mut self.effects),
                 warnings: Vec::new(),
                 settled: std::mem::take(&mut self.settled),
+                declared: std::mem::take(&mut self.declared),
             })
         } else {
             Step::Done(Verdict::Reject {
@@ -223,18 +254,6 @@ impl Session {
         Ok(Ok(()))
     }
 
-    /// Judge one envelope by the function its kind is registered with.
-    fn attempt(&self, envelope: &Resolved) -> Attempt {
-        match kinds::of(envelope.kind) {
-            Some(entry) => (entry.attempt)(self, envelope),
-            None => Ok(Err(violation(
-                envelope,
-                ErrorCode::Internal,
-                "the kind has no entry in the registry",
-            ))),
-        }
-    }
-
     fn settle(&mut self, settles: Settles) {
         match settles {
             Settles::Put { node, vacates } => {
@@ -274,12 +293,85 @@ impl Session {
             Settles::Unchanged { item_id, version } => {
                 self.settled.push(Settled { item_id, version });
             }
+            Settles::Declared {
+                decl,
+                next_type,
+                next_field,
+            } => {
+                let schema = self.schema.get_or_insert_with(Schema::empty);
+                schema.version += 1;
+                schema.next_type = next_type;
+                schema.next_field = next_field;
+                schema.types.retain(|known| known.name != decl.name);
+                schema.types.push(decl.clone());
+                let schema_version = schema.version;
+                self.declared.push(TypeStanding {
+                    decl: decl.clone(),
+                    schema_version,
+                });
+                self.effects.push(AtomicOp::PutType {
+                    decl,
+                    schema_version,
+                    next_type,
+                    next_field,
+                });
+            }
+            Settles::Standing(decl) => {
+                let schema_version = self.schema.as_ref().map_or(0, |schema| schema.version);
+                self.declared.push(TypeStanding {
+                    decl,
+                    schema_version,
+                });
+            }
         }
     }
 }
 
+/// Declare a type, or relax one, against the schema as this batch has left
+/// it so far.
+pub(crate) fn declare_type(session: &Session, read: &Read) -> Attempt {
+    let Read::Type(asked) = read else {
+        return Ok(Err(misread()));
+    };
+    let Some(schema) = session.schema.as_ref() else {
+        return Err(Wanted::Schema);
+    };
+    Ok(match declare(schema, asked) {
+        Ok(Change::Unchanged(decl)) => Ok(Settles::Standing(decl)),
+        Ok(Change::Declared {
+            decl,
+            next_type,
+            next_field,
+        }) => Ok(Settles::Declared {
+            decl,
+            next_type,
+            next_field,
+        }),
+        Err(refused) => Err(Violation {
+            code: refused.code,
+            path: None,
+            message: refused.message,
+            details: refused.details,
+        }),
+    })
+}
+
+/// A kind was handed an envelope read as another kind's. The registry pairs
+/// each entry with its own reading, so this is a defect, not a request.
+fn misread() -> Violation {
+    Violation {
+        code: ErrorCode::Internal,
+        path: None,
+        message: "an envelope was read as another kind's".to_owned(),
+        details: Vec::new(),
+    }
+}
+
 /// Delete the item at the envelope's path, leaving its tombstone version.
-pub(crate) fn delete_item(session: &Session, envelope: &Resolved) -> Attempt {
+pub(crate) fn delete_item(session: &Session, read: &Read) -> Attempt {
+    let Read::Item(envelope) = read else {
+        return Ok(Err(misread()));
+    };
     let Some(view) = session.known(&envelope.path)? else {
         return Ok(Err(violation(
             envelope,
@@ -297,7 +389,10 @@ pub(crate) fn delete_item(session: &Session, envelope: &Resolved) -> Attempt {
 }
 
 /// Give the item at the envelope's path another path.
-pub(crate) fn move_item(session: &Session, envelope: &Resolved) -> Attempt {
+pub(crate) fn move_item(session: &Session, read: &Read) -> Attempt {
+    let Read::Item(envelope) = read else {
+        return Ok(Err(misread()));
+    };
     let Payload::Move { to } = &envelope.payload else {
         return Ok(Err(mismatch(envelope)));
     };
@@ -341,7 +436,10 @@ pub(crate) fn move_item(session: &Session, envelope: &Resolved) -> Attempt {
 
 /// Write the value the envelope carries at its path: a text, an addition to
 /// a text, or media.
-pub(crate) fn put_value(session: &Session, envelope: &Resolved) -> Attempt {
+pub(crate) fn put_value(session: &Session, read: &Read) -> Attempt {
+    let Read::Item(envelope) = read else {
+        return Ok(Err(misread()));
+    };
     let current = session.known(&envelope.path)?;
     let node = match decide_one(&session.model, envelope, current.cloned()) {
         Ok(node) => node,
@@ -512,8 +610,9 @@ fn item_value(value: &NodeValue) -> ItemValue {
 fn violation(envelope: &Resolved, code: ErrorCode, message: impl Into<String>) -> Violation {
     Violation {
         code,
-        path: envelope.path.clone(),
+        path: Some(envelope.path.clone()),
         message: message.into(),
+        details: Vec::new(),
     }
 }
 
@@ -809,7 +908,11 @@ mod tests {
     }
 
     fn start(model: &ActiveModel, batch: &Batch) -> Session {
-        begin(model, batch.envelopes.iter().cloned().map(Ok).collect())
+        let read = |envelope: &Resolved| {
+            let kind = kinds::of(envelope.kind).unwrap();
+            Ok((kind, Read::Item(envelope.clone())))
+        };
+        begin(model, batch.envelopes.iter().map(read).collect())
     }
 
     fn case(envelopes: Vec<Resolved>) -> Batch {

@@ -15,7 +15,7 @@ use engram_contract::{
 };
 use engram_kernel::{
     ActiveModel, AtomicOp, Batch, ContentNeed, ItemValue, ItemView, Need, NodeValue, Step,
-    Supplied, Verdict, content_needs, start,
+    Supplied, TypeStanding, Verdict, content_needs, start,
 };
 
 use crate::fold::fold;
@@ -23,8 +23,8 @@ use crate::offset;
 use crate::ports::{ContentError, ContentStore, LogError, LogStore, StateError, StateView, Write};
 use crate::read::{ReadError, current_value, past_value, value_in};
 use crate::record::{
-    AttributionRecord, LogRecord, RecordedDerivation, RecordedEffect, RecordedValue,
-    canonical_batch, fingerprint,
+    AttributionRecord, LogRecord, RecordedDerivation, RecordedEffect, RecordedReceipt,
+    RecordedSettled, RecordedValue, canonical_batch, fingerprint, recorded_type,
 };
 use crate::seal::read_opened;
 use crate::state::{self, Change, VersionRow};
@@ -53,14 +53,101 @@ pub(crate) struct Deciding<'a> {
     pub model: &'a ActiveModel,
 }
 
+/// What a write request comes to, whatever it writes. Each tool reads its
+/// own result off this one: an item write its receipt, a declaration the
+/// type it left standing.
+#[derive(Clone, Debug)]
+pub enum Answer {
+    /// Accepted and in the log.
+    Applied {
+        receipt: RecordedReceipt,
+    },
+    /// The same request under the same operation id, answered before.
+    Replayed {
+        receipt: RecordedReceipt,
+    },
+    /// Everything it asks for already stood; nothing was appended.
+    Unchanged {
+        settled: Vec<RecordedSettled>,
+        position: Position,
+    },
+    Rejected {
+        violations: Vec<WireViolation>,
+    },
+    Conflict {
+        code: ErrorCode,
+        message: String,
+        details: HashMap<String, String>,
+    },
+    NotServable {
+        code: ErrorCode,
+        message: String,
+    },
+}
+
+/// The item a write of one item settled on: the first envelope's.
+fn first_item(settled: &[RecordedSettled]) -> Option<(ItemId, Version)> {
+    settled.iter().find_map(|settled| match settled {
+        RecordedSettled::Item { item_id, version } => Some((item_id.clone(), version.clone())),
+        RecordedSettled::Type { .. } => None,
+    })
+}
+
+fn item_receipt(receipt: RecordedReceipt) -> Option<Receipt> {
+    let (item_id, version) = first_item(&receipt.settled)?;
+    Some(Receipt {
+        position: receipt.position,
+        operation_id: receipt.operation_id,
+        item_id,
+        version,
+        warnings: receipt.warnings,
+    })
+}
+
+/// The answer as the tools that write one item give it.
+impl From<Answer> for SubmitResult {
+    fn from(answer: Answer) -> Self {
+        let no_item = || Self::NotServable {
+            code: ErrorCode::Internal,
+            message: "the write settled no item".to_owned(),
+        };
+        match answer {
+            Answer::Applied { receipt } => {
+                item_receipt(receipt).map_or_else(no_item, |receipt| Self::Applied { receipt })
+            }
+            Answer::Replayed { receipt } => {
+                item_receipt(receipt).map_or_else(no_item, |receipt| Self::Replayed { receipt })
+            }
+            Answer::Unchanged { settled, position } => {
+                first_item(&settled).map_or_else(no_item, |(item_id, version)| Self::Unchanged {
+                    item_id,
+                    version,
+                    position,
+                })
+            }
+            Answer::Rejected { violations } => Self::Rejected { violations },
+            Answer::Conflict {
+                code,
+                message,
+                details,
+            } => Self::Conflict {
+                code,
+                message,
+                details,
+            },
+            Answer::NotServable { code, message } => Self::NotServable { code, message },
+        }
+    }
+}
+
 /// What became of one batch before anything is written.
 pub(crate) enum Settled {
     /// Answered from what is durable already: it stands whatever becomes of
     /// the group.
-    Answered(SubmitResult),
+    Answered(Answer),
     /// Decided against a state that includes the group's earlier writes: it
     /// is true only once those have landed.
-    Decided(SubmitResult),
+    Decided(Answer),
     /// Accepted with effects, ready to commit.
     Accepted(Accepted),
 }
@@ -87,7 +174,7 @@ impl Deciding<'_> {
         let request = match fingerprint(&batch.envelopes) {
             Ok(request) => request,
             Err(unreadable) => {
-                return Settled::Answered(SubmitResult::Rejected {
+                return Settled::Answered(Answer::Rejected {
                     violations: vec![on_the_wire(unreadable)],
                 });
             }
@@ -104,50 +191,66 @@ impl Deciding<'_> {
             }
         }
         if let Some(violation) = self.verify_content(batch).await {
-            return Settled::Answered(SubmitResult::Rejected {
+            return Settled::Answered(Answer::Rejected {
                 violations: vec![violation],
             });
         }
 
         let (effects, settled) = match self.decide(batch, state, pending).await {
             Verdict::Accept {
-                effects, settled, ..
-            } => (effects, settled),
+                effects,
+                settled,
+                declared,
+                ..
+            } => (effects, came_to(settled, declared)),
             Verdict::Reject { violations } => {
-                return Settled::Decided(SubmitResult::Rejected {
+                return Settled::Decided(Answer::Rejected {
                     violations: violations.into_iter().map(on_the_wire).collect(),
                 });
             }
         };
-        // The receipt names the item the batch's first envelope settled on.
-        let Some(first) = settled.into_iter().next() else {
-            return Settled::Answered(SubmitResult::NotServable {
+        if settled.is_empty() {
+            return Settled::Answered(Answer::NotServable {
                 code: ErrorCode::Internal,
                 message: "an accepted batch settled no envelope".to_owned(),
             });
-        };
+        }
         // Where the state this batch was decided against stands.
         let stands_at = state.watermark().0 + offset::wire(pending.len());
         if effects.is_empty() {
             // Already in the target state: no record, and the operation id
             // stays off the books.
-            return Settled::Decided(SubmitResult::Unchanged {
-                item_id: first.item_id,
-                version: first.version,
+            return Settled::Decided(Answer::Unchanged {
+                settled,
                 position: Position::from(stands_at),
             });
         }
-        let receipt = Receipt {
+        let receipt = RecordedReceipt {
             position: Position::from(stands_at + 1),
             operation_id: operation,
-            item_id: first.item_id,
-            version: first.version,
+            settled,
             warnings: Vec::new(),
         };
-        let record = record_of(self.model, request, batch, &effects, &receipt);
+        let schema_version = match state::schema_version(state).await {
+            Ok(version) => version,
+            Err(error) => {
+                return Settled::Answered(Answer::NotServable {
+                    code: ErrorCode::Maintenance,
+                    message: format!("cannot read the schema version: {error:?}"),
+                });
+            }
+        };
+        let record = record_of(
+            self.model,
+            schema_version,
+            request,
+            batch,
+            &effects,
+            &receipt,
+        );
         match fold(state, &record).await {
             Ok(writes) => Settled::Accepted(Accepted { record, writes }),
-            Err(error) => Settled::Answered(SubmitResult::NotServable {
+            Err(error) => Settled::Answered(Answer::NotServable {
                 code: ErrorCode::Internal,
                 message: format!("an accepted batch does not fold: {error:?}"),
             }),
@@ -173,6 +276,10 @@ impl Deciding<'_> {
                         Some(Need::ItemVersion { item_id, version }) => {
                             committed.at_version(item_id, version).await
                         }
+                        Some(Need::Schema { .. }) => match state::schema(state).await {
+                            Ok(schema) => Supplied::Schema(schema),
+                            Err(error) => Supplied::Unreadable(format!("{error:?}")),
+                        },
                         None => Supplied::Missing,
                     };
                     reply = session.step(supplied);
@@ -185,15 +292,11 @@ impl Deciding<'_> {
     /// What an operation id that is already in the log answers: the
     /// recorded receipt for the same request, a conflict for another. `None`
     /// when the log does not know the id.
-    async fn answered_before(
-        &self,
-        operation: &OperationId,
-        request: &str,
-    ) -> Option<SubmitResult> {
+    async fn answered_before(&self, operation: &OperationId, request: &str) -> Option<Answer> {
         match self.recorded(operation).await {
             Ok(Some(record)) => Some(same_or_conflict(operation, request, &record)),
             Ok(None) => None,
-            Err(error) => Some(SubmitResult::NotServable {
+            Err(error) => Some(Answer::NotServable {
                 code: ErrorCode::Maintenance,
                 message: format!("cannot read receipts: {error:?}"),
             }),
@@ -271,17 +374,18 @@ impl Deciding<'_> {
 /// issued before any warning could be known.
 fn record_of(
     model: &ActiveModel,
+    schema_version: u64,
     request: String,
     batch: &Batch,
     effects: &[AtomicOp],
-    receipt: &Receipt,
+    receipt: &RecordedReceipt,
 ) -> LogRecord {
     LogRecord {
         position: receipt.position.0,
         operation_id: receipt.operation_id.clone(),
         fingerprint: request,
         domain: model.domain.clone(),
-        schema_version: 0,
+        schema_version,
         batch: canonical_batch(&batch.envelopes),
         attribution: batch
             .envelopes
@@ -298,9 +402,34 @@ fn record_of(
     }
 }
 
+/// What each envelope of an accepted batch came to, items first.
+fn came_to(
+    settled: Vec<engram_kernel::Settled>,
+    declared: Vec<TypeStanding>,
+) -> Vec<RecordedSettled> {
+    settled
+        .into_iter()
+        .map(|settled| RecordedSettled::Item {
+            item_id: settled.item_id,
+            version: settled.version,
+        })
+        .chain(declared.into_iter().map(|standing| RecordedSettled::Type {
+            type_: recorded_type(&standing.decl),
+            name: standing.decl.name,
+            schema_version: standing.schema_version,
+        }))
+        .collect()
+}
+
 /// A kernel violation in the shape a caller receives.
 fn on_the_wire(violation: engram_kernel::Violation) -> WireViolation {
-    violation_at(&violation.path, violation.code, violation.message)
+    WireViolation {
+        code: violation.code,
+        message: violation.message,
+        path: violation.path,
+        element: None,
+        details: violation.details.into_iter().collect(),
+    }
 }
 
 fn io_violation(envelope: &engram_kernel::Envelope, error: &ContentError) -> WireViolation {
@@ -312,27 +441,31 @@ fn io_violation(envelope: &engram_kernel::Envelope, error: &ContentError) -> Wir
 }
 
 /// A violation about the item at one path, with nothing more to say.
-fn violation_at(path: &engram_contract::Path, code: ErrorCode, message: String) -> WireViolation {
+fn violation_at(
+    path: Option<&engram_contract::Path>,
+    code: ErrorCode,
+    message: String,
+) -> WireViolation {
     WireViolation {
         code,
         message,
-        path: Some(path.clone()),
+        path: path.cloned(),
         element: None,
-        details: std::collections::HashMap::new(),
+        details: HashMap::new(),
     }
 }
 
 /// The answer to an operation id that `record` already carries: its receipt
 /// when the request is the same one, a conflict when it is another.
-fn same_or_conflict(operation: &OperationId, request: &str, record: &LogRecord) -> SubmitResult {
+fn same_or_conflict(operation: &OperationId, request: &str, record: &LogRecord) -> Answer {
     if record.fingerprint == request {
-        return SubmitResult::Replayed {
+        return Answer::Replayed {
             receipt: record.receipt.clone(),
         };
     }
     let mut details = HashMap::new();
     details.insert("operation_id".to_owned(), operation.to_string());
-    SubmitResult::Conflict {
+    Answer::Conflict {
         code: ErrorCode::InvalidRequest,
         message: "the operation id already names another request".to_owned(),
         details,
@@ -460,6 +593,17 @@ fn kernel_value(value: &RecordedValue) -> Option<ItemValue> {
 
 fn recorded_effect(effect: &AtomicOp) -> RecordedEffect {
     match effect {
+        AtomicOp::PutType {
+            decl,
+            schema_version,
+            next_type,
+            next_field,
+        } => RecordedEffect::PutType {
+            type_: recorded_type(decl),
+            schema_version: *schema_version,
+            next_type: *next_type,
+            next_field: *next_field,
+        },
         AtomicOp::DeleteNode {
             item_id,
             path,

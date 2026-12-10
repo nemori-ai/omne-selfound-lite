@@ -472,5 +472,5 @@ fn an_unanswered_need_refuses_its_envelope_and_the_session_goes_on() {
     let violations = refused(verdict);
     assert_eq!(violations.len(), 1);
     assert_eq!(violations[0].code, ErrorCode::Internal);
-    assert_eq!(violations[0].path, path("a.md"));
+    assert_eq!(violations[0].path, Some(path("a.md")));
 }

@@ -35,7 +35,15 @@ const RECORD_FILE: &str = "record.schema.json";
 
 /// Wire types a record names. The record module uses the wire crate's own
 /// instead of rendering a second copy.
-const SHARED_WITH_WIRE: [&str; 5] = ["ItemId", "OperationId", "Path", "Receipt", "Version"];
+const SHARED_WITH_WIRE: [&str; 7] = [
+    "ItemId",
+    "OperationId",
+    "Path",
+    "Position",
+    "Receipt",
+    "Version",
+    "Warning",
+];
 
 /// Derives the data plane needs on record types beyond the generator's own.
 const RECORD_DERIVES: [(&str, &[&str]); 5] = [

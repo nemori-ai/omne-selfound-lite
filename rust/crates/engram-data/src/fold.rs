@@ -78,6 +78,25 @@ pub async fn fold(view: &dyn StateView, record: &LogRecord) -> Result<Vec<Write>
                 path,
                 version,
             } => delete(&overlay, &row, item_id, path, version).await?,
+            RecordedEffect::PutType {
+                type_,
+                schema_version,
+                next_type,
+                next_field,
+            } => vec![
+                Write::Put(
+                    keys::type_named(DEFAULT_DOMAIN, &type_.name),
+                    state::encode(type_),
+                ),
+                Write::Put(
+                    keys::schema(DEFAULT_DOMAIN),
+                    state::encode(&state::SchemaMark {
+                        version: *schema_version,
+                        next_type: *next_type,
+                        next_field: *next_field,
+                    }),
+                ),
+            ],
         };
         overlay.stage(&step);
         writes.extend(step);

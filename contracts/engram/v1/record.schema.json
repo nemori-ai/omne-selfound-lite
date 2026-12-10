@@ -25,7 +25,7 @@
           "type": "array",
           "items": { "$ref": "#/$defs/RecordedEffect" }
         },
-        "receipt": { "$ref": "common.schema.json#/$defs/Receipt" }
+        "receipt": { "$ref": "#/$defs/RecordedReceipt" }
       },
       "required": [
         "position",
@@ -63,8 +63,102 @@
             "item_id": { "$ref": "common.schema.json#/$defs/ItemId" }
           },
           "required": ["by", "path", "item_id"]
+        },
+        {
+          "type": "object",
+          "properties": {
+            "by": { "const": "type" },
+            "name": { "type": "string" }
+          },
+          "required": ["by", "name"]
         }
       ]
+    },
+    "RecordedSettled": {
+      "description": "What one envelope of an accepted batch came to: an item at the version it now has, or a type as it stands, at the schema version it stands at. An envelope that found its request already standing is settled too, at the version that stood.",
+      "oneOf": [
+        {
+          "type": "object",
+          "properties": {
+            "as": { "const": "item" },
+            "item_id": { "$ref": "common.schema.json#/$defs/ItemId" },
+            "version": { "$ref": "common.schema.json#/$defs/Version" }
+          },
+          "required": ["as", "item_id", "version"]
+        },
+        {
+          "type": "object",
+          "properties": {
+            "as": { "const": "type" },
+            "name": { "type": "string" },
+            "schema_version": { "type": "integer", "minimum": 0 },
+            "type": { "$ref": "#/$defs/RecordedType" }
+          },
+          "required": ["as", "name", "schema_version", "type"]
+        }
+      ]
+    },
+    "RecordedReceipt": {
+      "description": "What an accepted batch returned: where it sits in the log, the operation id it was asked under, and what each of its envelopes came to, in the order asked. Each tool's own receipt is read off this one.",
+      "type": "object",
+      "properties": {
+        "position": { "$ref": "common.schema.json#/$defs/Position" },
+        "operation_id": {
+          "oneOf": [{ "$ref": "common.schema.json#/$defs/OperationId" }, { "type": "null" }]
+        },
+        "settled": {
+          "type": "array",
+          "items": { "$ref": "#/$defs/RecordedSettled" }
+        },
+        "warnings": {
+          "type": "array",
+          "items": { "$ref": "common.schema.json#/$defs/Warning" }
+        }
+      },
+      "required": ["position", "operation_id", "settled", "warnings"]
+    },
+    "RecordedFieldType": {
+      "description": "The value type of a declared field.",
+      "type": "string",
+      "enum": ["text", "integer", "number", "boolean", "time"]
+    },
+    "RecordedField": {
+      "description": "One field of a declared type, under the number it was given.",
+      "type": "object",
+      "properties": {
+        "number": { "type": "integer", "minimum": 0 },
+        "name": { "type": "string" },
+        "value": { "$ref": "#/$defs/RecordedFieldType" },
+        "required": { "type": "boolean" }
+      },
+      "required": ["number", "name", "value", "required"]
+    },
+    "RecordedTypeKind": {
+      "description": "Whether a declared type is a node type or an edge type.",
+      "type": "string",
+      "enum": ["node", "edge"]
+    },
+    "RecordedType": {
+      "description": "A declared type as it stands: its number, kind, name and fields, and for an edge type the numbers of the node types its ends may have.",
+      "type": "object",
+      "properties": {
+        "number": { "type": "integer", "minimum": 0 },
+        "kind": { "$ref": "#/$defs/RecordedTypeKind" },
+        "name": { "type": "string" },
+        "fields": {
+          "type": "array",
+          "items": { "$ref": "#/$defs/RecordedField" }
+        },
+        "from": {
+          "type": "array",
+          "items": { "type": "integer", "minimum": 0 }
+        },
+        "to": {
+          "type": "array",
+          "items": { "type": "integer", "minimum": 0 }
+        }
+      },
+      "required": ["number", "kind", "name", "fields", "from", "to"]
     },
     "RecordedSpan": {
       "description": "A closed byte interval.",
@@ -161,7 +255,7 @@
       ]
     },
     "RecordedEffect": {
-      "description": "One effect of an accepted batch. A put writes a whole item; a move is a put that gives an item another path. A delete leaves the item's tombstone version and names the path it had.",
+      "description": "One effect of an accepted batch. A put writes a whole item; a move is a put that gives an item another path. A delete leaves the item's tombstone version and names the path it had. A type put leaves a declared type as it stands, with the schema version and the counters after it.",
       "oneOf": [
         {
           "type": "object",
@@ -183,6 +277,17 @@
             "version": { "$ref": "common.schema.json#/$defs/Version" }
           },
           "required": ["op", "item_id", "path", "version"]
+        },
+        {
+          "type": "object",
+          "properties": {
+            "op": { "const": "put_type" },
+            "type": { "$ref": "#/$defs/RecordedType" },
+            "schema_version": { "type": "integer", "minimum": 0 },
+            "next_type": { "type": "integer", "minimum": 0 },
+            "next_field": { "type": "integer", "minimum": 0 }
+          },
+          "required": ["op", "type", "schema_version", "next_type", "next_field"]
         }
       ]
     },

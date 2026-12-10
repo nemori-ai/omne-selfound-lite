@@ -35,6 +35,8 @@ TOOLS = [
     "item_delete",
     "item_history",
     "item_lineage",
+    "type_define",
+    "type_list",
     "describe",
 ]
 

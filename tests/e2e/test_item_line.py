@@ -721,7 +721,9 @@ def test_the_tools_write_the_spelling_the_log_tests_assume(client, tmp_path):
     assert record["effects"] == [
         {"op": "delete_node", "item_id": receipt["item_id"], "path": "b.md", "version": 3}
     ]
-    assert record["receipt"]["version"] == 3
+    assert record["receipt"]["settled"] == [
+        {"as": "item", "item_id": receipt["item_id"], "version": 3}
+    ]
 
 
 @pytest.mark.data_files

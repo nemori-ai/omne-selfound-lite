@@ -14,15 +14,18 @@ use engram_contract::{
     ItemHistoryRequest, ItemId, ItemLineageRequest, ItemListRequest, ItemMoveRequest,
     MediaPutRequest, MediaRangeRequest, MediaStatRequest, SearchRequest, SearchRequestMatch,
     SearchRequestMode, ServiceInfo, ServiceLimits, TOOL_SCHEMAS, TextAppendRequest, TextPutRequest,
-    TextReadRequest, ToolSummary,
+    TextReadRequest, ToolSummary, TypeDefineRequest, TypeDefineResult, TypeListRequest,
+    TypeReceipt,
 };
 use engram_data::composition::Plan;
 use engram_data::describe::{Wiring, describe};
+use engram_data::graph::{list_types, type_as_it_stands};
 use engram_data::lineage::item_lineage;
 use engram_data::ports::UploadLimits;
+use engram_data::record::{RecordedSettled, RecordedType};
 use engram_data::{
-    Address, KeywordRequest, LiteralQuery, LogStore, Projector, ReadError, Source, StateStore,
-    StateView, Writer, list_items, list_versions, read_media_range, read_text_range,
+    Address, Answer, KeywordRequest, LiteralQuery, LogStore, Projector, ReadError, Source,
+    StateStore, StateView, Writer, list_items, list_versions, read_media_range, read_text_range,
     search_keyword, search_literal, stat_media,
 };
 use engram_kernel::{Attribution, Batch, Envelope, Target};
@@ -103,8 +106,8 @@ impl Runtime {
 /// that was stored and is the same for every tenant.
 pub const INSTRUCTIONS: &str = include_str!("../../../../contracts/engram/v1/instructions.md");
 
-/// The thirteen agent tools the contract declares.
-const EXPOSED_TOOLS: [&str; 13] = [
+/// The agent tools the contract declares, in its order.
+const EXPOSED_TOOLS: [&str; 15] = [
     "text_write",
     "text_append",
     "text_read",
@@ -117,6 +120,8 @@ const EXPOSED_TOOLS: [&str; 13] = [
     "item_delete",
     "item_history",
     "item_lineage",
+    "type_define",
+    "type_list",
     "describe",
 ];
 
@@ -208,17 +213,19 @@ impl EngramMcp {
         arguments: Value,
     ) -> Result<Value, BoundaryError> {
         let verb = match tool {
-            "text_write" | "text_append" | "media_write" | "item_move" | "item_delete" => {
-                Verb::Write
-            }
+            "text_write" | "text_append" | "media_write" | "item_move" | "item_delete"
+            | "type_define" => Verb::Write,
             "text_read" | "item_list" | "media_stat" | "media_read" | "search" | "item_history"
-            | "item_lineage" | "describe" => Verb::Read,
+            | "item_lineage" | "type_list" | "describe" => Verb::Read,
             other => return Err(unknown_tool(other)),
         };
         authorize(principal, verb)?;
         let tenant = principal.tenant.clone();
         let runtime = self.runtime.tenant(&tenant).ok_or(BoundaryError::NoGrant)?;
         match verb {
+            Verb::Write if tool == "type_define" => {
+                declare_type(&runtime, principal, arguments).await
+            }
             Verb::Write => {
                 let write = write_of(tool, arguments)?;
                 commit_one(&runtime, &principal.subject, tool, write).await
@@ -307,6 +314,10 @@ impl EngramMcp {
                     )
                     .await,
                 )
+            }
+            "type_list" => {
+                let request: TypeListRequest = parse(arguments)?;
+                answered(list_types(view, request.at_least.as_ref()).await)
             }
             "item_lineage" => {
                 let request: ItemLineageRequest = parse(arguments)?;
@@ -659,6 +670,111 @@ async fn commit_one(
         )
         .await;
     Ok(to_value(&result))
+}
+
+/// Declare a type: one envelope that targets the type by name and carries
+/// the declaration as data. The answer names the type the declaration left
+/// standing; how it reads now is taken from current state.
+async fn declare_type(
+    runtime: &TenantRuntime,
+    principal: &Principal,
+    arguments: Value,
+) -> Result<Value, BoundaryError> {
+    let request: TypeDefineRequest = parse(arguments)?;
+    let envelope = Envelope {
+        kind: "type_declare".to_owned(),
+        target: Target::Type {
+            name: request.name.to_string(),
+        },
+        payload: json!({
+            "form": "type",
+            "kind": request.kind,
+            "fields": request.fields,
+            "from": request.from,
+            "to": request.to,
+        }),
+        based_on: None,
+        attribution: attribution(&principal.subject, "type_define"),
+    };
+    let answer = runtime
+        .writer
+        .settle(
+            request.operation_id,
+            &Batch {
+                envelopes: vec![envelope],
+            },
+        )
+        .await;
+    let view = open_view(runtime, &principal.tenant).await?;
+    let result = type_result(view.as_ref(), answer)
+        .await
+        .map_err(|error| BoundaryError::Named(error.code, error.message))?;
+    Ok(to_value(&result))
+}
+
+/// A declaration's answer in the shape `type_define` gives.
+async fn type_result(view: &dyn StateView, answer: Answer) -> Result<TypeDefineResult, ReadError> {
+    fn standing(settled: &[RecordedSettled]) -> Result<(&RecordedType, u64), ReadError> {
+        settled
+            .iter()
+            .find_map(|settled| match settled {
+                RecordedSettled::Type {
+                    type_,
+                    schema_version,
+                    ..
+                } => Some((type_, *schema_version)),
+                RecordedSettled::Item { .. } => None,
+            })
+            .ok_or_else(|| ReadError {
+                code: ErrorCode::Internal,
+                message: "the declaration settled no type".to_owned(),
+            })
+    }
+    Ok(match answer {
+        Answer::Applied { receipt } => {
+            let (kept, schema_version) = standing(&receipt.settled)?;
+            TypeDefineResult::Applied {
+                receipt: TypeReceipt {
+                    type_: type_as_it_stands(view, kept).await?,
+                    schema_version,
+                    position: receipt.position,
+                    operation_id: receipt.operation_id,
+                    warnings: receipt.warnings,
+                },
+            }
+        }
+        Answer::Replayed { receipt } => {
+            let (kept, schema_version) = standing(&receipt.settled)?;
+            TypeDefineResult::Replayed {
+                receipt: TypeReceipt {
+                    type_: type_as_it_stands(view, kept).await?,
+                    schema_version,
+                    position: receipt.position,
+                    operation_id: receipt.operation_id,
+                    warnings: receipt.warnings,
+                },
+            }
+        }
+        Answer::Unchanged { settled, position } => {
+            let (kept, schema_version) = standing(&settled)?;
+            TypeDefineResult::Unchanged {
+                type_: type_as_it_stands(view, kept).await?,
+                schema_version,
+                position,
+            }
+        }
+        Answer::Rejected { violations } => TypeDefineResult::Rejected { violations },
+        Answer::Conflict {
+            code,
+            message,
+            details,
+        } => TypeDefineResult::Conflict {
+            code,
+            message,
+            details,
+        },
+        Answer::NotServable { code, message } => TypeDefineResult::NotServable { code, message },
+    })
 }
 
 fn attribution(subject: &str, tool: &str) -> Attribution {

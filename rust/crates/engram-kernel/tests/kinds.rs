@@ -69,8 +69,8 @@ fn refused(envelope: Envelope) -> (ErrorCode, String) {
             assert_eq!(violations.len(), 1, "one envelope, one violation");
             let violation = violations.remove(0);
             assert_eq!(
-                String::from(violation.path),
-                "notes/a.md",
+                violation.path.map(String::from).as_deref(),
+                Some("notes/a.md"),
                 "the violation names the envelope's path"
             );
             (violation.code, violation.message)
@@ -80,7 +80,7 @@ fn refused(envelope: Envelope) -> (ErrorCode, String) {
 }
 
 #[test]
-fn the_registry_holds_the_five_text_and_media_kinds() {
+fn the_registry_holds_the_text_and_media_kinds_and_type_declarations() {
     assert_eq!(
         kind_names().collect::<Vec<_>>(),
         [
@@ -88,7 +88,8 @@ fn the_registry_holds_the_five_text_and_media_kinds() {
             "text_append",
             "media_put",
             "item_move",
-            "item_delete"
+            "item_delete",
+            "type_declare"
         ]
     );
 }

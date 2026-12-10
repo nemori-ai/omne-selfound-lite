@@ -14,21 +14,31 @@
 use engram_contract::{Digest, ErrorCode, ItemId, Path, Version};
 use serde::{Deserialize, Serialize};
 
-use crate::decide::{Attempt, Session, delete_item, move_item, put_value};
+use crate::decide::{Attempt, Session, declare_type, delete_item, move_item, put_value};
+use crate::schema::Declaration;
 use crate::{
-    ByteSpan, CitationClaim, DerivationClaim, Envelope, MutationKind, Payload, RangeUnit, Resolved,
-    SourceRange, Target, Violation,
+    ByteSpan, CitationClaim, DerivationClaim, Envelope, FieldType, MutationKind, Payload,
+    RangeUnit, Resolved, SourceRange, Target, TypeKind, Violation,
 };
 
 /// One registered kind: its name on the wire and in the log, and the
 /// function that judges an envelope of it.
+#[derive(Debug)]
 pub(crate) struct Kind {
     pub name: &'static str,
     pub id: MutationKind,
-    pub attempt: fn(&Session, &Resolved) -> Attempt,
+    pub attempt: fn(&Session, &Read) -> Attempt,
 }
 
-pub(crate) static KINDS: [Kind; 5] = [
+/// An envelope whose kind was found and whose payload was read as that
+/// kind's: a write to the item at a path, or a declaration of a type.
+#[derive(Clone, Debug)]
+pub(crate) enum Read {
+    Item(Resolved),
+    Type(Declaration),
+}
+
+pub(crate) static KINDS: [Kind; 6] = [
     Kind {
         name: "text_put",
         id: MutationKind::TextPut,
@@ -54,9 +64,15 @@ pub(crate) static KINDS: [Kind; 5] = [
         id: MutationKind::ItemDelete,
         attempt: delete_item,
     },
+    Kind {
+        name: "type_declare",
+        id: MutationKind::TypeDeclare,
+        attempt: declare_type,
+    },
 ];
 
 /// The registered entry of a kind.
+#[cfg(test)]
 pub(crate) fn of(kind: MutationKind) -> Option<&'static Kind> {
     KINDS.iter().find(|entry| entry.id == kind)
 }
@@ -91,6 +107,41 @@ enum Form {
         to: Path,
     },
     Delete,
+    Type {
+        kind: Kindness,
+        #[serde(default)]
+        fields: Vec<FieldForm>,
+        #[serde(default)]
+        from: Vec<String>,
+        #[serde(default)]
+        to: Vec<String>,
+    },
+}
+
+#[derive(Clone, Copy, Debug, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+enum Kindness {
+    Node,
+    Edge,
+}
+
+#[derive(Debug, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct FieldForm {
+    name: String,
+    value: ValueForm,
+    #[serde(default)]
+    required: bool,
+}
+
+#[derive(Clone, Copy, Debug, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+enum ValueForm {
+    Text,
+    Integer,
+    Number,
+    Boolean,
+    Time,
 }
 
 #[derive(Debug, Serialize, Deserialize)]
@@ -143,6 +194,15 @@ struct Request<'a> {
     based_on: &'a Option<Version>,
 }
 
+/// A declaration as its fingerprint spells it.
+#[derive(Serialize)]
+struct TypeRequest<'a> {
+    kind: &'a str,
+    #[serde(rename = "type")]
+    name: &'a str,
+    payload: &'a Form,
+}
+
 /// Content an envelope depends on: bytes that must already be stored under
 /// this digest, at this size, for the write to be judged at all.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -154,8 +214,9 @@ pub struct ContentNeed {
 fn refusal(envelope: &Envelope, message: String) -> Violation {
     Violation {
         code: ErrorCode::InvalidRequest,
-        path: envelope.path().clone(),
+        path: envelope.path().cloned(),
         message,
+        details: Vec::new(),
     }
 }
 
@@ -179,75 +240,133 @@ fn read(envelope: &Envelope) -> Result<(&'static Kind, Form), Violation> {
         )
     })?;
     let fits = matches!(
-        (entry.id, &form),
-        (MutationKind::TextPut, Form::Text { .. })
-            | (MutationKind::TextAppend, Form::TextAppend { .. })
-            | (MutationKind::MediaPut, Form::Media { .. })
-            | (MutationKind::ItemMove, Form::Move { .. })
-            | (MutationKind::ItemDelete, Form::Delete)
+        (entry.id, &form, &envelope.target),
+        (
+            MutationKind::TextPut,
+            Form::Text { .. },
+            Target::Path { .. }
+        ) | (
+            MutationKind::TextAppend,
+            Form::TextAppend { .. },
+            Target::Path { .. }
+        ) | (
+            MutationKind::MediaPut,
+            Form::Media { .. },
+            Target::Path { .. }
+        ) | (
+            MutationKind::ItemMove,
+            Form::Move { .. },
+            Target::Path { .. }
+        ) | (MutationKind::ItemDelete, Form::Delete, Target::Path { .. })
+            | (
+                MutationKind::TypeDeclare,
+                Form::Type { .. },
+                Target::Type { .. }
+            )
     );
     if !fits {
         return Err(refusal(
             envelope,
-            format!("the payload's form is not the one `{}` takes", entry.name),
+            format!(
+                "the payload's form or the target is not the one `{}` takes",
+                entry.name
+            ),
         ));
     }
     Ok((entry, form))
 }
 
-/// The envelope as the session judges it: its kind found, its payload read.
-pub(crate) fn resolve(envelope: &Envelope) -> Result<Resolved, Violation> {
-    let (entry, form) = read(envelope)?;
-    let reversed = || refusal(envelope, "an interval's start is after its end".to_owned());
-    let claim = |claim: Option<Claim>| -> Result<Option<DerivationClaim>, Violation> {
-        let Some(claim) = claim else {
-            return Ok(None);
-        };
-        let mut sources = Vec::with_capacity(claim.sources.len());
-        for cited in claim.sources {
-            let range = match cited.range {
-                Some(range) => Some(
-                    SourceRange::new(
-                        match range.unit {
-                            Unit::Bytes => RangeUnit::Bytes,
-                            Unit::Ms => RangeUnit::Ms,
-                            Unit::Pages => RangeUnit::Pages,
-                        },
-                        range.start,
-                        range.end,
-                    )
-                    .ok_or_else(reversed)?,
-                ),
-                None => None,
-            };
-            let at = match cited.at {
-                Some(at) => Some(ByteSpan::new(at.start, at.end).ok_or_else(reversed)?),
-                None => None,
-            };
-            sources.push(CitationClaim {
-                item_id: cited.item_id,
-                version: cited.version,
-                range,
-                at,
-            });
-        }
-        Ok(Some(DerivationClaim {
-            kind: claim.kind,
-            processor: claim.processor,
-            sources,
-        }))
+/// A claim as the session judges it. An interval that runs backwards is
+/// refused here: no accepted write records one.
+fn claimed(
+    envelope: &Envelope,
+    claim: Option<Claim>,
+) -> Result<Option<DerivationClaim>, Violation> {
+    let Some(claim) = claim else {
+        return Ok(None);
     };
+    let reversed = || refusal(envelope, "an interval's start is after its end".to_owned());
+    let mut sources = Vec::with_capacity(claim.sources.len());
+    for cited in claim.sources {
+        let range = match cited.range {
+            Some(range) => Some(
+                SourceRange::new(
+                    match range.unit {
+                        Unit::Bytes => RangeUnit::Bytes,
+                        Unit::Ms => RangeUnit::Ms,
+                        Unit::Pages => RangeUnit::Pages,
+                    },
+                    range.start,
+                    range.end,
+                )
+                .ok_or_else(reversed)?,
+            ),
+            None => None,
+        };
+        let at = match cited.at {
+            Some(at) => Some(ByteSpan::new(at.start, at.end).ok_or_else(reversed)?),
+            None => None,
+        };
+        sources.push(CitationClaim {
+            item_id: cited.item_id,
+            version: cited.version,
+            range,
+            at,
+        });
+    }
+    Ok(Some(DerivationClaim {
+        kind: claim.kind,
+        processor: claim.processor,
+        sources,
+    }))
+}
+
+/// A declaration as the session judges it.
+fn declared(
+    name: &str,
+    kind: Kindness,
+    fields: Vec<FieldForm>,
+    from: Vec<String>,
+    to: Vec<String>,
+) -> Declaration {
+    Declaration {
+        name: name.to_owned(),
+        kind: match kind {
+            Kindness::Node => TypeKind::Node,
+            Kindness::Edge => TypeKind::Edge,
+        },
+        fields: fields
+            .into_iter()
+            .map(|field| {
+                let value = match field.value {
+                    ValueForm::Text => FieldType::Text,
+                    ValueForm::Integer => FieldType::Integer,
+                    ValueForm::Number => FieldType::Number,
+                    ValueForm::Boolean => FieldType::Boolean,
+                    ValueForm::Time => FieldType::Time,
+                };
+                (field.name, value, field.required)
+            })
+            .collect(),
+        from,
+        to,
+    }
+}
+
+/// The envelope as the session judges it: its kind found, its payload read.
+pub(crate) fn resolve(envelope: &Envelope) -> Result<(&'static Kind, Read), Violation> {
+    let (entry, form) = read(envelope)?;
     let payload = match form {
         Form::Text { body, derivation } => Payload::Text {
             body,
-            derivation: claim(derivation)?,
+            derivation: claimed(envelope, derivation)?,
         },
         Form::TextAppend {
             addition,
             derivation,
         } => Payload::TextAppend {
             addition,
-            derivation: claim(derivation)?,
+            derivation: claimed(envelope, derivation)?,
         },
         Form::Media {
             media_type,
@@ -262,16 +381,32 @@ pub(crate) fn resolve(envelope: &Envelope) -> Result<Resolved, Violation> {
         },
         Form::Move { to } => Payload::Move { to },
         Form::Delete => Payload::Delete,
+        Form::Type {
+            kind,
+            fields,
+            from,
+            to,
+        } => {
+            let Target::Type { name } = &envelope.target else {
+                return Err(refusal(envelope, "a declaration targets a type".to_owned()));
+            };
+            return Ok((entry, Read::Type(declared(name, kind, fields, from, to))));
+        }
     };
-    let Target::Path { path, item_id } = &envelope.target;
-    Ok(Resolved {
-        kind: entry.id,
-        item_id: item_id.clone(),
-        path: path.clone(),
-        payload,
-        based_on: envelope.based_on.clone(),
-        attribution: envelope.attribution.clone(),
-    })
+    let Target::Path { path, item_id } = &envelope.target else {
+        return Err(refusal(envelope, "this kind targets a path".to_owned()));
+    };
+    Ok((
+        entry,
+        Read::Item(Resolved {
+            kind: entry.id,
+            item_id: item_id.clone(),
+            path: path.clone(),
+            payload,
+            based_on: envelope.based_on.clone(),
+            attribution: envelope.attribution.clone(),
+        }),
+    ))
 }
 
 /// The request an envelope makes, in the spelling its fingerprint is taken
@@ -279,14 +414,20 @@ pub(crate) fn resolve(envelope: &Envelope) -> Result<Resolved, Violation> {
 /// whoever asked and whichever identifier the server minted.
 pub fn canonical_request(envelope: &Envelope) -> Result<String, Violation> {
     let (entry, form) = read(envelope)?;
-    let request = Request {
-        kind: entry.name,
-        path: envelope.path(),
-        payload: &form,
-        based_on: &envelope.based_on,
+    let spelled = match &envelope.target {
+        Target::Path { path, .. } => serde_json::to_string(&Request {
+            kind: entry.name,
+            path,
+            payload: &form,
+            based_on: &envelope.based_on,
+        }),
+        Target::Type { name } => serde_json::to_string(&TypeRequest {
+            kind: entry.name,
+            name,
+            payload: &form,
+        }),
     };
-    serde_json::to_string(&request)
-        .map_err(|error| refusal(envelope, format!("the request does not serialize: {error}")))
+    spelled.map_err(|error| refusal(envelope, format!("the request does not serialize: {error}")))
 }
 
 /// The stored content this envelope cannot be judged without. An envelope

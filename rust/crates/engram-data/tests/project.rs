@@ -15,7 +15,7 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use common::mem::wait;
-use engram_contract::{ItemId, OperationId, Position, Receipt, TenantId, Version};
+use engram_contract::{ItemId, OperationId, Position, TenantId, Version};
 use engram_data::ports::{
     AcquireError, CandidatePage, IndexError, IndexMark, IndexOp, KeywordIndex, KeywordQuery, Lease,
     LogError, LogStore,
@@ -147,13 +147,12 @@ fn record(position: u64) -> LogRecord {
         batch: Vec::new(),
         attribution: Vec::new(),
         effects: Vec::new(),
-        receipt: Receipt {
-            position: Position::from(position),
-            operation_id: None,
-            item_id: ItemId::try_from("i1").unwrap(),
-            version: Version::from(std::num::NonZeroU64::new(1).unwrap()),
-            warnings: Vec::new(),
-        },
+        receipt: engram_data::record::RecordedReceipt::item(
+            Position::from(position),
+            None,
+            ItemId::try_from("i1").unwrap(),
+            Version::from(std::num::NonZeroU64::new(1).unwrap()),
+        ),
     }
 }
 

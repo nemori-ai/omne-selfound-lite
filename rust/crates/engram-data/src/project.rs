@@ -157,6 +157,8 @@ fn collect_ops(record: &crate::record::LogRecord, ops: &mut Vec<IndexOp>) {
                 });
                 continue;
             }
+            // A declaration has no text to find.
+            RecordedEffect::PutType { .. } => continue,
         };
         let RecordedValue::Text { body, derivations } = value else {
             continue;

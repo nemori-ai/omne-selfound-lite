@@ -344,8 +344,8 @@ fn structural_reads_round_trip() {
     })));
 }
 
-/// A violation of one element of a batch says which element. The thirteen
-/// earlier tools never set it, so their violations serialize as before.
+/// A violation of one element of a batch says which element. The text
+/// and media tools never set it, so their violations serialize as before.
 #[test]
 fn a_violation_may_name_the_element_it_is_about() {
     round_trips::<Violation>(&[

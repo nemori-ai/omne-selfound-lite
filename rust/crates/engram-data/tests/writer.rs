@@ -328,7 +328,9 @@ fn a_later_batch_sees_the_paths_an_earlier_one_freed_and_took() {
 fn a_later_batch_cites_the_versions_an_earlier_one_wrote() {
     let rig = Rig::new();
     let source = rig.text("s.md", "first body", None);
-    let engram_kernel::Target::Path { item_id: id, .. } = source.target.clone();
+    let engram_kernel::Target::Path { item_id: id, .. } = source.target.clone() else {
+        panic!("a text write targets a path");
+    };
     let answers = rig.together(vec![
         (None, source),
         (None, citing(&rig, "current.md", &id, 1, Part::FirstTen)),

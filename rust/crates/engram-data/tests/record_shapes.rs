@@ -77,6 +77,7 @@ fn the_earlier_logs_carry_every_variant_of_the_schema() {
                         RecordedValue::Media { .. } => "put media",
                     },
                     RecordedEffect::DeleteNode { .. } => "delete",
+                    RecordedEffect::PutType { .. } => "put type",
                 });
             }
         }
@@ -175,7 +176,12 @@ fn a_format_two_record_round_trips_and_cannot_drop_its_coordinates() {
             "path": "a.md",
             "version": 4
         }],
-        "receipt": {"position": 7, "operation_id": "op-1", "item_id": "i1", "version": 4, "warnings": []}
+        "receipt": {
+            "position": 7,
+            "operation_id": "op-1",
+            "settled": [{"as": "item", "item_id": "i1", "version": 4}],
+            "warnings": []
+        }
     });
     let parsed: LogRecord = serde_json::from_value(record.clone()).unwrap();
     assert_eq!(serde_json::to_value(parsed).unwrap(), record);

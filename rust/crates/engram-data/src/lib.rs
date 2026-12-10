@@ -9,6 +9,7 @@ pub mod composition;
 mod crash;
 pub mod describe;
 pub mod fold;
+pub mod graph;
 pub mod keys;
 pub mod lineage;
 pub mod locate;
@@ -24,7 +25,7 @@ pub mod search;
 pub mod state;
 pub mod writer;
 
-pub use commit::{IdSource, UuidIds};
+pub use commit::{Answer, IdSource, UuidIds};
 pub use fold::{FoldError, catch_up, fold};
 pub use locate::{Address, Located, locate};
 pub use overlay::Overlay;

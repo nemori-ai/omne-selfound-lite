@@ -415,6 +415,9 @@ fn push(rig: &Rig, effect: engram_data::RecordedEffect, intent: &str) {
         | engram_data::RecordedEffect::DeleteNode {
             item_id, version, ..
         } => (item_id.clone(), version.clone()),
+        engram_data::RecordedEffect::PutType { .. } => {
+            panic!("these tests craft effects on items")
+        }
     };
     let record = engram_data::LogRecord {
         position,
@@ -430,13 +433,12 @@ fn push(rig: &Rig, effect: engram_data::RecordedEffect, intent: &str) {
             parent_tx: None,
         }],
         effects: vec![effect],
-        receipt: engram_contract::Receipt {
-            position: Position::from(position),
-            operation_id: None,
-            item_id: item,
+        receipt: engram_data::record::RecordedReceipt::item(
+            Position::from(position),
+            None,
+            item,
             version,
-            warnings: Vec::new(),
-        },
+        ),
     };
     rig.log.push(&record);
 }

@@ -190,7 +190,7 @@ fn tool_entries() -> Vec<(String, Value)> {
 }
 
 #[test]
-fn thirteen_tools_carry_fully_inlined_schemas() {
+fn every_tool_carries_a_fully_inlined_schema() {
     let tools = tool_entries();
     let names: Vec<&str> = tools.iter().map(|(name, _)| name.as_str()).collect();
     assert_eq!(
@@ -208,6 +208,8 @@ fn thirteen_tools_carry_fully_inlined_schemas() {
             "item_delete",
             "item_history",
             "item_lineage",
+            "type_define",
+            "type_list",
             "describe"
         ]
     );

@@ -17,6 +17,7 @@ Every tool below is served. A host may load tools on demand: a tool search that 
 - search: find passages by keyword or by literal text.
 - item_move, item_delete: rename; delete (earlier versions stay readable).
 - item_lineage: what an item was derived from and what was derived from it, and whether each source has changed since.
+- type_define, type_list: declare a node or edge type and its fields before writing structure of that type; list the types there are.
 
 Writing back what you worked out
 - When text comes from other items (a transcript, an OCR pass, a summary, a conclusion), pass derived_from with each source's item_id and version, taken from the read or search result you used.

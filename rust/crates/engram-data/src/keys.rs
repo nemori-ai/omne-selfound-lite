@@ -13,6 +13,9 @@
 //! | path `p` | domain, path | the item at the path, with its kind |
 //! | version `h` | item id, version | that version's row |
 //! | cited `o` | source id, citing id | empty |
+//! | type `t` | domain, type name | the declared type as it stands |
+//! | schema `s` | domain | the schema version and the two counters |
+//! | type count `c` | domain, type number | how many current items have the type |
 
 use engram_contract::{ItemId, Path};
 
@@ -27,6 +30,9 @@ const BODY: u8 = b'b';
 const PATH: u8 = b'p';
 const VERSION: u8 = b'h';
 const CITED: u8 = b'o';
+const TYPE: u8 = b't';
+const SCHEMA: u8 = b's';
+const TYPE_COUNT: u8 = b'c';
 
 fn key(family: u8, parts: &[&[u8]]) -> Vec<u8> {
     let mut key = Vec::with_capacity(1 + parts.iter().map(|part| part.len() + 1).sum::<usize>());
@@ -77,6 +83,28 @@ pub fn item_of(key: &[u8]) -> Option<ItemId> {
 
 pub fn body(item_id: &ItemId) -> Vec<u8> {
     key(BODY, &[item_id.as_bytes()])
+}
+
+// --- type and schema: by domain ---------------------------------------------------
+
+/// The declared type of a name.
+pub fn type_named(domain: &str, name: &str) -> Vec<u8> {
+    key(TYPE, &[domain.as_bytes(), name.as_bytes()])
+}
+
+/// Every declared type of a domain, in name order.
+pub fn types(domain: &str) -> KeyRange {
+    starting_with(key(TYPE, &[domain.as_bytes(), b""]))
+}
+
+/// The schema version and counters of a domain.
+pub fn schema(domain: &str) -> Vec<u8> {
+    key(SCHEMA, &[domain.as_bytes()])
+}
+
+/// How many current items have the declared type of this number.
+pub fn type_count(domain: &str, number: u64) -> Vec<u8> {
+    key(TYPE_COUNT, &[domain.as_bytes(), &number.to_be_bytes()])
 }
 
 // --- path: by domain and path ---------------------------------------------------

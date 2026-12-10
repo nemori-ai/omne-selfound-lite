@@ -15,7 +15,7 @@
 use std::fs::OpenOptions;
 use std::path::Path as FsPath;
 
-use engram_contract::{Position, Receipt, TenantId};
+use engram_contract::{Position, TenantId};
 use engram_data::ports::{Lease, LogStore};
 use engram_data::record::LogRecord;
 use engram_data::seal::seal;
@@ -62,13 +62,12 @@ fn record(position: u64, padding: usize) -> LogRecord {
         batch: Vec::new(),
         attribution: Vec::new(),
         effects: Vec::new(),
-        receipt: Receipt {
-            position: Position::from(position),
-            operation_id: None,
-            item_id: engram_contract::ItemId::try_from("item").unwrap(),
-            version: engram_contract::Version::from(std::num::NonZeroU64::new(1).unwrap()),
-            warnings: Vec::new(),
-        },
+        receipt: engram_data::record::RecordedReceipt::item(
+            Position::from(position),
+            None,
+            engram_contract::ItemId::try_from("item").unwrap(),
+            engram_contract::Version::from(std::num::NonZeroU64::new(1).unwrap()),
+        ),
     }
 }
 

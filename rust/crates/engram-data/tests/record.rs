@@ -38,7 +38,9 @@ fn sealed(line: &str) -> SealedRecord {
 
 /// The request a recorded envelope came from, asked again by someone else.
 fn envelope(recorded: &CanonicalEnvelope) -> Envelope {
-    let RecordedTarget::Path { item_id, path } = recorded.target.clone();
+    let RecordedTarget::Path { item_id, path } = recorded.target.clone() else {
+        panic!("the earlier releases addressed items by path only");
+    };
     Envelope {
         kind: recorded.kind.clone(),
         target: Target::Path { path, item_id },

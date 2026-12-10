@@ -12,7 +12,7 @@ import json
 import shutil
 
 import pytest
-from support import REPO, Daemon, Mcp, build_binary, last_log_record
+from support import REPO, TOOLS, Daemon, Mcp, build_binary, last_log_record
 from test_media_line import digest_of, put_bytes
 
 THIRD_RUN = REPO / "tests" / "e2e" / "fixtures" / "third-slice-data"
@@ -519,10 +519,10 @@ def test_another_tenants_ids_read_as_unknown_and_processor_is_not_the_initiator(
 
 
 def test_the_face_carries_item_lineage_and_says_what_provenance_means(client):
-    """C13: item_lineage is on the face (thirteen tools since describe); the
-    descriptions carry the promises."""
+    """C13: item_lineage is on the face, among the tools the contract lists;
+    the descriptions carry the promises."""
     tools = {tool["name"]: tool for tool in client.tools()}
-    assert len(tools) == 13 and "item_lineage" in tools
+    assert list(tools) == TOOLS and "item_lineage" in tools
     write_text = tools["text_write"]["description"]
     assert "does not verify it" in write_text
     assert "clears its provenance" in write_text

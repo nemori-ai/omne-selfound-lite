@@ -680,6 +680,114 @@
       "name": "item_lineage"
     },
     {
+      "description": "Declare a node type or an edge type, or add to one already declared. Declare a type before writing nodes or edges of it. kind is node or edge; name is the type's name; fields lists each field's name, its value type (text, integer, number, boolean or time) and whether it is required (absent means optional). An edge type also names, in from and to, the node types its two ends may have; text and media are the two built-in node types, so an edge can end at a stored text or media item. Only relaxing changes are accepted for a type that exists: a new optional field, a required field made optional, a further end type. Fields and end types you do not mention stay as they are. A new required field, an optional field made required or a field given another value type is refused with evolution_not_relaxing; a name already used by the other kind, or a built-in name, with type_conflict; an end type that is not a declared node type with type_not_found, and the refusal lists the node types there are. The receipt carries the type as it now stands and the schema version. Declaring what is already declared returns unchanged and the schema version does not move. A supplied operation_id makes a retried call return its original receipt.",
+      "input_schema": {
+        "additionalProperties": false,
+        "description": "Declare a node type or an edge type, or add to one already declared. An edge type names the types its two ends may have. Declaring again what is already declared changes nothing. Only relaxing changes are accepted for an existing type: a new optional field, a required field made optional, a further end type.",
+        "properties": {
+          "fields": {
+            "items": {
+              "additionalProperties": false,
+              "description": "One field of a type: its name, its value type and whether every node or edge of the type must carry it. An absent required means optional.",
+              "properties": {
+                "name": {
+                  "description": "The name of a declared field of a type.",
+                  "maxLength": 128,
+                  "minLength": 1,
+                  "type": "string"
+                },
+                "required": {
+                  "type": "boolean"
+                },
+                "value": {
+                  "description": "The value type of a declared field. time is an RFC 3339 timestamp.",
+                  "enum": [
+                    "text",
+                    "integer",
+                    "number",
+                    "boolean",
+                    "time"
+                  ],
+                  "type": "string"
+                }
+              },
+              "required": [
+                "name",
+                "value"
+              ],
+              "type": "object"
+            },
+            "maxItems": 64,
+            "type": "array"
+          },
+          "from": {
+            "items": {
+              "description": "The name of a node type or an edge type in this space. `text` and `media` are the two built-in node types and cannot be declared.",
+              "maxLength": 128,
+              "minLength": 1,
+              "type": "string"
+            },
+            "maxItems": 64,
+            "minItems": 1,
+            "type": "array"
+          },
+          "kind": {
+            "description": "Whether a declared type is a node type or an edge type.",
+            "enum": [
+              "node",
+              "edge"
+            ],
+            "type": "string"
+          },
+          "name": {
+            "description": "The name of a node type or an edge type in this space. `text` and `media` are the two built-in node types and cannot be declared.",
+            "maxLength": 128,
+            "minLength": 1,
+            "type": "string"
+          },
+          "operation_id": {
+            "description": "Caller-supplied identifier that makes a retried write return its original receipt.",
+            "maxLength": 128,
+            "minLength": 1,
+            "type": "string"
+          },
+          "to": {
+            "items": {
+              "description": "The name of a node type or an edge type in this space. `text` and `media` are the two built-in node types and cannot be declared.",
+              "maxLength": 128,
+              "minLength": 1,
+              "type": "string"
+            },
+            "maxItems": 64,
+            "minItems": 1,
+            "type": "array"
+          }
+        },
+        "required": [
+          "kind",
+          "name"
+        ],
+        "type": "object"
+      },
+      "name": "type_define"
+    },
+    {
+      "description": "List the types of this space as they stand: the two built-in node types, text and media, then every declared type in name order. Each carries its kind, name, fields with value types and whether each is required, for an edge type the node types its ends may have, and count, the number of current nodes or edges of the type. The reply carries schema_version, which moves by one with every accepted declaration that changed something. Call it before writing nodes or edges when you do not know the declared types.",
+      "input_schema": {
+        "additionalProperties": false,
+        "description": "List the types of this space as they stand, the two built-in ones included.",
+        "properties": {
+          "at_least": {
+            "description": "Log position. 0 is the empty log; every accepted write appends one record.",
+            "minimum": 0,
+            "type": "integer"
+          }
+        },
+        "type": "object"
+      },
+      "name": "type_list"
+    },
+    {
       "description": "Start here: what this store offers you now, with every tool on this face, the limits in force and whether each way of reading works. The reply names the service, you (tenant, subject and the verbs your token grants), the position it reflects, each tool with the first sentence of its description, the limits (text body, media and range bytes, citations per item, page sizes) and the nine access paths with a status each: ready answers and reflects every committed write; stale answers but may miss writes after its watermark; degraded refuses until repaired; unsupported has no provider installed and is refused with unsupported. If a tool listed here is not loaded in your session yet, search your tools for its bare name. It needs only the read verb and carries nothing that was stored.",
       "input_schema": {
         "additionalProperties": false,

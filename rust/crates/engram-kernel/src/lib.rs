@@ -30,10 +30,11 @@ pub struct Envelope {
 }
 
 impl Envelope {
-    /// The path this envelope is about.
-    pub fn path(&self) -> &Path {
+    /// The path this envelope is about, when it is about one.
+    pub fn path(&self) -> Option<&Path> {
         match &self.target {
-            Target::Path { path, .. } => path,
+            Target::Path { path, .. } => Some(path),
+            Target::Type { .. } => None,
         }
     }
 }
@@ -45,6 +46,8 @@ pub enum Target {
     /// the case that the write creates the item; an item already at the
     /// path keeps its own.
     Path { path: Path, item_id: ItemId },
+    /// A type of the domain, by its name.
+    Type { name: String },
 }
 
 /// An envelope whose kind was found in the registry and whose payload was
@@ -70,6 +73,8 @@ pub(crate) enum MutationKind {
     ItemMove,
     /// Delete the item at the envelope's path, leaving its tombstone.
     ItemDelete,
+    /// Declare a type or relax one. It has no item and no path.
+    TypeDeclare,
 }
 
 #[derive(Clone, Debug)]
@@ -255,12 +260,18 @@ pub enum Need {
         item_id: ItemId,
         version: Version,
     },
+    /// The types of a domain as they stand.
+    Schema {
+        domain: DomainId,
+    },
 }
 
 /// What the host answers for a need.
 #[derive(Clone, Debug)]
 pub enum Supplied {
     Item(Option<ItemView>),
+    /// The schema the host holds for the domain it was asked about.
+    Schema(Schema),
     /// The host could not produce the answer. The session refuses rather
     /// than guessing.
     Missing,
@@ -310,6 +321,9 @@ pub enum Verdict {
         effects: Vec<AtomicOp>,
         warnings: Vec<Warning>,
         settled: Vec<Settled>,
+        /// Each type a declaration of the batch left standing, in the
+        /// order asked, with the schema version it stands at.
+        declared: Vec<TypeStanding>,
     },
     Reject {
         violations: Vec<Violation>,
@@ -319,8 +333,19 @@ pub enum Verdict {
 #[derive(Clone, Debug)]
 pub struct Violation {
     pub code: ErrorCode,
-    pub path: Path,
+    /// The path the refused envelope was about, when it was about one.
+    pub path: Option<Path>,
     pub message: String,
+    /// What a caller needs to put the request right, such as the names
+    /// that would have been accepted.
+    pub details: Vec<(String, String)>,
+}
+
+/// A type as a declaration left it, and the schema version it stands at.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct TypeStanding {
+    pub decl: TypeDecl,
+    pub schema_version: u64,
 }
 
 /// Where one envelope leaves its item.
@@ -340,6 +365,14 @@ pub enum AtomicOp {
         item_id: ItemId,
         path: Path,
         version: Version,
+    },
+    /// A type as it stands after a declaration, with the schema version
+    /// and the counters the declaration leaves.
+    PutType {
+        decl: TypeDecl,
+        schema_version: u64,
+        next_type: u64,
+        next_field: u64,
     },
 }
 
@@ -401,5 +434,7 @@ pub type AcceptedReceipt = Receipt;
 
 pub mod decide;
 mod kinds;
+mod schema;
 pub use decide::{Session, start};
 pub use kinds::{ContentNeed, canonical_request, content_needs, kind_names};
+pub use schema::{BUILT_IN, FIELDS_PER_TYPE, FieldDecl, FieldType, Schema, TypeDecl, TypeKind};

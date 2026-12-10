@@ -54,7 +54,7 @@ mod two_handles {
     use std::time::Duration;
 
     use engram_conformance::wait;
-    use engram_contract::{ItemId, Position, Receipt, TenantId, Version};
+    use engram_contract::{ItemId, Position, TenantId, Version};
     use engram_data::ports::{
         AcquireError, Direction, KeyRange, LogError, LogStore, StateStore, Write,
     };
@@ -76,13 +76,12 @@ mod two_handles {
             batch: Vec::new(),
             attribution: Vec::new(),
             effects: Vec::new(),
-            receipt: Receipt {
-                position: Position::from(position),
-                operation_id: None,
-                item_id: ItemId::try_from("item").unwrap(),
-                version: Version::from(std::num::NonZeroU64::new(1).unwrap()),
-                warnings: Vec::new(),
-            },
+            receipt: engram_data::record::RecordedReceipt::item(
+                Position::from(position),
+                None,
+                ItemId::try_from("item").unwrap(),
+                Version::from(std::num::NonZeroU64::new(1).unwrap()),
+            ),
         };
         seal(&record)
     }

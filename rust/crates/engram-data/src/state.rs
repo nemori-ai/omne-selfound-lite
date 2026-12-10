@@ -7,12 +7,13 @@
 //! [`crate::fold`], and by nothing else.
 
 use engram_contract::{ItemId, Path, Position, Version};
+use engram_kernel::Schema;
 use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
 
 use crate::keys::{self, DEFAULT_DOMAIN};
 use crate::ports::{Direction, KeyRange, StateError, StateView};
-use crate::record::RecordedDerivation;
+use crate::record::{RecordedDerivation, RecordedType, kernel_type};
 
 /// How many entries one scan step asks a view for.
 pub(crate) const SCAN_PAGE: usize = 512;
@@ -111,6 +112,47 @@ pub async fn body(view: &dyn StateView, item_id: &ItemId) -> Result<Option<Strin
             .map_err(|_| StateError::Corrupt("a stored text body is not UTF-8".to_owned())),
         None => Ok(None),
     }
+}
+
+/// The schema version and the two counters, as the schema key keeps them.
+#[derive(Clone, Copy, Debug, Serialize, Deserialize)]
+pub struct SchemaMark {
+    pub version: u64,
+    pub next_type: u64,
+    pub next_field: u64,
+}
+
+/// The schema version current state stands at: 0 before any declaration.
+pub async fn schema_version(view: &dyn StateView) -> Result<u64, StateError> {
+    match view.get(&keys::schema(DEFAULT_DOMAIN)).await? {
+        Some(bytes) => decode::<SchemaMark>("schema mark", &bytes).map(|mark| mark.version),
+        None => Ok(0),
+    }
+}
+
+/// How many current items have a declared type: 0 until one is written.
+pub async fn type_count(view: &dyn StateView, number: u64) -> Result<u64, StateError> {
+    match view.get(&keys::type_count(DEFAULT_DOMAIN, number)).await? {
+        Some(bytes) => decode("type count", &bytes),
+        None => Ok(0),
+    }
+}
+
+/// The declared types of the domain as they stand, in name order, with the
+/// schema version and the counters.
+pub async fn schema(view: &dyn StateView) -> Result<Schema, StateError> {
+    let mut schema = Schema::empty();
+    if let Some(bytes) = view.get(&keys::schema(DEFAULT_DOMAIN)).await? {
+        let mark: SchemaMark = decode("schema mark", &bytes)?;
+        schema.version = mark.version;
+        schema.next_type = mark.next_type;
+        schema.next_field = mark.next_field;
+    }
+    for (_, value) in scan_all(view, keys::types(DEFAULT_DOMAIN)).await? {
+        let kept: RecordedType = decode("declared type", &value)?;
+        schema.types.push(kernel_type(&kept));
+    }
+    Ok(schema)
 }
 
 pub async fn at_path(view: &dyn StateView, path: &Path) -> Result<Option<PathEntry>, StateError> {
