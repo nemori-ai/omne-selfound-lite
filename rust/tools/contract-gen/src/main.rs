@@ -19,7 +19,7 @@ use serde_json::{Map, Value, json};
 use typify::{TypeSpace, TypeSpacePatch, TypeSpaceSettings};
 
 /// Definition files merged into one contract namespace, in this order.
-const DEFINITION_FILES: [&str; 8] = [
+const DEFINITION_FILES: [&str; 9] = [
     "common.schema.json",
     "text.schema.json",
     "media.schema.json",
@@ -28,6 +28,7 @@ const DEFINITION_FILES: [&str; 8] = [
     "lineage.schema.json",
     "describe.schema.json",
     "graph.schema.json",
+    "edit.schema.json",
 ];
 
 /// The log record's shapes. They are not wire types and are rendered apart.
@@ -46,10 +47,12 @@ const SHARED_WITH_WIRE: [&str; 7] = [
 ];
 
 /// Derives the data plane needs on record types beyond the generator's own.
-const RECORD_DERIVES: [(&str, &[&str]); 6] = [
+const RECORD_DERIVES: [(&str, &[&str]); 8] = [
     ("RecordedFieldValue", &["PartialEq"]),
     ("RecordedCitation", &["PartialEq", "Eq"]),
     ("RecordedDerivation", &["PartialEq", "Eq"]),
+    ("RecordedEdit", &["PartialEq", "Eq"]),
+    ("RecordedHunk", &["Copy", "PartialEq", "Eq"]),
     ("RecordedRange", &["Copy", "PartialEq", "Eq"]),
     ("RecordedSpan", &["Copy", "PartialEq", "Eq"]),
     ("RecordedValue", &["PartialEq", "Eq"]),

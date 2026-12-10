@@ -15,12 +15,13 @@
       "additionalProperties": false
     },
     "TextPutRequest": {
-      "description": "Replace or create the text at a path. Omitting based_on overwrites blindly; supplying it makes a stale base a version conflict.",
+      "description": "Replace or create the text at a path. Omitting based_on overwrites blindly; supplying it makes a stale base a version conflict. item_id names the item the writer read at the path: the write is refused when the path holds another item, or none.",
       "type": "object",
       "properties": {
         "path": { "$ref": "common.schema.json#/$defs/Path" },
         "body": { "type": "string" },
         "based_on": { "$ref": "common.schema.json#/$defs/Version" },
+        "item_id": { "$ref": "common.schema.json#/$defs/ItemId" },
         "operation_id": { "$ref": "common.schema.json#/$defs/OperationId" },
         "derived_from": { "$ref": "lineage.schema.json#/$defs/DerivedFrom" }
       },

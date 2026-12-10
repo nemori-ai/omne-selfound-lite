@@ -83,7 +83,7 @@
       "additionalProperties": false
     },
     "CitationState": {
-      "description": "What happened to a cited source after the cited version. current: nothing, or it was only moved. stale: its content was written again. source_deleted: it was deleted; the cited version is still readable by item id and version.",
+      "description": "What happened to a cited source after the cited version. current: nothing, or it was only moved; for a citation of a byte range of a text, also when the text was written again and no version touched that range. stale: its content was written again; for a citation of a byte range of a text, a version touched the range, or more versions lie between than one read checks. source_deleted: it was deleted; the cited version is still readable by item id and version.",
       "type": "string",
       "enum": [
         "current",
@@ -92,7 +92,7 @@
       ]
     },
     "SourceEntry": {
-      "description": "One citation of an item, as a row of the sources direction. kind, processor and span belong to the provenance record the citation sits in; span is the part of the item's body that record covers. item_id, version and range name the cited source; at is the part of the body this citation supports. source_path is where the source is now and is absent once it is deleted; latest_version is the source's newest version.",
+      "description": "One citation of an item, as a row of the sources direction. kind, processor and span belong to the provenance record the citation sits in; span is the part of the item's body that record covers. item_id, version and range name the cited source; at is the part of the body this citation supports. range_now is where the cited range is in latest_version: it is present when the citation names a byte range of a text and the state is current, and the bytes there are the bytes that were cited. source_path is where the source is now and is absent once it is deleted; latest_version is the source's newest version.",
       "type": "object",
       "properties": {
         "kind": {
@@ -111,6 +111,9 @@
           "$ref": "common.schema.json#/$defs/Version"
         },
         "range": {
+          "$ref": "#/$defs/SourceRange"
+        },
+        "range_now": {
           "$ref": "#/$defs/SourceRange"
         },
         "at": {

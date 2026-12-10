@@ -807,9 +807,13 @@ def test_deleting_by_identifier_has_the_refusals_of_any_deletion(client):
         ({"item_id": source["item_id"]}, "invalid_request"),
     ):
         assert violation(client.call("item_delete", request))["code"] == code
-    is_error, payload = client.call_raw(
-        "item_delete", {"item_id": edge["item_id"], "path": "notes/owners.md"}
+    # A path and an identifier together delete the item at the path only when
+    # it is the one the identifier names: here the path holds the text.
+    both = violation(
+        client.call("item_delete", {"item_id": edge["item_id"], "path": "notes/owners.md"})
     )
+    assert (both["code"], both["details"]["item_id"]) == ("version_conflict", source["item_id"])
+    is_error, payload = client.call_raw("item_delete", {})
     assert is_error and payload["code"] == "invalid_request", payload
     assert (
         applied(client.call("item_delete", {"item_id": edge["item_id"], "based_on": 1}))["version"]
@@ -1409,7 +1413,8 @@ def test_describe_lists_the_four_structural_access_paths(client):
     """C21: the four reads of structure are baseline access paths: ready,
     and served by the backend that holds current state."""
     paths = {path["name"]: path for path in client.call("describe", {})["access_paths"]}
-    assert list(paths)[-4:] == ["by_key", "by_type", "adjacency", "types"]
+    structural = ["by_key", "by_type", "adjacency", "types"]
+    assert [name for name in paths if name in structural] == structural
     for name in ("by_key", "by_type", "adjacency", "types"):
         assert paths[name]["status"] == "ready"
         assert paths[name]["provider"] == paths["by_path"]["provider"]

@@ -145,6 +145,7 @@ fn append(at: &str, addition: &str, derivation: Option<DerivationClaim>) -> Enve
 fn text(item: &str, at_version: u64, body: &str, derivations: Vec<Derivation>) -> ItemView {
     ItemView {
         item_id: id(item),
+        path: None,
         version: version(at_version),
         value: ItemValue::Text {
             body: body.to_owned(),
@@ -156,6 +157,7 @@ fn text(item: &str, at_version: u64, body: &str, derivations: Vec<Derivation>) -
 fn media(item: &str, at_version: u64, size: u64) -> ItemView {
     ItemView {
         item_id: id(item),
+        path: None,
         version: version(at_version),
         value: ItemValue::Media {
             media_type: "audio/wav".to_owned(),

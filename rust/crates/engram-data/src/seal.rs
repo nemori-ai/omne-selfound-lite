@@ -26,19 +26,29 @@ use crate::ports::{LogError, LogStore};
 use crate::record::{LogRecord, RecordV1, Sha256Hex, sha256_hex, upcast};
 
 /// The format this program writes.
-pub const WRITTEN_FORMAT: u32 = 2;
+pub const WRITTEN_FORMAT: u32 = 3;
 
 /// How a line that carries its header begins.
 const FRAMED: &[u8] = b"{\"format\":";
 /// What sits between a line's header and the record's bytes.
 const RECORD_KEY: &[u8] = b",\"record\":";
 
-/// The header of a line that keeps a record of format 2 or later.
+/// The header of a line that keeps a record of format 2 or later. Format 2
+/// always wrote the operation id, as null when there was none; from format
+/// 3 on a line whose record has none leaves the member out.
 #[derive(Serialize, Deserialize)]
 struct Header {
     format: u32,
     position: u64,
     operation_id: Option<OperationId>,
+    checksum: Digest,
+}
+
+/// The header of a line whose record was asked for under no operation id.
+#[derive(Serialize)]
+struct BareHeader {
+    format: u32,
+    position: u64,
     checksum: Digest,
 }
 
@@ -154,13 +164,21 @@ impl SealedRecord {
         if self.format == 1 {
             return self.bytes.clone();
         }
-        let header = Header {
-            format: self.format,
-            position: self.position.0,
-            operation_id: self.operation.clone(),
-            checksum: self.checksum(),
+        let header = if self.format >= 3 && self.operation.is_none() {
+            serde_json::to_vec(&BareHeader {
+                format: self.format,
+                position: self.position.0,
+                checksum: self.checksum(),
+            })
+        } else {
+            serde_json::to_vec(&Header {
+                format: self.format,
+                position: self.position.0,
+                operation_id: self.operation.clone(),
+                checksum: self.checksum(),
+            })
         };
-        let mut line = serde_json::to_vec(&header).expect("a line header is serializable");
+        let mut line = header.expect("a line header is serializable");
         line.pop();
         line.extend_from_slice(RECORD_KEY);
         line.extend_from_slice(&self.bytes);
@@ -217,7 +235,7 @@ impl SealedRecord {
                 let old: RecordV1 = serde_json::from_slice(&self.bytes).map_err(unreadable)?;
                 upcast(old)
             }
-            2 => {
+            2 | 3 => {
                 if self.checksum.is_none() {
                     return Err(SealError::Corrupt(format!(
                         "record {at} has no checksum beside it"

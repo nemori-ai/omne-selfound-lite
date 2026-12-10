@@ -24,7 +24,7 @@ demand and one of them is not loaded in your session, look it up by its bare nam
 search; that search reaches every tool listed here.";
 
 /// The thirteen access paths, in the contract's order.
-const ACCESS_PATHS: [AccessPathName; 13] = [
+const ACCESS_PATHS: [AccessPathName; 15] = [
     AccessPathName::ByPath,
     AccessPathName::ByVersion,
     AccessPathName::History,
@@ -38,6 +38,8 @@ const ACCESS_PATHS: [AccessPathName; 13] = [
     AccessPathName::ByType,
     AccessPathName::Adjacency,
     AccessPathName::Types,
+    AccessPathName::Changes,
+    AccessPathName::RangeLocation,
 ];
 
 /// What the running service assembled, as the face knows it.
@@ -123,9 +125,15 @@ async fn access_path(
         | AccessPathName::ByKey
         | AccessPathName::ByType
         | AccessPathName::Adjacency
-        | AccessPathName::Types => served_by(&plan.state, answered(name, AccessPathStatus::Ready)),
-        // The value of a past version is in the log.
-        AccessPathName::ByVersion => served_by(&plan.log, answered(name, AccessPathStatus::Ready)),
+        | AccessPathName::Types
+        | AccessPathName::RangeLocation => {
+            served_by(&plan.state, answered(name, AccessPathStatus::Ready))
+        }
+        // The value of a past version is in the log, and so is the order
+        // things changed in.
+        AccessPathName::ByVersion | AccessPathName::Changes => {
+            served_by(&plan.log, answered(name, AccessPathStatus::Ready))
+        }
         AccessPathName::MediaRange => match (&plan.content, wiring.content_base) {
             (Some(content), Some(_)) => served_by(content, answered(name, AccessPathStatus::Ready)),
             (None, _) => noted(

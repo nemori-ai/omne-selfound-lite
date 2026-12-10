@@ -202,7 +202,7 @@ fn citation_states(model: &Model) -> Vec<(CitationState, bool)> {
         .flat_map(|item| model.citations(item))
         .map(|citation| {
             let state = model
-                .citation_state(citation.item, citation.version)
+                .citation_state(citation.item, citation.version, citation.range)
                 .unwrap();
             let moved_since = model.items[citation.item]
                 .iter()

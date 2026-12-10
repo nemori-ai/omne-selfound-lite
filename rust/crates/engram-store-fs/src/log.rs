@@ -13,6 +13,7 @@ use async_trait::async_trait;
 use engram_contract::{OperationId, Position, TenantId};
 use engram_data::offset;
 use engram_data::ports::{AcquireError, Lease, LogError, LogStore};
+use engram_data::record::LogRecord;
 use engram_data::seal::SealedRecord;
 use fs2::FileExt;
 use serde::{Deserialize, Serialize};
@@ -271,6 +272,19 @@ impl LogFiles {
         Ok(mirror)
     }
 
+    /// The record at one position, for the copy to read a text version
+    /// back from: the patches of a version lead to records before it.
+    fn record_at(&self, tenant: &TenantId, at: u64) -> std::io::Result<LogRecord> {
+        let sealed = self
+            .read(tenant, &Position::from(at), 1)
+            .map_err(|error| std::io::Error::other(format!("{error:?}")))?;
+        sealed
+            .first()
+            .ok_or_else(|| std::io::Error::other(format!("the log has no record at {at}")))?
+            .open()
+            .map_err(|error| std::io::Error::other(error.to_string()))
+    }
+
     /// Fold into `mirror` the records from its watermark up to `through`.
     fn fold_into(&self, tenant: &TenantId, mirror: &Mirror, through: u64) -> Result<(), LogError> {
         while mirror.mark() < through {
@@ -284,7 +298,9 @@ impl LogFiles {
                 let record = sealed
                     .open()
                     .map_err(|error| LogError::Corrupt(error.to_string()))?;
-                mirror.apply(&record).map_err(log_io)?;
+                mirror
+                    .apply(&record, &|at| self.record_at(tenant, at))
+                    .map_err(log_io)?;
             }
         }
         Ok(())
@@ -316,7 +332,10 @@ impl LogFiles {
             let Ok(record) = sealed.open() else {
                 return;
             };
-            if mirror.apply(&record).is_err() {
+            if mirror
+                .apply(&record, &|at| self.record_at(tenant, at))
+                .is_err()
+            {
                 return;
             }
         }

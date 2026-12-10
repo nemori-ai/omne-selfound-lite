@@ -41,7 +41,7 @@ use engram_data::seal::SealedRecord;
 use engram_data::{IdSource, Projector, Source, Stores, Writer, WriterLimits, catch_up};
 use engram_kernel::{
     ActiveModel, Attribution, Batch, ByteSpan, Envelope, History, Limits, Policy, RangeUnit,
-    SourceRange,
+    SourceRange, Target,
 };
 
 pub(crate) fn tenant() -> TenantId {
@@ -138,6 +138,8 @@ pub(crate) struct MemLog {
     inner: bool,
     /// How many appends landed.
     pub appends: AtomicU64,
+    /// How many records reads have handed out.
+    pub reads: AtomicU64,
     /// While set, every append fails as a store would, and nothing lands.
     pub failing: AtomicBool,
     /// An append waits for this before it lands: a test that holds it keeps
@@ -405,7 +407,7 @@ impl LogStore for MemLog {
         if let Some(other) = self.other(tenant) {
             return other.read(tenant, from, limit).await;
         }
-        Ok(self
+        let read: Vec<SealedRecord> = self
             .sealed
             .lock()
             .unwrap()
@@ -413,7 +415,9 @@ impl LogStore for MemLog {
             .filter(|record| record.position().0 >= from.0)
             .take(limit)
             .cloned()
-            .collect())
+            .collect();
+        self.reads.fetch_add(wire(read.len()), Ordering::SeqCst);
+        Ok(read)
     }
     async fn position_of(
         &self,
@@ -1030,6 +1034,36 @@ impl Driver {
 
     pub(crate) fn append(&self, at: &str, addition: &str) -> SubmitResult {
         self.append_claimed(at, addition, None)
+    }
+
+    /// Change parts of a text: the item by its identifier, the version the
+    /// edits were written against, and the edits as the wire spells them.
+    pub(crate) fn edit(
+        &self,
+        item: &ItemId,
+        based_on: u64,
+        edits: serde_json::Value,
+    ) -> SubmitResult {
+        self.submit(Self::edit_envelope(item, based_on, edits))
+    }
+
+    /// A range edit as an envelope, for a test that submits it itself.
+    pub(crate) fn edit_envelope(
+        item: &ItemId,
+        based_on: u64,
+        edits: serde_json::Value,
+    ) -> Envelope {
+        let mut payload = serde_json::json!({"form": "text_edit"});
+        payload["edits"] = edits;
+        Envelope {
+            kind: "text_edit".to_owned(),
+            target: Target::Item {
+                item_id: item.clone(),
+            },
+            payload,
+            based_on: Some(version(based_on)),
+            attribution: attribution("agent-a", "tool:text_edit"),
+        }
     }
 
     pub(crate) fn append_claimed(

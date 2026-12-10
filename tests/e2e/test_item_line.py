@@ -672,17 +672,18 @@ def _last_record(tmp_path) -> dict:
 
 @pytest.mark.data_files
 def test_the_tools_write_the_spelling_the_log_tests_assume(client, tmp_path):
-    """The line a write leaves: a header with the checksum of the record's
-    bytes, and a record that names its domain and schema version. Its
-    effects have exactly the shape the crafted-record tests write, field for
-    field."""
+    """The line a write leaves, in format 3: a header with the checksum of
+    the record's bytes, and a record that names its domain and schema
+    version. A member that holds nothing is left out: the operation id of a
+    write asked under none, the base version of a write that named none, an
+    empty list of warnings. The first version of a text is kept whole; a
+    version after it is kept as the parts it changed, laid on the record
+    that holds the version before, and a move changes no part."""
     receipt = write(client, "a.md", "body")
-    moved = client.call("item_move", {"from": "a.md", "to": "b.md"})
-    assert moved["outcome"] == "applied", moved
-    line = (tmp_path / "tenant-a" / "log.jsonl").read_text().splitlines()[-1]
-    header, text = split_log_line(line)
-    assert list(header) == ["format", "position", "operation_id", "checksum"]
-    assert (header["format"], header["position"], header["operation_id"]) == (2, 2, None)
+    log = tmp_path / "tenant-a" / "log.jsonl"
+    header, text = split_log_line(log.read_text().splitlines()[-1])
+    assert list(header) == ["format", "position", "checksum"]
+    assert (header["format"], header["position"]) == (3, 1)
     assert header["checksum"] == "sha256:" + hashlib.sha256(text.encode()).hexdigest()
     record = _last_record(tmp_path)
     assert sorted(record) == [
@@ -691,12 +692,29 @@ def test_the_tools_write_the_spelling_the_log_tests_assume(client, tmp_path):
         "domain",
         "effects",
         "fingerprint",
-        "operation_id",
         "position",
         "receipt",
         "schema_version",
     ]
-    assert (record["position"], record["domain"], record["schema_version"]) == (2, "default", 0)
+    assert (record["position"], record["domain"], record["schema_version"]) == (1, "default", 0)
+    assert sorted(record["batch"][0]) == ["kind", "payload", "target"]
+    assert record["effects"] == [
+        {
+            "op": "put_node",
+            "item_id": receipt["item_id"],
+            "path": "a.md",
+            "version": 1,
+            "value": {"kind": "text", "body": "body"},
+        }
+    ]
+    assert record["receipt"] == {
+        "position": 1,
+        "settled": [{"as": "item", "item_id": receipt["item_id"], "version": 1}],
+    }
+
+    moved = client.call("item_move", {"from": "a.md", "to": "b.md"})
+    assert moved["outcome"] == "applied", moved
+    record = _last_record(tmp_path)
     asked = record["batch"][0]
     assert asked["kind"] == "item_move"
     assert asked["target"]["by"] == "path"
@@ -708,10 +726,34 @@ def test_the_tools_write_the_spelling_the_log_tests_assume(client, tmp_path):
             "item_id": receipt["item_id"],
             "path": "b.md",
             "version": 2,
-            "value": {"kind": "text", "body": "body"},
+            "value": {"kind": "text_patch", "base": 1, "edits": []},
         }
     ]
     assert record["attribution"][0]["intent"] == "tool:item_move"
+
+    appended = client.call(
+        "text_append", {"path": "b.md", "addition": ", more", "operation_id": "op-append"}
+    )
+    assert appended["outcome"] == "applied", appended
+    header, _ = split_log_line(log.read_text().splitlines()[-1])
+    assert list(header) == ["format", "position", "operation_id", "checksum"]
+    assert header["operation_id"] == "op-append"
+    record = _last_record(tmp_path)
+    assert (record["operation_id"], record["receipt"]["operation_id"]) == ("op-append", "op-append")
+    assert record["effects"][0]["value"] == {
+        "kind": "text_patch",
+        "base": 2,
+        "edits": [{"start": 4, "old_len": 0, "text": ", more"}],
+    }
+    rewritten = client.call("text_write", {"path": "b.md", "body": "all new", "based_on": 3})
+    assert rewritten["outcome"] == "applied", rewritten
+    record = _last_record(tmp_path)
+    assert record["batch"][0]["based_on"] == 3
+    assert record["effects"][0]["value"] == {
+        "kind": "text",
+        "body": "all new",
+        "changed": [{"start": 0, "old_len": 10, "new_len": 7}],
+    }
 
     deleted = client.call("item_delete", {"path": "b.md"})
     assert deleted["outcome"] == "applied", deleted
@@ -719,10 +761,10 @@ def test_the_tools_write_the_spelling_the_log_tests_assume(client, tmp_path):
     assert record["batch"][0]["kind"] == "item_delete"
     assert record["batch"][0]["payload"] == {"form": "delete"}
     assert record["effects"] == [
-        {"op": "delete_node", "item_id": receipt["item_id"], "path": "b.md", "version": 3}
+        {"op": "delete_node", "item_id": receipt["item_id"], "path": "b.md", "version": 5}
     ]
     assert record["receipt"]["settled"] == [
-        {"as": "item", "item_id": receipt["item_id"], "version": 3}
+        {"as": "item", "item_id": receipt["item_id"], "version": 5}
     ]
 
 

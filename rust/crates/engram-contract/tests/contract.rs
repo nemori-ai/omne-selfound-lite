@@ -8,15 +8,15 @@
 )]
 
 use engram_contract::{
-    DescribeRequest, DescribeResult, ErrorCode, ItemDeleteRequest, ItemHistoryRequest,
-    ItemHistoryResult, ItemLineageRequest, ItemListRequest, ItemListResult, ItemMoveRequest,
-    MediaPutRequest, MediaRangeRequest, MediaRangeResult, MediaStatRequest, MediaStatResult,
-    SearchRequest, SearchResult, SubmitResult, TOOL_SCHEMAS, TextAppendRequest, TextPutRequest,
-    TextReadRequest, TextReadResult,
+    ChangesRequest, DescribeRequest, DescribeResult, ErrorCode, ItemDeleteRequest,
+    ItemHistoryRequest, ItemHistoryResult, ItemLineageRequest, ItemListRequest, ItemListResult,
+    ItemLocateRequest, ItemMoveRequest, MediaPutRequest, MediaRangeRequest, MediaRangeResult,
+    MediaStatRequest, MediaStatResult, SearchRequest, SearchResult, SubmitResult, TOOL_SCHEMAS,
+    TextAppendRequest, TextEditRequest, TextPutRequest, TextReadRequest, TextReadResult,
 };
 use serde_json::{Value, json};
 
-const ERROR_CODES: [&str; 35] = [
+const ERROR_CODES: [&str; 39] = [
     "invalid_request",
     "no_grant",
     "not_found",
@@ -52,7 +52,13 @@ const ERROR_CODES: [&str; 35] = [
     "endpoint_not_found",
     "endpoint_type",
     "has_edges",
+    "edit_conflict",
+    "base_too_old",
+    "text_not_found",
+    "text_ambiguous",
 ];
+
+const COMMON_SCHEMA: &str = include_str!("../../../../contracts/engram/v1/common.schema.json");
 
 const DIGEST: &str = "sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
 
@@ -151,6 +157,12 @@ fn error_codes_are_exactly_the_catalog() {
     for unknown in ["nope", "NotFound", ""] {
         assert!(serde_json::from_value::<ErrorCode>(json!(unknown)).is_err());
     }
+    let common: Value = serde_json::from_str(COMMON_SCHEMA).unwrap();
+    assert_eq!(
+        common["$defs"]["ErrorCode"]["enum"],
+        json!(ERROR_CODES.as_slice()),
+        "the catalog in the contract and the one this test names differ"
+    );
 }
 
 #[test]
@@ -214,6 +226,9 @@ fn every_tool_carries_a_fully_inlined_schema() {
             "node_read",
             "node_list",
             "graph_walk",
+            "text_edit",
+            "changes",
+            "item_locate",
             "describe"
         ]
     );
@@ -267,6 +282,15 @@ fn tool_schemas_agree_with_their_request_types() {
             json!({"item_id": "i1", "version": 2, "direction": "derived"}),
         ),
         ("describe", json!({})),
+        (
+            "text_edit",
+            json!({"item_id": "i1", "based_on": 1, "edits": [{"before": 0, "new_text": "x"}]}),
+        ),
+        ("changes", json!({})),
+        (
+            "item_locate",
+            json!({"item_id": "i1", "version": 1, "range": {"start": 0, "end": 0}}),
+        ),
     ];
     for (name, sample) in samples {
         let (_, schema) = tool_entries()
@@ -321,6 +345,15 @@ fn tool_schemas_agree_with_their_request_types() {
             }
             "describe" => {
                 serde_json::from_value::<DescribeRequest>(sample).unwrap();
+            }
+            "text_edit" => {
+                serde_json::from_value::<TextEditRequest>(sample).unwrap();
+            }
+            "changes" => {
+                serde_json::from_value::<ChangesRequest>(sample).unwrap();
+            }
+            "item_locate" => {
+                serde_json::from_value::<ItemLocateRequest>(sample).unwrap();
             }
             other => panic!("unexpected tool {other}"),
         }
@@ -524,7 +557,9 @@ fn describe_results_round_trip() {
             "sources_per_item": 4, "list_limit": 5, "search_limit": 6,
             "group_batches": 7, "media_put_bytes": 8, "part_bytes": 9,
             "upload_seconds": 10, "graph_elements": 11, "node_key_bytes": 12,
-            "type_fields": 13, "walk_depth": 14, "walk_edges": 15
+            "type_fields": 13, "walk_depth": 14, "walk_edges": 15,
+            "version_records": 16, "edit_window": 17, "edits_per_call": 18,
+            "changes_limit": 19, "changes_wait_ms": 20, "locate_versions": 21
         },
         "access_paths": [
             {"name": "by_path", "status": "ready", "provider": "main"},
@@ -586,4 +621,35 @@ fn describe_results_round_trip() {
     let mut unknown = served;
     unknown["access_paths"][0]["status"] = json!("half");
     assert!(serde_json::from_value::<DescribeResult>(unknown).is_err());
+}
+
+/// A versioned write may name the item its writer read at the path. The
+/// member is optional on all three, and a deletion may carry a path and an
+/// item together: the item at the path, if it is that one.
+#[test]
+fn a_versioned_write_may_name_its_item() {
+    let write = json!({"path": "a", "body": "", "based_on": 2, "item_id": "i1"});
+    let parsed: TextPutRequest = serde_json::from_value(write.clone()).unwrap();
+    assert_eq!(serde_json::to_value(parsed).unwrap(), write);
+    let moved = json!({"from": "a", "to": "b", "based_on": 2, "item_id": "i1"});
+    let parsed: ItemMoveRequest = serde_json::from_value(moved.clone()).unwrap();
+    assert_eq!(serde_json::to_value(parsed).unwrap(), moved);
+    let deleted = json!({"path": "a", "based_on": 2, "item_id": "i1"});
+    let parsed: ItemDeleteRequest = serde_json::from_value(deleted.clone()).unwrap();
+    assert_eq!(serde_json::to_value(parsed).unwrap(), deleted);
+    for (tool, member) in [("text_write", "item_id"), ("item_move", "item_id")] {
+        let (_, schema) = tool_entries()
+            .into_iter()
+            .find(|(candidate, _)| candidate == tool)
+            .unwrap();
+        assert!(
+            schema["properties"].get(member).is_some(),
+            "{tool} does not take {member}"
+        );
+        let required = schema["required"].as_array().unwrap();
+        assert!(
+            !required.iter().any(|field| field == member),
+            "{tool} must not require {member}"
+        );
+    }
 }

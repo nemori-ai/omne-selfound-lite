@@ -1,4 +1,4 @@
-"""The judge of the build-structure scenario refuses what it should.
+"""The judges of the real-agent scenarios refuse what they should.
 
 A scenario that holds says something only if its judge can say no. Each
 case here changes one thing about a store and an answer that hold, and the
@@ -15,9 +15,13 @@ import pytest
 sys.path.insert(0, str(pathlib.Path(__file__).resolve().parents[2] / "scripts"))
 
 from agent_acceptance import (  # pyright: ignore[reportMissingImports]
+    DECISION_ADDED,
     OWNERSHIP_NOTE,
+    RISK_ADDED,
     Structure,
+    judge_coedit,
     judge_structure,
+    weekly_report,
 )
 
 NODES = (
@@ -98,3 +102,90 @@ def test_a_store_and_an_answer_that_hold_pass_every_check():
 )
 def test_one_thing_wrong_breaks_the_check_that_is_about_it(built, reply, calls, broken):
     assert not_held(built, reply, calls) == broken
+
+
+# --- the judge of the co-editing scenario -------------------------------------------------
+
+TYPED = [f"- note {number:03d} typed during the meeting.\n" for number in range(3)]
+
+
+def edited_report(
+    *,
+    r2: str = "Zhao",
+    r4: str = RISK_ADDED,
+    d1: str = "approved",
+    d3: str = DECISION_ADDED,
+    notes: tuple[str, ...] = tuple(TYPED),
+) -> str:
+    """The report as it stands when all three have done what they were asked."""
+    body = weekly_report()
+    body = body.replace("nine hours. Owner: Lin.", f"nine hours. Owner: {r2}.")
+    body = body.replace("Owner: Wu.\n", "Owner: Wu.\n" + r4)
+    body = body.replace("Status: pending.", f"Status: {d1}.")
+    body = body.replace(
+        "weekly release train. Status: approved.\n",
+        "weekly release train. Status: approved.\n" + d3,
+    )
+    return body + "".join(notes)
+
+
+def coedit_not_held(body: str, typed: list[str] | None = None) -> list[str]:
+    checks = judge_coedit(weekly_report(), body, TYPED if typed is None else typed)
+    return [name for name, held in checks.items() if not held]
+
+
+def test_a_report_that_holds_what_all_three_wrote_passes_every_check():
+    assert coedit_not_held(edited_report()) == []
+
+
+@pytest.mark.parametrize(
+    ("body", "broken"),
+    [
+        (edited_report(r2="Lin"), ["first session: R2 is owned by Zhao"]),
+        (edited_report(r4=""), ["first session: R4 is in Risks once"]),
+        (edited_report(r4=RISK_ADDED * 2), ["first session: R4 is in Risks once"]),
+        (edited_report(d1="pending"), ["second session: D1 is approved"]),
+        (edited_report(d3=""), ["second session: D3 is in Decisions once"]),
+        (
+            # The line went into the wrong section.
+            edited_report(d3="", r4=RISK_ADDED + DECISION_ADDED),
+            ["second session: D3 is in Decisions once"],
+        ),
+        (
+            edited_report(notes=(TYPED[0], TYPED[2])),
+            ["person: every line the store took is in Notes once, in order"],
+        ),
+        (
+            edited_report(notes=(TYPED[1], TYPED[0], TYPED[2])),
+            ["person: every line the store took is in Notes once, in order"],
+        ),
+        (
+            edited_report(notes=(*TYPED, TYPED[1])),
+            ["person: every line the store took is in Notes once, in order"],
+        ),
+        (
+            edited_report().replace("On track.", "At risk."),
+            ["nobody's text was lost: Summary and Background are as they were"],
+        ),
+        (
+            edited_report().replace("### Workstream 4\n\n", ""),
+            ["nobody's text was lost: Summary and Background are as they were"],
+        ),
+        (
+            edited_report().replace("Owner: Chen.", "Owner: Zhao."),
+            ["nobody's text was lost: R1, R3 and D2 are as they were"],
+        ),
+        (
+            edited_report().replace("## Decisions\n\n", ""),
+            ["every section is still there"],
+        ),
+    ],
+)
+def test_one_thing_wrong_in_the_report_breaks_the_check_that_is_about_it(body, broken):
+    assert coedit_not_held(body) == broken
+
+
+def test_a_person_whose_lines_were_all_refused_is_not_a_person_who_typed():
+    assert coedit_not_held(edited_report(notes=()), typed=[]) == [
+        "person: every line the store took is in Notes once, in order"
+    ]

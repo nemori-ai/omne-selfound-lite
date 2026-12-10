@@ -220,6 +220,10 @@ def test_describe_names_the_backends_this_run_is_assembled_from(tmp_path):
         "by_type": state,
         "adjacency": state,
         "types": state,
+        # The order of changes is read from the log; where a range is now,
+        # from what current state keeps of each version.
+        "changes": log,
+        "range_location": state,
     }
     # The backend named for the log is where the log is.
     holds_log = {"file": tmp_path / "tenant-a" / "log.jsonl", "sqlite": tmp_path / "engram.db"}

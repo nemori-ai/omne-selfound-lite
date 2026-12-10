@@ -21,13 +21,14 @@ use engram_kernel::{
 use crate::fold::fold;
 use crate::offset;
 use crate::ports::{ContentError, ContentStore, LogError, LogStore, StateError, StateView, Write};
-use crate::read::{ReadError, current_value, past_structure, past_value, value_in};
+use crate::read::{ReadError, current_value, past_structure, past_value_among};
 use crate::record::{
-    AttributionRecord, LogRecord, RecordedDerivation, RecordedEffect, RecordedReceipt,
-    RecordedSettled, RecordedValue, canonical_batch, fingerprint, recorded_type,
+    AttributionRecord, LogRecord, RecordedDerivation, RecordedEdit, RecordedEffect,
+    RecordedReceipt, RecordedSettled, RecordedValue, canonical_batch, fingerprint, recorded_type,
 };
+use crate::revision::{EDIT_WINDOW, Gathered, added_by, hunks_of};
 use crate::seal::read_opened;
-use crate::state::{self, Change, VersionRow};
+use crate::state::{self, Change, ItemKind, VersionRow};
 use crate::structure;
 
 /// Mints the item ids the kernel refuses to invent.
@@ -59,9 +60,12 @@ pub(crate) struct Deciding<'a> {
 /// type it left standing.
 #[derive(Clone, Debug)]
 pub enum Answer {
-    /// Accepted and in the log.
+    /// Accepted and in the log. `landed` says, for each range edit of the
+    /// batch in the order asked, where its replacements are in the version
+    /// it made. It is told once, with this answer, and is not in the log.
     Applied {
         receipt: RecordedReceipt,
+        landed: Vec<Landed>,
     },
     /// The same request under the same operation id, answered before.
     Replayed {
@@ -85,6 +89,11 @@ pub enum Answer {
         message: String,
     },
 }
+
+/// Where the replacements of one accepted range edit are in the version it
+/// made, in the order the request gave them. A span of no bytes is where a
+/// part was only taken out.
+pub type Landed = Vec<engram_kernel::edit::Span>;
 
 /// The item a write of one item settled on: the first envelope's.
 fn first_item(settled: &[RecordedSettled]) -> Option<(ItemId, Version)> {
@@ -113,7 +122,7 @@ impl From<Answer> for SubmitResult {
             message: "the write settled no item".to_owned(),
         };
         match answer {
-            Answer::Applied { receipt } => {
+            Answer::Applied { receipt, .. } => {
                 item_receipt(receipt).map_or_else(no_item, |receipt| Self::Applied { receipt })
             }
             Answer::Replayed { receipt } => {
@@ -158,6 +167,8 @@ pub(crate) enum Settled {
 pub(crate) struct Accepted {
     pub record: LogRecord,
     pub writes: Vec<Write>,
+    /// Where each range edit of the batch landed, for its answer.
+    pub landed: Vec<Landed>,
 }
 
 impl Deciding<'_> {
@@ -244,15 +255,16 @@ impl Deciding<'_> {
                 });
             }
         };
-        let Some(effects) = effects
+        let landed = effects
             .iter()
-            .map(recorded_effect)
-            .collect::<Option<Vec<_>>>()
-        else {
-            return Settled::Answered(Answer::NotServable {
-                code: ErrorCode::Internal,
-                message: "an accepted batch carries an effect that cannot be recorded".to_owned(),
-            });
+            .filter_map(|effect| match effect {
+                AtomicOp::EditText { landed, .. } => Some(landed.clone()),
+                _ => None,
+            })
+            .collect();
+        let effects = match recorded_effects(state, receipt.position.0, &effects).await {
+            Ok(effects) => effects,
+            Err(refusal) => return Settled::Answered(refusal),
         };
         let record = record_of(
             self.model,
@@ -263,7 +275,11 @@ impl Deciding<'_> {
             &receipt,
         );
         match fold(state, &record).await {
-            Ok(writes) => Settled::Accepted(Accepted { record, writes }),
+            Ok(writes) => Settled::Accepted(Accepted {
+                record,
+                writes,
+                landed,
+            }),
             Err(error) => Settled::Answered(Answer::NotServable {
                 code: ErrorCode::Internal,
                 message: format!("an accepted batch does not fold: {error:?}"),
@@ -309,6 +325,9 @@ impl Deciding<'_> {
                                 Ok(count) => Supplied::Count(count),
                                 Err(error) => unreadable(&error),
                             }
+                        }
+                        Some(Need::Steps { item_id, after }) => {
+                            committed.steps(item_id, after).await
                         }
                         None => Supplied::Missing,
                     };
@@ -548,6 +567,7 @@ impl Committed<'_> {
         match value.ok().as_ref().and_then(kernel_value) {
             Some(value) => Supplied::Item(Some(ItemView {
                 item_id: reference.item_id,
+                path: Some(path.clone()),
                 version: reference.version,
                 value,
             })),
@@ -580,6 +600,7 @@ impl Committed<'_> {
             Ok(value) => match kernel_value(&value) {
                 Some(value) => Supplied::Item(Some(ItemView {
                     item_id: item_id.clone(),
+                    path: Some(row.path.clone()),
                     version: version.clone(),
                     value,
                 })),
@@ -654,6 +675,7 @@ impl Committed<'_> {
         match value.ok().as_ref().and_then(kernel_value) {
             Some(value) => Supplied::Item(Some(ItemView {
                 item_id: item_id.clone(),
+                path: Some(entry.path),
                 version: entry.version,
                 value,
             })),
@@ -691,6 +713,7 @@ impl Committed<'_> {
         Some(match held.as_ref().and_then(structure::kernel_value) {
             Some(value) => Supplied::Item(Some(ItemView {
                 item_id: item_id.clone(),
+                path: None,
                 version: version.clone(),
                 value,
             })),
@@ -710,13 +733,39 @@ impl Committed<'_> {
         item_id: &ItemId,
         row: &VersionRow,
     ) -> Result<RecordedValue, ReadError> {
-        match self
-            .pending
-            .iter()
-            .find(|record| record.position == row.position.0)
-        {
-            Some(record) => value_in(record, item_id, row),
-            None => past_value(self.log, self.tenant, item_id, row).await,
+        past_value_among(self.pending, self.log, self.tenant, item_id, row).await
+    }
+
+    /// What each committed version of a text after `after` changed. An
+    /// item with no version after it has no changes; a version further
+    /// back than edits are placed from, or one whose row does not say what
+    /// it changed, has no answer.
+    async fn steps(&self, item_id: &ItemId, after: &Version) -> Supplied {
+        let latest = match state::item(self.view, item_id).await {
+            Ok(Some(entry)) => entry.version.get(),
+            Ok(None) => return Supplied::Steps(Some(Vec::new())),
+            Err(error) => return unreadable(&error),
+        };
+        if latest <= after.get() {
+            return Supplied::Steps(Some(Vec::new()));
+        }
+        if latest - after.get() > EDIT_WINDOW {
+            return Supplied::Steps(None);
+        }
+        match state::changes_since(self.view, item_id, after.get(), latest).await {
+            Ok(changes) => Supplied::Steps(changes.map(|changes| {
+                changes
+                    .into_iter()
+                    .map(|(version, changed)| engram_kernel::edit::Step {
+                        version,
+                        hunks: changed
+                            .into_iter()
+                            .map(|[start, old, new]| engram_kernel::edit::Hunk { start, old, new })
+                            .collect(),
+                    })
+                    .collect()
+            })),
+            Err(error) => unreadable(&error),
         }
     }
 }
@@ -733,13 +782,17 @@ fn unreadable(error: &StateError) -> Supplied {
 /// a digest or an interval that does not parse, is not guessed at.
 fn kernel_value(value: &RecordedValue) -> Option<ItemValue> {
     Some(match value {
-        RecordedValue::Text { body, derivations } => ItemValue::Text {
+        RecordedValue::Text {
+            body, derivations, ..
+        } => ItemValue::Text {
             body: body.clone(),
             derivations: derivations
                 .iter()
                 .map(RecordedDerivation::to_kernel)
                 .collect::<Option<Vec<_>>>()?,
         },
+        // A value read back from the log or the state is always whole.
+        RecordedValue::TextPatch { .. } => return None,
         RecordedValue::Media {
             media_type,
             size,
@@ -754,8 +807,192 @@ fn kernel_value(value: &RecordedValue) -> Option<ItemValue> {
     })
 }
 
-/// An effect as a record keeps it. A put at a path carries a text or a
-/// media value; a node or an edge there is not a record this program writes.
+/// The effects of an accepted batch as the record at position `at` keeps
+/// them, in order; or why they cannot be recorded.
+async fn recorded_effects(
+    state: &dyn StateView,
+    at: u64,
+    effects: &[AtomicOp],
+) -> Result<Vec<RecordedEffect>, Answer> {
+    let mut texts = Texts {
+        view: state,
+        at,
+        standing: HashMap::new(),
+    };
+    let mut recorded = Vec::with_capacity(effects.len());
+    for effect in effects {
+        match texts.recorded(effect).await {
+            Ok(Some(effect)) => recorded.push(effect),
+            Ok(None) => {
+                return Err(Answer::NotServable {
+                    code: ErrorCode::Internal,
+                    message: "an accepted batch carries an effect that cannot be recorded"
+                        .to_owned(),
+                });
+            }
+            Err(error) => {
+                return Err(Answer::NotServable {
+                    code: ErrorCode::Maintenance,
+                    message: unread(&error),
+                });
+            }
+        }
+    }
+    Ok(recorded)
+}
+
+/// A text as the batch being recorded leaves it, or as it stood before.
+struct Standing {
+    body: String,
+    /// The position of the record that holds this version.
+    at: u64,
+    /// What the item has gathered since its keyframe.
+    gathered: Gathered,
+}
+
+/// The texts a batch writes, as its record keeps them: each version whole
+/// or as a patch on the version before, by the keyframe rule. A later
+/// envelope of the batch builds on what an earlier one left.
+struct Texts<'a> {
+    view: &'a dyn StateView,
+    /// The position the batch's record takes.
+    at: u64,
+    standing: HashMap<ItemId, Standing>,
+}
+
+impl Texts<'_> {
+    /// The text an item holds before the version being recorded: what this
+    /// batch left, or the committed one.
+    async fn before(&mut self, item_id: &ItemId) -> Result<Option<Standing>, StateError> {
+        if let Some(standing) = self.standing.remove(item_id) {
+            return Ok(Some(standing));
+        }
+        let Some(entry) = state::item(self.view, item_id).await? else {
+            return Ok(None);
+        };
+        if entry.deleted || entry.kind != ItemKind::Text {
+            return Ok(None);
+        }
+        let Some(row) = state::version_row(self.view, item_id, &entry.version).await? else {
+            return Ok(None);
+        };
+        Ok(state::body(self.view, item_id).await?.map(|body| Standing {
+            body,
+            at: row.position.0,
+            gathered: entry.gathered(),
+        }))
+    }
+
+    /// One version of a text as the record keeps it. `edits` are the parts
+    /// an edit replaced; a write that gave the whole body has none, and its
+    /// one changed part is what is left of both bodies after their common
+    /// ends are cut off.
+    async fn text(
+        &mut self,
+        item_id: &ItemId,
+        body: &str,
+        derivations: &[engram_kernel::Derivation],
+        edits: Option<&[engram_kernel::edit::Edit]>,
+    ) -> Result<RecordedValue, StateError> {
+        let derivations: Vec<RecordedDerivation> =
+            derivations.iter().map(RecordedDerivation::from).collect();
+        let size = offset::wire(body.len());
+        let before = self.before(item_id).await?;
+        let (value, gathered) = match before.and_then(|before| {
+            let base = std::num::NonZeroU64::new(before.at)?;
+            Some((before, base))
+        }) {
+            None => (
+                RecordedValue::Text {
+                    body: body.to_owned(),
+                    derivations,
+                    changed: Vec::new(),
+                },
+                Gathered::default(),
+            ),
+            Some((before, base)) => {
+                let edits: Vec<RecordedEdit> = match edits {
+                    Some(edits) => edits.iter().map(RecordedEdit::from).collect(),
+                    None => engram_kernel::edit::trim(&before.body, body)
+                        .iter()
+                        .map(RecordedEdit::from)
+                        .collect(),
+                };
+                let adding = added_by(&edits);
+                if before.gathered.keyframe_due(adding, size) {
+                    (
+                        RecordedValue::Text {
+                            body: body.to_owned(),
+                            derivations,
+                            changed: hunks_of(&edits),
+                        },
+                        Gathered::default(),
+                    )
+                } else {
+                    (
+                        RecordedValue::TextPatch {
+                            base,
+                            edits,
+                            derivations,
+                        },
+                        before.gathered.and(adding),
+                    )
+                }
+            }
+        };
+        self.standing.insert(
+            item_id.clone(),
+            Standing {
+                body: body.to_owned(),
+                at: self.at,
+                gathered,
+            },
+        );
+        Ok(value)
+    }
+
+    /// An effect as the record keeps it. `None` for an effect no record
+    /// can keep: a node or an edge put at a path is not something this
+    /// program writes.
+    async fn recorded(&mut self, effect: &AtomicOp) -> Result<Option<RecordedEffect>, StateError> {
+        Ok(match effect {
+            AtomicOp::PutNode(node) => match &node.value {
+                NodeValue::Text { body, derivations } => Some(RecordedEffect::PutNode {
+                    item_id: node.item_id.clone(),
+                    path: node.path.clone(),
+                    version: node.version.clone(),
+                    value: self.text(&node.item_id, body, derivations, None).await?,
+                }),
+                _ => recorded_effect(effect),
+            },
+            AtomicOp::EditText {
+                item_id,
+                path,
+                version,
+                placed,
+                body,
+                derivations,
+                ..
+            } => Some(RecordedEffect::PutNode {
+                item_id: item_id.clone(),
+                path: path.clone(),
+                version: version.clone(),
+                value: self
+                    .text(item_id, body, derivations, Some(placed.as_slice()))
+                    .await?,
+            }),
+            AtomicOp::DeleteNode { item_id, .. } => {
+                self.standing.remove(item_id);
+                recorded_effect(effect)
+            }
+            _ => recorded_effect(effect),
+        })
+    }
+}
+
+/// An effect that is no text version, as a record keeps it. A put at a path
+/// carries a media value here; a node or an edge there is not a record this
+/// program writes.
 fn recorded_effect(effect: &AtomicOp) -> Option<RecordedEffect> {
     Some(match effect {
         AtomicOp::PutType {
@@ -783,10 +1020,6 @@ fn recorded_effect(effect: &AtomicOp) -> Option<RecordedEffect> {
             path: node.path.clone(),
             version: node.version.clone(),
             value: match &node.value {
-                NodeValue::Text { body, derivations } => RecordedValue::Text {
-                    body: body.clone(),
-                    derivations: derivations.iter().map(RecordedDerivation::from).collect(),
-                },
                 NodeValue::Media {
                     media_type,
                     size,
@@ -798,7 +1031,11 @@ fn recorded_effect(effect: &AtomicOp) -> Option<RecordedEffect> {
                     digest: digest.to_string(),
                     title: title.clone(),
                 },
-                NodeValue::Node { .. } | NodeValue::Edge { .. } => return None,
+                // A text version is recorded by `Texts`, which knows the
+                // version before it.
+                NodeValue::Text { .. } | NodeValue::Node { .. } | NodeValue::Edge { .. } => {
+                    return None;
+                }
             },
         },
         AtomicOp::PutStruct {
@@ -843,5 +1080,6 @@ fn recorded_effect(effect: &AtomicOp) -> Option<RecordedEffect> {
             item_id: item_id.clone(),
             version: version.clone(),
         },
+        AtomicOp::EditText { .. } => return None,
     })
 }

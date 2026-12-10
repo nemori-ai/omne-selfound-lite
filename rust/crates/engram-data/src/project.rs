@@ -15,7 +15,8 @@ use crate::lineage;
 use crate::offset;
 use crate::passage::passages;
 use crate::ports::{IndexError, IndexMark, IndexOp, KeywordIndex, LogStore, PassageDoc};
-use crate::record::{RecordedEffect, RecordedValue};
+use crate::read::text_from;
+use crate::record::{LogRecord, RecordedEffect, RecordedValue};
 use crate::seal::read_opened;
 
 /// The prefix of the fingerprint the projector writes; the analysis id comes
@@ -100,7 +101,7 @@ impl Projector {
             let mut ops = Vec::new();
             let mut last = from;
             for record in &records {
-                collect_ops(record, &mut ops);
+                collect_ops(tenant, log, record, &mut ops).await?;
                 last = record.position;
             }
             let mark = IndexMark {
@@ -139,7 +140,14 @@ impl Projector {
     }
 }
 
-fn collect_ops(record: &crate::record::LogRecord, ops: &mut Vec<IndexOp>) {
+/// What one record changes in the index. A text version the record keeps
+/// as a patch is read back whole first: passages are cut from the body.
+async fn collect_ops(
+    tenant: &TenantId,
+    log: &dyn LogStore,
+    record: &LogRecord,
+    ops: &mut Vec<IndexOp>,
+) -> Result<(), IndexError> {
     for effect in &record.effects {
         let (item_id, path, version, value) = match effect {
             RecordedEffect::PutNode {
@@ -163,8 +171,18 @@ fn collect_ops(record: &crate::record::LogRecord, ops: &mut Vec<IndexOp>) {
             | RecordedEffect::PutEdge { .. }
             | RecordedEffect::DeleteStructure { .. } => continue,
         };
-        let RecordedValue::Text { body, derivations } = value else {
-            continue;
+        let whole;
+        let (body, derivations) = match value {
+            RecordedValue::Text {
+                body, derivations, ..
+            } => (body, derivations),
+            RecordedValue::TextPatch { .. } => {
+                whole = text_from(&[], log, tenant, record.clone(), item_id, version)
+                    .await
+                    .map_err(|error| IndexError::Io(error.message))?;
+                (&whole.0, &whole.1)
+            }
+            RecordedValue::Media { .. } => continue,
         };
         let origin = lineage::origin(derivations);
         let passages = passages(body)
@@ -185,6 +203,7 @@ fn collect_ops(record: &crate::record::LogRecord, ops: &mut Vec<IndexOp>) {
             passages,
         });
     }
+    Ok(())
 }
 
 /// The readiness a keyword search reports: the index has caught up, or a

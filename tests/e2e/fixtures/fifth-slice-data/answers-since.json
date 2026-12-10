@@ -1,0 +1,146 @@
+{
+ "why": "These recorded answers gave the state of one citation: derived/summary.md cites bytes 0..36 of notes/alpha.md at version 2. Version 3 of notes/alpha.md added text after byte 72 and left those bytes alone. The program that made the recording judged a citation by whether its source was written again at all, and said stale. A citation of a byte range is now judged by that range: it is current while no later version has touched the range, and a sources row then says where the range is in the source's latest version. reads.json is the recording and is not changed; each entry here names one recorded read and the members of its reply that the rule changed, as they were and as they are.",
+ "answers": [
+  {
+   "token": "token-a",
+   "tool": "item_lineage",
+   "arguments": {
+    "item_id": "881b34d7-84e5-49d6-87b6-918a21250e4b",
+    "version": 2,
+    "direction": "sources"
+   },
+   "members": {
+    "/sources/0/range_now": {
+     "now": {
+      "end": 36,
+      "start": 0,
+      "unit": "bytes"
+     }
+    },
+    "/sources/0/state": {
+     "was": "stale",
+     "now": "current"
+    }
+   }
+  },
+  {
+   "token": "token-a",
+   "tool": "item_lineage",
+   "arguments": {
+    "item_id": "881b34d7-84e5-49d6-87b6-918a21250e4b",
+    "version": 1,
+    "direction": "sources"
+   },
+   "members": {
+    "/sources/0/range_now": {
+     "now": {
+      "end": 36,
+      "start": 0,
+      "unit": "bytes"
+     }
+    },
+    "/sources/0/state": {
+     "was": "stale",
+     "now": "current"
+    }
+   }
+  },
+  {
+   "token": "token-a",
+   "tool": "item_lineage",
+   "arguments": {
+    "item_id": "fc333ffa-ecb3-429a-8056-685c0638dbac",
+    "version": 2,
+    "direction": "derived"
+   },
+   "members": {
+    "/derived/0/state": {
+     "was": "stale",
+     "now": "current"
+    }
+   }
+  },
+  {
+   "token": "token-a",
+   "tool": "item_lineage",
+   "arguments": {
+    "item_id": "fc333ffa-ecb3-429a-8056-685c0638dbac",
+    "direction": "derived"
+   },
+   "members": {
+    "/derived/0/state": {
+     "was": "stale",
+     "now": "current"
+    }
+   }
+  },
+  {
+   "token": "token-a",
+   "tool": "search",
+   "arguments": {
+    "query": "harbor",
+    "mode": "literal"
+   },
+   "members": {
+    "/hits/0/derived_from/sources/0/state": {
+     "was": "stale",
+     "now": "current"
+    }
+   }
+  },
+  {
+   "token": "token-a",
+   "tool": "search",
+   "arguments": {
+    "query": "harbor"
+   },
+   "members": {
+    "/hits/1/derived_from/sources/0/state": {
+     "was": "stale",
+     "now": "current"
+    }
+   }
+  },
+  {
+   "token": "token-a",
+   "tool": "search",
+   "arguments": {
+    "query": "keepers",
+    "mode": "literal"
+   },
+   "members": {
+    "/hits/0/derived_from/sources/0/state": {
+     "was": "stale",
+     "now": "current"
+    }
+   }
+  },
+  {
+   "token": "token-a",
+   "tool": "search",
+   "arguments": {
+    "query": "keepers"
+   },
+   "members": {
+    "/hits/0/derived_from/sources/0/state": {
+     "was": "stale",
+     "now": "current"
+    }
+   }
+  },
+  {
+   "token": "token-a",
+   "tool": "search",
+   "arguments": {
+    "query": "harbor",
+    "origin": "derived"
+   },
+   "members": {
+    "/hits/0/derived_from/sources/0/state": {
+     "was": "stale",
+     "now": "current"
+    }
+   }
+  }
+ ]
+}

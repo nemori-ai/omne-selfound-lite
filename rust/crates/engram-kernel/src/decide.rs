@@ -18,6 +18,7 @@ use std::num::NonZeroU64;
 
 use engram_contract::{ErrorCode, ItemId, Path, Version};
 
+use crate::edit;
 use crate::kinds::{self, Kind, Read};
 use crate::schema::{Change, declare};
 use crate::{
@@ -48,6 +49,8 @@ fn begin(model: &ActiveModel, envelopes: Vec<Result<Readable, Violation>>) -> Se
         by_id: BTreeMap::new(),
         edge_counts: BTreeMap::new(),
         edge_moves: BTreeMap::new(),
+        steps: BTreeMap::new(),
+        made: BTreeMap::new(),
         schema: None,
         effects: Vec::new(),
         settled: Vec::new(),
@@ -83,6 +86,12 @@ pub struct Session {
     /// Kept apart so that it holds whether the host is asked before or
     /// after the batch writes the edge.
     edge_moves: BTreeMap<ItemId, i64>,
+    /// What each committed version of a text after one of its versions
+    /// changed, as the host answered: `None` when it no longer keeps them.
+    steps: BTreeMap<(ItemId, u64), Option<Vec<edit::Step>>>,
+    /// What each version of a text this batch itself wrote changed. Kept
+    /// apart from the host's answer, which knows committed versions only.
+    made: BTreeMap<ItemId, Vec<edit::Step>>,
     /// The domain's types: the host's answer first, then what this batch's
     /// own declarations made of it.
     schema: Option<Schema>,
@@ -124,6 +133,17 @@ pub(crate) enum Settles {
         version: Version,
         value: ItemValue,
     },
+    /// Replace parts of a text: the edits as placed on the current body,
+    /// where each edit of the request landed, and what they leave.
+    Edit {
+        item_id: ItemId,
+        path: Path,
+        version: Version,
+        placed: Vec<edit::Edit>,
+        landed: Vec<edit::Span>,
+        body: String,
+        derivations: Vec<Derivation>,
+    },
 }
 
 /// What the session waits on the host for.
@@ -136,6 +156,7 @@ pub(crate) enum Wanted {
     Ends(u64, ItemId, ItemId),
     Id(ItemId),
     Count(ItemId),
+    Steps(ItemId, Version),
 }
 
 impl Wanted {
@@ -168,6 +189,10 @@ impl Wanted {
             },
             Self::Count(item_id) => Need::EdgeCount {
                 item_id: item_id.clone(),
+            },
+            Self::Steps(item_id, after) => Need::Steps {
+                item_id: item_id.clone(),
+                after: after.clone(),
             },
         }
     }
@@ -210,11 +235,23 @@ impl Session {
                     self.edge_counts.insert(item_id, count);
                     None
                 }
-                (Supplied::Missing | Supplied::Schema(_) | Supplied::Count(_), _)
-                | (Supplied::Item(_), Wanted::Schema | Wanted::Count(_)) => Some((
-                    ErrorCode::Internal,
-                    "the host could not supply what this write depends on".to_owned(),
-                )),
+                (Supplied::Steps(steps), Wanted::Steps(item_id, after)) => {
+                    self.steps.insert((item_id, after.get()), steps);
+                    None
+                }
+                (
+                    Supplied::Missing
+                    | Supplied::Schema(_)
+                    | Supplied::Count(_)
+                    | Supplied::Steps(_),
+                    _,
+                )
+                | (Supplied::Item(_), Wanted::Schema | Wanted::Count(_) | Wanted::Steps(..)) => {
+                    Some((
+                        ErrorCode::Internal,
+                        "the host could not supply what this write depends on".to_owned(),
+                    ))
+                }
                 (Supplied::Unreadable(reason), _) => Some((
                     ErrorCode::Maintenance,
                     format!("the store could not read what this write depends on: {reason}"),
@@ -223,7 +260,14 @@ impl Session {
             if let Some((code, message)) = refusal {
                 let path = match &self.envelopes[self.index] {
                     Ok((_, Read::Item(envelope))) => Some(envelope.path.clone()),
-                    Ok((_, Read::Type(_) | Read::Node(_) | Read::Edge(_) | Read::Drop(_))) => None,
+                    Ok((
+                        _,
+                        Read::Type(_)
+                        | Read::Node(_)
+                        | Read::Edge(_)
+                        | Read::Drop(_)
+                        | Read::Edit(_),
+                    )) => None,
                     Err(refused) => refused.path.clone(),
                 };
                 self.violations.push(Violation {
@@ -283,7 +327,11 @@ impl Session {
 
     /// The committed value at a cited version, or the version itself when
     /// the host must be asked.
-    fn committed(&self, item_id: &ItemId, version: &Version) -> Result<Option<&ItemView>, Wanted> {
+    pub(crate) fn committed(
+        &self,
+        item_id: &ItemId,
+        version: &Version,
+    ) -> Result<Option<&ItemView>, Wanted> {
         match self.cited.get(&(item_id.clone(), version.get())) {
             Some(view) => Ok(view.as_ref()),
             None => Err(Wanted::Version(item_id.clone(), version.clone())),
@@ -368,6 +416,31 @@ impl Session {
         }
     }
 
+    /// What each version of a text after `after` changed, oldest first, or
+    /// the need for it: the committed versions as the host answers, then
+    /// the versions this batch wrote. `None` when the host no longer keeps
+    /// the changes that far back.
+    pub(crate) fn steps_since(
+        &self,
+        item_id: &ItemId,
+        after: &Version,
+    ) -> Result<Option<Vec<edit::Step>>, Wanted> {
+        let Some(committed) = self.steps.get(&(item_id.clone(), after.get())) else {
+            return Err(Wanted::Steps(item_id.clone(), after.clone()));
+        };
+        let Some(committed) = committed else {
+            return Ok(None);
+        };
+        let made = self.made.get(item_id).map_or(&[][..], Vec::as_slice);
+        Ok(Some(
+            committed
+                .iter()
+                .chain(made.iter().filter(|step| step.version > after.get()))
+                .cloned()
+                .collect(),
+        ))
+    }
+
     /// How many current edges end at an item, or the need for the count:
     /// the committed ones the host counted, and this batch's own.
     pub(crate) fn edge_count(&self, item_id: &ItemId) -> Result<u64, Wanted> {
@@ -428,6 +501,99 @@ impl Session {
         self.by_id.insert(item_id.clone(), view);
     }
 
+    /// Remember what a whole write of a text changed, so that an edit later
+    /// in the batch, written against an earlier version, is placed across
+    /// it. A write is one change: what is left of both bodies after their
+    /// common ends are cut off.
+    fn note_step(&mut self, node: &Node) {
+        let ItemValue::Text { body: new, .. } = &node.value else {
+            return;
+        };
+        let before = self.views.get(&node.path).and_then(Option::as_ref);
+        let Some(ItemView {
+            item_id,
+            value: ItemValue::Text { body: old, .. },
+            ..
+        }) = before
+        else {
+            return;
+        };
+        if item_id != &node.item_id {
+            return;
+        }
+        let Some(between) = edit::trim(old, new) else {
+            return;
+        };
+        let step = edit::Step {
+            version: node.version.get(),
+            hunks: vec![edit::Hunk {
+                start: between.span.start,
+                old: between.span.end - between.span.start,
+                new: u64::try_from(between.text.len()).unwrap_or(u64::MAX),
+            }],
+        };
+        self.made
+            .entry(node.item_id.clone())
+            .or_default()
+            .push(step);
+    }
+
+    /// Take an edit of a text in: the batch sees the new body by path and
+    /// by identifier, and knows what this version changed.
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "the seven parts of one settled edit, taken apart at the one call site"
+    )]
+    fn settle_edit(
+        &mut self,
+        item_id: ItemId,
+        path: Path,
+        version: Version,
+        placed: Vec<edit::Edit>,
+        landed: Vec<edit::Span>,
+        body: String,
+        derivations: Vec<Derivation>,
+    ) {
+        let view = ItemView {
+            item_id: item_id.clone(),
+            path: Some(path.clone()),
+            version: version.clone(),
+            value: ItemValue::Text {
+                body: body.clone(),
+                derivations: derivations.clone(),
+            },
+        };
+        self.by_id.insert(item_id.clone(), Some(view.clone()));
+        self.views.insert(path.clone(), Some(view));
+        self.made
+            .entry(item_id.clone())
+            .or_default()
+            .push(edit::Step {
+                version: version.get(),
+                hunks: placed
+                    .iter()
+                    .map(|edit| edit::Hunk {
+                        start: edit.span.start,
+                        old: edit.span.end - edit.span.start,
+                        new: u64::try_from(edit.text.len()).unwrap_or(u64::MAX),
+                    })
+                    .collect(),
+            });
+        self.settled.push(Settled {
+            item_id: item_id.clone(),
+            version: version.clone(),
+        });
+        self.effects.push(AtomicOp::EditText {
+            item_id,
+            path,
+            version,
+            placed,
+            landed,
+            body,
+            derivations,
+        });
+    }
+
     /// Take a declaration into the schema the rest of the batch is judged
     /// against: one version on, the type under its name.
     fn declare(&mut self, decl: TypeDecl, next_type: u64, next_field: u64) {
@@ -458,9 +624,11 @@ impl Session {
                 }
                 let view = ItemView {
                     item_id: node.item_id.clone(),
+                    path: Some(node.path.clone()),
                     version: node.version.clone(),
                     value: item_value(&node.value),
                 };
+                self.note_step(&node);
                 // An edge of this batch may name the item by its identifier.
                 self.by_id.insert(node.item_id.clone(), Some(view.clone()));
                 self.views.insert(node.path.clone(), Some(view));
@@ -510,6 +678,7 @@ impl Session {
             } => {
                 let view = ItemView {
                     item_id: item_id.clone(),
+                    path: None,
                     version: version.clone(),
                     value: value.clone(),
                 };
@@ -528,6 +697,15 @@ impl Session {
                     value,
                 });
             }
+            Settles::Edit {
+                item_id,
+                path,
+                version,
+                placed,
+                landed,
+                body,
+                derivations,
+            } => self.settle_edit(item_id, path, version, placed, landed, body, derivations),
             Settles::DropStruct {
                 item_id,
                 version,
@@ -606,7 +784,7 @@ pub(crate) fn delete_item(session: &Session, read: &Read) -> Attempt {
             "the path holds no item",
         )));
     };
-    if let Err(conflict) = check_base(envelope, &view.version) {
+    if let Err(conflict) = check_base(envelope, &view.item_id, &view.version) {
         return Ok(Err(conflict));
     }
     // A text or a media item can be an end of an edge; while it is, it stays.
@@ -650,7 +828,7 @@ pub(crate) fn move_item(session: &Session, read: &Read) -> Attempt {
             "the path holds no item",
         )));
     };
-    if let Err(conflict) = check_base(envelope, &view.version) {
+    if let Err(conflict) = check_base(envelope, &view.item_id, &view.version) {
         return Ok(Err(conflict));
     }
     if to == &envelope.path {
@@ -918,6 +1096,13 @@ fn put_text(
     current: Option<ItemView>,
 ) -> Result<Node, Violation> {
     let (item_id, version) = match current {
+        None if envelope.expects.is_some() => {
+            return Err(violation(
+                envelope,
+                ErrorCode::NotFound,
+                "the path holds no item; the item this write names is not there",
+            ));
+        }
         None => (envelope.item_id.clone(), Version::from(NonZeroU64::MIN)),
         Some(view) => match view.value {
             ItemValue::Media { .. } => {
@@ -929,7 +1114,7 @@ fn put_text(
             }
             ItemValue::Node { .. } | ItemValue::Edge { .. } => return Err(off_path(envelope)),
             ItemValue::Text { .. } => {
-                check_base(envelope, &view.version)?;
+                check_base(envelope, &view.item_id, &view.version)?;
                 (view.item_id, bump(&view.version))
             }
         },
@@ -1006,7 +1191,7 @@ fn put_media(
             )),
             ItemValue::Node { .. } | ItemValue::Edge { .. } => Err(off_path(envelope)),
             ItemValue::Media { .. } => {
-                check_base(envelope, &view.version)?;
+                check_base(envelope, &view.item_id, &view.version)?;
                 Ok(Node {
                     item_id: view.item_id.clone(),
                     path: envelope.path.clone(),
@@ -1028,7 +1213,25 @@ fn off_path(envelope: &Resolved) -> Violation {
     )
 }
 
-fn check_base(envelope: &Resolved, current: &Version) -> Result<(), Violation> {
+/// Refuse a write whose base is not what the path holds: another item than
+/// the one the write names, or another version than the one it was based
+/// on. An item deleted and another created at its path can come to the same
+/// version number; the identifier tells the two apart.
+fn check_base(envelope: &Resolved, item_id: &ItemId, current: &Version) -> Result<(), Violation> {
+    if let Some(named) = &envelope.expects
+        && named != item_id
+    {
+        let mut another = violation(
+            envelope,
+            ErrorCode::VersionConflict,
+            "the path holds another item than the one this write names; read the path again",
+        );
+        another.details = vec![
+            ("item_id".to_owned(), String::from(item_id.clone())),
+            ("current_version".to_owned(), current.get().to_string()),
+        ];
+        return Err(another);
+    }
     match &envelope.based_on {
         None => Ok(()),
         Some(base) if base.get() == current.get() => Ok(()),
@@ -1090,6 +1293,7 @@ mod tests {
             kind,
             item_id: ItemId::try_from("item-1").unwrap(),
             path: path("notes/a.md"),
+            expects: None,
             payload,
             based_on,
             attribution: attribution(),
@@ -1152,6 +1356,7 @@ mod tests {
     fn item(version: Version, value: ItemValue) -> Supplied {
         Supplied::Item(Some(ItemView {
             item_id: ItemId::try_from("item-1").unwrap(),
+            path: None,
             version,
             value,
         }))

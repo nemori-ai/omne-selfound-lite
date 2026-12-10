@@ -160,6 +160,36 @@
           "description": "The most edges one graph_walk returns.",
           "type": "integer",
           "minimum": 1
+        },
+        "version_records": {
+          "description": "The most log records a read of one version of a text takes. A version is kept whole or as the parts it changed, and is kept whole at least this often.",
+          "type": "integer",
+          "minimum": 1
+        },
+        "edit_window": {
+          "description": "How many versions back from the current one an edit of parts of a text may be based on. An older base is refused with base_too_old.",
+          "type": "integer",
+          "minimum": 1
+        },
+        "edits_per_call": {
+          "description": "The most edits one text_edit may carry.",
+          "type": "integer",
+          "minimum": 1
+        },
+        "changes_limit": {
+          "description": "The largest page changes returns, unless one write alone changed more.",
+          "type": "integer",
+          "minimum": 1
+        },
+        "changes_wait_ms": {
+          "description": "The longest changes waits for a change, in milliseconds.",
+          "type": "integer",
+          "minimum": 0
+        },
+        "locate_versions": {
+          "description": "The most versions one item_locate carries a range across, and the most a citation's range is followed across before it is called stale.",
+          "type": "integer",
+          "minimum": 1
         }
       },
       "required": [
@@ -174,12 +204,18 @@
         "node_key_bytes",
         "type_fields",
         "walk_depth",
-        "walk_edges"
+        "walk_edges",
+        "version_records",
+        "edit_window",
+        "edits_per_call",
+        "changes_limit",
+        "changes_wait_ms",
+        "locate_versions"
       ],
       "additionalProperties": false
     },
     "AccessPathName": {
-      "description": "The thirteen ways the store can be read. by_path: the current item at a path. by_version: one version by item_id and version. history: an item's versions. by_prefix: items under a path prefix. literal_search: exact text. keyword_search: ranked keywords. semantic_search: meaning. lineage: provenance in both directions. media_range: a byte range of stored media. by_key: a node by its type and key, or a node or an edge by item_id. by_type: the nodes of a declared type in key order. adjacency: the edges at an item, and a bounded walk along them. types: the declared types as they stand.",
+      "description": "The fifteen ways the store can be read. by_path: the current item at a path. by_version: one version by item_id and version. history: an item's versions. by_prefix: items under a path prefix. literal_search: exact text. keyword_search: ranked keywords. semantic_search: meaning. lineage: provenance in both directions. media_range: a byte range of stored media. by_key: a node by its type and key, or a node or an edge by item_id. by_type: the nodes of a declared type in key order. adjacency: the edges at an item, and a bounded walk along them. types: the declared types as they stand. changes: what changed after a log position, in log order. range_location: where a byte range of one version of a text is in a later one.",
       "type": "string",
       "enum": [
         "by_path",
@@ -194,7 +230,9 @@
         "by_key",
         "by_type",
         "adjacency",
-        "types"
+        "types",
+        "changes",
+        "range_location"
       ]
     },
     "AccessPathStatus": {

@@ -15,6 +15,7 @@ use engram_contract::{Digest, ErrorCode, ItemId, Path, Version};
 use serde::{Deserialize, Serialize};
 
 use crate::decide::{Attempt, Session, declare_type, delete_item, move_item, put_value};
+use crate::revise::{Asked, EditWrite, Locator, edit_text};
 use crate::schema::Declaration;
 use crate::structure::{Drop, EdgeWrite, NodeWrite, drop_item, put_edge, put_node};
 use crate::{
@@ -40,6 +41,7 @@ pub(crate) enum Read {
     Node(NodeWrite),
     Edge(EdgeWrite),
     Drop(Drop),
+    Edit(EditWrite),
 }
 
 /// Delete an item: the one at a path, or the node or edge an identifier
@@ -47,11 +49,13 @@ pub(crate) enum Read {
 fn delete(session: &Session, read: &Read) -> Attempt {
     match read {
         Read::Drop(_) => drop_item(session, read),
-        Read::Item(_) | Read::Type(_) | Read::Node(_) | Read::Edge(_) => delete_item(session, read),
+        Read::Item(_) | Read::Type(_) | Read::Node(_) | Read::Edge(_) | Read::Edit(_) => {
+            delete_item(session, read)
+        }
     }
 }
 
-pub(crate) static KINDS: [Kind; 8] = [
+pub(crate) static KINDS: [Kind; 9] = [
     Kind {
         name: "text_put",
         id: MutationKind::TextPut,
@@ -92,6 +96,11 @@ pub(crate) static KINDS: [Kind; 8] = [
         id: MutationKind::EdgePut,
         attempt: put_edge,
     },
+    Kind {
+        name: "text_edit",
+        id: MutationKind::TextEdit,
+        attempt: edit_text,
+    },
 ];
 
 /// The registered entry of a kind.
@@ -114,6 +123,9 @@ enum Form {
         body: String,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         derivation: Option<Claim>,
+        /// The item the writer says the path holds.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        item: Option<ItemId>,
     },
     TextAppend {
         addition: String,
@@ -128,8 +140,13 @@ enum Form {
     },
     Move {
         to: Path,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        item: Option<ItemId>,
     },
-    Delete,
+    Delete {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        item: Option<ItemId>,
+    },
     Type {
         kind: Kindness,
         #[serde(default)]
@@ -151,6 +168,52 @@ enum Form {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         derivation: Option<Claim>,
     },
+    TextEdit {
+        edits: Vec<EditForm>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        derivation: Option<Claim>,
+    },
+}
+
+/// One edit as it is given: what it replaces, named in one of three ways,
+/// and the text it puts there.
+#[derive(Debug, Serialize, Deserialize)]
+#[serde(untagged, deny_unknown_fields)]
+enum EditForm {
+    ByText { old_text: String, new_text: String },
+    ByRange { range: Closed, new_text: String },
+    AtPoint { before: u64, new_text: String },
+}
+
+/// A byte range with both ends inclusive.
+#[derive(Clone, Copy, Debug, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Closed {
+    start: u64,
+    end: u64,
+}
+
+fn asked(edits: Vec<EditForm>) -> Vec<Asked> {
+    edits
+        .into_iter()
+        .map(|edit| match edit {
+            EditForm::ByText { old_text, new_text } => Asked {
+                at: Locator::Text(old_text),
+                text: new_text,
+            },
+            EditForm::ByRange { range, new_text } => Asked {
+                at: Locator::Range {
+                    start: range.start,
+                    end: range.end,
+                },
+                text: new_text,
+            },
+            EditForm::AtPoint { before, new_text } => Asked {
+                at: Locator::Before(before),
+                text: new_text,
+            },
+        })
+        .collect()
 }
 
 /// One field of a node or an edge as it is given: its name, the value type
@@ -358,7 +421,7 @@ fn read(envelope: &Envelope) -> Result<(&'static Kind, Form), Violation> {
         | (MutationKind::ItemMove, Form::Move { .. }) => {
             matches!(envelope.target, Target::Path { .. })
         }
-        (MutationKind::ItemDelete, Form::Delete) => {
+        (MutationKind::ItemDelete, Form::Delete { .. }) => {
             matches!(envelope.target, Target::Path { .. } | Target::Item { .. })
         }
         (MutationKind::TypeDeclare, Form::Type { .. }) => {
@@ -369,6 +432,9 @@ fn read(envelope: &Envelope) -> Result<(&'static Kind, Form), Violation> {
         }
         (MutationKind::EdgePut, Form::Edge { .. }) => {
             matches!(envelope.target, Target::Ends { .. })
+        }
+        (MutationKind::TextEdit, Form::TextEdit { .. }) => {
+            matches!(envelope.target, Target::Item { .. })
         }
         _ => false,
     };
@@ -464,7 +530,9 @@ fn declared(
 /// The payload of a kind that writes the item at a path.
 fn payload(envelope: &Envelope, form: Form) -> Result<Payload, Violation> {
     Ok(match form {
-        Form::Text { body, derivation } => Payload::Text {
+        Form::Text {
+            body, derivation, ..
+        } => Payload::Text {
             body,
             derivation: claimed(envelope, derivation)?,
         },
@@ -486,9 +554,9 @@ fn payload(envelope: &Envelope, form: Form) -> Result<Payload, Violation> {
             digest,
             title,
         },
-        Form::Move { to } => Payload::Move { to },
-        Form::Delete => Payload::Delete,
-        Form::Node { .. } | Form::Edge { .. } | Form::Type { .. } => {
+        Form::Move { to, .. } => Payload::Move { to },
+        Form::Delete { .. } => Payload::Delete,
+        Form::Node { .. } | Form::Edge { .. } | Form::Type { .. } | Form::TextEdit { .. } => {
             return Err(refusal(
                 envelope,
                 "this kind does not target a path".to_owned(),
@@ -503,10 +571,18 @@ fn payload(envelope: &Envelope, form: Form) -> Result<Payload, Violation> {
 pub(crate) fn resolve(envelope: &Envelope) -> Result<(&'static Kind, Read), Violation> {
     let (entry, form) = read(envelope)?;
     let read = match (form, &envelope.target) {
-        (Form::Delete, Target::Item { item_id }) => Read::Drop(Drop {
-            item_id: item_id.clone(),
-            based_on: envelope.based_on.clone(),
-        }),
+        (Form::Delete { item }, Target::Item { item_id }) => {
+            if item.is_some_and(|named| &named != item_id) {
+                return Err(refusal(
+                    envelope,
+                    "the deletion names one item to delete and another it was based on".to_owned(),
+                ));
+            }
+            Read::Drop(Drop {
+                item_id: item_id.clone(),
+                based_on: envelope.based_on.clone(),
+            })
+        }
         (
             Form::Node { fields, derivation },
             Target::Key {
@@ -558,10 +634,28 @@ pub(crate) fn resolve(envelope: &Envelope) -> Result<(&'static Kind, Read), Viol
         (Form::Type { .. }, _) => {
             return Err(refusal(envelope, "a declaration targets a type".to_owned()));
         }
+        (Form::TextEdit { edits, derivation }, Target::Item { item_id }) => Read::Edit(EditWrite {
+            item_id: item_id.clone(),
+            based_on: envelope.based_on.clone(),
+            edits: asked(edits),
+            claim: claimed(envelope, derivation)?,
+        }),
+        (Form::TextEdit { .. }, _) => {
+            return Err(refusal(
+                envelope,
+                "a text edit targets an item by its identifier".to_owned(),
+            ));
+        }
         (form, Target::Path { path, item_id }) => Read::Item(Resolved {
             kind: entry.id,
             item_id: item_id.clone(),
             path: path.clone(),
+            expects: match &form {
+                Form::Text { item, .. } | Form::Move { item, .. } | Form::Delete { item } => {
+                    item.clone()
+                }
+                _ => None,
+            },
             payload: payload(envelope, form)?,
             based_on: envelope.based_on.clone(),
             attribution: envelope.attribution.clone(),

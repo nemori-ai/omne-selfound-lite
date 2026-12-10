@@ -10,7 +10,9 @@
 //! Per item the fold keeps its entry, a text's body, the path that points at
 //! it, one row per version, and a key per (source, citer) for the provenance
 //! of its current value. The values of past versions are not kept: they stay
-//! in the log, at the positions the rows name.
+//! in the log, at the positions the rows name. A text version the log keeps
+//! as a patch is laid on the body the state holds; a version it keeps whole
+//! replaces that body. Either way the row says which parts changed.
 
 use std::collections::BTreeSet;
 
@@ -20,10 +22,14 @@ use crate::keys::{self, DEFAULT_DOMAIN, Way};
 use crate::overlay::Overlay;
 use crate::ports::{LoadError, LogError, LogStore, StateError, StateStore, StateView, Write};
 use crate::record::{
-    AttributionRecord, LogRecord, RecordedDerivation, RecordedEffect, RecordedValue,
+    AttributionRecord, LogRecord, RecordedDerivation, RecordedEdit, RecordedEffect, RecordedHunk,
+    RecordedValue,
 };
+use crate::revision::{Gathered, added_by, hunks_of, patched};
 use crate::seal::read_opened;
-use crate::state::{self, Change, ItemEntry, ItemKind, PathEntry, StoredMedia, VersionRow};
+use crate::state::{
+    self, Change, Changed, ItemEntry, ItemKind, PathEntry, StoredMedia, VersionRow,
+};
 use crate::structure::{self, StructEntry, StructKind, StructRow};
 
 /// How many log records one redo step folds and applies together.
@@ -136,7 +142,13 @@ impl RowSource<'_> {
         }
     }
 
-    fn row(&self, version: &Version, change: Change, path: &Path) -> VersionRow {
+    fn row(
+        &self,
+        version: &Version,
+        change: Change,
+        path: &Path,
+        changed: Option<Vec<Changed>>,
+    ) -> VersionRow {
         let by = self.attribution;
         VersionRow {
             version: version.clone(),
@@ -146,8 +158,75 @@ impl RowSource<'_> {
             initiated_by: by.map_or_else(String::new, |by| by.initiated_by.clone()),
             intent: by.map_or_else(String::new, |by| by.intent.clone()),
             occurred_at: by.map_or_else(String::new, |by| by.occurred_at.clone()),
+            changed,
         }
     }
+}
+
+/// What a text version leaves in current state besides its provenance.
+struct TextKept {
+    body: String,
+    /// The parts of the version before that it changed.
+    changed: Vec<RecordedHunk>,
+    /// What the item has gathered since its keyframe, this version counted.
+    gathered: Gathered,
+}
+
+/// A whole text as current state takes it. A record that does not say
+/// what the text changed was written before records said so: the change
+/// is what is left of both bodies after their common ends are cut off.
+async fn whole_text(
+    view: &dyn StateView,
+    item_id: &ItemId,
+    old: Option<&ItemEntry>,
+    body: &str,
+    said: &[RecordedHunk],
+) -> Result<TextKept, StateError> {
+    let changed = if said.is_empty() && old.is_some_and(|old| old.kind == ItemKind::Text) {
+        let before = state::body(view, item_id).await?.unwrap_or_default();
+        engram_kernel::edit::trim(&before, body)
+            .iter()
+            .map(|edit| hunks_of(&[RecordedEdit::from(edit)]))
+            .next()
+            .unwrap_or_default()
+    } else {
+        said.to_vec()
+    };
+    Ok(TextKept {
+        body: body.to_owned(),
+        changed,
+        gathered: Gathered::default(),
+    })
+}
+
+/// A patched text as current state takes it: the parts replaced in the
+/// body the state holds. The patch has to be laid on the version it was
+/// made from, which is the one before it, at the position it names.
+async fn patched_text(
+    view: &dyn StateView,
+    row: &RowSource<'_>,
+    item_id: &ItemId,
+    old: Option<&ItemEntry>,
+    base: u64,
+    edits: &[RecordedEdit],
+) -> Result<TextKept, FoldError> {
+    let at = row.position;
+    let refused = |why: &str| FoldError::Refused(format!("record {at} patches {why}"));
+    let old = old
+        .filter(|old| old.kind == ItemKind::Text)
+        .ok_or_else(|| refused("an item that has no text"))?;
+    let before = state::version_row(view, item_id, &old.version).await?;
+    if before.is_none_or(|before| before.position.0 != base) {
+        return Err(refused("a version that is not the one before it"));
+    }
+    let body = state::body(view, item_id).await?.unwrap_or_default();
+    let body = patched(&body, edits)
+        .ok_or_else(|| refused("a text with parts that do not fit the version before"))?;
+    Ok(TextKept {
+        body,
+        changed: hunks_of(edits),
+        gathered: old.gathered().and(added_by(edits)),
+    })
 }
 
 /// Whether an effect is the next change of its item.
@@ -220,10 +299,22 @@ async fn put(
         Some(_) => Change::Written,
         None => Change::Created,
     };
-    let (kind, media, derivations) = match value {
-        RecordedValue::Text { body, derivations } => {
-            writes.push(Write::Put(keys::body(item_id), body.as_bytes().to_vec()));
-            (ItemKind::Text, None, derivations.clone())
+    let (kind, media, derivations, text) = match value {
+        RecordedValue::Text {
+            body,
+            derivations,
+            changed,
+        } => {
+            let kept = whole_text(view, item_id, old.as_ref(), body, changed).await?;
+            (ItemKind::Text, None, derivations.clone(), Some(kept))
+        }
+        RecordedValue::TextPatch {
+            base,
+            edits,
+            derivations,
+        } => {
+            let kept = patched_text(view, row, item_id, old.as_ref(), base.get(), edits).await?;
+            (ItemKind::Text, None, derivations.clone(), Some(kept))
         }
         RecordedValue::Media {
             media_type,
@@ -239,8 +330,19 @@ async fn put(
                 title: title.clone(),
             }),
             Vec::new(),
+            None,
         ),
     };
+    let gathered = text
+        .as_ref()
+        .map_or_else(Gathered::default, |text| text.gathered);
+    let changed = text.map(|text| {
+        writes.push(Write::Put(keys::body(item_id), text.body.into_bytes()));
+        text.changed
+            .iter()
+            .map(|hunk| [hunk.start, hunk.old_len, hunk.new_len])
+            .collect()
+    });
     let before = old.as_ref().map_or(&[][..], |old| &old.derivations);
     recite(item_id, before, &derivations, &mut writes);
     // A move carries the value along; only a creation or a write gives one.
@@ -267,11 +369,13 @@ async fn put(
             written,
             media,
             derivations,
+            patches: gathered.patches,
+            patch_bytes: gathered.bytes,
         }),
     ));
     writes.push(Write::Put(
         keys::version(item_id, version.get()),
-        state::encode(&row.row(version, change, path)),
+        state::encode(&row.row(version, change, path, changed)),
     ));
     Ok(writes)
 }
@@ -307,11 +411,13 @@ async fn delete(
             written: old.written,
             media: None,
             derivations: Vec::new(),
+            patches: 0,
+            patch_bytes: 0,
         }),
     ));
     writes.push(Write::Put(
         keys::version(item_id, version.get()),
-        state::encode(&row.row(version, Change::Deleted, path)),
+        state::encode(&row.row(version, Change::Deleted, path, None)),
     ));
     Ok(writes)
 }

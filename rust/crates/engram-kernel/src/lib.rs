@@ -85,6 +85,9 @@ pub(crate) struct Resolved {
     pub kind: MutationKind,
     pub item_id: ItemId,
     pub path: Path,
+    /// The item the writer says the path holds, when it says: a write that
+    /// names one is refused when the path holds another, or none.
+    pub expects: Option<ItemId>,
     pub payload: Payload,
     pub based_on: Option<Version>,
     #[expect(dead_code, reason = "attribution is recorded by the host, not judged")]
@@ -107,6 +110,7 @@ pub(crate) enum MutationKind {
     NodePut,
     /// Write the edge of a declared type between two ends.
     EdgePut,
+    TextEdit,
 }
 
 #[derive(Clone, Debug)]
@@ -317,6 +321,12 @@ pub enum Need {
     EdgeCount {
         item_id: ItemId,
     },
+    /// What each committed version of a text after `after` changed, oldest
+    /// first.
+    Steps {
+        item_id: ItemId,
+        after: Version,
+    },
 }
 
 /// What the host answers for a need.
@@ -327,6 +337,9 @@ pub enum Supplied {
     Schema(Schema),
     /// How many there are of what was asked about.
     Count(u64),
+    /// What the versions asked about changed; `None` when the host no
+    /// longer keeps the changes that far back.
+    Steps(Option<Vec<edit::Step>>),
     /// The host could not produce the answer. The session refuses rather
     /// than guessing.
     Missing,
@@ -335,10 +348,14 @@ pub enum Supplied {
     Unreadable(String),
 }
 
-/// The host's view of the current item at a path.
+/// The host's view of one item at one version.
 #[derive(Clone, Debug)]
 pub struct ItemView {
     pub item_id: ItemId,
+    /// The path a text or a media item is at, when the host knows it; a
+    /// node or an edge has none. A write addressed by identifier reads it
+    /// here, so that what the batch knows by path and by identifier agree.
+    pub path: Option<Path>,
     pub version: Version,
     pub value: ItemValue,
 }
@@ -444,6 +461,18 @@ pub struct Settled {
 #[derive(Clone, Debug, PartialEq)]
 pub enum AtomicOp {
     PutNode(Node),
+    /// Parts of a text replaced: the edits as placed on the version before,
+    /// the body they leave and its provenance. `landed` says, for each edit
+    /// of the request in request order, where its text is in the new body.
+    EditText {
+        item_id: ItemId,
+        path: Path,
+        version: Version,
+        placed: Vec<edit::Edit>,
+        landed: Vec<edit::Span>,
+        body: String,
+        derivations: Vec<Derivation>,
+    },
     /// The item's tombstone: its last version, at the path it had.
     DeleteNode {
         item_id: ItemId,
@@ -518,7 +547,9 @@ pub struct ActiveModel {
 pub type AcceptedReceipt = Receipt;
 
 pub mod decide;
+pub mod edit;
 mod kinds;
+mod revise;
 mod schema;
 mod structure;
 pub use decide::{Session, start};

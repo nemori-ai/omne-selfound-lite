@@ -1,10 +1,10 @@
 {
   "tools": [
     {
-      "description": "Create or replace the text at a path. Omit based_on to overwrite blindly; supply the version you last read to make a stale base a version_conflict. Paths are shared with media: a path already holding media is refused with path_occupied. Bodies are measured in UTF-8 bytes and a body over the configured limit is refused with body_too_large, never truncated. A supplied operation_id makes a retried call return its original receipt. Supply derived_from when the body was produced from stored items, such as a transcript, an OCR result, a summary or a conclusion. Take each source's item_id and version from a read or a search reply; narrow it with range (bytes for text; bytes, ms or pages for media) and say which part of the body it supports with at. processor is your own statement of who or what did the work: the server records it and does not verify it. A source that does not exist at that version is refused with source_not_found and a bad range with range_invalid; nothing is written. Writing without derived_from over a derived item clears its provenance; the earlier version keeps its own.",
+      "description": "Create or replace the text at a path. Omit based_on to overwrite blindly; supply the version you last read to make a stale base a version_conflict. Paths are shared with media: a path already holding media is refused with path_occupied. Bodies are measured in UTF-8 bytes and a body over the configured limit is refused with body_too_large, never truncated. A supplied operation_id makes a retried call return its original receipt. Supply derived_from when the body was produced from stored items, such as a transcript, an OCR result, a summary or a conclusion. Take each source's item_id and version from a read or a search reply; narrow it with range (bytes for text; bytes, ms or pages for media) and say which part of the body it supports with at. processor is your own statement of who or what did the work: the server records it and does not verify it. A source that does not exist at that version is refused with source_not_found and a bad range with range_invalid; nothing is written. Writing without derived_from over a derived item clears its provenance; the earlier version keeps its own. Supply item_id, from the same read as based_on, to also have the write refused when the path no longer holds that item: with version_conflict when it holds another (an item deleted and another created at its path can reach the same version number), with not_found when it holds none.",
       "input_schema": {
         "additionalProperties": false,
-        "description": "Replace or create the text at a path. Omitting based_on overwrites blindly; supplying it makes a stale base a version conflict.",
+        "description": "Replace or create the text at a path. Omitting based_on overwrites blindly; supplying it makes a stale base a version conflict. item_id names the item the writer read at the path: the write is refused when the path holds another item, or none.",
         "properties": {
           "based_on": {
             "description": "Per-item version. A new item starts at 1 and each accepted mutation increments it.",
@@ -108,6 +108,12 @@
               "sources"
             ],
             "type": "object"
+          },
+          "item_id": {
+            "description": "Opaque identifier the server mints for an item.",
+            "maxLength": 64,
+            "minLength": 1,
+            "type": "string"
           },
           "operation_id": {
             "description": "Caller-supplied identifier that makes a retried write return its original receipt.",
@@ -523,10 +529,10 @@
       "name": "search"
     },
     {
-      "description": "Move the item at from to the path to. The item keeps its item_id and its value, and its version increments, so references by item_id stay valid. Text and media both move. A missing source is refused with not_found, a target already holding another item with path_occupied, and a supplied based_on that is no longer the current version with version_conflict. Moving an item to the path it already has returns unchanged: nothing is written and the version does not move. A supplied operation_id makes a retried call return its original receipt.",
+      "description": "Move the item at from to the path to. The item keeps its item_id and its value, and its version increments, so references by item_id stay valid. Text and media both move. A missing source is refused with not_found, a target already holding another item with path_occupied, and a supplied based_on that is no longer the current version with version_conflict. Moving an item to the path it already has returns unchanged: nothing is written and the version does not move. A supplied operation_id makes a retried call return its original receipt. Supply item_id, from the same read as based_on, to have the move refused with version_conflict when from holds another item than the one you read.",
       "input_schema": {
         "additionalProperties": false,
-        "description": "Move the item at one path to another. The item keeps its id and its value; its version increments. Supplying based_on makes a stale base a version conflict.",
+        "description": "Move the item at one path to another. The item keeps its id and its value; its version increments. Supplying based_on makes a stale base a version conflict. item_id names the item the caller read at from: the move is refused when from holds another item.",
         "properties": {
           "based_on": {
             "description": "Per-item version. A new item starts at 1 and each accepted mutation increments it.",
@@ -536,6 +542,12 @@
           "from": {
             "description": "Item path. Text and media share one path space; one path holds at most one current item.",
             "maxLength": 1024,
+            "minLength": 1,
+            "type": "string"
+          },
+          "item_id": {
+            "description": "Opaque identifier the server mints for an item.",
+            "maxLength": 64,
             "minLength": 1,
             "type": "string"
           },
@@ -561,10 +573,10 @@
       "name": "item_move"
     },
     {
-      "description": "Delete one item: the text or media item at a path, or a node or an edge by item_id (supply exactly one of path and item_id). This is a logical delete: the item stops being read, listed or found by search, and its path becomes free for a new item with a new item_id. It is not a purge: the deletion is recorded as the item's last version, and every earlier version stays readable by item_id and version. The receipt carries the item_id and the tombstone version. A missing path is refused with not_found and a supplied based_on that is no longer the current version with version_conflict. A supplied operation_id makes a retried call return its original receipt. An item that current edges still end at is refused with has_edges, and the refusal says how many: delete those edges first.",
+      "description": "Delete one item: the text or media item at a path, or a node or an edge by item_id. Supply path, item_id, or both: with both, the item at the path is deleted only when it is the one item_id names, and the call is refused with version_conflict when the path holds another. This is a logical delete: the item stops being read, listed or found by search, and its path becomes free for a new item with a new item_id. It is not a purge: the deletion is recorded as the item's last version, and every earlier version stays readable by item_id and version. The receipt carries the item_id and the tombstone version. A missing path is refused with not_found and a supplied based_on that is no longer the current version with version_conflict. A supplied operation_id makes a retried call return its original receipt. An item that current edges still end at is refused with has_edges, and the refusal says how many: delete those edges first.",
       "input_schema": {
         "additionalProperties": false,
-        "description": "Logically delete one item: the text or media item at a path, or the node or edge an item_id names. Supply exactly one of path and item_id. The deletion is the item's last version; earlier versions stay readable by item id and version. An item that current edges still end at is refused with has_edges.",
+        "description": "Logically delete one item: the text or media item at a path, or the node or edge an item_id names. Supply path, item_id, or both: with both, the item at the path is deleted only when it is the item item_id names. The deletion is the item's last version; earlier versions stay readable by item id and version. An item that current edges still end at is refused with has_edges.",
         "properties": {
           "based_on": {
             "description": "Per-item version. A new item starts at 1 and each accepted mutation increments it.",
@@ -632,7 +644,7 @@
       "name": "item_history"
     },
     {
-      "description": "List where an item came from, or what was derived from it. direction=sources lists the citations of the addressed version: each row has the kind of processing, the processor, the source's item_id and version, the cited range and the part of the body it supports. direction=derived lists the current items that cite the addressed item, at any version or only at the given one, one row per provenance record. Every citation has a state. current: the source has not changed since the cited version, or was only moved. stale: the source's content was written again; latest_version says how far it has moved. source_deleted: the source was deleted. A deleted source is not a lost one: the cited version is still readable by item_id and version. Address the item by path or by item_id, optionally with version; direction=derived also answers for a deleted item. A node or an edge is addressed by item_id and has lineage like a text; a derived row names a citing text by path, a citing node by type and key, and a citing edge by type. The page is bounded: limit defaults to 50 and is refused above 200 with limit_too_large; total counts every row and next accompanies partial=true.",
+      "description": "List where an item came from, or what was derived from it. direction=sources lists the citations of the addressed version: each row has the kind of processing, the processor, the source's item_id and version, the cited range and the part of the body it supports. direction=derived lists the current items that cite the addressed item, at any version or only at the given one, one row per provenance record. Every citation has a state. current: the source has not changed since the cited version, or was only moved. stale: the source's content was written again; latest_version says how far it has moved. source_deleted: the source was deleted. A deleted source is not a lost one: the cited version is still readable by item_id and version. Address the item by path or by item_id, optionally with version; direction=derived also answers for a deleted item. A node or an edge is addressed by item_id and has lineage like a text; a derived row names a citing text by path, a citing node by type and key, and a citing edge by type. The page is bounded: limit defaults to 50 and is refused above 200 with limit_too_large; total counts every row and next accompanies partial=true. A source row that cites a byte range of a text is judged by that range: it stays current while no later version has touched the range, and then carries range_now, where the range is in the source's latest version.",
       "input_schema": {
         "additionalProperties": false,
         "description": "List where an item came from (direction sources) or what was derived from it (direction derived). Address the item by path (the current item there) or by item_id, optionally with version; supplying both path and item_id, or neither, or version without item_id, is refused with invalid_request. An absent limit means 50; more than 200 is refused with limit_too_large, never truncated.",
@@ -1587,7 +1599,300 @@
       "name": "graph_walk"
     },
     {
-      "description": "Start here: what this store offers you now, with every tool on this face, the limits in force and whether each way of reading works. The reply names the service, you (tenant, subject and the verbs your token grants), the position it reflects, each tool with the first sentence of its description, the limits (text body, media and range bytes, citations per item, page sizes) and the nine access paths with a status each: ready answers and reflects every committed write; stale answers but may miss writes after its watermark; degraded refuses until repaired; unsupported has no provider installed and is refused with unsupported. If a tool listed here is not loaded in your session yet, search your tools for its bare name. It needs only the read verb and carries nothing that was stored.",
+      "description": "Change parts of a text item and leave the rest as it stands. Name the item by item_id and pass based_on, the version you read: the server places your edits on the current version, so a change someone else made to another part since you read does not make yours fail. Each edit names what it replaces in one of three ways: old_text, text that occurs exactly once in the version you read; range, a byte-closed range of that version; or before, an insert point, the byte offset to insert in front of (the body's size appends). new_text is what goes there, and an empty new_text deletes. The edits of one call do not overlap, and all are applied or none is. When a later version changed a part one of your edits names, the call is rejected with edit_conflict, and details says which edit (edit, counted from 0) and which version (by_version): read the current version and write that edit again. The other refusals are text_not_found and text_ambiguous for old_text, range_invalid for a range or a point that is not in the version you read or splits a character, base_too_old when based_on lies more versions back than the edit_window describe reports (details.current_version says where the item is now), and body_too_large. An applied receipt carries placed: where the text of each edit is in the new version, in the order you gave the edits. unchanged means the text already read that way and nothing was written. operation_id and derived_from work as in text_write; at is then relative to the new_text of the edits joined in the order given, and must lie within one of them. The provenance already on the item follows the text it covers.",
+      "input_schema": {
+        "additionalProperties": false,
+        "description": "Change parts of a text item. The item is named by item_id, never by path, and every edit is read against the version based_on names; the server places the edits on the current version. Edits of one request do not overlap, and at most one inserts at any point.",
+        "properties": {
+          "based_on": {
+            "description": "Per-item version. A new item starts at 1 and each accepted mutation increments it.",
+            "minimum": 1,
+            "type": "integer"
+          },
+          "derived_from": {
+            "additionalProperties": false,
+            "description": "Where the text in this call came from. kind names the processing (for example transcript, ocr, summary); processor names who or what did it and is the caller's own statement, which the server records and does not verify. Every source must exist at the named version or the write is refused.",
+            "properties": {
+              "kind": {
+                "maxLength": 128,
+                "minLength": 1,
+                "type": "string"
+              },
+              "processor": {
+                "maxLength": 128,
+                "minLength": 1,
+                "type": "string"
+              },
+              "sources": {
+                "items": {
+                  "additionalProperties": false,
+                  "description": "One source a write says its text came from: an item at one exact version, optionally narrowed to a range of that version. at names the part of the text in this call that the source supports, as a byte-closed range relative to that text; absent, the source supports all of it.",
+                  "properties": {
+                    "at": {
+                      "additionalProperties": false,
+                      "description": "A byte-closed interval in a text body: both ends are inclusive and lie on character boundaries. The same convention serves text reads and media range reads.",
+                      "properties": {
+                        "end": {
+                          "minimum": 0,
+                          "type": "integer"
+                        },
+                        "start": {
+                          "minimum": 0,
+                          "type": "integer"
+                        }
+                      },
+                      "required": [
+                        "start",
+                        "end"
+                      ],
+                      "type": "object"
+                    },
+                    "item_id": {
+                      "description": "Opaque identifier the server mints for an item.",
+                      "maxLength": 64,
+                      "minLength": 1,
+                      "type": "string"
+                    },
+                    "range": {
+                      "additionalProperties": false,
+                      "description": "The part of a source a citation points at: a closed interval, both ends inclusive, counted in the named unit. Text is addressed in bytes only; media may be addressed in bytes, milliseconds or pages.",
+                      "properties": {
+                        "end": {
+                          "minimum": 0,
+                          "type": "integer"
+                        },
+                        "start": {
+                          "minimum": 0,
+                          "type": "integer"
+                        },
+                        "unit": {
+                          "enum": [
+                            "bytes",
+                            "ms",
+                            "pages"
+                          ],
+                          "type": "string"
+                        }
+                      },
+                      "required": [
+                        "unit",
+                        "start",
+                        "end"
+                      ],
+                      "type": "object"
+                    },
+                    "version": {
+                      "description": "Per-item version. A new item starts at 1 and each accepted mutation increments it.",
+                      "minimum": 1,
+                      "type": "integer"
+                    }
+                  },
+                  "required": [
+                    "item_id",
+                    "version"
+                  ],
+                  "type": "object"
+                },
+                "minItems": 1,
+                "type": "array"
+              }
+            },
+            "required": [
+              "kind",
+              "processor",
+              "sources"
+            ],
+            "type": "object"
+          },
+          "edits": {
+            "items": {
+              "description": "One replacement, named in one of three ways: by the text it replaces, by a byte range, or by an insert point.",
+              "oneOf": [
+                {
+                  "additionalProperties": false,
+                  "description": "Replace a piece of text named by what it says. old_text must occur exactly once in the version the edit is based on: no occurrence is refused with text_not_found and more than one with text_ambiguous, never guessed.",
+                  "properties": {
+                    "new_text": {
+                      "type": "string"
+                    },
+                    "old_text": {
+                      "minLength": 1,
+                      "type": "string"
+                    }
+                  },
+                  "required": [
+                    "old_text",
+                    "new_text"
+                  ],
+                  "type": "object"
+                },
+                {
+                  "additionalProperties": false,
+                  "description": "Replace a byte range of the version the edit is based on. Both ends are inclusive and lie on character boundaries. An empty new_text deletes the range.",
+                  "properties": {
+                    "new_text": {
+                      "type": "string"
+                    },
+                    "range": {
+                      "additionalProperties": false,
+                      "description": "A byte-closed interval in a text body: both ends are inclusive and lie on character boundaries. The same convention serves text reads and media range reads.",
+                      "properties": {
+                        "end": {
+                          "minimum": 0,
+                          "type": "integer"
+                        },
+                        "start": {
+                          "minimum": 0,
+                          "type": "integer"
+                        }
+                      },
+                      "required": [
+                        "start",
+                        "end"
+                      ],
+                      "type": "object"
+                    }
+                  },
+                  "required": [
+                    "range",
+                    "new_text"
+                  ],
+                  "type": "object"
+                },
+                {
+                  "additionalProperties": false,
+                  "description": "Insert new_text before the byte at this offset of the version the edit is based on; the body's length inserts at the end.",
+                  "properties": {
+                    "before": {
+                      "minimum": 0,
+                      "type": "integer"
+                    },
+                    "new_text": {
+                      "minLength": 1,
+                      "type": "string"
+                    }
+                  },
+                  "required": [
+                    "before",
+                    "new_text"
+                  ],
+                  "type": "object"
+                }
+              ]
+            },
+            "maxItems": 64,
+            "minItems": 1,
+            "type": "array"
+          },
+          "item_id": {
+            "description": "Opaque identifier the server mints for an item.",
+            "maxLength": 64,
+            "minLength": 1,
+            "type": "string"
+          },
+          "operation_id": {
+            "description": "Caller-supplied identifier that makes a retried write return its original receipt.",
+            "maxLength": 128,
+            "minLength": 1,
+            "type": "string"
+          }
+        },
+        "required": [
+          "item_id",
+          "based_on",
+          "edits"
+        ],
+        "type": "object"
+      },
+      "name": "text_edit"
+    },
+    {
+      "description": "Read what changed after a log position, in the order it was committed. Pass since, the position you have read up to: a position from any receipt or read reply, or next from the last page; without it the page starts at the beginning. Each change says the position, what kind of thing changed (text, media, node, edge or type), how (created, written, appended, edited, moved, deleted or declared), its item_id and version, the address it had then (path for text and media; type and key for a node; type, from and to for an edge; type for a declaration), who made it (by.subject) with the intent and time they gave, and for a text the first eight places it changed, as ranges of that version, with ranges_total counting them all. A change carries no body: read it by item_id and version. The reply carries head, the log head it was read at, next, the position to pass as since next time, and partial, true when there is more after next. prefix keeps only text and media under a path prefix. limit is at most 100; a page does not split what one write changed. wait_ms, at most 30000, makes the call wait that long for a change when there is none after since; it returns as soon as one is committed, or with an empty page when the time is up. A since past the log head is refused with invalid_request.",
+      "input_schema": {
+        "additionalProperties": false,
+        "description": "Read what changed after a log position. An absent since means 0, the empty log; a since past the log head is refused. prefix keeps only text and media items whose path starts with it. An absent limit means 100, and more is refused. wait_ms asks the read to wait up to that long for a change when there is none yet; more than 30000 is refused.",
+        "properties": {
+          "limit": {
+            "minimum": 1,
+            "type": "integer"
+          },
+          "prefix": {
+            "maxLength": 1024,
+            "type": "string"
+          },
+          "since": {
+            "description": "Log position. 0 is the empty log; every accepted write appends one record.",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "wait_ms": {
+            "minimum": 0,
+            "type": "integer"
+          }
+        },
+        "required": [],
+        "type": "object"
+      },
+      "name": "changes"
+    },
+    {
+      "description": "Ask where a byte range of one version of a text is in a later version. Pass item_id, the version the range was read in, and range, byte-closed as text_read and search give it. to_version is the version to locate it in; absent, the item's latest. state says what became of the range. at: no version in between touched it; version and range say where it is, and the bytes there are the bytes you had. changed: a version in between changed part of it; by_version is the first that did, and no place is given: read that version to see. unchecked: more versions lie between than the locate_versions describe reports; through_version and range say how far it was followed and where it is there: ask again from that version with that range. deleted: the item was deleted; the range still reads at the version you had. Text put in at either end of the range is not part of it; text put in between two bytes of it is. A range that is not in the version named is refused with range_invalid, a media item with wrong_kind, and a to_version before version with invalid_request.",
+      "input_schema": {
+        "additionalProperties": false,
+        "description": "Ask where a byte range of one version of a text is in another version. range lies in version; an absent to_version means the current one.",
+        "properties": {
+          "at_least": {
+            "description": "Log position. 0 is the empty log; every accepted write appends one record.",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "item_id": {
+            "description": "Opaque identifier the server mints for an item.",
+            "maxLength": 64,
+            "minLength": 1,
+            "type": "string"
+          },
+          "range": {
+            "additionalProperties": false,
+            "description": "A byte-closed interval in a text body: both ends are inclusive and lie on character boundaries. The same convention serves text reads and media range reads.",
+            "properties": {
+              "end": {
+                "minimum": 0,
+                "type": "integer"
+              },
+              "start": {
+                "minimum": 0,
+                "type": "integer"
+              }
+            },
+            "required": [
+              "start",
+              "end"
+            ],
+            "type": "object"
+          },
+          "to_version": {
+            "description": "Per-item version. A new item starts at 1 and each accepted mutation increments it.",
+            "minimum": 1,
+            "type": "integer"
+          },
+          "version": {
+            "description": "Per-item version. A new item starts at 1 and each accepted mutation increments it.",
+            "minimum": 1,
+            "type": "integer"
+          }
+        },
+        "required": [
+          "item_id",
+          "version",
+          "range"
+        ],
+        "type": "object"
+      },
+      "name": "item_locate"
+    },
+    {
+      "description": "Start here: what this store offers you now, with every tool on this face, the limits in force and whether each way of reading works. The reply names the service, you (tenant, subject and the verbs your token grants), the position it reflects, each tool with the first sentence of its description, the limits (text body, media and range bytes, citations per item, page sizes, and the bounds on structure, edits and the change feed) and every access path with a status: ready answers and reflects every committed write; stale answers but may miss writes after its watermark; degraded refuses until repaired; unsupported has no provider installed and is refused with unsupported. If a tool listed here is not loaded in your session yet, search your tools for its bare name. It needs only the read verb and carries nothing that was stored.",
       "input_schema": {
         "additionalProperties": false,
         "description": "Ask what the store offers this caller now. Nothing is required; at_least asks for a view no older than a position.",

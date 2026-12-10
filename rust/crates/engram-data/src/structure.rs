@@ -298,6 +298,7 @@ pub fn view_of(item_id: &ItemId, entry: &StructEntry) -> Option<ItemView> {
     (!entry.deleted).then_some(())?;
     Some(ItemView {
         item_id: item_id.clone(),
+        path: None,
         version: entry.version.clone(),
         value: kernel_value(entry)?,
     })

@@ -38,6 +38,7 @@ fn row(at: u64, change: Change) -> VersionRow {
         initiated_by: "agent-a".to_owned(),
         intent: "test".to_owned(),
         occurred_at: "unix:1".to_owned(),
+        changed: None,
     }
 }
 
@@ -64,6 +65,8 @@ fn judged(cited: u64, changes: &[Change]) -> Option<CitationState> {
         written: written.version.clone(),
         media: None,
         derivations: Vec::new(),
+        patches: 0,
+        patch_bytes: 0,
     };
     let index = usize::try_from(cited - 1).unwrap();
     citation_state(rows.get(index), &source)
@@ -827,8 +830,11 @@ fn every_version_reads_back_its_provenance_and_every_state_matches_the_model() {
                         .iter()
                         .flat_map(|record| &record.citations)
                         .map(|citation| {
-                            let state = match model.citation_state(citation.item, citation.version)
-                            {
+                            let state = match model.citation_state(
+                                citation.item,
+                                citation.version,
+                                citation.range,
+                            ) {
                                 Some(ModelState::Current) => CitationState::Current,
                                 Some(ModelState::Stale) => CitationState::Stale,
                                 Some(ModelState::SourceDeleted) => CitationState::SourceDeleted,

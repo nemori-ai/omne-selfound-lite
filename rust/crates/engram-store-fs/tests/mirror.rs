@@ -459,8 +459,15 @@ fn paths_that_differ_only_in_case_do_not_share_a_file() {
         let skipped = mirror.skipped().unwrap();
         skipped.into_iter().map(|one| (one.path, one.why)).collect()
     };
+    // A version the log keeps as a patch is read back through the records.
+    let earlier = |at: u64| {
+        let found = records.iter().find(|record| record.position == at);
+        found
+            .cloned()
+            .ok_or_else(|| std::io::Error::other(format!("no record at {at}")))
+    };
     for record in &records[..3] {
-        mirror.apply(record).unwrap();
+        mirror.apply(record, &earlier).unwrap();
     }
     assert_eq!(
         digests(&mirror).len(),
@@ -477,14 +484,14 @@ fn paths_that_differ_only_in_case_do_not_share_a_file() {
             }
         )]
     );
-    mirror.apply(&records[3]).unwrap();
+    mirror.apply(&records[3], &earlier).unwrap();
     assert_eq!(digests(&mirror), [sha256_hex(b"no collision")]);
     assert_eq!(
         collisions(&mirror).len(),
         1,
         "listed until it is written again"
     );
-    mirror.apply(&records[4]).unwrap();
+    mirror.apply(&records[4], &earlier).unwrap();
     assert!(digests(&mirror).contains(&sha256_hex(b"the second, again")));
     assert_eq!(collisions(&mirror), Vec::new());
     assert_eq!(mirror.mark(), 5);

@@ -3,6 +3,7 @@
 //! Every port takes the tenant first: there is no tenant-less read or write.
 //! The kernel decides; this crate owns order and durability.
 
+pub mod changes;
 pub mod commit;
 pub mod composition;
 #[cfg(debug_assertions)]
@@ -16,10 +17,12 @@ pub mod locate;
 pub mod offset;
 pub mod overlay;
 pub mod passage;
+pub mod place;
 pub mod ports;
 pub mod project;
 pub mod read;
 pub mod record;
+pub mod revision;
 pub mod seal;
 pub mod search;
 pub mod state;
@@ -27,7 +30,7 @@ pub mod structure;
 pub mod walk;
 pub mod writer;
 
-pub use commit::{Answer, IdSource, UuidIds};
+pub use commit::{Answer, IdSource, Landed, UuidIds};
 pub use fold::{FoldError, catch_up, fold};
 pub use locate::{Address, Located, locate};
 pub use overlay::Overlay;
