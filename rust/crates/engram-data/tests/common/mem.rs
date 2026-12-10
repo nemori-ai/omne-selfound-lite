@@ -1119,13 +1119,18 @@ impl Driver {
     }
 
     pub(crate) fn delete(&self, at: &str, based_on: Option<u64>) -> SubmitResult {
-        self.submit(self.envelope(
+        self.submit(self.delete_envelope(at, based_on))
+    }
+
+    /// A deletion by path as an envelope, for a test that submits it itself.
+    pub(crate) fn delete_envelope(&self, at: &str, based_on: Option<u64>) -> Envelope {
+        self.envelope(
             MutationKind::ItemDelete,
             at,
             Payload::Delete,
             based_on,
             "tool:item_delete",
-        ))
+        )
     }
 }
 

@@ -43,6 +43,11 @@ fn begin(model: &ActiveModel, envelopes: Vec<Result<Readable, Violation>>) -> Se
         awaiting: None,
         views: BTreeMap::new(),
         cited: BTreeMap::new(),
+        by_key: BTreeMap::new(),
+        by_ends: BTreeMap::new(),
+        by_id: BTreeMap::new(),
+        edge_counts: BTreeMap::new(),
+        edge_moves: BTreeMap::new(),
         schema: None,
         effects: Vec::new(),
         settled: Vec::new(),
@@ -65,6 +70,19 @@ pub struct Session {
     /// The committed value of each cited (item, version); `None` is no
     /// value. Written only from the host's answers.
     cited: BTreeMap<(ItemId, u64), Option<ItemView>>,
+    /// What each known (type, key) names now; `None` is no current node.
+    by_key: BTreeMap<(u64, String), Option<ItemView>>,
+    /// What each known (type, from, to) names now; `None` is no current edge.
+    by_ends: BTreeMap<(u64, ItemId, ItemId), Option<ItemView>>,
+    /// The current item of each known identifier; `None` is none.
+    by_id: BTreeMap<ItemId, Option<ItemView>>,
+    /// How many current edges end at an item, as the host counted them in
+    /// committed state.
+    edge_counts: BTreeMap<ItemId, u64>,
+    /// What this batch's own edges add to those counts or take from them.
+    /// Kept apart so that it holds whether the host is asked before or
+    /// after the batch writes the edge.
+    edge_moves: BTreeMap<ItemId, i64>,
     /// The domain's types: the host's answer first, then what this batch's
     /// own declarations made of it.
     schema: Option<Schema>,
@@ -93,6 +111,19 @@ pub(crate) enum Settles {
     },
     /// A declaration that found everything it asks for already standing.
     Standing(TypeDecl),
+    /// Write a whole node or edge.
+    PutStruct {
+        item_id: ItemId,
+        version: Version,
+        schema_version: u64,
+        value: ItemValue,
+    },
+    /// Delete a node or an edge; `value` is what it held.
+    DropStruct {
+        item_id: ItemId,
+        version: Version,
+        value: ItemValue,
+    },
 }
 
 /// What the session waits on the host for.
@@ -101,6 +132,10 @@ pub(crate) enum Wanted {
     Path(Path),
     Version(ItemId, Version),
     Schema,
+    Key(u64, String),
+    Ends(u64, ItemId, ItemId),
+    Id(ItemId),
+    Count(ItemId),
 }
 
 impl Wanted {
@@ -116,6 +151,23 @@ impl Wanted {
             },
             Self::Schema => Need::Schema {
                 domain: domain.to_owned(),
+            },
+            Self::Key(type_number, key) => Need::NodeByKey {
+                domain: domain.to_owned(),
+                type_number: *type_number,
+                key: key.clone(),
+            },
+            Self::Ends(type_number, from, to) => Need::EdgeByEnds {
+                domain: domain.to_owned(),
+                type_number: *type_number,
+                from: from.clone(),
+                to: to.clone(),
+            },
+            Self::Id(item_id) => Need::ItemById {
+                item_id: item_id.clone(),
+            },
+            Self::Count(item_id) => Need::EdgeCount {
+                item_id: item_id.clone(),
             },
         }
     }
@@ -142,9 +194,24 @@ impl Session {
                     self.schema = Some(schema);
                     None
                 }
-                (Supplied::Missing, _)
-                | (Supplied::Item(_), Wanted::Schema)
-                | (Supplied::Schema(_), Wanted::Path(_) | Wanted::Version(..)) => Some((
+                (Supplied::Item(view), Wanted::Key(type_number, key)) => {
+                    self.by_key.insert((type_number, key), view);
+                    None
+                }
+                (Supplied::Item(view), Wanted::Ends(type_number, from, to)) => {
+                    self.by_ends.insert((type_number, from, to), view);
+                    None
+                }
+                (Supplied::Item(view), Wanted::Id(item_id)) => {
+                    self.by_id.insert(item_id, view);
+                    None
+                }
+                (Supplied::Count(count), Wanted::Count(item_id)) => {
+                    self.edge_counts.insert(item_id, count);
+                    None
+                }
+                (Supplied::Missing | Supplied::Schema(_) | Supplied::Count(_), _)
+                | (Supplied::Item(_), Wanted::Schema | Wanted::Count(_)) => Some((
                     ErrorCode::Internal,
                     "the host could not supply what this write depends on".to_owned(),
                 )),
@@ -156,10 +223,11 @@ impl Session {
             if let Some((code, message)) = refusal {
                 let path = match &self.envelopes[self.index] {
                     Ok((_, Read::Item(envelope))) => Some(envelope.path.clone()),
-                    Ok((_, Read::Type(_))) => None,
+                    Ok((_, Read::Type(_) | Read::Node(_) | Read::Edge(_) | Read::Drop(_))) => None,
                     Err(refused) => refused.path.clone(),
                 };
                 self.violations.push(Violation {
+                    index: self.index,
                     code,
                     path,
                     message,
@@ -184,7 +252,10 @@ impl Session {
                     return Step::Need(vec![need]);
                 }
                 Ok(Ok(settles)) => self.settle(settles),
-                Ok(Err(violation)) => self.violations.push(violation),
+                Ok(Err(mut violation)) => {
+                    violation.index = self.index;
+                    self.violations.push(violation);
+                }
             }
             self.index += 1;
         }
@@ -222,15 +293,16 @@ impl Session {
     /// Check each citation of a claim against committed state, in request
     /// order: first that the version has a value, then that its range lies
     /// in it. The first failure is the answer.
-    fn ground(
+    /// Whether every source a claim cites holds a committed value at the
+    /// cited version, with the cited range inside it. The refusal is a code
+    /// and a reason; the caller says which envelope it is about.
+    pub(crate) fn ground(
         &self,
-        envelope: &Resolved,
         claim: &DerivationClaim,
-    ) -> Result<Result<(), Violation>, Wanted> {
+    ) -> Result<Result<(), (ErrorCode, String)>, Wanted> {
         for source in &claim.sources {
             let Some(view) = self.committed(&source.item_id, &source.version)? else {
-                return Ok(Err(violation(
-                    envelope,
+                return Ok(Err((
                     ErrorCode::SourceNotFound,
                     format!(
                         "item {} has no value at version {}",
@@ -240,8 +312,7 @@ impl Session {
                 )));
             };
             if !within_source(source.range, &view.value) {
-                return Ok(Err(violation(
-                    envelope,
+                return Ok(Err((
                     ErrorCode::RangeInvalid,
                     format!(
                         "the range does not lie in item {} at version {}",
@@ -254,20 +325,145 @@ impl Session {
         Ok(Ok(()))
     }
 
+    /// The model the batch is judged under.
+    pub(crate) fn model(&self) -> &ActiveModel {
+        &self.model
+    }
+
+    /// The domain's types, or the need for them.
+    pub(crate) fn schema(&self) -> Result<&Schema, Wanted> {
+        self.schema.as_ref().ok_or(Wanted::Schema)
+    }
+
+    /// The current node of a type and key, or the need for it.
+    pub(crate) fn known_key(
+        &self,
+        type_number: u64,
+        key: &str,
+    ) -> Result<Option<&ItemView>, Wanted> {
+        match self.by_key.get(&(type_number, key.to_owned())) {
+            Some(view) => Ok(view.as_ref()),
+            None => Err(Wanted::Key(type_number, key.to_owned())),
+        }
+    }
+
+    /// The current edge of a type between two items, or the need for it.
+    pub(crate) fn known_ends(
+        &self,
+        type_number: u64,
+        from: &ItemId,
+        to: &ItemId,
+    ) -> Result<Option<&ItemView>, Wanted> {
+        match self.by_ends.get(&(type_number, from.clone(), to.clone())) {
+            Some(view) => Ok(view.as_ref()),
+            None => Err(Wanted::Ends(type_number, from.clone(), to.clone())),
+        }
+    }
+
+    /// The current item of an identifier, or the need for it.
+    pub(crate) fn known_id(&self, item_id: &ItemId) -> Result<Option<&ItemView>, Wanted> {
+        match self.by_id.get(item_id) {
+            Some(view) => Ok(view.as_ref()),
+            None => Err(Wanted::Id(item_id.clone())),
+        }
+    }
+
+    /// How many current edges end at an item, or the need for the count:
+    /// the committed ones the host counted, and this batch's own.
+    pub(crate) fn edge_count(&self, item_id: &ItemId) -> Result<u64, Wanted> {
+        let committed = self
+            .edge_counts
+            .get(item_id)
+            .copied()
+            .ok_or_else(|| Wanted::Count(item_id.clone()))?;
+        let moved = self.edge_moves.get(item_id).copied().unwrap_or(0);
+        Ok(committed.saturating_add_signed(moved))
+    }
+
+    /// Count one edge more or one fewer at an end, as this batch's doing.
+    fn recount(&mut self, end: &ItemId, edges: Edges) {
+        let moved = self.edge_moves.entry(end.clone()).or_insert(0);
+        *moved = match edges {
+            Edges::Gained => moved.saturating_add(1),
+            Edges::Lost => moved.saturating_sub(1),
+        };
+    }
+
+    /// Show a node or an edge as `view` in every view the batch has of it:
+    /// its current version, or `None` once it is taken away. `value` says
+    /// where it stands: its key, or its ends. `turn` says whether this makes
+    /// one edge more or one fewer at those ends; another version of an edge
+    /// that already stands makes neither.
+    fn place(
+        &mut self,
+        item_id: &ItemId,
+        value: &ItemValue,
+        view: Option<ItemView>,
+        turn: Option<Edges>,
+    ) {
+        match value {
+            ItemValue::Node {
+                type_number, key, ..
+            } => {
+                self.by_key
+                    .insert((*type_number, key.clone()), view.clone());
+            }
+            ItemValue::Edge {
+                type_number,
+                from,
+                to,
+                ..
+            } => {
+                self.by_ends
+                    .insert((*type_number, from.clone(), to.clone()), view.clone());
+                if let Some(turn) = turn {
+                    self.recount(from, turn);
+                    if to != from {
+                        self.recount(to, turn);
+                    }
+                }
+            }
+            ItemValue::Text { .. } | ItemValue::Media { .. } => {}
+        }
+        self.by_id.insert(item_id.clone(), view);
+    }
+
+    /// Take a declaration into the schema the rest of the batch is judged
+    /// against: one version on, the type under its name.
+    fn declare(&mut self, decl: TypeDecl, next_type: u64, next_field: u64) {
+        let schema = self.schema.get_or_insert_with(Schema::empty);
+        schema.version += 1;
+        schema.next_type = next_type;
+        schema.next_field = next_field;
+        schema.types.retain(|known| known.name != decl.name);
+        schema.types.push(decl.clone());
+        let schema_version = schema.version;
+        self.declared.push(TypeStanding {
+            decl: decl.clone(),
+            schema_version,
+        });
+        self.effects.push(AtomicOp::PutType {
+            decl,
+            schema_version,
+            next_type,
+            next_field,
+        });
+    }
+
     fn settle(&mut self, settles: Settles) {
         match settles {
             Settles::Put { node, vacates } => {
                 if let Some(left) = vacates {
                     self.views.insert(left, None);
                 }
-                self.views.insert(
-                    node.path.clone(),
-                    Some(ItemView {
-                        item_id: node.item_id.clone(),
-                        version: node.version.clone(),
-                        value: item_value(&node.value),
-                    }),
-                );
+                let view = ItemView {
+                    item_id: node.item_id.clone(),
+                    version: node.version.clone(),
+                    value: item_value(&node.value),
+                };
+                // An edge of this batch may name the item by its identifier.
+                self.by_id.insert(node.item_id.clone(), Some(view.clone()));
+                self.views.insert(node.path.clone(), Some(view));
                 self.settled.push(Settled {
                     item_id: node.item_id.clone(),
                     version: node.version.clone(),
@@ -280,6 +476,7 @@ impl Session {
                 version,
             } => {
                 self.views.insert(path.clone(), None);
+                self.by_id.insert(item_id.clone(), None);
                 self.settled.push(Settled {
                     item_id: item_id.clone(),
                     version: version.clone(),
@@ -297,31 +494,52 @@ impl Session {
                 decl,
                 next_type,
                 next_field,
-            } => {
-                let schema = self.schema.get_or_insert_with(Schema::empty);
-                schema.version += 1;
-                schema.next_type = next_type;
-                schema.next_field = next_field;
-                schema.types.retain(|known| known.name != decl.name);
-                schema.types.push(decl.clone());
-                let schema_version = schema.version;
-                self.declared.push(TypeStanding {
-                    decl: decl.clone(),
-                    schema_version,
-                });
-                self.effects.push(AtomicOp::PutType {
-                    decl,
-                    schema_version,
-                    next_type,
-                    next_field,
-                });
-            }
+            } => self.declare(decl, next_type, next_field),
             Settles::Standing(decl) => {
                 let schema_version = self.schema.as_ref().map_or(0, |schema| schema.version);
                 self.declared.push(TypeStanding {
                     decl,
                     schema_version,
                 });
+            }
+            Settles::PutStruct {
+                item_id,
+                version,
+                schema_version,
+                value,
+            } => {
+                let view = ItemView {
+                    item_id: item_id.clone(),
+                    version: version.clone(),
+                    value: value.clone(),
+                };
+                // Versions run from 1 and a deleted item is never written
+                // again, so the first version is the one that creates.
+                let turn = (version.get() == 1).then_some(Edges::Gained);
+                self.place(&item_id, &value, Some(view), turn);
+                self.settled.push(Settled {
+                    item_id: item_id.clone(),
+                    version: version.clone(),
+                });
+                self.effects.push(AtomicOp::PutStruct {
+                    item_id,
+                    version,
+                    schema_version,
+                    value,
+                });
+            }
+            Settles::DropStruct {
+                item_id,
+                version,
+                value,
+            } => {
+                self.place(&item_id, &value, None, Some(Edges::Lost));
+                self.settled.push(Settled {
+                    item_id: item_id.clone(),
+                    version: version.clone(),
+                });
+                self.effects
+                    .push(AtomicOp::DeleteStruct { item_id, version });
             }
         }
     }
@@ -348,6 +566,7 @@ pub(crate) fn declare_type(session: &Session, read: &Read) -> Attempt {
             next_field,
         }),
         Err(refused) => Err(Violation {
+            index: 0,
             code: refused.code,
             path: None,
             message: refused.message,
@@ -356,10 +575,18 @@ pub(crate) fn declare_type(session: &Session, read: &Read) -> Attempt {
     })
 }
 
+/// Which way a count of edges moves.
+#[derive(Clone, Copy)]
+enum Edges {
+    Gained,
+    Lost,
+}
+
 /// A kind was handed an envelope read as another kind's. The registry pairs
 /// each entry with its own reading, so this is a defect, not a request.
-fn misread() -> Violation {
+pub(crate) fn misread() -> Violation {
     Violation {
+        index: 0,
         code: ErrorCode::Internal,
         path: None,
         message: "an envelope was read as another kind's".to_owned(),
@@ -379,13 +606,32 @@ pub(crate) fn delete_item(session: &Session, read: &Read) -> Attempt {
             "the path holds no item",
         )));
     };
-    Ok(
-        check_base(envelope, &view.version).map(|()| Settles::Delete {
-            item_id: view.item_id.clone(),
-            path: envelope.path.clone(),
-            version: bump(&view.version),
-        }),
-    )
+    if let Err(conflict) = check_base(envelope, &view.version) {
+        return Ok(Err(conflict));
+    }
+    // A text or a media item can be an end of an edge; while it is, it stays.
+    let edges = session.edge_count(&view.item_id)?;
+    if edges > 0 {
+        return Ok(Err(held_by_edges(Some(&envelope.path), edges)));
+    }
+    Ok(Ok(Settles::Delete {
+        item_id: view.item_id.clone(),
+        path: envelope.path.clone(),
+        version: bump(&view.version),
+    }))
+}
+
+/// The refusal of a deletion of an item that current edges still end at.
+pub(crate) fn held_by_edges(path: Option<&Path>, edges: u64) -> Violation {
+    Violation {
+        index: 0,
+        code: ErrorCode::HasEdges,
+        path: path.cloned(),
+        message: format!(
+            "{edges} current edge(s) end at this item; delete them first, then the item"
+        ),
+        details: vec![("edges".to_owned(), edges.to_string())],
+    }
 }
 
 /// Give the item at the envelope's path another path.
@@ -446,9 +692,9 @@ pub(crate) fn put_value(session: &Session, read: &Read) -> Attempt {
         Err(refused) => return Ok(Err(refused)),
     };
     if let Some(claim) = claim_of(&envelope.payload)
-        && let Err(refused) = session.ground(envelope, claim)?
+        && let Err((code, message)) = session.ground(claim)?
     {
-        return Ok(Err(refused));
+        return Ok(Err(violation(envelope, code, message)));
     }
     Ok(Ok(Settles::Put {
         node,
@@ -477,15 +723,18 @@ fn claim_of(payload: &Payload) -> Option<&DerivationClaim> {
 /// Whether a citation's range lies in the cited value. Text is addressed
 /// only in bytes, on character boundaries; media in any unit, and only a
 /// byte range is checked against its size, since media is not decoded.
-fn within_source(range: Option<SourceRange>, value: &ItemValue) -> bool {
+pub(crate) fn within_source(range: Option<SourceRange>, value: &ItemValue) -> bool {
     let Some(range) = range else {
         return true;
     };
     match (value, range.unit()) {
         (ItemValue::Text { body, .. }, RangeUnit::Bytes) => range.span().slice(body).is_some(),
-        (ItemValue::Text { .. }, RangeUnit::Ms | RangeUnit::Pages) => false,
         (ItemValue::Media { size, .. }, RangeUnit::Bytes) => range.end() < *size,
         (ItemValue::Media { .. }, RangeUnit::Ms | RangeUnit::Pages) => true,
+        // A text has no time or pages. A node or an edge is cited whole: it
+        // has no bytes, time or pages.
+        (ItemValue::Text { .. }, RangeUnit::Ms | RangeUnit::Pages)
+        | (ItemValue::Node { .. } | ItemValue::Edge { .. }, _) => false,
     }
 }
 
@@ -568,47 +817,16 @@ fn cited(
 }
 
 fn node_value(value: &ItemValue) -> NodeValue {
-    match value {
-        ItemValue::Text { body, derivations } => NodeValue::Text {
-            body: body.clone(),
-            derivations: derivations.clone(),
-        },
-        ItemValue::Media {
-            media_type,
-            size,
-            digest,
-            title,
-        } => NodeValue::Media {
-            media_type: media_type.clone(),
-            size: *size,
-            digest: digest.clone(),
-            title: title.clone(),
-        },
-    }
+    value.clone()
 }
 
 fn item_value(value: &NodeValue) -> ItemValue {
-    match value {
-        NodeValue::Text { body, derivations } => ItemValue::Text {
-            body: body.clone(),
-            derivations: derivations.clone(),
-        },
-        NodeValue::Media {
-            media_type,
-            size,
-            digest,
-            title,
-        } => ItemValue::Media {
-            media_type: media_type.clone(),
-            size: *size,
-            digest: digest.clone(),
-            title: title.clone(),
-        },
-    }
+    value.clone()
 }
 
 fn violation(envelope: &Resolved, code: ErrorCode, message: impl Into<String>) -> Violation {
     Violation {
+        index: 0,
         code,
         path: Some(envelope.path.clone()),
         message: message.into(),
@@ -616,7 +834,7 @@ fn violation(envelope: &Resolved, code: ErrorCode, message: impl Into<String>) -
     }
 }
 
-fn bump(version: &Version) -> Version {
+pub(crate) fn bump(version: &Version) -> Version {
     Version::from(NonZeroU64::new(version.get() + 1).expect("versions do not overflow"))
 }
 
@@ -709,6 +927,7 @@ fn put_text(
                     "the path holds media",
                 ));
             }
+            ItemValue::Node { .. } | ItemValue::Edge { .. } => return Err(off_path(envelope)),
             ItemValue::Text { .. } => {
                 check_base(envelope, &view.version)?;
                 (view.item_id, bump(&view.version))
@@ -785,6 +1004,7 @@ fn put_media(
                 ErrorCode::PathOccupied,
                 "the path holds text",
             )),
+            ItemValue::Node { .. } | ItemValue::Edge { .. } => Err(off_path(envelope)),
             ItemValue::Media { .. } => {
                 check_base(envelope, &view.version)?;
                 Ok(Node {
@@ -796,6 +1016,16 @@ fn put_media(
             }
         },
     }
+}
+
+/// A node or an edge has no path, so a path never holds one; a host that
+/// answers a path with one has answered wrongly.
+fn off_path(envelope: &Resolved) -> Violation {
+    violation(
+        envelope,
+        ErrorCode::Internal,
+        "the host answered a path with a node or an edge",
+    )
 }
 
 fn check_base(envelope: &Resolved, current: &Version) -> Result<(), Violation> {

@@ -415,9 +415,7 @@ fn push(rig: &Rig, effect: engram_data::RecordedEffect, intent: &str) {
         | engram_data::RecordedEffect::DeleteNode {
             item_id, version, ..
         } => (item_id.clone(), version.clone()),
-        engram_data::RecordedEffect::PutType { .. } => {
-            panic!("these tests craft effects on items")
-        }
+        other => panic!("these tests craft effects on items, not {other:?}"),
     };
     let record = engram_data::LogRecord {
         position,

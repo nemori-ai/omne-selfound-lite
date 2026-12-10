@@ -46,7 +46,8 @@ const SHARED_WITH_WIRE: [&str; 7] = [
 ];
 
 /// Derives the data plane needs on record types beyond the generator's own.
-const RECORD_DERIVES: [(&str, &[&str]); 5] = [
+const RECORD_DERIVES: [(&str, &[&str]); 6] = [
+    ("RecordedFieldValue", &["PartialEq"]),
     ("RecordedCitation", &["PartialEq", "Eq"]),
     ("RecordedDerivation", &["PartialEq", "Eq"]),
     ("RecordedRange", &["Copy", "PartialEq", "Eq"]),

@@ -294,7 +294,10 @@ fn a_read_longer_than_one_scan_page_is_whole() {
             panic!("expected derived rows, got {page:?}");
         };
         assert_eq!(total, wire(MANY), "every citing record is counted");
-        citers.extend(rows.iter().map(|row| row.path.to_string()));
+        citers.extend(
+            rows.iter()
+                .map(|row| row.path.as_ref().unwrap().to_string()),
+        );
         match next {
             Some(next) => cursor = Some(next),
             None => break,

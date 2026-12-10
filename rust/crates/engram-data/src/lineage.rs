@@ -1,28 +1,37 @@
-//! Lineage: where a text came from, and what came from an item.
+//! Lineage: where a value came from, and what came from an item.
 //!
 //! A citation's state is never stored. It is computed, here and only here,
 //! from the cited version and the source's version list: what happened to
 //! the source after the version that was cited. Both directions of a lineage
 //! read go through [`locate`] and the watermark gate like every other read,
 //! and leave through one bounded page shape.
+//!
+//! A text, a media item, a node and an edge carry the same provenance and
+//! are cited the same way. What differs is where current state keeps them,
+//! so each question this module asks of an item is asked of both families.
 
 use std::cmp::Ordering;
 use std::num::NonZeroU64;
 
 use engram_contract::{
     ByteRange, CitationState, Cite, DerivedEntry, ErrorCode, HitSource, HitSources, ItemId,
-    ItemLineageResult, LineageDirection, Origin, Position, SourceEntry, SourceEntrySourceKind,
-    SourceRange, SourceRangeUnit, Version,
+    ItemLineageResult, LineageDirection, NodeKey, Origin, Path, Position, SourceEntry,
+    SourceEntrySourceKind, SourceRange, SourceRangeUnit, TypeName, Version,
 };
+use engram_kernel::Schema;
 
+use crate::graph::type_name_of;
 use crate::locate::{Address, Located, locate};
 use crate::offset;
 use crate::ports::StateView;
-use crate::read::{DEFAULT_LIMIT, MAX_LIMIT, ReadError, Source, not_reached, past_value};
+use crate::read::{
+    DEFAULT_LIMIT, MAX_LIMIT, ReadError, Source, not_reached, past_structure, past_value,
+};
 use crate::record::{
     RecordedCitation, RecordedDerivation, RecordedRange, RecordedSpan, RecordedUnit, RecordedValue,
 };
 use crate::state::{self, Change, ItemEntry, ItemKind, SCAN_PAGE, VersionRow};
+use crate::structure::{self, StructEntry, StructKind, StructRow};
 
 /// The most citations a `derived` row shows; `cites_total` counts them all.
 pub const CITES_PER_ROW: usize = 5;
@@ -36,15 +45,24 @@ pub const SOURCES_PER_HIT: usize = 5;
 /// version is a tombstone.
 pub fn citation_state(cited: Option<&VersionRow>, source: &ItemEntry) -> Option<CitationState> {
     let cited = cited?;
-    if cited.change == Change::Deleted {
+    let written = (!source.deleted).then_some(&source.written);
+    standing(cited.change, &cited.version, written)
+}
+
+/// The one rule behind every citation state. `written` is the latest
+/// version that gave the source a value, or `None` once it is deleted.
+fn standing(
+    cited: Change,
+    cited_version: &Version,
+    written: Option<&Version>,
+) -> Option<CitationState> {
+    if cited == Change::Deleted {
         return None;
     }
-    Some(if source.deleted {
-        CitationState::SourceDeleted
-    } else if source.written.get() > cited.version.get() {
-        CitationState::Stale
-    } else {
-        CitationState::Current
+    Some(match written {
+        None => CitationState::SourceDeleted,
+        Some(written) if written.get() > cited_version.get() => CitationState::Stale,
+        Some(_) => CitationState::Current,
     })
 }
 
@@ -115,6 +133,8 @@ struct Target {
 enum Held {
     Now(Vec<RecordedDerivation>),
     At(VersionRow),
+    /// A past version of a node or an edge.
+    Kept(StructRow),
     /// A tombstone: no value, no provenance.
     Nothing,
 }
@@ -217,13 +237,19 @@ async fn provenance_of(
                 RecordedValue::Media { .. } => Vec::new(),
             }
         }
+        Held::Kept(row) => {
+            past_structure(source.log, source.tenant, &located.item_id, row)
+                .await?
+                .derivations
+        }
     })
 }
 
 struct Tombstoned {
     item_id: ItemId,
     version: Version,
-    path: engram_contract::Path,
+    /// The path a text or a media item had; a node or an edge has none.
+    path: Option<Path>,
     located: Target,
 }
 
@@ -239,11 +265,16 @@ async fn locate_for(view: &dyn StateView, address: &Address) -> Result<Found, Re
         Address::Path(_) => None,
     };
     Ok(match locate(view, address).await? {
-        Located::Absent => Found::Absent,
+        Located::Absent => match address {
+            Address::Item { item_id, version } => {
+                locate_structure(view, item_id, version.as_ref(), cited).await?
+            }
+            Address::Path(_) => Found::Absent,
+        },
         Located::Tombstone { item_id, row, .. } => Found::Tombstone(Tombstoned {
             item_id: item_id.clone(),
             version: row.version.clone(),
-            path: row.path,
+            path: Some(row.path),
             located: Target {
                 item_id,
                 version: row.version,
@@ -263,6 +294,43 @@ async fn locate_for(view: &dyn StateView, address: &Address) -> Result<Found, Re
             held: Held::At(row),
             cited,
         }),
+    })
+}
+
+/// The node or the edge an identifier names, at the version asked for or
+/// its latest. A deleted one is never written again, so only its latest
+/// version can be a tombstone.
+async fn locate_structure(
+    view: &dyn StateView,
+    item_id: &ItemId,
+    version: Option<&Version>,
+    cited: Option<u64>,
+) -> Result<Found, ReadError> {
+    let Some(entry) = structure::entry(view, item_id).await? else {
+        return Ok(Found::Absent);
+    };
+    let wanted = version.unwrap_or(&entry.version).clone();
+    let target = |held| Target {
+        item_id: item_id.clone(),
+        version: wanted.clone(),
+        held,
+        cited,
+    };
+    if wanted.get() != entry.version.get() {
+        return Ok(match structure::row(view, item_id, &wanted).await? {
+            Some(row) => Found::Version(target(Held::Kept(row))),
+            None => Found::Absent,
+        });
+    }
+    Ok(if entry.deleted {
+        Found::Tombstone(Tombstoned {
+            item_id: item_id.clone(),
+            version: wanted.clone(),
+            path: None,
+            located: target(Held::Nothing),
+        })
+    } else {
+        Found::Version(target(Held::Now(entry.derivations)))
     })
 }
 
@@ -307,6 +375,12 @@ async fn source_entry(
     citation: &RecordedCitation,
 ) -> Result<SourceEntry, ReadError> {
     let (cited_state, source) = cited(view, citation).await?;
+    let source_kind = match source.kind {
+        SourceKind::Item(ItemKind::Text) => SourceEntrySourceKind::Text,
+        SourceKind::Item(ItemKind::Media) => SourceEntrySourceKind::Media,
+        SourceKind::Structure(StructKind::Node) => SourceEntrySourceKind::Node,
+        SourceKind::Structure(StructKind::Edge) => SourceEntrySourceKind::Edge,
+    };
     Ok(SourceEntry {
         kind: record.kind.clone(),
         processor: record.processor.clone(),
@@ -316,28 +390,67 @@ async fn source_entry(
         range: citation.range.map(source_range),
         at: citation.at.map(byte_range),
         state: cited_state,
-        source_kind: match source.kind {
-            ItemKind::Text => SourceEntrySourceKind::Text,
-            ItemKind::Media => SourceEntrySourceKind::Media,
-        },
-        source_path: (!source.deleted).then_some(source.path),
-        latest_version: source.version,
+        source_kind,
+        source_path: source.path,
+        latest_version: source.latest,
     })
 }
 
-/// The state of a stored citation, with its source's entry: from the row of
-/// the cited version and what the source's entry says happened since.
+enum SourceKind {
+    Item(ItemKind),
+    Structure(StructKind),
+}
+
+/// A cited source as a `sources` row shows it.
+struct CitedSource {
+    kind: SourceKind,
+    /// Where a text or a media item is now. A deleted one has no path, and
+    /// neither has a node or an edge.
+    path: Option<Path>,
+    latest: Version,
+}
+
+/// The state of a stored citation, with its source as it is now: from the
+/// row of the cited version and what the source's entry says happened
+/// since. Every version of a node or an edge but its deletion gives it a
+/// value, so its latest version is the latest one written.
 async fn cited(
     view: &dyn StateView,
     citation: &RecordedCitation,
-) -> Result<(CitationState, ItemEntry), ReadError> {
-    let source = state::item(view, &citation.item_id)
-        .await?
-        .ok_or_else(|| unreachable_citation(citation))?;
-    let row = state::version_row(view, &citation.item_id, &citation.version).await?;
-    let cited_state =
-        citation_state(row.as_ref(), &source).ok_or_else(|| unreachable_citation(citation))?;
-    Ok((cited_state, source))
+) -> Result<(CitationState, CitedSource), ReadError> {
+    let found = if let Some(source) = state::item(view, &citation.item_id).await? {
+        let row = state::version_row(view, &citation.item_id, &citation.version).await?;
+        citation_state(row.as_ref(), &source).map(|cited_state| {
+            (
+                cited_state,
+                CitedSource {
+                    kind: SourceKind::Item(source.kind),
+                    path: (!source.deleted).then_some(source.path),
+                    latest: source.version,
+                },
+            )
+        })
+    } else if let Some(source) = structure::entry(view, &citation.item_id).await? {
+        structure::row(view, &citation.item_id, &citation.version)
+            .await?
+            .and_then(|row| {
+                let written = (!source.deleted).then_some(&source.version);
+                standing(row.change, &row.version, written)
+            })
+            .map(|cited_state| {
+                (
+                    cited_state,
+                    CitedSource {
+                        kind: SourceKind::Structure(source.kind),
+                        path: None,
+                        latest: source.version,
+                    },
+                )
+            })
+    } else {
+        None
+    };
+    found.ok_or_else(|| unreachable_citation(citation))
 }
 
 /// The state of a stored citation.
@@ -408,28 +521,19 @@ async fn derived_rows(
 ) -> Result<Vec<(Place, DerivedEntry)>, ReadError> {
     let mut rows = Vec::new();
     let mut after: Option<ItemId> = None;
+    // The domain's types, read once and only if a node or an edge cites.
+    let mut schema: Option<Schema> = None;
     loop {
         let citers = state::citer_page(view, &located.item_id, after.as_ref()).await?;
         let last = citers.len() < SCAN_PAGE;
-        for citer in citers {
-            let item = state::item(view, &citer)
-                .await?
-                .filter(|item| !item.deleted)
-                .ok_or_else(|| {
-                    ReadError::new(
-                        ErrorCode::Maintenance,
-                        format!(
-                            "item {} cites but is not current",
-                            String::from(citer.clone())
-                        ),
-                    )
-                })?;
-            for (index, record) in item.derivations.iter().enumerate() {
-                if let Some(row) = derived_row(view, located, &citer, &item, record).await? {
-                    rows.push((Place::Derived(citer.clone(), offset::wire(index)), row));
+        for item_id in citers {
+            let citer = citer(view, &mut schema, &item_id).await?;
+            for (index, record) in citer.derivations.iter().enumerate() {
+                if let Some(row) = derived_row(view, located, &citer, record).await? {
+                    rows.push((Place::Derived(item_id.clone(), offset::wire(index)), row));
                 }
             }
-            after = Some(citer);
+            after = Some(item_id);
         }
         if last {
             return Ok(rows);
@@ -437,13 +541,73 @@ async fn derived_rows(
     }
 }
 
+/// A current item that cites, as a `derived` row shows it: a text by its
+/// path, a node by its type and key, an edge by its type.
+struct Citer {
+    item_id: ItemId,
+    version: Version,
+    path: Option<Path>,
+    type_name: Option<TypeName>,
+    key: Option<NodeKey>,
+    derivations: Vec<RecordedDerivation>,
+}
+
+/// The current item behind an entry of the index of citers. The index
+/// holds only current items, so anything else means the state is damaged.
+async fn citer(
+    view: &dyn StateView,
+    schema: &mut Option<Schema>,
+    item_id: &ItemId,
+) -> Result<Citer, ReadError> {
+    let damaged = |what: &str| {
+        ReadError::new(
+            ErrorCode::Maintenance,
+            format!("item {} cites but {what}", String::from(item_id.clone())),
+        )
+    };
+    if let Some(item) = state::item(view, item_id).await? {
+        if item.deleted {
+            return Err(damaged("is not current"));
+        }
+        return Ok(Citer {
+            item_id: item_id.clone(),
+            version: item.version,
+            path: Some(item.path),
+            type_name: None,
+            key: None,
+            derivations: item.derivations,
+        });
+    }
+    let entry: StructEntry = structure::entry(view, item_id)
+        .await?
+        .filter(|entry| !entry.deleted)
+        .ok_or_else(|| damaged("is not current"))?;
+    let types = match schema {
+        Some(types) => types,
+        None => schema.insert(state::schema(view).await?),
+    };
+    let key = entry
+        .key
+        .as_deref()
+        .map(NodeKey::try_from)
+        .transpose()
+        .map_err(|_| damaged("holds a key the contract does not admit"))?;
+    Ok(Citer {
+        item_id: item_id.clone(),
+        version: entry.version,
+        path: None,
+        type_name: Some(type_name_of(types, entry.type_number)?),
+        key,
+        derivations: entry.derivations,
+    })
+}
+
 /// The row of one provenance record of a citing item, when it cites the
 /// located item at all: its citations of that item and their worst state.
 async fn derived_row(
     view: &dyn StateView,
     located: &Target,
-    citer: &ItemId,
-    item: &ItemEntry,
+    citer: &Citer,
     record: &RecordedDerivation,
 ) -> Result<Option<DerivedEntry>, ReadError> {
     let matching: Vec<&RecordedCitation> = record
@@ -467,9 +631,11 @@ async fn derived_row(
         }
     }
     Ok(Some(DerivedEntry {
-        item_id: citer.clone(),
-        path: item.path.clone(),
-        version: item.version.clone(),
+        item_id: citer.item_id.clone(),
+        path: citer.path.clone(),
+        type_: citer.type_name.clone(),
+        key: citer.key.clone(),
+        version: citer.version.clone(),
         kind: record.kind.clone(),
         processor: record.processor.clone(),
         cites: matching

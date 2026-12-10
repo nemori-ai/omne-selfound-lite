@@ -16,7 +16,7 @@ use std::collections::BTreeSet;
 
 use engram_contract::{ItemId, Path, Position, TenantId, Version};
 
-use crate::keys::{self, DEFAULT_DOMAIN};
+use crate::keys::{self, DEFAULT_DOMAIN, Way};
 use crate::overlay::Overlay;
 use crate::ports::{LoadError, LogError, LogStore, StateError, StateStore, StateView, Write};
 use crate::record::{
@@ -24,6 +24,7 @@ use crate::record::{
 };
 use crate::seal::read_opened;
 use crate::state::{self, Change, ItemEntry, ItemKind, PathEntry, StoredMedia, VersionRow};
+use crate::structure::{self, StructEntry, StructKind, StructRow};
 
 /// How many log records one redo step folds and applies together.
 const CATCH_UP_PAGE: usize = 256;
@@ -78,6 +79,18 @@ pub async fn fold(view: &dyn StateView, record: &LogRecord) -> Result<Vec<Write>
                 path,
                 version,
             } => delete(&overlay, &row, item_id, path, version).await?,
+            RecordedEffect::PutKeyedNode { .. } | RecordedEffect::PutEdge { .. } => {
+                let (item_id, entry) = structure::entry_of(effect).ok_or_else(|| {
+                    FoldError::Refused(format!(
+                        "record {} writes structure that does not read as a node or an edge",
+                        record.position
+                    ))
+                })?;
+                put_structure(&overlay, &row, item_id, entry).await?
+            }
+            RecordedEffect::DeleteStructure { item_id, version } => {
+                delete_structure(&overlay, &row, item_id, version).await?
+            }
             RecordedEffect::PutType {
                 type_,
                 schema_version,
@@ -111,6 +124,18 @@ struct RowSource<'a> {
 }
 
 impl RowSource<'_> {
+    fn structure_row(&self, version: &Version, change: Change) -> StructRow {
+        let by = self.attribution;
+        StructRow {
+            version: version.clone(),
+            position: Position::from(self.position),
+            change,
+            initiated_by: by.map_or_else(String::new, |by| by.initiated_by.clone()),
+            intent: by.map_or_else(String::new, |by| by.intent.clone()),
+            occurred_at: by.map_or_else(String::new, |by| by.occurred_at.clone()),
+        }
+    }
+
     fn row(&self, version: &Version, change: Change, path: &Path) -> VersionRow {
         let by = self.attribution;
         VersionRow {
@@ -141,8 +166,20 @@ fn follows(
     version: &Version,
     effect: Effect,
 ) -> Result<(), FoldError> {
-    let known = old.map_or(0, |entry| entry.version.get());
-    if old.is_some_and(|entry| entry.deleted) {
+    let latest = old.map(|entry| (entry.version.get(), entry.deleted));
+    next_change(position, latest, version, effect)
+}
+
+/// The same rule for anything kept under an identifier: `latest` is its
+/// newest version and whether that is a tombstone, or nothing.
+fn next_change(
+    position: u64,
+    latest: Option<(u64, bool)>,
+    version: &Version,
+    effect: Effect,
+) -> Result<(), FoldError> {
+    let known = latest.map_or(0, |(version, _)| version);
+    if latest.is_some_and(|(_, deleted)| deleted) {
         return Err(FoldError::Refused(format!(
             "record {position} changes an item after its tombstone"
         )));
@@ -275,6 +312,132 @@ async fn delete(
     writes.push(Write::Put(
         keys::version(item_id, version.get()),
         state::encode(&row.row(version, Change::Deleted, path)),
+    ));
+    Ok(writes)
+}
+
+/// The keys that make a node or an edge findable by its address: a node by
+/// its type and key; an edge by its type and ends, and at each of its ends.
+fn address_keys(item_id: &ItemId, entry: &StructEntry) -> Result<Vec<Vec<u8>>, FoldError> {
+    let broken = || FoldError::Refused("a node or an edge is kept without its address".to_owned());
+    Ok(match entry.kind {
+        StructKind::Node => {
+            let key = entry.key.as_deref().ok_or_else(broken)?;
+            vec![keys::node_key(DEFAULT_DOMAIN, entry.type_number, key)]
+        }
+        StructKind::Edge => {
+            let from = entry.from.as_ref().ok_or_else(broken)?;
+            let to = entry.to.as_ref().ok_or_else(broken)?;
+            vec![
+                keys::ends(DEFAULT_DOMAIN, entry.type_number, from, to),
+                keys::adjacent(from, Way::Out, entry.type_number, to, item_id),
+                keys::adjacent(to, Way::In, entry.type_number, from, item_id),
+            ]
+        }
+    })
+}
+
+/// Which way the count of a type's current items moves.
+#[derive(Clone, Copy)]
+enum Tally {
+    More,
+    Fewer,
+}
+
+/// Move the count of current items of a declared type by one.
+async fn recount(
+    view: &dyn StateView,
+    type_number: u64,
+    tally: Tally,
+    writes: &mut Vec<Write>,
+) -> Result<(), StateError> {
+    let count = state::type_count(view, type_number).await?;
+    let count = match tally {
+        Tally::More => count.saturating_add(1),
+        Tally::Fewer => count.saturating_sub(1),
+    };
+    writes.push(Write::Put(
+        keys::type_count(DEFAULT_DOMAIN, type_number),
+        state::encode(&count),
+    ));
+    Ok(())
+}
+
+/// Make a put's node or edge current. A new one becomes findable by its
+/// address and is counted under its type; one that exists takes the value
+/// whole and stays where it is.
+async fn put_structure(
+    view: &dyn StateView,
+    row: &RowSource<'_>,
+    item_id: &ItemId,
+    entry: StructEntry,
+) -> Result<Vec<Write>, FoldError> {
+    let old = structure::entry(view, item_id).await?;
+    let latest = old.as_ref().map(|old| (old.version.get(), old.deleted));
+    next_change(row.position, latest, &entry.version, Effect::Put)?;
+    let mut writes = Vec::new();
+    let change = if old.is_some() {
+        Change::Written
+    } else {
+        // The address leads to the item: the first key holds the id, the
+        // adjacency keys hold nothing.
+        for (index, key) in address_keys(item_id, &entry)?.into_iter().enumerate() {
+            let value = if index == 0 {
+                item_id.as_bytes().to_vec()
+            } else {
+                Vec::new()
+            };
+            writes.push(Write::Put(key, value));
+        }
+        recount(view, entry.type_number, Tally::More, &mut writes).await?;
+        Change::Created
+    };
+    let before = old.as_ref().map_or(&[][..], |old| &old.derivations);
+    recite(item_id, before, &entry.derivations, &mut writes);
+    writes.push(Write::Put(
+        keys::version(item_id, entry.version.get()),
+        state::encode(&row.structure_row(&entry.version, change)),
+    ));
+    writes.push(Write::Put(keys::structure(item_id), state::encode(&entry)));
+    Ok(writes)
+}
+
+/// Leave a node's or an edge's tombstone: it is no longer findable by its
+/// address, no longer counted, cites nothing, and keeps its entry.
+async fn delete_structure(
+    view: &dyn StateView,
+    row: &RowSource<'_>,
+    item_id: &ItemId,
+    version: &Version,
+) -> Result<Vec<Write>, FoldError> {
+    let old = structure::entry(view, item_id).await?;
+    let latest = old.as_ref().map(|old| (old.version.get(), old.deleted));
+    next_change(row.position, latest, version, Effect::Delete)?;
+    let Some(old) = old else {
+        return Err(FoldError::Refused(format!(
+            "record {} deletes a node or an edge that does not exist",
+            row.position
+        )));
+    };
+    let mut writes: Vec<Write> = address_keys(item_id, &old)?
+        .into_iter()
+        .map(Write::Delete)
+        .collect();
+    recount(view, old.type_number, Tally::Fewer, &mut writes).await?;
+    recite(item_id, &old.derivations, &[], &mut writes);
+    writes.push(Write::Put(
+        keys::version(item_id, version.get()),
+        state::encode(&row.structure_row(version, Change::Deleted)),
+    ));
+    writes.push(Write::Put(
+        keys::structure(item_id),
+        state::encode(&StructEntry {
+            version: version.clone(),
+            deleted: true,
+            fields: Vec::new(),
+            derivations: Vec::new(),
+            ..old
+        }),
     ));
     Ok(writes)
 }

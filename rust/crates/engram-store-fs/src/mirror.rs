@@ -307,13 +307,16 @@ impl Mirror {
                     value: RecordedValue::Text { body, .. },
                     ..
                 } => self.put_text(item_id.as_str(), path.as_str(), body)?,
-                // Media bytes live in the content store, once, and a declared
-                // type is not a text: neither has a file here.
+                // Media bytes live in the content store, once; a declared
+                // type, a node and an edge are not texts. None has a file here.
                 RecordedEffect::PutNode {
                     value: RecordedValue::Media { .. },
                     ..
                 }
-                | RecordedEffect::PutType { .. } => {}
+                | RecordedEffect::PutType { .. }
+                | RecordedEffect::PutKeyedNode { .. }
+                | RecordedEffect::PutEdge { .. }
+                | RecordedEffect::DeleteStructure { .. } => {}
                 RecordedEffect::DeleteNode { item_id, .. } => self.remove(item_id.as_str())?,
             }
         }

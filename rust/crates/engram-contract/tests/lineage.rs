@@ -212,6 +212,52 @@ fn a_lineage_page_round_trips_every_outcome() {
         json!({"outcome": "not_found", "path": "notes/a.md"}),
         json!({"outcome": "not_found", "item_id": "i1", "version": 9}),
         json!({"outcome": "deleted", "item_id": "i1", "version": 3, "path": "notes/a.md", "position": 5}),
+        // A node and an edge cite and are cited like a text. A citing node
+        // is named by its type and key, a citing edge by its type; neither
+        // has a path, as a source or as a tombstone.
+        json!({
+            "outcome": "served",
+            "item_id": "i1",
+            "version": 3,
+            "origin": "original",
+            "direction": "derived",
+            "derived": [
+                {
+                    "item_id": "n1", "type": "person", "key": "ada", "version": 2,
+                    "kind": "extraction", "processor": "agent",
+                    "cites": [{"version": 3}], "cites_total": 1, "state": "current"
+                },
+                {
+                    "item_id": "e1", "type": "owns", "version": 1,
+                    "kind": "extraction", "processor": "agent",
+                    "cites": [{"version": 3}], "cites_total": 1, "state": "current"
+                }
+            ],
+            "total": 2,
+            "partial": false,
+            "position": 14
+        }),
+        json!({
+            "outcome": "served",
+            "item_id": "n2",
+            "version": 1,
+            "origin": "derived",
+            "direction": "sources",
+            "sources": [
+                {
+                    "kind": "summary", "processor": "agent", "item_id": "n1", "version": 1,
+                    "state": "stale", "source_kind": "node", "latest_version": 2
+                },
+                {
+                    "kind": "summary", "processor": "agent", "item_id": "e1", "version": 1,
+                    "state": "current", "source_kind": "edge", "latest_version": 1
+                }
+            ],
+            "total": 2,
+            "partial": false,
+            "position": 14
+        }),
+        json!({"outcome": "deleted", "item_id": "n1", "version": 3, "position": 5}),
     ];
     for case in &cases {
         round_trip::<ItemLineageResult>(case);

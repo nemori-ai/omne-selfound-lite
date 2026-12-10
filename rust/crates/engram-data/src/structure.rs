@@ -1,0 +1,311 @@
+//! Nodes and edges in current state: what is kept, and how it is read back.
+//!
+//! A node or an edge is kept under its identifier, like a text, in a family
+//! of its own: its kind, the number of its declared type, its address (a
+//! key, or two ends), its latest version, its fields by their numbers and
+//! its provenance. Three more families answer the questions a write asks:
+//! which node a type and a key name, which edge joins two items under a
+//! type, and which edges end at an item. A deleted node or edge keeps its
+//! entry as a tombstone and leaves the other three.
+
+use std::collections::BTreeSet;
+
+use engram_contract::{ItemId, Position, Version};
+use engram_kernel::{FieldValue, ItemValue, ItemView};
+use serde::{Deserialize, Serialize};
+
+use crate::keys::{self, DEFAULT_DOMAIN};
+use crate::ports::{Direction, StateError, StateView};
+use crate::record::{LogRecord, RecordedDerivation, RecordedEffect, RecordedFieldValue};
+use crate::state::{self, Change};
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum StructKind {
+    Node,
+    Edge,
+}
+
+/// A node or an edge as current state keeps it, under its identifier. A
+/// node has a key; an edge has its two ends. A tombstone keeps the kind,
+/// the type and the address it had, and no fields.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct StructEntry {
+    pub kind: StructKind,
+    #[serde(rename = "type")]
+    pub type_number: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub key: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub from: Option<ItemId>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub to: Option<ItemId>,
+    /// The latest version. Versions run from 1 to this without a gap.
+    pub version: Version,
+    pub deleted: bool,
+    /// The schema version the latest value was judged against.
+    pub schema_version: u64,
+    pub fields: Vec<RecordedFieldValue>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub derivations: Vec<RecordedDerivation>,
+}
+
+/// One version of a node or an edge: where it was committed, how it
+/// changed, and who asked. The value is in the log at `position`.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct StructRow {
+    pub version: Version,
+    pub position: Position,
+    pub change: Change,
+    pub initiated_by: String,
+    pub intent: String,
+    pub occurred_at: String,
+}
+
+fn decode<T: serde::de::DeserializeOwned>(family: &str, bytes: &[u8]) -> Result<T, StateError> {
+    serde_json::from_slice(bytes)
+        .map_err(|error| StateError::Corrupt(format!("a stored {family} does not decode: {error}")))
+}
+
+fn stored_id(family: &str, bytes: Vec<u8>) -> Result<ItemId, StateError> {
+    String::from_utf8(bytes)
+        .ok()
+        .and_then(|text| ItemId::try_from(text).ok())
+        .ok_or_else(|| StateError::Corrupt(format!("a stored {family} is not an item id")))
+}
+
+/// The entry of a node or an edge, current or tombstone.
+pub async fn entry(
+    view: &dyn StateView,
+    item_id: &ItemId,
+) -> Result<Option<StructEntry>, StateError> {
+    match view.get(&keys::structure(item_id)).await? {
+        Some(bytes) => decode("node or edge", &bytes).map(Some),
+        None => Ok(None),
+    }
+}
+
+/// One version row of a node or an edge.
+pub async fn row(
+    view: &dyn StateView,
+    item_id: &ItemId,
+    version: &Version,
+) -> Result<Option<StructRow>, StateError> {
+    match view.get(&keys::version(item_id, version.get())).await? {
+        Some(bytes) => decode("version row", &bytes).map(Some),
+        None => Ok(None),
+    }
+}
+
+/// A node's or an edge's version rows below `before`, newest first, at most
+/// `limit`.
+pub async fn rows_before(
+    view: &dyn StateView,
+    item_id: &ItemId,
+    before: Option<u64>,
+    limit: usize,
+) -> Result<Vec<StructRow>, StateError> {
+    view.scan(
+        &keys::versions(item_id, before),
+        Direction::Descending,
+        limit,
+    )
+    .await?
+    .iter()
+    .map(|(_, bytes)| decode("version row", bytes))
+    .collect()
+}
+
+/// The current node a type and a key name.
+pub async fn node_at(
+    view: &dyn StateView,
+    type_number: u64,
+    key: &str,
+) -> Result<Option<ItemId>, StateError> {
+    match view
+        .get(&keys::node_key(DEFAULT_DOMAIN, type_number, key))
+        .await?
+    {
+        Some(bytes) => stored_id("node key", bytes).map(Some),
+        None => Ok(None),
+    }
+}
+
+/// The current edge of a type between two items.
+pub async fn edge_at(
+    view: &dyn StateView,
+    type_number: u64,
+    from: &ItemId,
+    to: &ItemId,
+) -> Result<Option<ItemId>, StateError> {
+    match view
+        .get(&keys::ends(DEFAULT_DOMAIN, type_number, from, to))
+        .await?
+    {
+        Some(bytes) => stored_id("edge by its ends", bytes).map(Some),
+        None => Ok(None),
+    }
+}
+
+/// How many current edges end at an item. An edge from an item to itself
+/// is one edge, though it stands at the item in both directions.
+pub async fn edge_count(view: &dyn StateView, item_id: &ItemId) -> Result<u64, StateError> {
+    let edges: BTreeSet<Vec<u8>> = state::scan_all(view, keys::adjacency(item_id))
+        .await?
+        .into_iter()
+        .map(|(key, _)| keys::adjacent_edge(&key).to_vec())
+        .collect();
+    Ok(u64::try_from(edges.len()).unwrap_or(u64::MAX))
+}
+
+/// Field values as a record and current state keep them.
+pub fn recorded_fields(fields: &[(u64, FieldValue)]) -> Vec<RecordedFieldValue> {
+    fields
+        .iter()
+        .map(|(field, value)| {
+            let field = *field;
+            match value {
+                FieldValue::Text(value) => RecordedFieldValue::Text {
+                    field,
+                    value: value.clone(),
+                },
+                FieldValue::Integer(value) => RecordedFieldValue::Integer {
+                    field,
+                    value: *value,
+                },
+                FieldValue::Number(value) => RecordedFieldValue::Number {
+                    field,
+                    value: *value,
+                },
+                FieldValue::Boolean(value) => RecordedFieldValue::Boolean {
+                    field,
+                    value: *value,
+                },
+                FieldValue::Time(value) => RecordedFieldValue::Time {
+                    field,
+                    value: value.clone(),
+                },
+            }
+        })
+        .collect()
+}
+
+/// Kept field values as the kernel compares them.
+pub fn kernel_fields(fields: &[RecordedFieldValue]) -> Vec<(u64, FieldValue)> {
+    fields
+        .iter()
+        .map(|kept| match kept {
+            RecordedFieldValue::Text { field, value } => (*field, FieldValue::Text(value.clone())),
+            RecordedFieldValue::Integer { field, value } => (*field, FieldValue::Integer(*value)),
+            RecordedFieldValue::Number { field, value } => (*field, FieldValue::Number(*value)),
+            RecordedFieldValue::Boolean { field, value } => (*field, FieldValue::Boolean(*value)),
+            RecordedFieldValue::Time { field, value } => (*field, FieldValue::Time(value.clone())),
+        })
+        .collect()
+}
+
+/// A kept node or edge as the kernel judges against it. `None` for an entry
+/// that does not hold together: a node without its key, an edge without an
+/// end, or provenance with a reversed interval.
+pub fn kernel_value(entry: &StructEntry) -> Option<ItemValue> {
+    let derivations = entry
+        .derivations
+        .iter()
+        .map(RecordedDerivation::to_kernel)
+        .collect::<Option<Vec<_>>>()?;
+    let fields = kernel_fields(&entry.fields);
+    Some(match entry.kind {
+        StructKind::Node => ItemValue::Node {
+            type_number: entry.type_number,
+            key: entry.key.clone()?,
+            fields,
+            derivations,
+        },
+        StructKind::Edge => ItemValue::Edge {
+            type_number: entry.type_number,
+            from: entry.from.clone()?,
+            to: entry.to.clone()?,
+            fields,
+            derivations,
+        },
+    })
+}
+
+/// A current node or edge as the kernel sees it; `None` for a tombstone
+/// and for an entry that does not hold together.
+pub fn view_of(item_id: &ItemId, entry: &StructEntry) -> Option<ItemView> {
+    (!entry.deleted).then_some(())?;
+    Some(ItemView {
+        item_id: item_id.clone(),
+        version: entry.version.clone(),
+        value: kernel_value(entry)?,
+    })
+}
+
+/// The node or the edge an effect writes, as current state keeps it;
+/// `None` for an effect that writes neither.
+pub fn entry_of(effect: &RecordedEffect) -> Option<(&ItemId, StructEntry)> {
+    match effect {
+        RecordedEffect::PutKeyedNode {
+            item_id,
+            type_,
+            key,
+            version,
+            schema_version,
+            fields,
+            derivations,
+        } => Some((
+            item_id,
+            StructEntry {
+                kind: StructKind::Node,
+                type_number: *type_,
+                key: Some(key.clone()),
+                from: None,
+                to: None,
+                version: version.clone(),
+                deleted: false,
+                schema_version: *schema_version,
+                fields: fields.clone(),
+                derivations: derivations.clone(),
+            },
+        )),
+        RecordedEffect::PutEdge {
+            item_id,
+            type_,
+            from,
+            to,
+            version,
+            schema_version,
+            fields,
+            derivations,
+        } => Some((
+            item_id,
+            StructEntry {
+                kind: StructKind::Edge,
+                type_number: *type_,
+                key: None,
+                from: Some(from.clone()),
+                to: Some(to.clone()),
+                version: version.clone(),
+                deleted: false,
+                schema_version: *schema_version,
+                fields: fields.clone(),
+                derivations: derivations.clone(),
+            },
+        )),
+        RecordedEffect::PutNode { .. }
+        | RecordedEffect::DeleteNode { .. }
+        | RecordedEffect::PutType { .. }
+        | RecordedEffect::DeleteStructure { .. } => None,
+    }
+}
+
+/// The entry a record's effect gave a node or an edge at one version.
+pub fn entry_in(record: &LogRecord, item_id: &ItemId, version: &Version) -> Option<StructEntry> {
+    record
+        .effects
+        .iter()
+        .filter_map(entry_of)
+        .find(|(id, entry)| *id == item_id && entry.version.get() == version.get())
+        .map(|(_, entry)| entry)
+}

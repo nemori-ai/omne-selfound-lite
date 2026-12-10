@@ -71,6 +71,106 @@
             "name": { "type": "string" }
           },
           "required": ["by", "name"]
+        },
+        {
+          "type": "object",
+          "properties": {
+            "by": { "const": "key" },
+            "type": { "type": "string" },
+            "key": { "type": "string" },
+            "item_id": { "$ref": "common.schema.json#/$defs/ItemId" }
+          },
+          "required": ["by", "type", "key", "item_id"]
+        },
+        {
+          "type": "object",
+          "properties": {
+            "by": { "const": "ends" },
+            "type": { "type": "string" },
+            "from": { "$ref": "#/$defs/RecordedRef" },
+            "to": { "$ref": "#/$defs/RecordedRef" },
+            "item_id": { "$ref": "common.schema.json#/$defs/ItemId" }
+          },
+          "required": ["by", "type", "from", "to", "item_id"]
+        },
+        {
+          "type": "object",
+          "properties": {
+            "by": { "const": "item" },
+            "item_id": { "$ref": "common.schema.json#/$defs/ItemId" }
+          },
+          "required": ["by", "item_id"]
+        }
+      ]
+    },
+    "RecordedItemRef": {
+      "description": "An end of an edge named by the identifier of an item.",
+      "type": "object",
+      "properties": {
+        "id": { "$ref": "common.schema.json#/$defs/ItemId" }
+      },
+      "required": ["id"]
+    },
+    "RecordedKeyRef": {
+      "description": "An end of an edge named by a node's type and key.",
+      "type": "object",
+      "properties": {
+        "type": { "type": "string" },
+        "key": { "type": "string" }
+      },
+      "required": ["type", "key"]
+    },
+    "RecordedRef": {
+      "description": "How an envelope named an end of an edge.",
+      "oneOf": [{ "$ref": "#/$defs/RecordedItemRef" }, { "$ref": "#/$defs/RecordedKeyRef" }]
+    },
+    "RecordedFieldValue": {
+      "description": "The value of one field of a node or an edge, under the field's number, with the value type it was declared as.",
+      "oneOf": [
+        {
+          "type": "object",
+          "properties": {
+            "field": { "type": "integer", "minimum": 0 },
+            "type": { "const": "text" },
+            "value": { "type": "string" }
+          },
+          "required": ["field", "type", "value"]
+        },
+        {
+          "type": "object",
+          "properties": {
+            "field": { "type": "integer", "minimum": 0 },
+            "type": { "const": "integer" },
+            "value": { "type": "integer" }
+          },
+          "required": ["field", "type", "value"]
+        },
+        {
+          "type": "object",
+          "properties": {
+            "field": { "type": "integer", "minimum": 0 },
+            "type": { "const": "number" },
+            "value": { "type": "number" }
+          },
+          "required": ["field", "type", "value"]
+        },
+        {
+          "type": "object",
+          "properties": {
+            "field": { "type": "integer", "minimum": 0 },
+            "type": { "const": "boolean" },
+            "value": { "type": "boolean" }
+          },
+          "required": ["field", "type", "value"]
+        },
+        {
+          "type": "object",
+          "properties": {
+            "field": { "type": "integer", "minimum": 0 },
+            "type": { "const": "time" },
+            "value": { "type": "string" }
+          },
+          "required": ["field", "type", "value"]
         }
       ]
     },
@@ -255,7 +355,7 @@
       ]
     },
     "RecordedEffect": {
-      "description": "One effect of an accepted batch. A put writes a whole item; a move is a put that gives an item another path. A delete leaves the item's tombstone version and names the path it had. A type put leaves a declared type as it stands, with the schema version and the counters after it.",
+      "description": "One effect of an accepted batch. A put writes a whole item; a move is a put that gives an item another path. A delete leaves the item's tombstone version and names the path it had. A type put leaves a declared type as it stands, with the schema version and the counters after it. A keyed node put and an edge put write a whole node or edge of a declared type, by the numbers of the type and of its fields; a structure delete leaves the tombstone version of a node or an edge.",
       "oneOf": [
         {
           "type": "object",
@@ -288,6 +388,56 @@
             "next_field": { "type": "integer", "minimum": 0 }
           },
           "required": ["op", "type", "schema_version", "next_type", "next_field"]
+        },
+        {
+          "type": "object",
+          "properties": {
+            "op": { "const": "put_keyed_node" },
+            "item_id": { "$ref": "common.schema.json#/$defs/ItemId" },
+            "type": { "type": "integer", "minimum": 0 },
+            "key": { "type": "string" },
+            "version": { "$ref": "common.schema.json#/$defs/Version" },
+            "schema_version": { "type": "integer", "minimum": 0 },
+            "fields": {
+              "type": "array",
+              "items": { "$ref": "#/$defs/RecordedFieldValue" }
+            },
+            "derivations": {
+              "type": "array",
+              "items": { "$ref": "#/$defs/RecordedDerivation" }
+            }
+          },
+          "required": ["op", "item_id", "type", "key", "version", "schema_version", "fields"]
+        },
+        {
+          "type": "object",
+          "properties": {
+            "op": { "const": "put_edge" },
+            "item_id": { "$ref": "common.schema.json#/$defs/ItemId" },
+            "type": { "type": "integer", "minimum": 0 },
+            "from": { "$ref": "common.schema.json#/$defs/ItemId" },
+            "to": { "$ref": "common.schema.json#/$defs/ItemId" },
+            "version": { "$ref": "common.schema.json#/$defs/Version" },
+            "schema_version": { "type": "integer", "minimum": 0 },
+            "fields": {
+              "type": "array",
+              "items": { "$ref": "#/$defs/RecordedFieldValue" }
+            },
+            "derivations": {
+              "type": "array",
+              "items": { "$ref": "#/$defs/RecordedDerivation" }
+            }
+          },
+          "required": ["op", "item_id", "type", "from", "to", "version", "schema_version", "fields"]
+        },
+        {
+          "type": "object",
+          "properties": {
+            "op": { "const": "delete_structure" },
+            "item_id": { "$ref": "common.schema.json#/$defs/ItemId" },
+            "version": { "$ref": "common.schema.json#/$defs/Version" }
+          },
+          "required": ["op", "item_id", "version"]
         }
       ]
     },

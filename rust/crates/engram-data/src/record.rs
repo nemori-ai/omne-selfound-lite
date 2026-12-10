@@ -12,8 +12,8 @@
 
 use engram_contract::ErrorCode;
 use engram_kernel::{
-    ByteSpan, Citation, Derivation, Envelope, FieldDecl, FieldType, RangeUnit, SourceRange, Target,
-    TypeDecl, TypeKind, canonical_request,
+    ByteSpan, Citation, Derivation, Envelope, FieldDecl, FieldType, RangeUnit, Ref, SourceRange,
+    Target, TypeDecl, TypeKind, canonical_request,
 };
 use sha2::{Digest as _, Sha256};
 
@@ -36,9 +36,9 @@ mod types {
 
 pub use types::{
     AttributionRecord, CanonicalEnvelope, LogRecord, RecordV1, RecordedCitation,
-    RecordedDerivation, RecordedEffect, RecordedField, RecordedFieldType, RecordedRange,
-    RecordedReceipt, RecordedSettled, RecordedSpan, RecordedTarget, RecordedType, RecordedTypeKind,
-    RecordedUnit, RecordedValue,
+    RecordedDerivation, RecordedEffect, RecordedField, RecordedFieldType, RecordedFieldValue,
+    RecordedRange, RecordedReceipt, RecordedRef, RecordedSettled, RecordedSpan, RecordedTarget,
+    RecordedType, RecordedTypeKind, RecordedUnit, RecordedValue,
 };
 
 impl From<ByteSpan> for RecordedSpan {
@@ -257,6 +257,16 @@ pub fn kernel_type(kept: &RecordedType) -> TypeDecl {
     }
 }
 
+fn recorded_ref(end: &Ref) -> RecordedRef {
+    match end {
+        Ref::Item(id) => RecordedRef::ItemRef(types::RecordedItemRef { id: id.clone() }),
+        Ref::Key { node_type, key } => RecordedRef::KeyRef(types::RecordedKeyRef {
+            type_: node_type.clone(),
+            key: key.clone(),
+        }),
+    }
+}
+
 /// The batch as a record keeps it: each envelope without its attribution.
 pub fn canonical_batch(envelopes: &[Envelope]) -> Vec<CanonicalEnvelope> {
     envelopes
@@ -269,6 +279,29 @@ pub fn canonical_batch(envelopes: &[Envelope]) -> Vec<CanonicalEnvelope> {
                     path: path.clone(),
                 },
                 Target::Type { name } => RecordedTarget::Type { name: name.clone() },
+                Target::Key {
+                    node_type,
+                    key,
+                    item_id,
+                } => RecordedTarget::Key {
+                    type_: node_type.clone(),
+                    key: key.clone(),
+                    item_id: item_id.clone(),
+                },
+                Target::Ends {
+                    edge_type,
+                    from,
+                    to,
+                    item_id,
+                } => RecordedTarget::Ends {
+                    type_: edge_type.clone(),
+                    from: recorded_ref(from),
+                    to: recorded_ref(to),
+                    item_id: item_id.clone(),
+                },
+                Target::Item { item_id } => RecordedTarget::Item {
+                    item_id: item_id.clone(),
+                },
             },
             payload: envelope.payload.clone(),
             based_on: envelope.based_on.clone(),

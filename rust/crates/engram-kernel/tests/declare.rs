@@ -391,7 +391,7 @@ fn row_8_a_declaration_that_brings_nothing_new_changes_nothing() {
     ] {
         let name = match &envelope.target {
             Target::Type { name } => name.clone(),
-            Target::Path { .. } => unreachable!("these are declarations"),
+            other => unreachable!("these are declarations: {other:?}"),
         };
         match judge(&schema, vec![envelope]) {
             Verdict::Accept {

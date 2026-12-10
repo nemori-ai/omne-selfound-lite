@@ -210,6 +210,7 @@ fn every_tool_carries_a_fully_inlined_schema() {
             "item_lineage",
             "type_define",
             "type_list",
+            "graph_write",
             "describe"
         ]
     );
@@ -468,7 +469,6 @@ fn history_round_trips_and_cannot_drop_its_bounds() {
     for missing in [
         "position",
         "change",
-        "path",
         "initiated_by",
         "intent",
         "occurred_at",
@@ -483,6 +483,23 @@ fn history_round_trips_and_cannot_drop_its_bounds() {
             "an entry without {missing} must be refused"
         );
     }
+
+    // A node or an edge has no path: its entries leave the field out, and
+    // the result says which kind of item the versions belong to.
+    for kind in ["node", "edge"] {
+        let mut structure = served.clone();
+        structure["kind"] = json!(kind);
+        structure["entries"][0]["change"] = json!("written");
+        structure["entries"][0]
+            .as_object_mut()
+            .unwrap()
+            .remove("path");
+        let parsed: ItemHistoryResult = serde_json::from_value(structure.clone()).unwrap();
+        assert_eq!(serde_json::to_value(parsed).unwrap(), structure);
+    }
+    let mut unknown_kind = served.clone();
+    unknown_kind["kind"] = json!("folder");
+    assert!(serde_json::from_value::<ItemHistoryResult>(unknown_kind).is_err());
     let mut unknown_change = served;
     unknown_change["entries"][0]["change"] = json!("appended");
     assert!(serde_json::from_value::<ItemHistoryResult>(unknown_change).is_err());

@@ -77,7 +77,10 @@ fn the_earlier_logs_carry_every_variant_of_the_schema() {
                         RecordedValue::Media { .. } => "put media",
                     },
                     RecordedEffect::DeleteNode { .. } => "delete",
-                    RecordedEffect::PutType { .. } => "put type",
+                    RecordedEffect::PutType { .. }
+                    | RecordedEffect::PutKeyedNode { .. }
+                    | RecordedEffect::PutEdge { .. }
+                    | RecordedEffect::DeleteStructure { .. } => "structure",
                 });
             }
         }

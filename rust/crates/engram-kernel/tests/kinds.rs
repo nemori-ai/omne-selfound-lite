@@ -80,7 +80,7 @@ fn refused(envelope: Envelope) -> (ErrorCode, String) {
 }
 
 #[test]
-fn the_registry_holds_the_text_and_media_kinds_and_type_declarations() {
+fn the_registry_holds_every_kind_by_name() {
     assert_eq!(
         kind_names().collect::<Vec<_>>(),
         [
@@ -89,7 +89,9 @@ fn the_registry_holds_the_text_and_media_kinds_and_type_declarations() {
             "media_put",
             "item_move",
             "item_delete",
-            "type_declare"
+            "type_declare",
+            "node_put",
+            "edge_put"
         ]
     );
 }

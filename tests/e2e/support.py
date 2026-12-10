@@ -37,6 +37,7 @@ TOOLS = [
     "item_lineage",
     "type_define",
     "type_list",
+    "graph_write",
     "describe",
 ]
 

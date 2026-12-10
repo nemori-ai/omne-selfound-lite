@@ -16,6 +16,10 @@
 //! | type `t` | domain, type name | the declared type as it stands |
 //! | schema `s` | domain | the schema version and the two counters |
 //! | type count `c` | domain, type number | how many current items have the type |
+//! | structure `g` | item id | a node's or an edge's entry: type, address, fields, provenance |
+//! | node key `k` | domain, type number, key | the node the type and key name |
+//! | ends `e` | domain, type number, from id, to id | the edge of the type between the two |
+//! | adjacent `a` | item id, direction, type number, peer id, edge id | empty |
 
 use engram_contract::{ItemId, Path};
 
@@ -33,6 +37,28 @@ const CITED: u8 = b'o';
 const TYPE: u8 = b't';
 const SCHEMA: u8 = b's';
 const TYPE_COUNT: u8 = b'c';
+const STRUCTURE: u8 = b'g';
+const NODE_KEY: u8 = b'k';
+const ENDS: u8 = b'e';
+const ADJACENT: u8 = b'a';
+
+/// Which way an edge runs from the item an adjacency entry stands at.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Way {
+    /// The edge leaves the item.
+    Out,
+    /// The edge arrives at the item.
+    In,
+}
+
+impl Way {
+    fn byte(self) -> u8 {
+        match self {
+            Self::Out => b'o',
+            Self::In => b'i',
+        }
+    }
+}
 
 fn key(family: u8, parts: &[&[u8]]) -> Vec<u8> {
     let mut key = Vec::with_capacity(1 + parts.iter().map(|part| part.len() + 1).sum::<usize>());
@@ -105,6 +131,69 @@ pub fn schema(domain: &str) -> Vec<u8> {
 /// How many current items have the declared type of this number.
 pub fn type_count(domain: &str, number: u64) -> Vec<u8> {
     key(TYPE_COUNT, &[domain.as_bytes(), &number.to_be_bytes()])
+}
+
+// --- structure: nodes and edges -----------------------------------------------------
+
+/// The entry of a node or an edge.
+pub fn structure(item_id: &ItemId) -> Vec<u8> {
+    key(STRUCTURE, &[item_id.as_bytes()])
+}
+
+/// The node a declared type and a key name.
+pub fn node_key(domain: &str, type_number: u64, node_key: &str) -> Vec<u8> {
+    key(
+        NODE_KEY,
+        &[
+            domain.as_bytes(),
+            &type_number.to_be_bytes(),
+            node_key.as_bytes(),
+        ],
+    )
+}
+
+/// The edge of a declared type from one item to another.
+pub fn ends(domain: &str, type_number: u64, from: &ItemId, to: &ItemId) -> Vec<u8> {
+    key(
+        ENDS,
+        &[
+            domain.as_bytes(),
+            &type_number.to_be_bytes(),
+            from.as_bytes(),
+            to.as_bytes(),
+        ],
+    )
+}
+
+/// One edge as it stands at one of its ends.
+pub fn adjacent(
+    item: &ItemId,
+    way: Way,
+    type_number: u64,
+    peer: &ItemId,
+    edge: &ItemId,
+) -> Vec<u8> {
+    key(
+        ADJACENT,
+        &[
+            item.as_bytes(),
+            &[way.byte()],
+            &type_number.to_be_bytes(),
+            peer.as_bytes(),
+            edge.as_bytes(),
+        ],
+    )
+}
+
+/// Every edge that stands at an item, in either direction.
+pub fn adjacency(item: &ItemId) -> KeyRange {
+    starting_with(key(ADJACENT, &[item.as_bytes(), b""]))
+}
+
+/// The identifier of the edge an adjacency key names: its last part. Item
+/// ids hold no zero byte, so the part starts after the key's last one.
+pub fn adjacent_edge(key: &[u8]) -> &[u8] {
+    key.rsplit(|byte| *byte == SEP).next().unwrap_or(key)
 }
 
 // --- path: by domain and path ---------------------------------------------------

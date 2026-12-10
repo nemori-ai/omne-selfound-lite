@@ -112,6 +112,12 @@ fn run(envelopes: Vec<Envelope>, world: &[(&str, ItemView)]) -> Run {
         match step {
             Step::Need(needs) => {
                 assert_eq!(needs.len(), 1, "one need at a time");
+                // A deletion also asks how many edges end at the item; in
+                // these tests there are none.
+                if matches!(&needs[0], Need::EdgeCount { .. }) {
+                    step = session.step(Supplied::Count(0));
+                    continue;
+                }
                 let Need::ItemByPath { path, .. } = &needs[0] else {
                     panic!("these batches cite nothing, got {needs:?}");
                 };
@@ -453,6 +459,10 @@ fn an_unanswered_need_refuses_its_envelope_and_the_session_goes_on() {
     let verdict = loop {
         match step {
             Step::Need(needs) => {
+                if matches!(&needs[0], Need::EdgeCount { .. }) {
+                    step = session.step(Supplied::Count(0));
+                    continue;
+                }
                 let Need::ItemByPath { path, .. } = &needs[0] else {
                     panic!("these batches cite nothing, got {needs:?}");
                 };

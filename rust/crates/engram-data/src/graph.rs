@@ -27,8 +27,8 @@ fn type_name(name: &str) -> Result<TypeName, ReadError> {
     TypeName::try_from(name).map_err(|_| kept_wrong("a name"))
 }
 
-/// The name of the node type a number stands for.
-fn end_name(schema: &Schema, number: u64) -> Result<TypeName, ReadError> {
+/// The name of the type a number stands for, built-in or declared.
+pub(crate) fn type_name_of(schema: &Schema, number: u64) -> Result<TypeName, ReadError> {
     let name = BUILT_IN
         .iter()
         .find(|(_, built_in)| *built_in == number)
@@ -43,7 +43,7 @@ fn end_name(schema: &Schema, number: u64) -> Result<TypeName, ReadError> {
         .ok_or_else(|| {
             ReadError::new(
                 ErrorCode::Maintenance,
-                format!("an edge type names end type {number}, which current state does not hold"),
+                format!("current state holds no type numbered {number}"),
             )
         })?;
     type_name(name)
@@ -72,7 +72,7 @@ fn described(schema: &Schema, decl: &TypeDecl, count: u64) -> Result<TypeDeclara
     let ends = |numbers: &[u64]| {
         numbers
             .iter()
-            .map(|number| end_name(schema, *number))
+            .map(|number| type_name_of(schema, *number))
             .collect::<Result<Vec<_>, ReadError>>()
     };
     Ok(TypeDeclaration {

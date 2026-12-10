@@ -256,9 +256,7 @@ fn run(limit: u64, envelopes: Vec<Envelope>, world: &World) -> Run {
                             }
                         }
                     }
-                    other @ Need::Schema { .. } => {
-                        panic!("a text write does not need the schema: {other:?}")
-                    }
+                    other => panic!("a text write needs a path or a cited version: {other:?}"),
                 };
                 step = session.step(supplied);
             }
@@ -291,11 +289,9 @@ fn written(verdict: Verdict) -> (String, Vec<Derivation>) {
     match effects.into_iter().next().unwrap() {
         AtomicOp::PutNode(node) => match node.value {
             NodeValue::Text { body, derivations } => (body, derivations),
-            other @ NodeValue::Media { .. } => panic!("expected text, got {other:?}"),
+            other => panic!("expected text, got {other:?}"),
         },
-        other @ (AtomicOp::DeleteNode { .. } | AtomicOp::PutType { .. }) => {
-            panic!("expected a put, got {other:?}")
-        }
+        other => panic!("expected a put, got {other:?}"),
     }
 }
 

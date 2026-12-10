@@ -16,9 +16,10 @@ use serde::{Deserialize, Serialize};
 
 use crate::decide::{Attempt, Session, declare_type, delete_item, move_item, put_value};
 use crate::schema::Declaration;
+use crate::structure::{Drop, EdgeWrite, NodeWrite, drop_item, put_edge, put_node};
 use crate::{
-    ByteSpan, CitationClaim, DerivationClaim, Envelope, FieldType, MutationKind, Payload,
-    RangeUnit, Resolved, SourceRange, Target, TypeKind, Violation,
+    ByteSpan, CitationClaim, DerivationClaim, Envelope, FieldType, FieldValue, MutationKind,
+    Payload, RangeUnit, Ref, Resolved, SourceRange, Target, TypeKind, Violation,
 };
 
 /// One registered kind: its name on the wire and in the log, and the
@@ -36,9 +37,21 @@ pub(crate) struct Kind {
 pub(crate) enum Read {
     Item(Resolved),
     Type(Declaration),
+    Node(NodeWrite),
+    Edge(EdgeWrite),
+    Drop(Drop),
 }
 
-pub(crate) static KINDS: [Kind; 6] = [
+/// Delete an item: the one at a path, or the node or edge an identifier
+/// names.
+fn delete(session: &Session, read: &Read) -> Attempt {
+    match read {
+        Read::Drop(_) => drop_item(session, read),
+        Read::Item(_) | Read::Type(_) | Read::Node(_) | Read::Edge(_) => delete_item(session, read),
+    }
+}
+
+pub(crate) static KINDS: [Kind; 8] = [
     Kind {
         name: "text_put",
         id: MutationKind::TextPut,
@@ -62,12 +75,22 @@ pub(crate) static KINDS: [Kind; 6] = [
     Kind {
         name: "item_delete",
         id: MutationKind::ItemDelete,
-        attempt: delete_item,
+        attempt: delete,
     },
     Kind {
         name: "type_declare",
         id: MutationKind::TypeDeclare,
         attempt: declare_type,
+    },
+    Kind {
+        name: "node_put",
+        id: MutationKind::NodePut,
+        attempt: put_node,
+    },
+    Kind {
+        name: "edge_put",
+        id: MutationKind::EdgePut,
+        attempt: put_edge,
     },
 ];
 
@@ -116,6 +139,43 @@ enum Form {
         #[serde(default)]
         to: Vec<String>,
     },
+    Node {
+        #[serde(default)]
+        fields: Vec<Given>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        derivation: Option<Claim>,
+    },
+    Edge {
+        #[serde(default)]
+        fields: Vec<Given>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        derivation: Option<Claim>,
+    },
+}
+
+/// One field of a node or an edge as it is given: its name, the value type
+/// it claims and the value.
+#[derive(Debug, Serialize, Deserialize)]
+#[serde(tag = "type", rename_all = "snake_case", deny_unknown_fields)]
+enum Given {
+    Text { name: String, value: String },
+    Integer { name: String, value: i64 },
+    Number { name: String, value: f64 },
+    Boolean { name: String, value: bool },
+    Time { name: String, value: String },
+}
+
+fn given(fields: Vec<Given>) -> Vec<(String, FieldValue)> {
+    fields
+        .into_iter()
+        .map(|field| match field {
+            Given::Text { name, value } => (name, FieldValue::Text(value)),
+            Given::Integer { name, value } => (name, FieldValue::Integer(value)),
+            Given::Number { name, value } => (name, FieldValue::Number(value)),
+            Given::Boolean { name, value } => (name, FieldValue::Boolean(value)),
+            Given::Time { name, value } => (name, FieldValue::Time(value)),
+        })
+        .collect()
 }
 
 #[derive(Clone, Copy, Debug, Serialize, Deserialize)]
@@ -203,6 +263,57 @@ struct TypeRequest<'a> {
     payload: &'a Form,
 }
 
+/// An end of an edge as a fingerprint spells it.
+#[derive(Serialize)]
+#[serde(untagged)]
+enum EndRequest<'a> {
+    Item {
+        id: &'a ItemId,
+    },
+    Key {
+        #[serde(rename = "type")]
+        node_type: &'a str,
+        key: &'a str,
+    },
+}
+
+impl<'a> From<&'a Ref> for EndRequest<'a> {
+    fn from(end: &'a Ref) -> Self {
+        match end {
+            Ref::Item(id) => Self::Item { id },
+            Ref::Key { node_type, key } => Self::Key { node_type, key },
+        }
+    }
+}
+
+/// A write of structure, or a deletion by identifier, as its fingerprint
+/// spells it. The minted identifier is not part of what was asked.
+#[derive(Serialize)]
+#[serde(untagged)]
+enum StructRequest<'a> {
+    Node {
+        kind: &'a str,
+        #[serde(rename = "type")]
+        node_type: &'a str,
+        key: &'a str,
+        payload: &'a Form,
+    },
+    Edge {
+        kind: &'a str,
+        #[serde(rename = "type")]
+        edge_type: &'a str,
+        from: EndRequest<'a>,
+        to: EndRequest<'a>,
+        payload: &'a Form,
+    },
+    Item {
+        kind: &'a str,
+        item: &'a ItemId,
+        payload: &'a Form,
+        based_on: &'a Option<Version>,
+    },
+}
+
 /// Content an envelope depends on: bytes that must already be stored under
 /// this digest, at this size, for the write to be judged at all.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -213,6 +324,7 @@ pub struct ContentNeed {
 
 fn refusal(envelope: &Envelope, message: String) -> Violation {
     Violation {
+        index: 0,
         code: ErrorCode::InvalidRequest,
         path: envelope.path().cloned(),
         message,
@@ -239,31 +351,27 @@ fn read(envelope: &Envelope) -> Result<(&'static Kind, Form), Violation> {
             format!("the payload of `{}` does not read: {error}", entry.name),
         )
     })?;
-    let fits = matches!(
-        (entry.id, &form, &envelope.target),
-        (
-            MutationKind::TextPut,
-            Form::Text { .. },
-            Target::Path { .. }
-        ) | (
-            MutationKind::TextAppend,
-            Form::TextAppend { .. },
-            Target::Path { .. }
-        ) | (
-            MutationKind::MediaPut,
-            Form::Media { .. },
-            Target::Path { .. }
-        ) | (
-            MutationKind::ItemMove,
-            Form::Move { .. },
-            Target::Path { .. }
-        ) | (MutationKind::ItemDelete, Form::Delete, Target::Path { .. })
-            | (
-                MutationKind::TypeDeclare,
-                Form::Type { .. },
-                Target::Type { .. }
-            )
-    );
+    let fits = match (entry.id, &form) {
+        (MutationKind::TextPut, Form::Text { .. })
+        | (MutationKind::TextAppend, Form::TextAppend { .. })
+        | (MutationKind::MediaPut, Form::Media { .. })
+        | (MutationKind::ItemMove, Form::Move { .. }) => {
+            matches!(envelope.target, Target::Path { .. })
+        }
+        (MutationKind::ItemDelete, Form::Delete) => {
+            matches!(envelope.target, Target::Path { .. } | Target::Item { .. })
+        }
+        (MutationKind::TypeDeclare, Form::Type { .. }) => {
+            matches!(envelope.target, Target::Type { .. })
+        }
+        (MutationKind::NodePut, Form::Node { .. }) => {
+            matches!(envelope.target, Target::Key { .. })
+        }
+        (MutationKind::EdgePut, Form::Edge { .. }) => {
+            matches!(envelope.target, Target::Ends { .. })
+        }
+        _ => false,
+    };
     if !fits {
         return Err(refusal(
             envelope,
@@ -353,10 +461,9 @@ fn declared(
     }
 }
 
-/// The envelope as the session judges it: its kind found, its payload read.
-pub(crate) fn resolve(envelope: &Envelope) -> Result<(&'static Kind, Read), Violation> {
-    let (entry, form) = read(envelope)?;
-    let payload = match form {
+/// The payload of a kind that writes the item at a path.
+fn payload(envelope: &Envelope, form: Form) -> Result<Payload, Violation> {
+    Ok(match form {
         Form::Text { body, derivation } => Payload::Text {
             body,
             derivation: claimed(envelope, derivation)?,
@@ -381,32 +488,87 @@ pub(crate) fn resolve(envelope: &Envelope) -> Result<(&'static Kind, Read), Viol
         },
         Form::Move { to } => Payload::Move { to },
         Form::Delete => Payload::Delete,
-        Form::Type {
-            kind,
-            fields,
-            from,
-            to,
-        } => {
-            let Target::Type { name } = &envelope.target else {
-                return Err(refusal(envelope, "a declaration targets a type".to_owned()));
-            };
-            return Ok((entry, Read::Type(declared(name, kind, fields, from, to))));
+        Form::Node { .. } | Form::Edge { .. } | Form::Type { .. } => {
+            return Err(refusal(
+                envelope,
+                "this kind does not target a path".to_owned(),
+            ));
         }
-    };
-    let Target::Path { path, item_id } = &envelope.target else {
-        return Err(refusal(envelope, "this kind targets a path".to_owned()));
-    };
-    Ok((
-        entry,
-        Read::Item(Resolved {
+    })
+}
+
+/// The envelope as the session judges it: its kind found, its payload read.
+/// A form goes with one shape of target; a deletion goes with two, a path
+/// or an identifier.
+pub(crate) fn resolve(envelope: &Envelope) -> Result<(&'static Kind, Read), Violation> {
+    let (entry, form) = read(envelope)?;
+    let read = match (form, &envelope.target) {
+        (Form::Delete, Target::Item { item_id }) => Read::Drop(Drop {
+            item_id: item_id.clone(),
+            based_on: envelope.based_on.clone(),
+        }),
+        (
+            Form::Node { fields, derivation },
+            Target::Key {
+                node_type,
+                key,
+                item_id,
+            },
+        ) => Read::Node(NodeWrite {
+            node_type: node_type.clone(),
+            key: key.clone(),
+            minted: item_id.clone(),
+            fields: given(fields),
+            claim: claimed(envelope, derivation)?,
+        }),
+        (Form::Node { .. }, _) => {
+            return Err(refusal(envelope, "a node write targets a key".to_owned()));
+        }
+        (
+            Form::Edge { fields, derivation },
+            Target::Ends {
+                edge_type,
+                from,
+                to,
+                item_id,
+            },
+        ) => Read::Edge(EdgeWrite {
+            edge_type: edge_type.clone(),
+            from: from.clone(),
+            to: to.clone(),
+            minted: item_id.clone(),
+            fields: given(fields),
+            claim: claimed(envelope, derivation)?,
+        }),
+        (Form::Edge { .. }, _) => {
+            return Err(refusal(
+                envelope,
+                "an edge write targets two ends".to_owned(),
+            ));
+        }
+        (
+            Form::Type {
+                kind,
+                fields,
+                from,
+                to,
+            },
+            Target::Type { name },
+        ) => Read::Type(declared(name, kind, fields, from, to)),
+        (Form::Type { .. }, _) => {
+            return Err(refusal(envelope, "a declaration targets a type".to_owned()));
+        }
+        (form, Target::Path { path, item_id }) => Read::Item(Resolved {
             kind: entry.id,
             item_id: item_id.clone(),
             path: path.clone(),
-            payload,
+            payload: payload(envelope, form)?,
             based_on: envelope.based_on.clone(),
             attribution: envelope.attribution.clone(),
         }),
-    ))
+        (_, _) => return Err(refusal(envelope, "this kind targets a path".to_owned())),
+    };
+    Ok((entry, read))
 }
 
 /// The request an envelope makes, in the spelling its fingerprint is taken
@@ -425,6 +587,30 @@ pub fn canonical_request(envelope: &Envelope) -> Result<String, Violation> {
             kind: entry.name,
             name,
             payload: &form,
+        }),
+        Target::Key { node_type, key, .. } => serde_json::to_string(&StructRequest::Node {
+            kind: entry.name,
+            node_type,
+            key,
+            payload: &form,
+        }),
+        Target::Ends {
+            edge_type,
+            from,
+            to,
+            ..
+        } => serde_json::to_string(&StructRequest::Edge {
+            kind: entry.name,
+            edge_type,
+            from: from.into(),
+            to: to.into(),
+            payload: &form,
+        }),
+        Target::Item { item_id } => serde_json::to_string(&StructRequest::Item {
+            kind: entry.name,
+            item: item_id,
+            payload: &form,
+            based_on: &envelope.based_on,
         }),
     };
     spelled.map_err(|error| refusal(envelope, format!("the request does not serialize: {error}")))
