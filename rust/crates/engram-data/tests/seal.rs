@@ -61,7 +61,7 @@ fn with(
 }
 
 #[test]
-fn every_old_line_opens_and_seals_back_to_its_own_bytes() {
+fn every_old_line_opens_and_a_sealed_record_survives_its_line() {
     let lines = old_lines();
     assert!(lines.len() >= 30, "the fixtures hold {} lines", lines.len());
     let mut with_operation = 0;
@@ -73,12 +73,24 @@ fn every_old_line_opens_and_seals_back_to_its_own_bytes() {
         assert_eq!(framed.operation(), record.operation_id.as_ref());
         with_operation += usize::from(record.operation_id.is_some());
 
+        assert_eq!(framed.line(), line.as_bytes(), "the stored line changed");
+
+        // Sealed again it is a record of the written format: the same
+        // position, operation id and content, under a checksum of its new
+        // bytes, and the line a backend keeps for it gives all of it back.
         let sealed = seal(&record);
-        assert_eq!(sealed.bytes(), line.as_bytes(), "the spelling changed");
         assert_eq!(sealed.format(), WRITTEN_FORMAT);
         assert_eq!(sealed.position().0, framed.position().0);
         assert_eq!(sealed.operation(), framed.operation());
-        assert_eq!(sealed.checksum(), framed.checksum());
+        let back = SealedRecord::from_line(sealed.line()).unwrap();
+        assert_eq!(
+            (back.format(), back.bytes(), back.checksum()),
+            (sealed.format(), sealed.bytes(), sealed.checksum())
+        );
+        assert_eq!(
+            serde_json::to_value(back.open().unwrap()).unwrap(),
+            serde_json::to_value(&record).unwrap()
+        );
     }
     assert!(with_operation > 0, "some lines carry an operation id");
 }
@@ -225,7 +237,7 @@ fn reading_opened_records_answers_the_positions_asked_for() {
 #[test]
 fn a_damaged_or_misplaced_record_fails_the_whole_read_by_name() {
     let (log, _) = old_log();
-    log.tamper(3, |record| record.fingerprint.push('x'));
+    log.damage(3);
     assert!(matches!(
         wait(read_opened(&log, &tenant(), Position::from(2u64), 5)),
         Err(LogError::Corrupt(_))

@@ -256,6 +256,35 @@ OLD_DIRECTORIES = ["third-slice-data", "fifth-slice-data"]
 _DAEMON_ADDRESS = re.compile(r"http://127\.0\.0\.1:\d+")
 
 
+def split_log_line(line: str) -> tuple[dict, str]:
+    """A log line with a header, as its header and the record's own text.
+
+    The header's checksum covers the record's text exactly as it stands in
+    the line, so a test that wants to check or to damage it works on the
+    text, not on a re-serialization of it.
+    """
+    marker = ',"record":'
+    at = line.index(marker)
+    return json.loads(line[:at] + "}"), line[at + len(marker) : -1]
+
+
+def log_line(header: dict, record_text: str, *, resum: bool) -> str:
+    """The line that keeps `record_text` under `header`. With `resum` the
+    header's checksum is taken again over the text; without it the checksum
+    is left as it was, which is what damage looks like."""
+    if resum:
+        digest = hashlib.sha256(record_text.encode()).hexdigest()
+        header = dict(header, checksum=f"sha256:{digest}")
+    opening = json.dumps(header, ensure_ascii=False, separators=(",", ":"))[:-1]
+    return f'{opening},"record":{record_text}}}'
+
+
+def last_log_record(data: pathlib.Path, tenant: str = "tenant-a") -> dict:
+    """The record the last line of a tenant's log file keeps."""
+    line = (data / tenant / "log.jsonl").read_text().splitlines()[-1]
+    return json.loads(split_log_line(line)[1])
+
+
 def without_address(reply: dict) -> dict:
     """A reply with the daemon's own address taken out: the port is new on every start."""
     return json.loads(_DAEMON_ADDRESS.sub("http://daemon", json.dumps(reply)))

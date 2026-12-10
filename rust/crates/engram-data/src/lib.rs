@@ -39,7 +39,7 @@ pub use read::{
     ReadError, Source, list_items, list_versions, past_value, read_media_range, read_text,
     read_text_range, stat_media,
 };
-pub use record::{CanonicalEnvelope, CanonicalPayload, LogRecord, RecordedEffect, RecordedValue};
+pub use record::{CanonicalEnvelope, LogRecord, RecordedEffect, RecordedValue};
 pub use seal::{SealError, SealedRecord, seal};
 pub use search::{
     KeywordRequest, LiteralQuery, MAX_BACKFILL_ROUNDS, search_keyword, search_literal,

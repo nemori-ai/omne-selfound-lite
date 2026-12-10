@@ -1,114 +1,43 @@
 //! The log record: what one accepted batch leaves behind.
 //!
-//! A record carries the semantic batch, its fingerprint, the effects, the
-//! receipt and a checksum over itself. Attribution is recorded but never
-//! fingerprinted: replay is judged on what was asked, not on who asked.
+//! A record carries the batch as it was asked, its fingerprint, the effects
+//! and the receipt, and names the domain and schema version the batch was
+//! judged in. Attribution is recorded but never fingerprinted: replay is
+//! judged on what was asked, not on who asked.
+//!
+//! The record's shape is declared in `contracts/engram/v1/record.schema.json`
+//! and the types here are rendered from it; this module adds what a shape
+//! cannot say: how a record is built from a decision, how a request is
+//! fingerprinted, and how a record of an older format becomes a current one.
 
-use engram_contract::{ErrorCode, ItemId, Path, Receipt, Version};
+use engram_contract::ErrorCode;
 use engram_kernel::{
-    ByteSpan, Citation, CitationClaim, Derivation, DerivationClaim, Envelope, MutationKind,
-    Payload, RangeUnit, SourceRange,
+    ByteSpan, Citation, Derivation, Envelope, RangeUnit, SourceRange, Target, canonical_request,
 };
-use serde::{Deserialize, Serialize};
 use sha2::{Digest as _, Sha256};
 
+use crate::keys::DEFAULT_DOMAIN;
 use crate::ports::Fingerprint;
 
-/// The semantic fields of one envelope, without attribution.
-#[derive(Clone, Debug, Serialize, Deserialize)]
-pub struct CanonicalEnvelope {
-    pub kind: String,
-    pub item_id: ItemId,
-    pub path: Path,
-    pub payload: CanonicalPayload,
-    pub based_on: Option<Version>,
+#[expect(
+    clippy::allow_attributes,
+    reason = "an expectation would break each time the generator's output changed"
+)]
+#[allow(
+    unreachable_pub,
+    clippy::all,
+    clippy::pedantic,
+    reason = "typify renders this module from the record schema; the lint table governs hand-written code"
+)]
+mod types {
+    include!("record_types.rs");
 }
 
-/// The text forms carry a claim only when the request made one; absent, the
-/// field is not written, so a request without provenance keeps the bytes and
-/// the fingerprint it had before claims existed.
-#[derive(Clone, Debug, Serialize, Deserialize)]
-#[serde(tag = "form", rename_all = "snake_case")]
-pub enum CanonicalPayload {
-    Text {
-        body: String,
-        #[serde(default, skip_serializing_if = "Option::is_none")]
-        derivation: Option<CanonicalClaim>,
-    },
-    TextAppend {
-        addition: String,
-        #[serde(default, skip_serializing_if = "Option::is_none")]
-        derivation: Option<CanonicalClaim>,
-    },
-    Media {
-        media_type: String,
-        size: u64,
-        digest: String,
-        title: Option<String>,
-    },
-    Move {
-        to: Path,
-    },
-    Delete,
-}
-
-/// A derivation claim as the request made it. Each `at` is relative to the
-/// text of that request.
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-pub struct CanonicalClaim {
-    pub kind: String,
-    pub processor: String,
-    pub sources: Vec<CanonicalCitation>,
-}
-
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-pub struct CanonicalCitation {
-    pub item_id: ItemId,
-    pub version: Version,
-    pub range: Option<RecordedRange>,
-    pub at: Option<RecordedSpan>,
-}
-
-/// Provenance as the log keeps it on a text value. Each `at` is relative to
-/// the whole body.
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-pub struct RecordedDerivation {
-    pub kind: String,
-    pub processor: String,
-    pub span: Option<RecordedSpan>,
-    pub citations: Vec<RecordedCitation>,
-}
-
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-pub struct RecordedCitation {
-    pub item_id: ItemId,
-    pub version: Version,
-    pub range: Option<RecordedRange>,
-    pub at: Option<RecordedSpan>,
-}
-
-/// A closed byte interval.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
-pub struct RecordedSpan {
-    pub start: u64,
-    pub end: u64,
-}
-
-/// A closed interval of a source in a unit.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
-pub struct RecordedRange {
-    pub unit: RecordedUnit,
-    pub start: u64,
-    pub end: u64,
-}
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum RecordedUnit {
-    Bytes,
-    Ms,
-    Pages,
-}
+pub use types::{
+    AttributionRecord, CanonicalEnvelope, LogRecord, RecordV1, RecordedCitation,
+    RecordedDerivation, RecordedEffect, RecordedRange, RecordedSpan, RecordedTarget, RecordedUnit,
+    RecordedValue,
+};
 
 impl From<ByteSpan> for RecordedSpan {
     fn from(span: ByteSpan) -> Self {
@@ -129,27 +58,6 @@ impl From<SourceRange> for RecordedRange {
             },
             start: range.start(),
             end: range.end(),
-        }
-    }
-}
-
-impl From<&CitationClaim> for CanonicalCitation {
-    fn from(claim: &CitationClaim) -> Self {
-        Self {
-            item_id: claim.item_id.clone(),
-            version: claim.version.clone(),
-            range: claim.range.map(RecordedRange::from),
-            at: claim.at.map(RecordedSpan::from),
-        }
-    }
-}
-
-impl From<&DerivationClaim> for CanonicalClaim {
-    fn from(claim: &DerivationClaim) -> Self {
-        Self {
-            kind: claim.kind.clone(),
-            processor: claim.processor.clone(),
-            sources: claim.sources.iter().map(CanonicalCitation::from).collect(),
         }
     }
 }
@@ -232,156 +140,67 @@ impl RecordedDerivation {
     }
 }
 
-/// Attribution as recorded. It never enters a fingerprint.
-#[derive(Clone, Debug, Serialize, Deserialize)]
-pub struct AttributionRecord {
-    pub initiated_by: String,
-    pub intent: String,
-    pub occurred_at: String,
-    pub parent_tx: Option<String>,
-}
-
-/// One effect of an accepted batch, in the log's own vocabulary.
-///
-/// A put writes a whole node: a move is a put that gives an item another
-/// path. A delete leaves the item's tombstone version and names the path it
-/// had, so the fold can free that path without looking anything up.
-#[derive(Clone, Debug, Serialize, Deserialize)]
-#[serde(tag = "op", rename_all = "snake_case")]
-pub enum RecordedEffect {
-    PutNode {
-        item_id: ItemId,
-        path: Path,
-        version: Version,
-        value: RecordedValue,
-    },
-    DeleteNode {
-        item_id: ItemId,
-        path: Path,
-        version: Version,
-    },
-}
-
-#[derive(Clone, Debug, Serialize, Deserialize)]
-#[serde(tag = "kind", rename_all = "snake_case")]
-pub enum RecordedValue {
-    /// A text that is not derived writes no `derivations` field, so its bytes
-    /// are what they were before provenance existed.
-    Text {
-        body: String,
-        #[serde(default, skip_serializing_if = "Vec::is_empty")]
-        derivations: Vec<RecordedDerivation>,
-    },
-    Media {
-        media_type: String,
-        size: u64,
-        digest: String,
-        title: Option<String>,
-    },
-}
-
-#[derive(Clone, Debug, Serialize, Deserialize)]
-pub struct LogRecord {
-    pub position: u64,
-    pub operation_id: Option<engram_contract::OperationId>,
-    pub fingerprint: Fingerprint,
-    pub batch: Vec<CanonicalEnvelope>,
-    pub attribution: Vec<AttributionRecord>,
-    pub effects: Vec<RecordedEffect>,
-    pub receipt: Receipt,
-    pub checksum: String,
-}
-
-impl LogRecord {
-    /// Recompute the checksum over everything but the checksum itself.
-    pub fn computed_checksum(&self) -> String {
-        let mut copy = self.clone();
-        copy.checksum = String::new();
-        let bytes = serde_json::to_vec(&copy).expect("a log record is serializable");
-        sha256_hex(&bytes)
-    }
-
-    /// A record is valid when its checksum matches its own bytes.
-    pub fn checksum_matches(&self) -> bool {
-        self.computed_checksum() == self.checksum
+/// A format 1 record as a current one. Format 1 named no domain and no
+/// schema version: it was written in the one domain there was, before any
+/// type could be declared. Its envelopes addressed an item by path, and
+/// their payloads are the data a current envelope of the same kind carries.
+pub fn upcast(old: RecordV1) -> LogRecord {
+    LogRecord {
+        position: old.position,
+        operation_id: old.operation_id,
+        fingerprint: old.fingerprint,
+        domain: DEFAULT_DOMAIN.to_owned(),
+        schema_version: 0,
+        batch: old
+            .batch
+            .into_iter()
+            .map(|envelope| CanonicalEnvelope {
+                kind: envelope.kind,
+                target: RecordedTarget::Path {
+                    item_id: envelope.item_id,
+                    path: envelope.path,
+                },
+                payload: envelope.payload,
+                based_on: envelope.based_on,
+            })
+            .collect(),
+        attribution: old.attribution,
+        effects: old.effects,
+        receipt: old.receipt,
     }
 }
 
-/// SHA-256 over the canonical batch. Two requests with the same semantic
-/// content share a fingerprint regardless of attribution.
+/// The batch as a record keeps it: each envelope without its attribution.
 pub fn canonical_batch(envelopes: &[Envelope]) -> Vec<CanonicalEnvelope> {
     envelopes
         .iter()
         .map(|envelope| CanonicalEnvelope {
-            kind: kind_name(envelope.kind).to_owned(),
-            item_id: envelope.item_id.clone(),
-            path: envelope.path.clone(),
-            payload: match &envelope.payload {
-                Payload::Text { body, derivation } => CanonicalPayload::Text {
-                    body: body.clone(),
-                    derivation: derivation.as_ref().map(CanonicalClaim::from),
+            kind: envelope.kind.clone(),
+            target: match &envelope.target {
+                Target::Path { path, item_id } => RecordedTarget::Path {
+                    item_id: item_id.clone(),
+                    path: path.clone(),
                 },
-                Payload::TextAppend {
-                    addition,
-                    derivation,
-                } => CanonicalPayload::TextAppend {
-                    addition: addition.clone(),
-                    derivation: derivation.as_ref().map(CanonicalClaim::from),
-                },
-                Payload::Media {
-                    media_type,
-                    size,
-                    digest,
-                    title,
-                } => CanonicalPayload::Media {
-                    media_type: media_type.clone(),
-                    size: *size,
-                    digest: digest.to_string(),
-                    title: title.clone(),
-                },
-                Payload::Move { to } => CanonicalPayload::Move { to: to.clone() },
-                Payload::Delete => CanonicalPayload::Delete,
             },
+            payload: envelope.payload.clone(),
             based_on: envelope.based_on.clone(),
         })
         .collect()
 }
 
-/// The idempotency key of a batch.
+/// The idempotency key of a batch: SHA-256 over what each envelope asks, in
+/// the kernel's canonical spelling.
 ///
-/// It covers what the caller asked for and nothing the server minted:
-/// `item_id` is a server-side identity, so including it would make every
-/// retry a different request and replay could never fire.
-pub fn fingerprint(envelopes: &[Envelope]) -> Fingerprint {
-    #[derive(Serialize)]
-    struct RequestEnvelope<'a> {
-        kind: &'a str,
-        path: &'a Path,
-        payload: &'a CanonicalPayload,
-        based_on: &'a Option<Version>,
-    }
-    let canonical = canonical_batch(envelopes);
-    let requests: Vec<RequestEnvelope<'_>> = canonical
+/// It covers what the caller asked for and nothing the server minted: an
+/// item id is a server-side identity, so including it would make every
+/// retry a different request and replay could never fire. A batch with an
+/// envelope that does not read has no fingerprint; the refusal says why.
+pub fn fingerprint(envelopes: &[Envelope]) -> Result<Fingerprint, engram_kernel::Violation> {
+    let requests = envelopes
         .iter()
-        .map(|envelope| RequestEnvelope {
-            kind: &envelope.kind,
-            path: &envelope.path,
-            payload: &envelope.payload,
-            based_on: &envelope.based_on,
-        })
-        .collect();
-    let bytes = serde_json::to_vec(&requests).expect("a canonical batch is serializable");
-    sha256_hex(&bytes)
-}
-
-fn kind_name(kind: MutationKind) -> &'static str {
-    match kind {
-        MutationKind::TextPut => "text_put",
-        MutationKind::TextAppend => "text_append",
-        MutationKind::MediaPut => "media_put",
-        MutationKind::ItemMove => "item_move",
-        MutationKind::ItemDelete => "item_delete",
-    }
+        .map(canonical_request)
+        .collect::<Result<Vec<String>, _>>()?;
+    Ok(sha256_hex(format!("[{}]", requests.join(",")).as_bytes()))
 }
 
 pub fn sha256_hex(bytes: &[u8]) -> String {

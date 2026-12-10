@@ -10,11 +10,10 @@ use std::path::Path;
 use std::sync::Arc;
 use std::time::Duration;
 
+use engram_conformance::writes::{MutationKind, Payload, Typed};
 use engram_contract::{ItemId, Path as ItemPath, Position, SubmitResult, TenantId};
 use engram_data::{LogStore, SealedRecord, Stores, UuidIds, Writer, WriterLimits, catch_up};
-use engram_kernel::{
-    ActiveModel, Attribution, Batch, Envelope, History, Limits, MutationKind, Payload, Policy,
-};
+use engram_kernel::{ActiveModel, Attribution, Batch, Envelope, History, Limits, Policy};
 use engram_store_fs::{FileLog, FileState};
 use engram_store_sqlite::{Database, SqliteLog, SqliteState};
 use engramd::import::{Copied, copy_log};
@@ -164,7 +163,7 @@ fn long_source(records: usize) -> (tempfile::TempDir, FileLog) {
             .await
             .expect("the writer starts");
             for index in 0..records {
-                let envelope = Envelope {
+                let envelope = Envelope::from(Typed {
                     kind: MutationKind::TextPut,
                     item_id: ItemId::try_from(writer.mint_item_id()).expect("an item id"),
                     path: ItemPath::try_from(format!("long/{index:04}.md")).expect("a path"),
@@ -179,7 +178,7 @@ fn long_source(records: usize) -> (tempfile::TempDir, FileLog) {
                         occurred_at: "unix:1".to_owned(),
                         parent_tx: None,
                     },
-                };
+                });
                 let answer = writer
                     .submit(
                         None,

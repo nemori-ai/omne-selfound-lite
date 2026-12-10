@@ -17,19 +17,51 @@ pub struct Batch {
     pub envelopes: Vec<Envelope>,
 }
 
-/// One mutation as the host frames it for the kernel.
+/// One mutation as the host frames it for the kernel: a kind by its
+/// registered name, what it addresses, and its payload as data. The host
+/// builds nothing else; the kind's entry in the registry reads the payload.
 #[derive(Clone, Debug)]
 pub struct Envelope {
+    pub kind: String,
+    pub target: Target,
+    pub payload: serde_json::Value,
+    pub based_on: Option<Version>,
+    pub attribution: Attribution,
+}
+
+impl Envelope {
+    /// The path this envelope is about.
+    pub fn path(&self) -> &Path {
+        match &self.target {
+            Target::Path { path, .. } => path,
+        }
+    }
+}
+
+/// What an envelope addresses.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Target {
+    /// The item at a path. `item_id` is the identifier the host minted for
+    /// the case that the write creates the item; an item already at the
+    /// path keeps its own.
+    Path { path: Path, item_id: ItemId },
+}
+
+/// An envelope whose kind was found in the registry and whose payload was
+/// read as that kind's.
+#[derive(Clone, Debug)]
+pub(crate) struct Resolved {
     pub kind: MutationKind,
     pub item_id: ItemId,
     pub path: Path,
     pub payload: Payload,
     pub based_on: Option<Version>,
+    #[expect(dead_code, reason = "attribution is recorded by the host, not judged")]
     pub attribution: Attribution,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum MutationKind {
+pub(crate) enum MutationKind {
     TextPut,
     TextAppend,
     MediaPut,
@@ -41,7 +73,7 @@ pub enum MutationKind {
 }
 
 #[derive(Clone, Debug)]
-pub enum Payload {
+pub(crate) enum Payload {
     Text {
         body: String,
         derivation: Option<DerivationClaim>,
@@ -66,7 +98,7 @@ pub enum Payload {
 /// not what the item stores: a citation's `at` here is relative to this
 /// call's text, and the kernel turns the claim into a [`Derivation`].
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub struct DerivationClaim {
+pub(crate) struct DerivationClaim {
     pub kind: String,
     /// Who did the processing, as the writer says. Not verified.
     pub processor: String,
@@ -76,7 +108,7 @@ pub struct DerivationClaim {
 /// One source a claim names: an item at one exact version, optionally a
 /// range of it, optionally the part of this call's text it supports.
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub struct CitationClaim {
+pub(crate) struct CitationClaim {
     pub item_id: ItemId,
     pub version: Version,
     pub range: Option<SourceRange>,
@@ -368,4 +400,6 @@ pub struct ActiveModel {
 pub type AcceptedReceipt = Receipt;
 
 pub mod decide;
+mod kinds;
 pub use decide::{Session, start};
+pub use kinds::{ContentNeed, canonical_request, content_needs, kind_names};

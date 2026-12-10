@@ -25,10 +25,7 @@ use engram_data::{
     StateView, Writer, list_items, list_versions, read_media_range, read_text_range,
     search_keyword, search_literal, stat_media,
 };
-use engram_kernel::{
-    Attribution, Batch, ByteSpan, DerivationClaim, Envelope, MutationKind, Payload, RangeUnit,
-    SourceRange,
-};
+use engram_kernel::{Attribution, Batch, Envelope, Target};
 use http::request::Parts;
 use rmcp::model::{
     CallToolRequestParams, CallToolResponse, CallToolResult, ContentBlock, ErrorData,
@@ -425,10 +422,11 @@ fn unknown_tool(tool: &str) -> BoundaryError {
     BoundaryError::InvalidRequest(format!("unknown tool `{tool}`"))
 }
 
-/// A request's `derived_from` as the kernel takes it. What the schema cannot
-/// rule out is refused here, before the kernel: a claim with no sources and a
-/// range whose start lies after its end.
-fn claim_of(derived_from: Option<DerivedFrom>) -> Result<Option<DerivationClaim>, BoundaryError> {
+/// A request's `derived_from` as an envelope's payload carries it: the
+/// request's own data. What the schema cannot rule out is refused here,
+/// before the kernel: a claim with no sources and a range whose start lies
+/// after its end.
+fn claim_of(derived_from: Option<DerivedFrom>) -> Result<Option<Value>, BoundaryError> {
     let Some(claim) = derived_from else {
         return Ok(None);
     };
@@ -437,67 +435,61 @@ fn claim_of(derived_from: Option<DerivedFrom>) -> Result<Option<DerivationClaim>
             "`derived_from.sources` must name at least one source".to_owned(),
         ));
     }
-    let sources = claim
-        .sources
-        .into_iter()
-        .map(|source| {
-            Ok(engram_kernel::CitationClaim {
-                item_id: source.item_id,
-                version: source.version,
-                range: source.range.as_ref().map(source_range).transpose()?,
-                at: source.at.as_ref().map(byte_span).transpose()?,
-            })
-        })
-        .collect::<Result<Vec<_>, BoundaryError>>()?;
-    Ok(Some(DerivationClaim {
-        kind: String::from(claim.kind),
-        processor: String::from(claim.processor),
-        sources,
-    }))
+    for source in &claim.sources {
+        if source
+            .range
+            .as_ref()
+            .is_some_and(|range| range.start > range.end)
+        {
+            return Err(reversed("range"));
+        }
+        if source.at.as_ref().is_some_and(|at| at.start > at.end) {
+            return Err(reversed("at"));
+        }
+    }
+    serde_json::to_value(&claim)
+        .map(Some)
+        .map_err(|error| BoundaryError::InvalidRequest(error.to_string()))
 }
 
-fn source_range(range: &engram_contract::SourceRange) -> Result<SourceRange, BoundaryError> {
-    let unit = match range.unit {
-        engram_contract::SourceRangeUnit::Bytes => RangeUnit::Bytes,
-        engram_contract::SourceRangeUnit::Ms => RangeUnit::Ms,
-        engram_contract::SourceRangeUnit::Pages => RangeUnit::Pages,
-    };
-    SourceRange::new(unit, range.start, range.end).ok_or_else(|| reversed("range"))
-}
-
-fn byte_span(at: &engram_contract::ByteRange) -> Result<ByteSpan, BoundaryError> {
-    ByteSpan::new(at.start, at.end).ok_or_else(|| reversed("at"))
+/// A text payload: the form's own field, and the claim when one was made.
+fn text_payload(form: &str, field: &str, text: String, claim: Option<Value>) -> Value {
+    let mut payload = serde_json::Map::new();
+    payload.insert("form".to_owned(), Value::String(form.to_owned()));
+    payload.insert(field.to_owned(), Value::String(text));
+    if let Some(claim) = claim {
+        payload.insert("derivation".to_owned(), claim);
+    }
+    Value::Object(payload)
 }
 
 fn reversed(field: &str) -> BoundaryError {
     BoundaryError::InvalidRequest(format!("`{field}` starts after it ends"))
 }
 
-/// The write one write tool's arguments ask for.
+/// The write one write tool's arguments ask for: a registered kind by its
+/// name and the payload as data. The kernel reads the payload; nothing here
+/// knows a kind's own types.
 fn write_of(tool: &str, arguments: Value) -> Result<Write, BoundaryError> {
     match tool {
         "text_write" => {
             let request: TextPutRequest = parse(arguments)?;
+            let claim = claim_of(request.derived_from)?;
             Ok(Write {
-                kind: MutationKind::TextPut,
+                kind: "text_put",
                 path: request.path,
-                payload: Payload::Text {
-                    body: request.body,
-                    derivation: claim_of(request.derived_from)?,
-                },
+                payload: text_payload("text", "body", request.body, claim),
                 based_on: request.based_on,
                 operation_id: request.operation_id,
             })
         }
         "text_append" => {
             let request: TextAppendRequest = parse(arguments)?;
+            let claim = claim_of(request.derived_from)?;
             Ok(Write {
-                kind: MutationKind::TextAppend,
+                kind: "text_append",
                 path: request.path,
-                payload: Payload::TextAppend {
-                    addition: request.addition,
-                    derivation: claim_of(request.derived_from)?,
-                },
+                payload: text_payload("text_append", "addition", request.addition, claim),
                 based_on: None,
                 operation_id: request.operation_id,
             })
@@ -505,14 +497,15 @@ fn write_of(tool: &str, arguments: Value) -> Result<Write, BoundaryError> {
         "media_write" => {
             let request: MediaPutRequest = parse(arguments)?;
             Ok(Write {
-                kind: MutationKind::MediaPut,
+                kind: "media_put",
                 path: request.path,
-                payload: Payload::Media {
-                    media_type: String::from(request.media_type),
-                    size: request.size,
-                    digest: request.digest,
-                    title: request.title,
-                },
+                payload: json!({
+                    "form": "media",
+                    "media_type": request.media_type,
+                    "size": request.size,
+                    "digest": request.digest,
+                    "title": request.title,
+                }),
                 based_on: request.based_on,
                 operation_id: request.operation_id,
             })
@@ -520,9 +513,9 @@ fn write_of(tool: &str, arguments: Value) -> Result<Write, BoundaryError> {
         "item_move" => {
             let request: ItemMoveRequest = parse(arguments)?;
             Ok(Write {
-                kind: MutationKind::ItemMove,
+                kind: "item_move",
                 path: request.from,
-                payload: Payload::Move { to: request.to },
+                payload: json!({ "form": "move", "to": request.to }),
                 based_on: request.based_on,
                 operation_id: request.operation_id,
             })
@@ -530,9 +523,9 @@ fn write_of(tool: &str, arguments: Value) -> Result<Write, BoundaryError> {
         "item_delete" => {
             let request: ItemDeleteRequest = parse(arguments)?;
             Ok(Write {
-                kind: MutationKind::ItemDelete,
+                kind: "item_delete",
                 path: request.path,
-                payload: Payload::Delete,
+                payload: json!({ "form": "delete" }),
                 based_on: request.based_on,
                 operation_id: request.operation_id,
             })
@@ -630,9 +623,9 @@ fn parse<T: serde::de::DeserializeOwned>(arguments: Value) -> Result<T, Boundary
 
 /// One write as a tool asks for it.
 struct Write {
-    kind: MutationKind,
+    kind: &'static str,
     path: engram_contract::Path,
-    payload: Payload,
+    payload: Value,
     based_on: Option<engram_contract::Version>,
     operation_id: Option<engram_contract::OperationId>,
 }
@@ -646,10 +639,12 @@ async fn commit_one(
     write: Write,
 ) -> Result<Value, BoundaryError> {
     let envelope = Envelope {
-        kind: write.kind,
-        item_id: ItemId::try_from(runtime.writer.mint_item_id())
-            .map_err(|error| BoundaryError::InvalidRequest(error.to_string()))?,
-        path: write.path,
+        kind: write.kind.to_owned(),
+        target: Target::Path {
+            path: write.path,
+            item_id: ItemId::try_from(runtime.writer.mint_item_id())
+                .map_err(|error| BoundaryError::InvalidRequest(error.to_string()))?,
+        },
         payload: write.payload,
         based_on: write.based_on,
         attribution: attribution(subject, tool),
@@ -738,7 +733,7 @@ mod tests {
 
     use super::*;
 
-    fn parsed(claim: Value) -> Result<Option<DerivationClaim>, BoundaryError> {
+    fn parsed(claim: Value) -> Result<Option<Value>, BoundaryError> {
         let derived_from: DerivedFrom = serde_json::from_value(claim).unwrap();
         claim_of(Some(derived_from))
     }
@@ -752,7 +747,7 @@ mod tests {
         source
     }
 
-    fn refused(result: Result<Option<DerivationClaim>, BoundaryError>) -> String {
+    fn refused(result: Result<Option<Value>, BoundaryError>) -> String {
         match result {
             Err(BoundaryError::InvalidRequest(message)) => message,
             other => panic!("expected invalid_request, got {other:?}"),
@@ -787,30 +782,41 @@ mod tests {
         }
     }
 
+    /// The claim travels as the request's own data: nothing is renamed or
+    /// dropped on the way into an envelope, and the kernel reads it there.
     #[test]
-    fn a_claim_maps_onto_the_kernel_claim_unit_for_unit() {
+    fn a_claim_travels_into_the_envelope_unit_for_unit() {
         let sources: Vec<Value> = ["bytes", "ms", "pages"]
             .iter()
             .map(|unit| source(&json!({"range": {"unit": unit, "start": 1, "end": 2}, "at": {"start": 0, "end": 0}})))
             .collect();
-        let claim =
-            parsed(json!({"kind": "transcript", "processor": "whisper", "sources": sources}))
-                .unwrap()
-                .unwrap();
-        assert_eq!(
-            (claim.kind.as_str(), claim.processor.as_str()),
-            ("transcript", "whisper")
-        );
-        let units: Vec<RangeUnit> = claim
-            .sources
-            .iter()
-            .map(|source| source.range.unwrap().unit())
-            .collect();
-        assert_eq!(units, [RangeUnit::Bytes, RangeUnit::Ms, RangeUnit::Pages]);
-        assert!(claim.sources.iter().all(|source| {
-            source.version.get() == 2
-                && source.at.is_some_and(|at| (at.start(), at.end()) == (0, 0))
-        }));
+        let sent = json!({"kind": "transcript", "processor": "whisper", "sources": sources});
+        let claim = parsed(sent.clone()).unwrap().unwrap();
+        assert_eq!(claim, sent);
+
+        let envelope = Envelope {
+            kind: "text_put".to_owned(),
+            target: Target::Path {
+                path: engram_contract::Path::try_from("a.md").unwrap(),
+                item_id: ItemId::try_from("item-9").unwrap(),
+            },
+            payload: text_payload("text", "body", "x".to_owned(), Some(claim)),
+            based_on: None,
+            attribution: Attribution {
+                initiated_by: "t".to_owned(),
+                intent: "t".to_owned(),
+                occurred_at: "unix:1".to_owned(),
+                parent_tx: None,
+            },
+        };
+        let request = engram_kernel::canonical_request(&envelope).unwrap();
+        for unit in ["bytes", "ms", "pages"] {
+            let range = format!(
+                r#""range":{{"unit":"{unit}","start":1,"end":2}},"at":{{"start":0,"end":0}}"#
+            );
+            assert!(request.contains(&range), "{request}");
+        }
+        assert!(request.starts_with(r#"{"kind":"text_put","path":"a.md","payload":{"form":"text","body":"x","derivation":{"kind":"transcript","processor":"whisper","#), "{request}");
     }
 
     // --- the session instructions (F-3) -----------------------------------

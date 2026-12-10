@@ -24,14 +24,13 @@ use std::collections::BTreeMap;
 use std::path::{Path as FsPath, PathBuf};
 use std::sync::Arc;
 
+use engram_conformance::writes::{MutationKind, Payload, Typed};
 use engram_contract::{ItemId, Path, Position, SubmitResult, TenantId, Version};
 use engram_data::ports::ContentStore;
 use engram_data::record::sha256_hex;
 use engram_data::seal::read_opened;
 use engram_data::{Stores, UuidIds, Writer, WriterLimits, catch_up};
-use engram_kernel::{
-    ActiveModel, Attribution, Batch, Envelope, History, Limits, MutationKind, Payload, Policy,
-};
+use engram_kernel::{ActiveModel, Attribution, Batch, Envelope, History, Limits, Policy};
 use engram_store_fs::{
     Case, Drift, FileContent, FileLog, FileState, Mirror, Skipped, Unplaced, folded, placement,
 };
@@ -105,7 +104,7 @@ fn served() -> Served {
 
 impl Served {
     fn submit(&self, kind: MutationKind, at: &str, payload: Payload, based_on: Option<u64>) {
-        let envelope = Envelope {
+        let envelope = Envelope::from(Typed {
             kind,
             item_id: ItemId::try_from(self.writer.mint_item_id()).unwrap(),
             path: Path::try_from(at).unwrap(),
@@ -117,7 +116,7 @@ impl Served {
                 occurred_at: "unix:1".to_owned(),
                 parent_tx: None,
             },
-        };
+        });
         let batch = Batch {
             envelopes: vec![envelope],
         };

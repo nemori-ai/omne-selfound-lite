@@ -12,7 +12,7 @@ import json
 import shutil
 
 import pytest
-from support import REPO, Daemon, Mcp, build_binary
+from support import REPO, Daemon, Mcp, build_binary, last_log_record
 from test_media_line import digest_of, put_bytes
 
 THIRD_RUN = REPO / "tests" / "e2e" / "fixtures" / "third-slice-data"
@@ -40,7 +40,7 @@ def log_bytes(tmp_path) -> bytes:
 
 
 def last_record(tmp_path) -> dict:
-    return json.loads(log_bytes(tmp_path).decode().splitlines()[-1])
+    return last_log_record(tmp_path)
 
 
 def write(client, path: str, body: str, derived_from: dict | None = None, **extra) -> dict:

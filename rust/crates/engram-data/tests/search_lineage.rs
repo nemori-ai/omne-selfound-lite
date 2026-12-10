@@ -16,9 +16,10 @@
 mod common;
 
 use common::mem::{Rig, applied, version, wait};
+use engram_conformance::writes::{CitationClaim, DerivationClaim};
 use engram_contract::{CitationState, Origin, SearchHit, SearchResult};
 use engram_data::{LiteralQuery, search_literal};
-use engram_kernel::{ByteSpan, CitationClaim, DerivationClaim, RangeUnit, SourceRange};
+use engram_kernel::{ByteSpan, RangeUnit, SourceRange};
 
 fn literal(rig: &Rig, text: &str, origin: Option<Origin>) -> (Vec<SearchHit>, u64) {
     let result = wait(search_literal(

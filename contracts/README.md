@@ -16,12 +16,12 @@
 | `lineage.schema.json` | 派生声明与引用、源区间、引用状态、血缘读的请求、两个方向的行与结果 |
 | `describe.schema.json` | 自述的请求与结果：服务、调用者、工具清单、限额、每个存储角色的后端、这个进程是不是写者、九条访问路径的状态与提供者 |
 | `graph.schema.json` | 类型声明与列出类型的请求与结果；字段的声明与五种值；成批写节点与边的请求、回执与结果；按标识或按类型与键指一个节点；读节点、列节点、沿边走的请求与结果 |
-| `record.schema.json` | 日志记录的形。格式 1 是早先的版本写下的行：批次、归因、效果、回执与记录自带的校验和。已经写下的行不改写，所以这一族定义只增不改 |
+| `record.schema.json` | 日志记录的形：现行格式的记录（批次、归因、效果、回执，以及它所在的域与裁决时的 schema 版本），和早先的版本写下的格式 1 的记录。已经写下的行不改写，所以旧格式的定义只增不改 |
 | `tools.schema.json` | 全部 agent 工具的名字、描述与输入 Schema；输入用 `$ref` 指向上面的定义 |
 
 | `instructions.md` | 会话说明：每个会话连上时收到的那段文本，编进 MCP 面；plugin 的技能正文与提示词段是它的拷贝 |
 
-九份定义文件合并成一个命名空间；`tools.schema.json` 不参与类型生成，它的 `$ref` 在生成时被就地展开，交给 MCP 面的是自足的 JSON Schema。
+八份线上定义文件合并成一个命名空间；`record.schema.json` 单独生成进数据面，它点名的线上类型用线上那一份；`tools.schema.json` 不参与类型生成，它的 `$ref` 在生成时被就地展开，交给 MCP 面的是自足的 JSON Schema。
 
 ## 生成
 
@@ -29,17 +29,18 @@
 cargo run --manifest-path rust/Cargo.toml -p contract-gen
 ```
 
-生成两个入库文件：
+生成三个入库文件：
 
 - `rust/crates/engram-contract/src/generated.rs`：Rust 类型，只依赖 `serde`。
 - `rust/crates/engram-contract/src/tool_schemas.json`：全部工具的输入 Schema，已内联。
+- `rust/crates/engram-data/src/record_types.rs`：日志记录的类型。
 
 `--check` 重新生成到内存并逐字节比较，`python3 scripts/check.py --tier t1` 会跑它。改了 Schema 忘了重新生成，或手改了生成物，都会红。
 
 ## 改契约
 
 1. 改 `engram/v1/*.schema.json`。
-2. 跑一次生成命令，把两个生成物一起提交。
+2. 跑一次生成命令，把生成物一起提交。
 3. 跑 `cargo test -p engram-contract`；契约定下的形状由那里的用例守。
 
 ## 边界

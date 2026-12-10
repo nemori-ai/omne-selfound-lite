@@ -21,13 +21,13 @@ use std::collections::BTreeSet;
 use common::lineage::CitationState as ModelState;
 use common::mem::{Rig, applied, item_id, path, version, wait};
 use common::{Model, Outcome, SEEDS, STEPS, Vocabulary, generate};
+use engram_conformance::writes::{CitationClaim, DerivationClaim};
 use engram_contract::{
     CitationState, ItemLineageResult, LineageDirection, Origin, Position, TextReadResult,
 };
 use engram_data::lineage::{citation_state, item_lineage};
 use engram_data::state::{Change, ItemEntry, ItemKind, VersionRow};
 use engram_data::{Address, keys, read_text};
-use engram_kernel::{CitationClaim, DerivationClaim};
 
 fn row(at: u64, change: Change) -> VersionRow {
     VersionRow {

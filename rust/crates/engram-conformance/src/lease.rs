@@ -40,10 +40,12 @@ fn tenant() -> TenantId {
 
 /// A record at `position`, valid as the log sees one.
 fn record(position: u64) -> SealedRecord {
-    let mut record = LogRecord {
+    let record = LogRecord {
         position,
         operation_id: None,
         fingerprint: String::new(),
+        domain: "default".to_owned(),
+        schema_version: 0,
         batch: Vec::new(),
         attribution: Vec::new(),
         effects: Vec::new(),
@@ -54,9 +56,7 @@ fn record(position: u64) -> SealedRecord {
             version: Version::from(std::num::NonZeroU64::new(1).unwrap()),
             warnings: Vec::new(),
         },
-        checksum: String::new(),
     };
-    record.checksum = record.computed_checksum();
     seal(&record)
 }
 

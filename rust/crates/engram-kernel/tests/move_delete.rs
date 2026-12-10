@@ -18,9 +18,9 @@ use std::num::NonZeroU64;
 use engram_contract::{Digest, ErrorCode, ItemId, Path, Version};
 use engram_kernel::{
     ActiveModel, AtomicOp, Attribution, Batch, Envelope, History, ItemValue, ItemView, Limits,
-    MutationKind, Need, NodeValue, Payload, Policy, Settled, Step, Supplied, Verdict, Violation,
-    start,
+    Need, NodeValue, Policy, Settled, Step, Supplied, Target, Verdict, Violation, start,
 };
+use serde_json::{Value, json};
 
 fn model() -> ActiveModel {
     ActiveModel {
@@ -45,11 +45,13 @@ fn version(value: u64) -> Version {
     Version::from(NonZeroU64::new(value).unwrap())
 }
 
-fn envelope(kind: MutationKind, at: &str, payload: Payload, based_on: Option<u64>) -> Envelope {
+fn envelope(kind: &str, at: &str, payload: Value, based_on: Option<u64>) -> Envelope {
     Envelope {
-        kind,
-        item_id: ItemId::try_from(format!("minted-for-{at}")).unwrap(),
-        path: path(at),
+        kind: kind.to_owned(),
+        target: Target::Path {
+            path: path(at),
+            item_id: ItemId::try_from(format!("minted-for-{at}")).unwrap(),
+        },
         payload,
         based_on: based_on.map(version),
         attribution: Attribution {
@@ -63,27 +65,19 @@ fn envelope(kind: MutationKind, at: &str, payload: Payload, based_on: Option<u64
 
 fn move_item(from: &str, to: &str, based_on: Option<u64>) -> Envelope {
     envelope(
-        MutationKind::ItemMove,
+        "item_move",
         from,
-        Payload::Move { to: path(to) },
+        json!({"form": "move", "to": to}),
         based_on,
     )
 }
 
 fn delete(at: &str, based_on: Option<u64>) -> Envelope {
-    envelope(MutationKind::ItemDelete, at, Payload::Delete, based_on)
+    envelope("item_delete", at, json!({"form": "delete"}), based_on)
 }
 
 fn write(at: &str, body: &str) -> Envelope {
-    envelope(
-        MutationKind::TextPut,
-        at,
-        Payload::Text {
-            body: body.to_owned(),
-            derivation: None,
-        },
-        None,
-    )
+    envelope("text_put", at, json!({"form": "text", "body": body}), None)
 }
 
 fn text_item(id: &str, at: u64, body: &str) -> ItemView {
@@ -381,12 +375,9 @@ fn a_move_frees_its_source_and_fills_its_target_within_the_batch() {
                 move_item("a.md", "b.md", None),
                 write("a.md", "a new item"),
                 envelope(
-                    MutationKind::TextAppend,
+                    "text_append",
                     "b.md",
-                    Payload::TextAppend {
-                        addition: " more".to_owned(),
-                        derivation: None,
-                    },
+                    json!({"form": "text_append", "addition": " more"}),
                     None,
                 ),
             ],

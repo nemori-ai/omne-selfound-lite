@@ -1,0 +1,299 @@
+//! The registry of mutation kinds.
+//!
+//! An envelope names its kind and carries its payload as data. This is the
+//! one place where a name becomes behaviour: an entry says which payload a
+//! kind takes and which function judges it. A new kind is a new entry here;
+//! nothing outside the kernel changes.
+//!
+//! The payload shapes below are also the canonical spelling of a request.
+//! Their field order is what a request's fingerprint has been computed over
+//! since the first release, so it is frozen: reordering a field, or writing
+//! an absent claim as `null`, would make every recorded operation id answer
+//! `conflict` instead of `replayed`.
+
+use engram_contract::{Digest, ErrorCode, ItemId, Path, Version};
+use serde::{Deserialize, Serialize};
+
+use crate::decide::{Attempt, Session, delete_item, move_item, put_value};
+use crate::{
+    ByteSpan, CitationClaim, DerivationClaim, Envelope, MutationKind, Payload, RangeUnit, Resolved,
+    SourceRange, Target, Violation,
+};
+
+/// One registered kind: its name on the wire and in the log, and the
+/// function that judges an envelope of it.
+pub(crate) struct Kind {
+    pub name: &'static str,
+    pub id: MutationKind,
+    pub attempt: fn(&Session, &Resolved) -> Attempt,
+}
+
+pub(crate) static KINDS: [Kind; 5] = [
+    Kind {
+        name: "text_put",
+        id: MutationKind::TextPut,
+        attempt: put_value,
+    },
+    Kind {
+        name: "text_append",
+        id: MutationKind::TextAppend,
+        attempt: put_value,
+    },
+    Kind {
+        name: "media_put",
+        id: MutationKind::MediaPut,
+        attempt: put_value,
+    },
+    Kind {
+        name: "item_move",
+        id: MutationKind::ItemMove,
+        attempt: move_item,
+    },
+    Kind {
+        name: "item_delete",
+        id: MutationKind::ItemDelete,
+        attempt: delete_item,
+    },
+];
+
+/// The registered entry of a kind.
+pub(crate) fn of(kind: MutationKind) -> Option<&'static Kind> {
+    KINDS.iter().find(|entry| entry.id == kind)
+}
+
+/// The names an envelope may carry as its kind.
+pub fn kind_names() -> impl Iterator<Item = &'static str> {
+    KINDS.iter().map(|entry| entry.name)
+}
+
+/// A payload as data. The variant order and the field order are the
+/// canonical spelling of a request.
+#[derive(Debug, Serialize, Deserialize)]
+#[serde(tag = "form", rename_all = "snake_case", deny_unknown_fields)]
+enum Form {
+    Text {
+        body: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        derivation: Option<Claim>,
+    },
+    TextAppend {
+        addition: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        derivation: Option<Claim>,
+    },
+    Media {
+        media_type: String,
+        size: u64,
+        digest: Digest,
+        title: Option<String>,
+    },
+    Move {
+        to: Path,
+    },
+    Delete,
+}
+
+#[derive(Debug, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Claim {
+    kind: String,
+    processor: String,
+    sources: Vec<Cited>,
+}
+
+#[derive(Debug, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Cited {
+    item_id: ItemId,
+    version: Version,
+    range: Option<Ranged>,
+    at: Option<Spanned>,
+}
+
+#[derive(Clone, Copy, Debug, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Spanned {
+    start: u64,
+    end: u64,
+}
+
+#[derive(Clone, Copy, Debug, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Ranged {
+    unit: Unit,
+    start: u64,
+    end: u64,
+}
+
+#[derive(Clone, Copy, Debug, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+enum Unit {
+    Bytes,
+    Ms,
+    Pages,
+}
+
+/// A request as its fingerprint spells it: what was asked, and nothing the
+/// server minted.
+#[derive(Serialize)]
+struct Request<'a> {
+    kind: &'a str,
+    path: &'a Path,
+    payload: &'a Form,
+    based_on: &'a Option<Version>,
+}
+
+/// Content an envelope depends on: bytes that must already be stored under
+/// this digest, at this size, for the write to be judged at all.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ContentNeed {
+    pub digest: Digest,
+    pub size: u64,
+}
+
+fn refusal(envelope: &Envelope, message: String) -> Violation {
+    Violation {
+        code: ErrorCode::InvalidRequest,
+        path: envelope.path().clone(),
+        message,
+    }
+}
+
+/// Look the envelope's kind up and read its payload as that kind's form.
+fn read(envelope: &Envelope) -> Result<(&'static Kind, Form), Violation> {
+    let Some(entry) = KINDS.iter().find(|entry| entry.name == envelope.kind) else {
+        let known: Vec<&str> = kind_names().collect();
+        return Err(refusal(
+            envelope,
+            format!(
+                "`{}` is not a mutation kind; the kinds are {}",
+                envelope.kind,
+                known.join(", ")
+            ),
+        ));
+    };
+    let form: Form = serde_json::from_value(envelope.payload.clone()).map_err(|error| {
+        refusal(
+            envelope,
+            format!("the payload of `{}` does not read: {error}", entry.name),
+        )
+    })?;
+    let fits = matches!(
+        (entry.id, &form),
+        (MutationKind::TextPut, Form::Text { .. })
+            | (MutationKind::TextAppend, Form::TextAppend { .. })
+            | (MutationKind::MediaPut, Form::Media { .. })
+            | (MutationKind::ItemMove, Form::Move { .. })
+            | (MutationKind::ItemDelete, Form::Delete)
+    );
+    if !fits {
+        return Err(refusal(
+            envelope,
+            format!("the payload's form is not the one `{}` takes", entry.name),
+        ));
+    }
+    Ok((entry, form))
+}
+
+/// The envelope as the session judges it: its kind found, its payload read.
+pub(crate) fn resolve(envelope: &Envelope) -> Result<Resolved, Violation> {
+    let (entry, form) = read(envelope)?;
+    let reversed = || refusal(envelope, "an interval's start is after its end".to_owned());
+    let claim = |claim: Option<Claim>| -> Result<Option<DerivationClaim>, Violation> {
+        let Some(claim) = claim else {
+            return Ok(None);
+        };
+        let mut sources = Vec::with_capacity(claim.sources.len());
+        for cited in claim.sources {
+            let range = match cited.range {
+                Some(range) => Some(
+                    SourceRange::new(
+                        match range.unit {
+                            Unit::Bytes => RangeUnit::Bytes,
+                            Unit::Ms => RangeUnit::Ms,
+                            Unit::Pages => RangeUnit::Pages,
+                        },
+                        range.start,
+                        range.end,
+                    )
+                    .ok_or_else(reversed)?,
+                ),
+                None => None,
+            };
+            let at = match cited.at {
+                Some(at) => Some(ByteSpan::new(at.start, at.end).ok_or_else(reversed)?),
+                None => None,
+            };
+            sources.push(CitationClaim {
+                item_id: cited.item_id,
+                version: cited.version,
+                range,
+                at,
+            });
+        }
+        Ok(Some(DerivationClaim {
+            kind: claim.kind,
+            processor: claim.processor,
+            sources,
+        }))
+    };
+    let payload = match form {
+        Form::Text { body, derivation } => Payload::Text {
+            body,
+            derivation: claim(derivation)?,
+        },
+        Form::TextAppend {
+            addition,
+            derivation,
+        } => Payload::TextAppend {
+            addition,
+            derivation: claim(derivation)?,
+        },
+        Form::Media {
+            media_type,
+            size,
+            digest,
+            title,
+        } => Payload::Media {
+            media_type,
+            size,
+            digest,
+            title,
+        },
+        Form::Move { to } => Payload::Move { to },
+        Form::Delete => Payload::Delete,
+    };
+    let Target::Path { path, item_id } = &envelope.target;
+    Ok(Resolved {
+        kind: entry.id,
+        item_id: item_id.clone(),
+        path: path.clone(),
+        payload,
+        based_on: envelope.based_on.clone(),
+        attribution: envelope.attribution.clone(),
+    })
+}
+
+/// The request an envelope makes, in the spelling its fingerprint is taken
+/// over. Two envelopes asking for the same thing spell the same bytes,
+/// whoever asked and whichever identifier the server minted.
+pub fn canonical_request(envelope: &Envelope) -> Result<String, Violation> {
+    let (entry, form) = read(envelope)?;
+    let request = Request {
+        kind: entry.name,
+        path: envelope.path(),
+        payload: &form,
+        based_on: &envelope.based_on,
+    };
+    serde_json::to_string(&request)
+        .map_err(|error| refusal(envelope, format!("the request does not serialize: {error}")))
+}
+
+/// The stored content this envelope cannot be judged without. An envelope
+/// that does not read needs none: the session refuses it by name.
+pub fn content_needs(envelope: &Envelope) -> Vec<ContentNeed> {
+    match read(envelope) {
+        Ok((_, Form::Media { digest, size, .. })) => vec![ContentNeed { digest, size }],
+        Ok(_) | Err(_) => Vec::new(),
+    }
+}

@@ -13,6 +13,11 @@ says: a backend is given a role only when its declaration lists the role
 under `conformance`. So the declaration must say exactly what is so: the
 roles it lists are the roles whose suites the crate runs.
 
+The kernel makes a promise of the same kind in the other direction: a host
+builds envelopes, a kind by its name and a payload as data, and never one of
+the kernel's own per-kind types. So no crate outside the kernel may name one
+of those types, and the kernel may not export them.
+
 One line per crate and role, PASS or FAIL.
 
 Usage:
@@ -101,6 +106,37 @@ def misdeclared(crates: Path) -> list[tuple[str, list[str], list[str]]]:
     return wrong
 
 
+# The kernel's own types for each mutation kind. A host builds an envelope
+# and nothing else; these stay inside the kernel.
+KERNEL = "engram-kernel"
+KIND_TYPES = ("MutationKind", "Payload", "DerivationClaim", "CitationClaim", "Resolved")
+EXPORTED = re.compile(
+    r"^\s*pub\s+(?:struct|enum|type|use)\b[^;{]*\b(" + "|".join(KIND_TYPES) + r")\b"
+    r"|^\s*pub\s+mod\s+(kinds)\b",
+    re.M,
+)
+FROM_KERNEL = re.compile(r"\bengram_kernel::(?:\{[^}]*\}|\w+(?:::\w+)*)")
+
+
+def kinds_leaked(crates: Path) -> list[tuple[str, str]]:
+    """(crate, name) for every per-kind kernel type a host crate names, and
+    for every one the kernel exports."""
+    leaked = []
+    for crate in sorted(path for path in crates.iterdir() if (path / "src").is_dir()):
+        for source in sorted((crate / "src").rglob("*.rs")):
+            text = without_comments(source.read_text(encoding="utf-8"))
+            if crate.name == KERNEL:
+                leaked += [
+                    (crate.name, f"exports {kind or module}")
+                    for kind, module in EXPORTED.findall(text)
+                ]
+                continue
+            for reference in FROM_KERNEL.findall(text):
+                names = set(re.findall(r"\w+", reference)) & {*KIND_TYPES, "kinds"}
+                leaked += [(crate.name, name) for name in sorted(names)]
+    return leaked
+
+
 def findings(crates: Path) -> list[tuple[str, str, list[str], bool]]:
     """(crate, port, implementers, covered) for every role an adapter takes."""
     found = []
@@ -135,7 +171,12 @@ def main() -> int:
         )
     if not wrong:
         print("PASS  every adapter's declaration lists the roles it takes, no more and no fewer")
-    return 1 if wrong or any(not covered for *_, covered in found) else 0
+    leaked = kinds_leaked(CRATES)
+    for crate, name in leaked:
+        print(f"FAIL  {crate}: per-kind kernel type outside the kernel: {name}")
+    if not leaked:
+        print("PASS  no crate outside the kernel names a per-kind kernel type")
+    return 1 if wrong or leaked or any(not covered for *_, covered in found) else 0
 
 
 if __name__ == "__main__":

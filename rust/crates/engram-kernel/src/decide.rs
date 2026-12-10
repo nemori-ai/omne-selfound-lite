@@ -18,17 +18,23 @@ use std::num::NonZeroU64;
 
 use engram_contract::{ErrorCode, ItemId, Path, Version};
 
+use crate::kinds;
 use crate::{
     ActiveModel, AtomicOp, Batch, ByteSpan, Citation, CitationClaim, Derivation, DerivationClaim,
-    Envelope, ItemValue, ItemView, MutationKind, Need, Node, NodeValue, Payload, RangeUnit,
+    ItemValue, ItemView, MutationKind, Need, Node, NodeValue, Payload, RangeUnit, Resolved,
     Settled, SourceRange, Step, Supplied, Verdict, Violation,
 };
 
 /// Open a decision session over a batch.
 pub fn start(model: &ActiveModel, batch: &Batch) -> Session {
+    begin(model, batch.envelopes.iter().map(kinds::resolve).collect())
+}
+
+/// A session over envelopes already read, or already refused.
+fn begin(model: &ActiveModel, envelopes: Vec<Result<Resolved, Violation>>) -> Session {
     Session {
         model: model.clone(),
-        envelopes: batch.envelopes.clone(),
+        envelopes,
         index: 0,
         awaiting: None,
         views: BTreeMap::new(),
@@ -42,7 +48,8 @@ pub fn start(model: &ActiveModel, batch: &Batch) -> Session {
 #[derive(Debug)]
 pub struct Session {
     model: ActiveModel,
-    envelopes: Vec<Envelope>,
+    /// Each envelope as its kind read it, or the reason it does not read.
+    envelopes: Vec<Result<Resolved, Violation>>,
     /// Next envelope that still needs a decision.
     index: usize,
     /// What the host has been asked for, if anything.
@@ -58,7 +65,7 @@ pub struct Session {
 }
 
 /// What one admissible envelope comes to.
-enum Settles {
+pub(crate) enum Settles {
     /// Write a whole node. A move also vacates the path it left.
     Put { node: Node, vacates: Option<Path> },
     Delete {
@@ -72,7 +79,7 @@ enum Settles {
 
 /// What the session waits on the host for.
 #[derive(Clone, Debug)]
-enum Wanted {
+pub(crate) enum Wanted {
     Path(Path),
     Version(ItemId, Version),
 }
@@ -94,7 +101,7 @@ impl Wanted {
 
 /// Deciding an envelope either settles, is refused, or first needs one
 /// more answer from the host.
-type Attempt = Result<Result<Settles, Violation>, Wanted>;
+pub(crate) type Attempt = Result<Result<Settles, Violation>, Wanted>;
 
 impl Session {
     /// Advance the session. Returns one more need, or the final verdict.
@@ -119,9 +126,13 @@ impl Session {
                 )),
             };
             if let Some((code, message)) = refusal {
+                let path = match &self.envelopes[self.index] {
+                    Ok(envelope) => envelope.path.clone(),
+                    Err(refused) => refused.path.clone(),
+                };
                 self.violations.push(Violation {
                     code,
-                    path: self.envelopes[self.index].path.clone(),
+                    path,
                     message,
                 });
                 self.index += 1;
@@ -132,7 +143,11 @@ impl Session {
 
     fn advance(&mut self) -> Step {
         while self.index < self.envelopes.len() {
-            match self.attempt(&self.envelopes[self.index]) {
+            let attempt = match &self.envelopes[self.index] {
+                Ok(envelope) => self.attempt(envelope),
+                Err(refused) => Ok(Err(refused.clone())),
+            };
+            match attempt {
                 Err(wanted) => {
                     let need = wanted.need(&self.model.domain);
                     self.awaiting = Some(wanted);
@@ -178,7 +193,7 @@ impl Session {
     /// in it. The first failure is the answer.
     fn ground(
         &self,
-        envelope: &Envelope,
+        envelope: &Resolved,
         claim: &DerivationClaim,
     ) -> Result<Result<(), Violation>, Wanted> {
         for source in &claim.sources {
@@ -208,77 +223,16 @@ impl Session {
         Ok(Ok(()))
     }
 
-    fn attempt(&self, envelope: &Envelope) -> Attempt {
-        let current = self.known(&envelope.path)?;
-        Ok(match (envelope.kind, &envelope.payload) {
-            (MutationKind::ItemDelete, Payload::Delete) => {
-                let Some(view) = current else {
-                    return Ok(Err(violation(
-                        envelope,
-                        ErrorCode::NotFound,
-                        "the path holds no item",
-                    )));
-                };
-                check_base(envelope, &view.version).map(|()| Settles::Delete {
-                    item_id: view.item_id.clone(),
-                    path: envelope.path.clone(),
-                    version: bump(&view.version),
-                })
-            }
-            (MutationKind::ItemMove, Payload::Move { to }) => {
-                // The order of refusals is fixed: source, base, target.
-                let Some(view) = current else {
-                    return Ok(Err(violation(
-                        envelope,
-                        ErrorCode::NotFound,
-                        "the path holds no item",
-                    )));
-                };
-                if let Err(conflict) = check_base(envelope, &view.version) {
-                    return Ok(Err(conflict));
-                }
-                if to == &envelope.path {
-                    return Ok(Ok(Settles::Unchanged {
-                        item_id: view.item_id.clone(),
-                        version: view.version.clone(),
-                    }));
-                }
-                if self.known(to)?.is_some() {
-                    return Ok(Err(violation(
-                        envelope,
-                        ErrorCode::PathOccupied,
-                        format!(
-                            "the target path {} holds another item",
-                            String::from(to.clone())
-                        ),
-                    )));
-                }
-                Ok(Settles::Put {
-                    node: Node {
-                        item_id: view.item_id.clone(),
-                        path: to.clone(),
-                        value: node_value(&view.value),
-                        version: bump(&view.version),
-                    },
-                    vacates: Some(envelope.path.clone()),
-                })
-            }
-            _ => {
-                let node = match decide_one(&self.model, envelope, current.cloned()) {
-                    Ok(node) => node,
-                    Err(refused) => return Ok(Err(refused)),
-                };
-                if let Some(claim) = claim_of(&envelope.payload)
-                    && let Err(refused) = self.ground(envelope, claim)?
-                {
-                    return Ok(Err(refused));
-                }
-                Ok(Settles::Put {
-                    node,
-                    vacates: None,
-                })
-            }
-        })
+    /// Judge one envelope by the function its kind is registered with.
+    fn attempt(&self, envelope: &Resolved) -> Attempt {
+        match kinds::of(envelope.kind) {
+            Some(entry) => (entry.attempt)(self, envelope),
+            None => Ok(Err(violation(
+                envelope,
+                ErrorCode::Internal,
+                "the kind has no entry in the registry",
+            ))),
+        }
     }
 
     fn settle(&mut self, settles: Settles) {
@@ -324,6 +278,95 @@ impl Session {
     }
 }
 
+/// Delete the item at the envelope's path, leaving its tombstone version.
+pub(crate) fn delete_item(session: &Session, envelope: &Resolved) -> Attempt {
+    let Some(view) = session.known(&envelope.path)? else {
+        return Ok(Err(violation(
+            envelope,
+            ErrorCode::NotFound,
+            "the path holds no item",
+        )));
+    };
+    Ok(
+        check_base(envelope, &view.version).map(|()| Settles::Delete {
+            item_id: view.item_id.clone(),
+            path: envelope.path.clone(),
+            version: bump(&view.version),
+        }),
+    )
+}
+
+/// Give the item at the envelope's path another path.
+pub(crate) fn move_item(session: &Session, envelope: &Resolved) -> Attempt {
+    let Payload::Move { to } = &envelope.payload else {
+        return Ok(Err(mismatch(envelope)));
+    };
+    // The order of refusals is fixed: source, base, target.
+    let Some(view) = session.known(&envelope.path)? else {
+        return Ok(Err(violation(
+            envelope,
+            ErrorCode::NotFound,
+            "the path holds no item",
+        )));
+    };
+    if let Err(conflict) = check_base(envelope, &view.version) {
+        return Ok(Err(conflict));
+    }
+    if to == &envelope.path {
+        return Ok(Ok(Settles::Unchanged {
+            item_id: view.item_id.clone(),
+            version: view.version.clone(),
+        }));
+    }
+    if session.known(to)?.is_some() {
+        return Ok(Err(violation(
+            envelope,
+            ErrorCode::PathOccupied,
+            format!(
+                "the target path {} holds another item",
+                String::from(to.clone())
+            ),
+        )));
+    }
+    Ok(Ok(Settles::Put {
+        node: Node {
+            item_id: view.item_id.clone(),
+            path: to.clone(),
+            value: node_value(&view.value),
+            version: bump(&view.version),
+        },
+        vacates: Some(envelope.path.clone()),
+    }))
+}
+
+/// Write the value the envelope carries at its path: a text, an addition to
+/// a text, or media.
+pub(crate) fn put_value(session: &Session, envelope: &Resolved) -> Attempt {
+    let current = session.known(&envelope.path)?;
+    let node = match decide_one(&session.model, envelope, current.cloned()) {
+        Ok(node) => node,
+        Err(refused) => return Ok(Err(refused)),
+    };
+    if let Some(claim) = claim_of(&envelope.payload)
+        && let Err(refused) = session.ground(envelope, claim)?
+    {
+        return Ok(Err(refused));
+    }
+    Ok(Ok(Settles::Put {
+        node,
+        vacates: None,
+    }))
+}
+
+fn mismatch(envelope: &Resolved) -> Violation {
+    let item_id = String::from(envelope.item_id.clone());
+    violation(
+        envelope,
+        ErrorCode::Internal,
+        format!("payload does not match mutation kind for item {item_id}"),
+    )
+}
+
 fn claim_of(payload: &Payload) -> Option<&DerivationClaim> {
     match payload {
         Payload::Text { derivation, .. } | Payload::TextAppend { derivation, .. } => {
@@ -356,7 +399,7 @@ fn within_source(range: Option<SourceRange>, value: &ItemValue) -> bool {
 /// committed state.
 fn provenance(
     model: &ActiveModel,
-    envelope: &Envelope,
+    envelope: &Resolved,
     mut kept: Vec<Derivation>,
     claim: Option<&DerivationClaim>,
     text: &str,
@@ -395,7 +438,7 @@ fn provenance(
 /// A citation as stored: its `at` checked against this call's text and
 /// moved to the position that text takes in the whole body.
 fn cited(
-    envelope: &Envelope,
+    envelope: &Resolved,
     source: &CitationClaim,
     text: &str,
     offset: usize,
@@ -466,7 +509,7 @@ fn item_value(value: &NodeValue) -> ItemValue {
     }
 }
 
-fn violation(envelope: &Envelope, code: ErrorCode, message: impl Into<String>) -> Violation {
+fn violation(envelope: &Resolved, code: ErrorCode, message: impl Into<String>) -> Violation {
     Violation {
         code,
         path: envelope.path.clone(),
@@ -481,7 +524,7 @@ fn bump(version: &Version) -> Version {
 /// A body over the declared limit is refused by name, never truncated.
 fn within_limit(
     model: &ActiveModel,
-    envelope: &Envelope,
+    envelope: &Resolved,
     body: &str,
     what: &str,
 ) -> Result<(), Violation> {
@@ -498,9 +541,9 @@ fn within_limit(
 }
 
 /// Decide one envelope against its current view.
-pub fn decide_one(
+fn decide_one(
     model: &ActiveModel,
-    envelope: &Envelope,
+    envelope: &Resolved,
     current: Option<ItemView>,
 ) -> Result<Node, Violation> {
     match (&envelope.kind, &envelope.payload, current) {
@@ -543,14 +586,7 @@ pub fn decide_one(
             };
             put_media(envelope, value, current)
         }
-        _ => {
-            let item_id = String::from(envelope.item_id.clone());
-            Err(violation(
-                envelope,
-                ErrorCode::Internal,
-                format!("payload does not match mutation kind for item {item_id}"),
-            ))
-        }
+        _ => Err(mismatch(envelope)),
     }
 }
 
@@ -559,7 +595,7 @@ pub fn decide_one(
 /// replaced, provenance included.
 fn put_text(
     model: &ActiveModel,
-    envelope: &Envelope,
+    envelope: &Resolved,
     body: &str,
     claim: Option<&DerivationClaim>,
     current: Option<ItemView>,
@@ -597,7 +633,7 @@ fn put_text(
 /// found stays; a claim adds a record over the addition.
 fn append_text(
     model: &ActiveModel,
-    envelope: &Envelope,
+    envelope: &Resolved,
     addition: &str,
     claim: Option<&DerivationClaim>,
     current: Option<ItemView>,
@@ -633,7 +669,7 @@ fn append_text(
 /// Place a media value on the envelope's path: a first version where the path
 /// is free, the next version over media, a refusal over text.
 fn put_media(
-    envelope: &Envelope,
+    envelope: &Resolved,
     value: NodeValue,
     current: Option<ItemView>,
 ) -> Result<Node, Violation> {
@@ -663,7 +699,7 @@ fn put_media(
     }
 }
 
-fn check_base(envelope: &Envelope, current: &Version) -> Result<(), Violation> {
+fn check_base(envelope: &Resolved, current: &Version) -> Result<(), Violation> {
     match &envelope.based_on {
         None => Ok(()),
         Some(base) if base.get() == current.get() => Ok(()),
@@ -720,8 +756,8 @@ mod tests {
         }
     }
 
-    fn envelope(kind: MutationKind, payload: Payload, based_on: Option<Version>) -> Envelope {
-        Envelope {
+    fn envelope(kind: MutationKind, payload: Payload, based_on: Option<Version>) -> Resolved {
+        Resolved {
             kind,
             item_id: ItemId::try_from("item-1").unwrap(),
             path: path("notes/a.md"),
@@ -731,7 +767,7 @@ mod tests {
         }
     }
 
-    fn put(body: &str, based_on: Option<Version>) -> Envelope {
+    fn put(body: &str, based_on: Option<Version>) -> Resolved {
         envelope(
             MutationKind::TextPut,
             Payload::Text {
@@ -742,7 +778,7 @@ mod tests {
         )
     }
 
-    fn append(addition: &str) -> Envelope {
+    fn append(addition: &str) -> Resolved {
         envelope(
             MutationKind::TextAppend,
             Payload::TextAppend {
@@ -753,7 +789,7 @@ mod tests {
         )
     }
 
-    fn media(size: u64) -> Envelope {
+    fn media(size: u64) -> Resolved {
         envelope(
             MutationKind::MediaPut,
             Payload::Media {
@@ -766,7 +802,17 @@ mod tests {
         )
     }
 
-    fn case(envelopes: Vec<Envelope>) -> Batch {
+    /// These tests judge envelopes that are already read: reading a payload
+    /// is the registry's business and has tests of its own.
+    struct Batch {
+        envelopes: Vec<Resolved>,
+    }
+
+    fn start(model: &ActiveModel, batch: &Batch) -> Session {
+        begin(model, batch.envelopes.iter().cloned().map(Ok).collect())
+    }
+
+    fn case(envelopes: Vec<Resolved>) -> Batch {
         Batch { envelopes }
     }
 

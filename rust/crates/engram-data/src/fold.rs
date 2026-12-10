@@ -47,6 +47,14 @@ impl From<StateError> for FoldError {
 /// The writes one committed record makes, read against `view`: the state
 /// just before the record. A record's later effects see its earlier ones.
 pub async fn fold(view: &dyn StateView, record: &LogRecord) -> Result<Vec<Write>, FoldError> {
+    // The keys of current state are those of the one domain this program
+    // serves; a record judged in another does not belong in them.
+    if record.domain != DEFAULT_DOMAIN {
+        return Err(FoldError::Refused(format!(
+            "record {} was judged in domain `{}`; this program serves `{DEFAULT_DOMAIN}`",
+            record.position, record.domain
+        )));
+    }
     let mut overlay = Overlay::new(view);
     let mut writes = Vec::new();
     for (index, effect) in record.effects.iter().enumerate() {

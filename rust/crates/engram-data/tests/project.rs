@@ -138,10 +138,12 @@ impl LogStore for FakeLog {
 }
 
 fn record(position: u64) -> LogRecord {
-    let mut record = LogRecord {
+    LogRecord {
         position,
         operation_id: None,
         fingerprint: format!("f{position}"),
+        domain: "default".to_owned(),
+        schema_version: 0,
         batch: Vec::new(),
         attribution: Vec::new(),
         effects: Vec::new(),
@@ -152,10 +154,7 @@ fn record(position: u64) -> LogRecord {
             version: Version::from(std::num::NonZeroU64::new(1).unwrap()),
             warnings: Vec::new(),
         },
-        checksum: String::new(),
-    };
-    record.checksum = record.computed_checksum();
-    record
+    }
 }
 
 fn tenant() -> TenantId {
@@ -293,7 +292,6 @@ fn a_text_record_becomes_passages_at_the_new_watermark() {
                 derivations: Vec::new(),
             },
         });
-    text.checksum = text.computed_checksum();
     assert_eq!(engram_data::passages("one\n\ntwo").len(), 2);
     assert_eq!(text.effects.len(), 1);
     let log = FakeLog {

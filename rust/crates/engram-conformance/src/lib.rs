@@ -24,6 +24,7 @@ pub mod keyword;
 pub mod lease;
 pub mod log;
 pub mod state;
+pub mod writes;
 
 /// Run a case to its end on this thread, on a runtime of its own.
 pub fn wait<F: Future>(future: F) -> F::Output {

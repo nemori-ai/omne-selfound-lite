@@ -17,11 +17,12 @@ use std::sync::atomic::Ordering;
 use common::mem::{MemStates, Rig, applied, attribution, item_id, path, tenant, version, wait};
 use common::picture::{Picture, picture};
 use common::{Change as ModelChange, Model, Outcome, SEEDS, STEPS, Vocabulary, generate, wire};
+use engram_conformance::writes::{MutationKind, Payload, Typed};
 use engram_contract::{Position, SubmitResult};
 use engram_data::ports::{LoadError, StateStore};
 use engram_data::state::{Change, VersionRow};
 use engram_data::{ItemKind, catch_up};
-use engram_kernel::{Batch, Envelope, MutationKind, Payload};
+use engram_kernel::{Batch, Envelope};
 
 fn rows(state: &Picture, id: &str) -> Vec<VersionRow> {
     state.history[&item_id(id)].rows.clone()
@@ -84,16 +85,18 @@ fn a_rejected_write_adds_no_row() {
 #[test]
 fn two_envelopes_in_one_record_keep_their_own_attribution() {
     let rig = Rig::new();
-    let envelope = |at: &str, who: &str| Envelope {
-        kind: MutationKind::TextPut,
-        item_id: item_id(&rig.writer.mint_item_id()),
-        path: path(at),
-        payload: Payload::Text {
-            body: format!("by {who}"),
-            derivation: None,
-        },
-        based_on: None,
-        attribution: attribution(who, &format!("intent of {who}")),
+    let envelope = |at: &str, who: &str| {
+        Envelope::from(Typed {
+            kind: MutationKind::TextPut,
+            item_id: item_id(&rig.writer.mint_item_id()),
+            path: path(at),
+            payload: Payload::Text {
+                body: format!("by {who}"),
+                derivation: None,
+            },
+            based_on: None,
+            attribution: attribution(who, &format!("intent of {who}")),
+        })
     };
     let result = wait(rig.writer.submit(
         None,
@@ -337,7 +340,6 @@ fn a_record_that_skips_a_version_stops_the_fold() {
                 *stored = version(5);
             }
         }
-        record.checksum = record.computed_checksum();
     });
     let error = wait(catch_up(&tenant(), rig.log.as_ref(), &MemStates::default())).unwrap_err();
     match error {
@@ -414,10 +416,12 @@ fn push(rig: &Rig, effect: engram_data::RecordedEffect, intent: &str) {
             item_id, version, ..
         } => (item_id.clone(), version.clone()),
     };
-    let mut record = engram_data::LogRecord {
+    let record = engram_data::LogRecord {
         position,
         operation_id: None,
         fingerprint: format!("crafted-{position}"),
+        domain: "default".to_owned(),
+        schema_version: 0,
         batch: Vec::new(),
         attribution: vec![engram_data::record::AttributionRecord {
             initiated_by: "agent-a".to_owned(),
@@ -433,9 +437,7 @@ fn push(rig: &Rig, effect: engram_data::RecordedEffect, intent: &str) {
             version,
             warnings: Vec::new(),
         },
-        checksum: String::new(),
     };
-    record.checksum = record.computed_checksum();
     rig.log.push(&record);
 }
 
@@ -560,4 +562,42 @@ fn records_that_break_the_version_list_stop_the_fold() {
             "{name}: {error:?}"
         );
     }
+}
+
+/// A record keeps the batch as it was asked: each envelope's kind by name,
+/// what it addressed, its payload as data and the version it was based on.
+/// A record with an empty batch, or one that kept the judged value in the
+/// place of the request, turns this red.
+#[test]
+fn a_record_keeps_each_envelope_as_it_was_asked() {
+    let rig = Rig::new();
+    let written = applied(rig.write("notes/a.md", "one", None));
+    applied(rig.write("notes/a.md", "two", Some(1)));
+
+    let records = rig.log.records();
+    assert_eq!(records.len(), 2);
+    let asked: Vec<serde_json::Value> = records
+        .iter()
+        .flat_map(|record| record.batch.iter())
+        .map(|envelope| serde_json::to_value(envelope).unwrap())
+        .collect();
+    let target = serde_json::json!({
+        "by": "path",
+        "path": "notes/a.md",
+        "item_id": written.item_id,
+    });
+    assert_eq!(asked[0]["kind"], "text_put");
+    assert_eq!(asked[0]["target"]["by"], target["by"]);
+    assert_eq!(asked[0]["target"]["path"], target["path"]);
+    assert_eq!(
+        asked[0]["payload"],
+        serde_json::json!({"form": "text", "body": "one"})
+    );
+    assert_eq!(asked[0]["based_on"], serde_json::Value::Null);
+    assert_eq!(
+        asked[1]["payload"],
+        serde_json::json!({"form": "text", "body": "two"})
+    );
+    assert_eq!(asked[1]["based_on"], 1);
+    assert!(records.iter().all(|record| record.domain == "default"));
 }

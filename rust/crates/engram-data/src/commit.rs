@@ -14,8 +14,8 @@ use engram_contract::{
     Violation as WireViolation,
 };
 use engram_kernel::{
-    ActiveModel, AtomicOp, Batch, ItemValue, ItemView, Need, NodeValue, Step, Supplied, Verdict,
-    start,
+    ActiveModel, AtomicOp, Batch, ContentNeed, ItemValue, ItemView, Need, NodeValue, Step,
+    Supplied, Verdict, content_needs, start,
 };
 
 use crate::fold::fold;
@@ -84,7 +84,14 @@ impl Deciding<'_> {
         state: &dyn StateView,
         pending: &[LogRecord],
     ) -> Settled {
-        let request = fingerprint(&batch.envelopes);
+        let request = match fingerprint(&batch.envelopes) {
+            Ok(request) => request,
+            Err(unreadable) => {
+                return Settled::Answered(SubmitResult::Rejected {
+                    violations: vec![on_the_wire(unreadable)],
+                });
+            }
+        };
         if let Some(operation) = &operation {
             if let Some(answered) = self.answered_before(operation, &request).await {
                 return Settled::Answered(answered);
@@ -137,7 +144,7 @@ impl Deciding<'_> {
             version: first.version,
             warnings: Vec::new(),
         };
-        let record = record_of(request, batch, &effects, &receipt);
+        let record = record_of(self.model, request, batch, &effects, &receipt);
         match fold(state, &record).await {
             Ok(writes) => Settled::Accepted(Accepted { record, writes }),
             Err(error) => Settled::Answered(SubmitResult::NotServable {
@@ -217,12 +224,15 @@ impl Deciding<'_> {
     /// the decision runs.
     async fn verify_content(&self, batch: &Batch) -> Option<WireViolation> {
         let tenant = self.tenant;
-        for envelope in &batch.envelopes {
-            let engram_kernel::Payload::Media { digest, size, .. } = &envelope.payload else {
-                continue;
-            };
+        let needed = batch.envelopes.iter().flat_map(|envelope| {
+            content_needs(envelope)
+                .into_iter()
+                .map(move |need| (envelope, need))
+        });
+        for (envelope, ContentNeed { digest, size }) in needed {
+            let (digest, size) = (&digest, &size);
             let violation =
-                |code, message: &str| violation_at(&envelope.path, code, message.to_owned());
+                |code, message: &str| violation_at(envelope.path(), code, message.to_owned());
             let Some(content) = self.content else {
                 return Some(violation(
                     ErrorCode::Unsupported,
@@ -257,13 +267,21 @@ impl Deciding<'_> {
     }
 }
 
-/// The log record of an accepted batch, with its checksum filled in. The
-/// receipt inside it is the one issued before any warning could be known.
-fn record_of(request: String, batch: &Batch, effects: &[AtomicOp], receipt: &Receipt) -> LogRecord {
-    let mut record = LogRecord {
+/// The log record of an accepted batch. The receipt inside it is the one
+/// issued before any warning could be known.
+fn record_of(
+    model: &ActiveModel,
+    request: String,
+    batch: &Batch,
+    effects: &[AtomicOp],
+    receipt: &Receipt,
+) -> LogRecord {
+    LogRecord {
         position: receipt.position.0,
         operation_id: receipt.operation_id.clone(),
         fingerprint: request,
+        domain: model.domain.clone(),
+        schema_version: 0,
         batch: canonical_batch(&batch.envelopes),
         attribution: batch
             .envelopes
@@ -277,10 +295,7 @@ fn record_of(request: String, batch: &Batch, effects: &[AtomicOp], receipt: &Rec
             .collect(),
         effects: effects.iter().map(recorded_effect).collect(),
         receipt: receipt.clone(),
-        checksum: String::new(),
-    };
-    record.checksum = record.computed_checksum();
-    record
+    }
 }
 
 /// A kernel violation in the shape a caller receives.
@@ -290,7 +305,7 @@ fn on_the_wire(violation: engram_kernel::Violation) -> WireViolation {
 
 fn io_violation(envelope: &engram_kernel::Envelope, error: &ContentError) -> WireViolation {
     violation_at(
-        &envelope.path,
+        envelope.path(),
         ErrorCode::Maintenance,
         format!("the content store failed: {error:?}"),
     )

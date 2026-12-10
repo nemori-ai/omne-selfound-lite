@@ -1,6 +1,6 @@
-//! Contract tests for the log record shapes.
+//! The record schema against records that exist.
 //!
-//! The record schema describes lines that are already on disk, so the test
+//! The format 1 shapes describe lines that are already on disk, so the test
 //! data is real: every line the third and fifth releases left in their logs
 //! must parse into the generated type and come back as the same JSON value.
 //! A field missing from the schema, or one given the wrong type, turns the
@@ -13,7 +13,7 @@
 
 use std::path::PathBuf;
 
-use engram_contract::{RecordV1, RecordV1Effect, RecordV1Payload, RecordV1Value};
+use engram_data::record::{LogRecord, RecordV1, RecordedEffect, RecordedValue};
 use serde_json::{Value, json};
 
 const LOGS: [&str; 3] = [
@@ -24,7 +24,7 @@ const LOGS: [&str; 3] = [
 
 fn lines(name: &str) -> Vec<Value> {
     let path = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
-        .join("../engram-data/tests/fixtures")
+        .join("tests/fixtures")
         .join(name);
     std::fs::read_to_string(&path)
         .unwrap_or_else(|error| panic!("{}: {error}", path.display()))
@@ -66,24 +66,17 @@ fn the_earlier_logs_carry_every_variant_of_the_schema() {
         for line in lines(log) {
             let record: RecordV1 = serde_json::from_value(line).unwrap();
             for envelope in &record.batch {
-                forms.insert(match &envelope.payload {
-                    RecordV1Payload::Text { derivation, .. } => {
-                        derived |= derivation.is_some();
-                        "text"
-                    }
-                    RecordV1Payload::TextAppend { .. } => "text_append",
-                    RecordV1Payload::Media { .. } => "media",
-                    RecordV1Payload::Move { .. } => "move",
-                    RecordV1Payload::Delete => "delete",
-                });
+                let form = envelope.payload["form"].as_str().unwrap().to_owned();
+                derived |= envelope.payload.get("derivation").is_some();
+                forms.insert(form);
             }
             for effect in &record.effects {
                 effects.insert(match effect {
-                    RecordV1Effect::PutNode { value, .. } => match value {
-                        RecordV1Value::Text { .. } => "put text",
-                        RecordV1Value::Media { .. } => "put media",
+                    RecordedEffect::PutNode { value, .. } => match value {
+                        RecordedValue::Text { .. } => "put text",
+                        RecordedValue::Media { .. } => "put media",
                     },
-                    RecordV1Effect::DeleteNode { .. } => "delete",
+                    RecordedEffect::DeleteNode { .. } => "delete",
                 });
             }
         }
@@ -149,7 +142,52 @@ fn a_format_one_record_omits_only_what_its_writer_omitted() {
             "a record without {missing} must be refused"
         );
     }
-    let mut unknown_form = record;
-    unknown_form["batch"][0]["payload"] = json!({"form": "node", "body": "hi"});
-    assert!(serde_json::from_value::<RecordV1>(unknown_form).is_err());
+    let mut unknown_op = record;
+    unknown_op["effects"][0]["op"] = json!("put_edge");
+    assert!(serde_json::from_value::<RecordV1>(unknown_op).is_err());
+}
+
+/// A format 2 record names its domain and schema version, addresses by a
+/// target and keeps no checksum of its own.
+#[test]
+fn a_format_two_record_round_trips_and_cannot_drop_its_coordinates() {
+    let record = json!({
+        "position": 7,
+        "operation_id": "op-1",
+        "fingerprint": "f",
+        "domain": "default",
+        "schema_version": 0,
+        "batch": [{
+            "kind": "text_put",
+            "target": {"by": "path", "path": "a.md", "item_id": "i1"},
+            "payload": {"form": "text", "body": "hi"},
+            "based_on": 3
+        }],
+        "attribution": [{
+            "initiated_by": "tester",
+            "intent": "write",
+            "occurred_at": "unix:1",
+            "parent_tx": null
+        }],
+        "effects": [{
+            "op": "delete_node",
+            "item_id": "i1",
+            "path": "a.md",
+            "version": 4
+        }],
+        "receipt": {"position": 7, "operation_id": "op-1", "item_id": "i1", "version": 4, "warnings": []}
+    });
+    let parsed: LogRecord = serde_json::from_value(record.clone()).unwrap();
+    assert_eq!(serde_json::to_value(parsed).unwrap(), record);
+    for missing in ["domain", "schema_version", "operation_id", "batch"] {
+        let mut broken = record.clone();
+        broken.as_object_mut().unwrap().remove(missing);
+        assert!(
+            serde_json::from_value::<LogRecord>(broken).is_err(),
+            "a record without {missing} must be refused"
+        );
+    }
+    let mut elsewhere = record;
+    elsewhere["batch"][0]["target"] = json!({"by": "nowhere"});
+    assert!(serde_json::from_value::<LogRecord>(elsewhere).is_err());
 }

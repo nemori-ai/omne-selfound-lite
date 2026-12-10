@@ -263,13 +263,12 @@ fn a_cited_past_version_whose_record_fails_its_checksum_is_refused_as_maintenanc
     let rig = Rig::new();
     let source = common::mem::applied(rig.write("a.md", "first body", None)).item_id;
     common::mem::applied(rig.write("a.md", "two", None));
-    rig.log
-        .tamper(0, |record| record.checksum = "damaged".to_owned());
+    rig.log.damage(0);
 
-    let claim = engram_kernel::DerivationClaim {
+    let claim = engram_conformance::writes::DerivationClaim {
         kind: "summary".to_owned(),
         processor: "agent-a".to_owned(),
-        sources: vec![engram_kernel::CitationClaim {
+        sources: vec![engram_conformance::writes::CitationClaim {
             item_id: source,
             version: common::mem::version(1),
             range: None,
@@ -293,13 +292,12 @@ fn a_cited_past_version_whose_record_fails_its_checksum_is_refused_as_maintenanc
 fn a_cited_current_version_is_answered_without_the_log() {
     let rig = Rig::new();
     let source = common::mem::applied(rig.write("a.md", "only version", None)).item_id;
-    rig.log
-        .tamper(0, |record| record.checksum = "damaged".to_owned());
+    rig.log.damage(0);
 
-    let claim = engram_kernel::DerivationClaim {
+    let claim = engram_conformance::writes::DerivationClaim {
         kind: "summary".to_owned(),
         processor: "agent-a".to_owned(),
-        sources: vec![engram_kernel::CitationClaim {
+        sources: vec![engram_conformance::writes::CitationClaim {
             item_id: source,
             version: common::mem::version(1),
             range: Some(
