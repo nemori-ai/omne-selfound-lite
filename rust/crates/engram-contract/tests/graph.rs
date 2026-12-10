@@ -292,7 +292,18 @@ fn structural_reads_round_trip() {
         }),
         json!({"outcome": "not_found", "node": {"type": "person", "key": "nobody"}}),
         json!({"outcome": "not_caught_up", "watermark": 4, "requested": 7}),
+        json!({"outcome": "deleted", "item_id": "n1", "kind": "node", "version": 3, "position": 9}),
+        json!({"outcome": "deleted", "item_id": "e1", "kind": "edge", "version": 2, "position": 9}),
     ]);
+    // A tombstone says what it was and which version the deletion left.
+    for missing in ["item_id", "kind", "version", "position"] {
+        let mut broken = json!({"outcome": "deleted", "item_id": "n1", "kind": "node", "version": 3, "position": 9});
+        broken.as_object_mut().unwrap().remove(missing);
+        assert!(
+            refused::<NodeReadResult>(&broken),
+            "a deleted answer without {missing} must be refused"
+        );
+    }
     round_trips::<NodeListRequest>(&[
         json!({"type": "person"}),
         json!({"type": "person", "key_prefix": "a", "limit": 2, "cursor": "ada", "at_least": 3}),

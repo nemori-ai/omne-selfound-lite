@@ -252,10 +252,10 @@ fn strike(projector: &Projector, index: &FakeIndex, log: &MemLog, times: usize) 
     *index.failing.lock().unwrap() = false;
 }
 
-// --- the shape: nine paths, and what is handed in comes back unchanged ----
+// --- the shape: thirteen paths, and what is handed in comes back unchanged ----
 
 #[test]
-fn the_nine_access_paths_come_in_the_contract_order() {
+fn the_thirteen_access_paths_come_in_the_contract_order() {
     let names: Vec<_> = paths(ask(&rig(0), None, Some(CONTENT), None).unwrap())
         .into_iter()
         .map(|path| path.name)
@@ -272,6 +272,10 @@ fn the_nine_access_paths_come_in_the_contract_order() {
             AccessPathName::SemanticSearch,
             AccessPathName::Lineage,
             AccessPathName::MediaRange,
+            AccessPathName::ByKey,
+            AccessPathName::ByType,
+            AccessPathName::Adjacency,
+            AccessPathName::Types,
         ]
     );
 }
@@ -615,6 +619,11 @@ fn every_path_names_the_backend_of_the_plan_that_serves_it() {
             (AccessPathName::SemanticSearch, None),
             (AccessPathName::Lineage, Some("now")),
             (AccessPathName::MediaRange, Some("bytes")),
+            // The reads of structure are served from current state.
+            (AccessPathName::ByKey, Some("now")),
+            (AccessPathName::ByType, Some("now")),
+            (AccessPathName::Adjacency, Some("now")),
+            (AccessPathName::Types, Some("now")),
         ]
     );
     let named =

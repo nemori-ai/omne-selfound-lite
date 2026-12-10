@@ -17,156 +17,22 @@ mod common;
 
 use std::collections::{BTreeMap, BTreeSet};
 
-use common::mem::{Rig, attribution, item_id, path, version, wait};
+use common::graph::{
+    accepted, declaration, display, drawn_from, drop_item, edge, keyed, node, refused, seeded,
+    settle, text_id,
+};
+use common::mem::{Rig, item_id, path, version, wait};
 use engram_contract::{
     CitationState, DerivedEntry, ElementRefList, ErrorCode, ItemHistoryResult,
     ItemHistoryResultKind, ItemId, ItemLineageResult, LineageDirection, SourceEntry,
     SourceEntrySourceKind, SubmitResult, TextReadResult, VersionEntryChange,
 };
 use engram_data::lineage::item_lineage;
-use engram_data::record::{RecordedFieldValue, RecordedSettled};
+use engram_data::record::RecordedFieldValue;
 use engram_data::structure::{self, StructEntry, StructKind};
 use engram_data::{Address, Answer, list_versions, read_text, state};
-use engram_kernel::{Batch, Envelope, Ref, Target};
-use serde_json::{Value, json};
-
-fn envelope(kind: &str, target: Target, payload: Value) -> Envelope {
-    Envelope {
-        kind: kind.to_owned(),
-        target,
-        payload,
-        based_on: None,
-        attribution: attribution("agent-a", "tool:graph_write"),
-    }
-}
-
-fn declaration(name: &str, payload: Value) -> Envelope {
-    envelope(
-        "type_declare",
-        Target::Type {
-            name: name.to_owned(),
-        },
-        payload,
-    )
-}
-
-/// A node write; `minted` is the identifier it takes if it creates the node.
-fn node(node_type: &str, key: &str, fields: Value, minted: &str) -> Envelope {
-    let mut payload = json!({"form": "node"});
-    payload["fields"] = fields;
-    envelope(
-        "node_put",
-        Target::Key {
-            node_type: node_type.to_owned(),
-            key: key.to_owned(),
-            item_id: item_id(minted),
-        },
-        payload,
-    )
-}
-
-fn keyed(node_type: &str, key: &str) -> Ref {
-    Ref::Key {
-        node_type: node_type.to_owned(),
-        key: key.to_owned(),
-    }
-}
-
-fn edge(edge_type: &str, from: Ref, to: Ref, minted: &str) -> Envelope {
-    envelope(
-        "edge_put",
-        Target::Ends {
-            edge_type: edge_type.to_owned(),
-            from,
-            to,
-            item_id: item_id(minted),
-        },
-        json!({"form": "edge", "fields": []}),
-    )
-}
-
-fn drop_item(item: &ItemId) -> Envelope {
-    envelope(
-        "item_delete",
-        Target::Item {
-            item_id: item.clone(),
-        },
-        json!({"form": "delete"}),
-    )
-}
-
-/// The envelope with a claim that it was drawn from one version of an item.
-fn drawn_from(mut envelope: Envelope, source: &ItemId, at: u64) -> Envelope {
-    envelope.payload["derivation"] = json!({
-        "kind": "extraction",
-        "processor": "agent-a",
-        "sources": [{"item_id": source, "version": at, "range": null, "at": null}]
-    });
-    envelope
-}
-
-fn display(value: &str) -> Value {
-    json!([{"name": "display", "type": "text", "value": value}])
-}
-
-fn settle(rig: &Rig, envelopes: Vec<Envelope>) -> Answer {
-    wait(rig.writer.settle(None, &Batch { envelopes }))
-}
-
-/// The identifiers an accepted batch settled on, one per envelope.
-fn accepted(rig: &Rig, envelopes: Vec<Envelope>) -> Vec<(ItemId, u64)> {
-    match settle(rig, envelopes) {
-        Answer::Applied { receipt } => receipt
-            .settled
-            .iter()
-            .map(|settled| match settled {
-                RecordedSettled::Item { item_id, version } => (item_id.clone(), version.get()),
-                RecordedSettled::Type { .. } => panic!("a write settles on an item"),
-            })
-            .collect(),
-        other => panic!("{other:?}"),
-    }
-}
-
-fn refused(rig: &Rig, envelopes: Vec<Envelope>) -> ErrorCode {
-    match settle(rig, envelopes) {
-        Answer::Rejected { violations } => violations[0].code,
-        other => panic!("{other:?}"),
-    }
-}
-
-/// Persons with a required name, components, `owns` from a person to a
-/// component, and `knows` between persons or from a person to a text.
-fn seeded() -> Rig {
-    let rig = Rig::new();
-    let types = [
-        (
-            "person",
-            json!({"form": "type", "kind": "node", "fields": [
-                {"name": "display", "value": "text", "required": true}
-            ]}),
-        ),
-        ("component", json!({"form": "type", "kind": "node"})),
-        (
-            "owns",
-            json!({"form": "type", "kind": "edge", "from": ["person"], "to": ["component"]}),
-        ),
-        (
-            "knows",
-            json!({"form": "type", "kind": "edge", "from": ["person"], "to": ["person", "text"]}),
-        ),
-    ];
-    for (name, payload) in types {
-        assert!(
-            matches!(
-                settle(&rig, vec![declaration(name, payload)]),
-                Answer::Applied { .. }
-            ),
-            "the declaration of `{name}` is applied"
-        );
-    }
-    rig
-}
+use engram_kernel::Ref;
+use serde_json::json;
 
 fn number_of(rig: &Rig, name: &str) -> u64 {
     wait(state::schema(rig.view().as_ref()))
@@ -184,13 +50,6 @@ fn kept(rig: &Rig, item: &ItemId) -> StructEntry {
     wait(structure::entry(rig.view().as_ref(), item))
         .unwrap()
         .unwrap()
-}
-
-fn text_id(rig: &Rig, at: &str, body: &str) -> ItemId {
-    match rig.write(at, body, None) {
-        SubmitResult::Applied { receipt } => receipt.item_id,
-        other => panic!("{other:?}"),
-    }
 }
 
 /// How many keys of each family current state holds.

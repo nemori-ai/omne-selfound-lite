@@ -1049,3 +1049,368 @@ def test_a_call_with_no_element_or_too_many_is_refused_before_anything_is_judged
     receipt = applied(write(client, crowd[:200]))
     assert len(receipt["nodes"]) == 200
     assert (head(client), counts(client)["component"]) == (before + 1, 200)
+
+
+# --- C21: reading structure -------------------------------------------------------
+
+KNOWS = {"kind": "edge", "name": "knows", "from": ["person"], "to": ["person", "text"]}
+
+
+def knows(first: str, second: str) -> dict:
+    return {
+        "type": "knows",
+        "from": {"type": "person", "key": first},
+        "to": {"type": "person", "key": second},
+    }
+
+
+def ring(client: Mcp) -> tuple[dict, dict]:
+    """Ada owns billing, drawn from a note; ada knows bob knows cy knows
+    ada, and cy knows the note. Returns the note's receipt and a map from
+    a short name to the item_id it was given."""
+    source = note(client)
+    seeded(client)
+    applied(define(client, KNOWS))
+    receipt = applied(
+        write(
+            client,
+            [
+                person("ada", "Ada", derived_from=cite(source)),
+                person("bob", "Bob"),
+                person("cy", "Cy"),
+                {"type": "component", "key": "billing"},
+            ],
+            [
+                owns("ada", "billing", derived_from=cite(source)),
+                knows("ada", "bob"),
+                knows("bob", "cy"),
+                knows("cy", "ada"),
+                {
+                    "type": "knows",
+                    "from": {"type": "person", "key": "cy"},
+                    "to": {"id": source["item_id"]},
+                },
+            ],
+        )
+    )
+    names = ["ada", "bob", "cy", "billing", "owns", "ada-bob", "bob-cy", "cy-ada", "cy-note"]
+    ids = {
+        name: entry["item_id"]
+        for name, entry in zip(names, receipt["nodes"] + receipt["edges"], strict=True)
+    }
+    ids["note"] = source["item_id"]
+    return receipt, ids
+
+
+def walk(client: Mcp, start: dict, **more) -> dict:
+    result = client.call("graph_walk", {"from": start, **more})
+    assert result["outcome"] == "served", result
+    return result
+
+
+def test_a_node_and_an_edge_read_back_by_key_identifier_and_version(client):
+    """C21: node_read by type and key, by identifier, and at an earlier
+    version; the item carries its fields and what it was drawn from."""
+    receipt, ids = ring(client)
+    ada = client.call("node_read", {"node": {"type": "person", "key": "ada"}})
+    assert ada == {
+        "outcome": "served",
+        "item": {
+            "item_id": ids["ada"],
+            "kind": "node",
+            "type": "person",
+            "key": "ada",
+            "version": 1,
+            "schema_version": 4,
+            "fields": display("Ada"),
+        },
+        "sources_total": 1,
+        "sources": [
+            {
+                "kind": "extraction",
+                "processor": "agent-a",
+                "item_id": ids["note"],
+                "version": 1,
+                "state": "current",
+                "source_kind": "text",
+                "source_path": "notes/owners.md",
+                "latest_version": 1,
+            }
+        ],
+        "position": receipt["position"],
+    }
+    by_id = client.call("node_read", {"node": {"id": ids["ada"]}})
+    assert by_id == {**ada, "latest_version": 1, "deleted": False}
+
+    edge = client.call("node_read", {"node": {"id": ids["owns"]}})
+    assert edge["item"] == {
+        "item_id": ids["owns"],
+        "kind": "edge",
+        "type": "owns",
+        "from": ids["ada"],
+        "to": ids["billing"],
+        "version": 1,
+        "schema_version": 4,
+        "fields": SINCE,
+    }
+    assert edge["sources_total"] == 1
+
+    # Written again: the first version still reads, and says where the node is now.
+    applied(write(client, [person("ada", "Ada L.")]))
+    first = client.call("node_read", {"node": {"id": ids["ada"]}, "version": 1})
+    assert (first["item"]["fields"], first["sources_total"]) == (display("Ada"), 1)
+    assert (first["latest_version"], first["deleted"]) == (2, False)
+    now = client.call("node_read", {"node": {"type": "person", "key": "ada"}})
+    assert (now["item"]["version"], now["item"]["fields"], now["sources_total"]) == (
+        2,
+        display("Ada L."),
+        0,
+    )
+
+
+def test_a_node_read_names_what_it_cannot_find(client):
+    """C21: an undeclared type is refused with the declared node types;
+    nothing at the address is not found; a deleted item says so."""
+    _, ids = ring(client)
+    for missing in ("persn", "owns", "text"):
+        is_error, payload = client.call_raw("node_read", {"node": {"type": missing, "key": "ada"}})
+        assert is_error and payload["code"] == "type_not_found", payload
+        assert "component, person" in payload["message"]
+    for absent in ({"type": "person", "key": "zed"}, {"id": "no-such-item"}, {"id": ids["note"]}):
+        assert client.call("node_read", {"node": absent}) == {
+            "outcome": "not_found",
+            "node": absent,
+        }
+    is_error, payload = client.call_raw(
+        "node_read", {"node": {"type": "person", "key": "ada"}, "version": 1}
+    )
+    assert is_error and payload["code"] == "invalid_request", payload
+    assert client.call("node_read", {"node": {"id": ids["ada"]}, "version": 9}) == {
+        "outcome": "not_found",
+        "node": {"id": ids["ada"]},
+    }
+
+    gone = applied(client.call("item_delete", {"item_id": ids["owns"]}))
+    assert client.call("node_read", {"node": {"id": ids["owns"]}}) == {
+        "outcome": "deleted",
+        "item_id": ids["owns"],
+        "kind": "edge",
+        "version": 2,
+        "position": gone["position"],
+    }
+    before = client.call("node_read", {"node": {"id": ids["owns"]}, "version": 1})
+    assert (before["outcome"], before["deleted"], before["latest_version"]) == ("served", True, 2)
+
+
+def test_a_listing_pages_through_the_nodes_of_a_type(client):
+    """C21: node_list gives every current node of the type once, in key
+    order, a page at a time, with the type's total; a prefix narrows it."""
+    seeded(client)
+    keys = ["ada", "al", "alba", "bob", "cy", "dee", "eve"]
+    applied(write(client, [person(key, key.title()) for key in reversed(keys)]))
+    applied(write(client, [{"type": "component", "key": "ada-service"}]))
+
+    seen: list[str] = []
+    cursor = None
+    pages = 0
+    while True:
+        request = {"type": "person", "limit": 3} | ({"cursor": cursor} if cursor else {})
+        listed = client.call("node_list", request)
+        assert (listed["outcome"], listed["total"]) == ("served", 7), listed
+        assert len(listed["nodes"]) <= 3
+        seen += [row["key"] for row in listed["nodes"]]
+        pages += 1
+        assert pages <= len(keys), "the pages do not come to an end"
+        assert ("next" in listed) == listed["partial"]
+        if not listed["partial"]:
+            break
+        cursor = listed["next"]
+        assert cursor == seen[-1]
+    assert (seen, pages) == (keys, 3)
+    row = client.call("node_list", {"type": "person", "limit": 1})["nodes"][0]
+    assert set(row) == {"item_id", "key", "version"} and row["version"] == 1
+
+    narrowed = client.call("node_list", {"type": "person", "key_prefix": "al"})
+    assert ([row["key"] for row in narrowed["nodes"]], narrowed["total"], narrowed["partial"]) == (
+        ["al", "alba"],
+        7,
+        False,
+    )
+    # A declared type with no nodes is an empty page; what is no node type is refused.
+    applied(define(client, {"kind": "node", "name": "team"}))
+    empty = client.call("node_list", {"type": "team"})
+    assert (empty["nodes"], empty["total"], empty["partial"]) == ([], 0, False)
+    for missing in ("persn", "owns", "text"):
+        is_error, payload = client.call_raw("node_list", {"type": missing})
+        assert is_error and payload["code"] == "type_not_found", payload
+        assert "component, person, team" in payload["message"]
+    is_error, payload = client.call_raw("node_list", {"type": "person", "limit": 201})
+    assert is_error and payload["code"] == "limit_too_large", payload
+
+
+def followed(result: dict) -> list[tuple[str, int]]:
+    return [(edge["item_id"], edge["depth"]) for edge in result["edges"]]
+
+
+def reached(result: dict) -> list[tuple[str, int]]:
+    return [(item["item_id"], item["depth"]) for item in result["items"]]
+
+
+def test_a_walk_follows_edges_by_depth_direction_and_type(client):
+    """C21: graph_walk takes the steps asked for, the way asked for, along
+    the edge types asked for; each edge and item says its step."""
+    _, ids = ring(client)
+    ada = {"type": "person", "key": "ada"}
+
+    one = walk(client, ada)
+    assert one["start"] == ids["ada"]
+    assert followed(one) == [(ids["owns"], 1), (ids["ada-bob"], 1)]
+    assert one["items"] == [
+        {
+            "item_id": ids["billing"],
+            "type": "component",
+            "key": "billing",
+            "version": 1,
+            "depth": 1,
+        },
+        {"item_id": ids["bob"], "type": "person", "key": "bob", "version": 1, "depth": 1},
+    ]
+    assert one["edges"][0] == {
+        "item_id": ids["owns"],
+        "type": "owns",
+        "from": ids["ada"],
+        "to": ids["billing"],
+        "depth": 1,
+    }
+    assert (one["partial"], "stopped_at" in one) == (False, False)
+    assert walk(client, {"id": ids["ada"]})["edges"] == one["edges"]
+
+    assert followed(walk(client, ada, edge_types=["owns"])) == [(ids["owns"], 1)]
+    assert followed(walk(client, ada, direction="in")) == [(ids["cy-ada"], 1)]
+    assert followed(walk(client, ada, direction="both")) == [
+        (ids["owns"], 1),
+        (ids["ada-bob"], 1),
+        (ids["cy-ada"], 1),
+    ]
+    two = walk(client, ada, edge_types=["knows"], depth=2)
+    assert followed(two) == [(ids["ada-bob"], 1), (ids["bob-cy"], 2)]
+    assert reached(two) == [(ids["bob"], 1), (ids["cy"], 2)]
+
+    # A text is a place to start, and is reached by its path.
+    back = walk(client, {"id": ids["note"]}, direction="in")
+    assert (followed(back), reached(back)) == ([(ids["cy-note"], 1)], [(ids["cy"], 1)])
+
+
+def test_a_walk_stops_on_a_ring_and_at_its_edge_bound(client):
+    """C21: ada knows bob knows cy knows ada. Three steps follow each edge
+    once and reach each item once; a bound on edges stops the walk in the
+    step where it is met and says which step that was."""
+    _, ids = ring(client)
+    ada = {"type": "person", "key": "ada"}
+    around = walk(client, ada, edge_types=["knows"], depth=3)
+    assert sorted(followed(around)) == sorted(
+        [(ids["ada-bob"], 1), (ids["bob-cy"], 2), (ids["cy-ada"], 3), (ids["cy-note"], 3)]
+    )
+    assert reached(around) == [(ids["bob"], 1), (ids["cy"], 2), (ids["note"], 3)]
+    assert around["items"][2] == {
+        "item_id": ids["note"],
+        "type": "text",
+        "path": "notes/owners.md",
+        "version": 1,
+        "depth": 3,
+    }
+    assert around["partial"] is False
+
+    every_way = walk(client, {"type": "person", "key": "bob"}, direction="both", depth=3)
+    assert len(every_way["edges"]) == len({edge["item_id"] for edge in every_way["edges"]}) == 5
+    assert ids["bob"] not in {item["item_id"] for item in every_way["items"]}
+
+    cut = walk(client, ada, direction="both", depth=3, limit=4)
+    assert (cut["partial"], cut["stopped_at"], len(cut["edges"])) == (True, 2, 4)
+    assert [edge["depth"] for edge in cut["edges"]] == [1, 1, 1, 2], "the first step is whole"
+    assert walk(client, ada, direction="both", depth=3, limit=5)["partial"] is False
+
+
+def test_a_walk_names_what_it_cannot_start_from_or_follow(client):
+    """C21: an undeclared edge type and a bound out of range are refused by
+    name; nothing current to start from is not found."""
+    _, ids = ring(client)
+    ada = {"type": "person", "key": "ada"}
+    for missing in ("knws", "person"):
+        is_error, payload = client.call_raw("graph_walk", {"from": ada, "edge_types": [missing]})
+        assert is_error and payload["code"] == "type_not_found", payload
+        assert "knows, owns" in payload["message"]
+    for bounds in ({"depth": 4}, {"limit": 201}):
+        is_error, payload = client.call_raw("graph_walk", {"from": ada, **bounds})
+        assert is_error and payload["code"] == "limit_too_large", payload
+    for absent in ({"type": "person", "key": "zed"}, {"id": "no-such-item"}, {"id": ids["owns"]}):
+        assert client.call("graph_walk", {"from": absent}) == {
+            "outcome": "not_found",
+            "from": absent,
+        }
+
+
+def test_every_structural_read_sees_what_a_receipt_position_names(client):
+    """C21: with the position of the write's receipt, each of the four reads
+    has the structure; asked for a later position, each says it is not
+    caught up rather than answering from what it has."""
+    receipt, _ = ring(client)
+    ada = {"type": "person", "key": "ada"}
+    reads = [
+        ("node_read", {"node": ada}),
+        ("node_list", {"type": "person"}),
+        ("graph_walk", {"from": ada}),
+        ("type_list", {}),
+    ]
+    for tool, arguments in reads:
+        seen = client.call(tool, {**arguments, "at_least": receipt["position"]})
+        assert (seen["outcome"], seen["position"]) == ("served", receipt["position"]), (tool, seen)
+        ahead = client.call(tool, {**arguments, "at_least": receipt["position"] + 3})
+        assert ahead == {
+            "outcome": "not_caught_up",
+            "watermark": receipt["position"],
+            "requested": receipt["position"] + 3,
+        }, tool
+
+
+def test_structural_reads_survive_a_restart_and_stay_in_their_tenant(tmp_path):
+    """C21: the reads answer from folded state: a restarted daemon gives
+    the same answers, and another tenant sees none of it."""
+    build_binary()
+    first = Daemon(tmp_path)
+    try:
+        client = Mcp(first.address)
+        _, ids = ring(client)
+        ada = {"type": "person", "key": "ada"}
+        reads = [
+            ("node_read", {"node": ada}),
+            ("node_read", {"node": {"id": ids["owns"]}}),
+            ("node_list", {"type": "person"}),
+            ("graph_walk", {"from": ada, "direction": "both", "depth": 3}),
+        ]
+        before = [client.call(tool, arguments) for tool, arguments in reads]
+    finally:
+        first.stop()
+    second = Daemon(tmp_path)
+    try:
+        assert [Mcp(second.address).call(tool, arguments) for tool, arguments in reads] == before
+        other = Mcp(second.address, token="token-b")
+        assert other.call("node_read", {"node": {"id": ids["ada"]}})["outcome"] == "not_found"
+        assert other.call("graph_walk", {"from": {"id": ids["ada"]}})["outcome"] == "not_found"
+        is_error, payload = other.call_raw("node_list", {"type": "person"})
+        assert is_error and payload["code"] == "type_not_found", payload
+        reader = Mcp(second.address, token="token-a-read")
+        assert reader.call("node_read", {"node": ada})["outcome"] == "served"
+    finally:
+        second.stop()
+
+
+def test_describe_lists_the_four_structural_access_paths(client):
+    """C21: the four reads of structure are baseline access paths: ready,
+    and served by the backend that holds current state."""
+    paths = {path["name"]: path for path in client.call("describe", {})["access_paths"]}
+    assert list(paths)[-4:] == ["by_key", "by_type", "adjacency", "types"]
+    for name in ("by_key", "by_type", "adjacency", "types"):
+        assert paths[name]["status"] == "ready"
+        assert paths[name]["provider"] == paths["by_path"]["provider"]
+    assert {"node_read", "node_list", "graph_walk"} <= {tool["name"] for tool in client.tools()}

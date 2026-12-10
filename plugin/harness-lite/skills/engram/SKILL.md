@@ -18,6 +18,7 @@ Every tool below is served. A host may load tools on demand: a tool search that 
 - item_move, item_delete: rename; delete (earlier versions stay readable).
 - item_lineage: what an item was derived from and what was derived from it, and whether each source has changed since.
 - type_define, type_list, graph_write: declare a node or edge type and its fields; list the types; then write nodes and edges of them, each pointing back at the items it was drawn from.
+- node_read, node_list, graph_walk: read one node or edge; list the nodes of a type; follow edges from an item for a few steps.
 
 Writing back what you worked out
 - When text comes from other items (a transcript, an OCR pass, a summary, a conclusion), pass derived_from with each source's item_id and version, taken from the read or search result you used.

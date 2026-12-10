@@ -11,18 +11,20 @@ use std::sync::Arc;
 use engram_boundary::{BoundaryError, Principal, Tokens, Verb, authorize};
 use engram_contract::{
     CallerInfo, CallerVerb, DerivedFrom, DescribeRequest, ErrorCode, Field, GraphReceipt,
-    GraphWriteRequest, GraphWriteResult, ItemDeleteRequest, ItemHistoryRequest, ItemId,
-    ItemLineageRequest, ItemListRequest, ItemMoveRequest, MediaPutRequest, MediaRangeRequest,
-    MediaStatRequest, NodeRef, SearchRequest, SearchRequestMatch, SearchRequestMode, ServiceInfo,
-    ServiceLimits, TOOL_SCHEMAS, TextAppendRequest, TextPutRequest, TextReadRequest, ToolSummary,
-    TypeDefineRequest, TypeDefineResult, TypeListRequest, TypeReceipt, Written,
+    GraphWalkRequest, GraphWriteRequest, GraphWriteResult, ItemDeleteRequest, ItemHistoryRequest,
+    ItemId, ItemLineageRequest, ItemListRequest, ItemMoveRequest, MediaPutRequest,
+    MediaRangeRequest, MediaStatRequest, NodeListRequest, NodeReadRequest, NodeRef, SearchRequest,
+    SearchRequestMatch, SearchRequestMode, ServiceInfo, ServiceLimits, TOOL_SCHEMAS,
+    TextAppendRequest, TextPutRequest, TextReadRequest, ToolSummary, TypeDefineRequest,
+    TypeDefineResult, TypeListRequest, TypeReceipt, Written,
 };
 use engram_data::composition::Plan;
 use engram_data::describe::{Wiring, describe};
-use engram_data::graph::{list_types, type_as_it_stands};
+use engram_data::graph::{list_nodes, list_types, read_node, type_as_it_stands};
 use engram_data::lineage::item_lineage;
 use engram_data::ports::UploadLimits;
 use engram_data::record::{RecordedSettled, RecordedType};
+use engram_data::walk::{Walk, walk};
 use engram_data::{
     Address, Answer, KeywordRequest, LiteralQuery, LogStore, Projector, ReadError, Source,
     StateStore, StateView, Writer, list_items, list_versions, read_media_range, read_text_range,
@@ -107,7 +109,7 @@ impl Runtime {
 pub const INSTRUCTIONS: &str = include_str!("../../../../contracts/engram/v1/instructions.md");
 
 /// The agent tools the contract declares, in its order.
-const EXPOSED_TOOLS: [&str; 16] = [
+const EXPOSED_TOOLS: [&str; 19] = [
     "text_write",
     "text_append",
     "text_read",
@@ -123,6 +125,9 @@ const EXPOSED_TOOLS: [&str; 16] = [
     "type_define",
     "type_list",
     "graph_write",
+    "node_read",
+    "node_list",
+    "graph_walk",
     "describe",
 ];
 
@@ -217,7 +222,8 @@ impl EngramMcp {
             "text_write" | "text_append" | "media_write" | "item_move" | "item_delete"
             | "type_define" | "graph_write" => Verb::Write,
             "text_read" | "item_list" | "media_stat" | "media_read" | "search" | "item_history"
-            | "item_lineage" | "type_list" | "describe" => Verb::Read,
+            | "item_lineage" | "type_list" | "node_read" | "node_list" | "graph_walk"
+            | "describe" => Verb::Read,
             other => return Err(unknown_tool(other)),
         };
         authorize(principal, verb)?;
@@ -319,9 +325,8 @@ impl EngramMcp {
                     .await,
                 )
             }
-            "type_list" => {
-                let request: TypeListRequest = parse(arguments)?;
-                answered(list_types(view, request.at_least.as_ref()).await)
+            "type_list" | "node_read" | "node_list" | "graph_walk" => {
+                read_structure(&source, tool, arguments).await
             }
             "item_lineage" => {
                 let request: ItemLineageRequest = parse(arguments)?;
@@ -431,6 +436,59 @@ fn answered<T: serde::Serialize>(result: Result<T, ReadError>) -> Result<Value, 
     result
         .map(|served| to_value(&served))
         .map_err(|error| BoundaryError::Named(error.code, error.message))
+}
+
+/// Answer one read of structure: the types, one node or edge, the nodes of
+/// a type, or a walk along edges.
+async fn read_structure(
+    source: &Source<'_>,
+    tool: &str,
+    arguments: Value,
+) -> Result<Value, BoundaryError> {
+    match tool {
+        "type_list" => {
+            let request: TypeListRequest = parse(arguments)?;
+            answered(list_types(source.view, request.at_least.as_ref()).await)
+        }
+        "node_read" => {
+            let request: NodeReadRequest = parse(arguments)?;
+            answered(
+                read_node(
+                    source,
+                    &request.node,
+                    request.version.as_ref(),
+                    request.at_least.as_ref(),
+                )
+                .await,
+            )
+        }
+        "node_list" => {
+            let request: NodeListRequest = parse(arguments)?;
+            answered(
+                list_nodes(
+                    source.view,
+                    &request.type_,
+                    request.key_prefix.as_ref().map(|prefix| prefix.as_str()),
+                    request.cursor.as_ref().map(|cursor| cursor.as_str()),
+                    request.limit.map(std::num::NonZero::get),
+                    request.at_least.as_ref(),
+                )
+                .await,
+            )
+        }
+        "graph_walk" => {
+            let request: GraphWalkRequest = parse(arguments)?;
+            let asked = Walk {
+                from: &request.from,
+                edge_types: &request.edge_types,
+                direction: request.direction,
+                depth: request.depth.map(std::num::NonZero::get),
+                limit: request.limit.map(std::num::NonZero::get),
+            };
+            answered(walk(source.view, asked, request.at_least.as_ref()).await)
+        }
+        _ => Err(unknown_tool(tool)),
+    }
 }
 
 fn unknown_tool(tool: &str) -> BoundaryError {

@@ -490,7 +490,7 @@
       "additionalProperties": false
     },
     "NodeReadResult": {
-      "description": "The closed outcome set of a structural read. latest_version and deleted accompany served when the read was addressed by identifier. sources_total counts the citations of the served version and sources carries the first of them; item_lineage pages through the rest.",
+      "description": "The closed outcome set of a structural read. latest_version and deleted accompany served when the read was addressed by identifier. sources_total counts the citations of the served version and sources carries the first of them; item_lineage pages through the rest. deleted answers a read by identifier that lands on a tombstone: version is the version the deletion left, and the versions before it still read by identifier and version.",
       "oneOf": [
         {
           "type": "object",
@@ -527,6 +527,18 @@
           },
           "required": ["outcome", "watermark", "requested"],
           "additionalProperties": false
+        },
+        {
+          "type": "object",
+          "properties": {
+            "outcome": { "const": "deleted" },
+            "item_id": { "$ref": "common.schema.json#/$defs/ItemId" },
+            "kind": { "$ref": "#/$defs/GraphItemKind" },
+            "version": { "$ref": "common.schema.json#/$defs/Version" },
+            "position": { "$ref": "common.schema.json#/$defs/Position" }
+          },
+          "required": ["outcome", "item_id", "kind", "version", "position"],
+          "additionalProperties": false
         }
       ]
     },
@@ -555,7 +567,7 @@
       "additionalProperties": false
     },
     "NodeListResult": {
-      "description": "A bounded list of nodes. total and partial are always present; next appears exactly when partial is true.",
+      "description": "A bounded list of nodes in key order. total counts every current node of the type, whatever prefix the page was filtered by. total and partial are always present; next appears exactly when partial is true.",
       "oneOf": [
         {
           "type": "object",

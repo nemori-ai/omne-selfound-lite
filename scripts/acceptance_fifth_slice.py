@@ -64,6 +64,10 @@ ACCESS_PATHS = [
     "semantic_search",
     "lineage",
     "media_range",
+    "by_key",
+    "by_type",
+    "adjacency",
+    "types",
 ]
 COMMAND_SECONDS = 120
 # `engramd token` and a refused start answer at once; a process still running
@@ -368,7 +372,7 @@ def face_criteria(root: pathlib.Path) -> None:
             violation = appended["violations"][0]
             held = (
                 listed == TOOLS
-                and len(listed) == 16
+                and len(listed) == 19
                 and listed[-1] == "describe"
                 and generated.returncode == 0
                 and violation["code"] == "not_found"
@@ -647,7 +651,7 @@ def host_criterion(checkout: pathlib.Path) -> None:
             before == "none"
             and after == "ready"
             and host_names == face_names
-            and len(host_names) == 16
+            and len(host_names) == 19
             and authorized
             and not leaked
         )

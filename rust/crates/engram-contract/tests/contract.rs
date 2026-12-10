@@ -211,6 +211,9 @@ fn every_tool_carries_a_fully_inlined_schema() {
             "type_define",
             "type_list",
             "graph_write",
+            "node_read",
+            "node_list",
+            "graph_walk",
             "describe"
         ]
     );
@@ -553,6 +556,31 @@ fn describe_results_round_trip() {
         .remove("content");
     let parsed: DescribeResult = serde_json::from_value(without_content.clone()).unwrap();
     assert_eq!(serde_json::to_value(parsed).unwrap(), without_content);
+
+    // The thirteen names an access path may have, and no other.
+    for name in [
+        "by_path",
+        "by_version",
+        "history",
+        "by_prefix",
+        "literal_search",
+        "keyword_search",
+        "semantic_search",
+        "lineage",
+        "media_range",
+        "by_key",
+        "by_type",
+        "adjacency",
+        "types",
+    ] {
+        let mut named = served.clone();
+        named["access_paths"][0]["name"] = json!(name);
+        let parsed: DescribeResult = serde_json::from_value(named.clone()).unwrap();
+        assert_eq!(serde_json::to_value(parsed).unwrap(), named, "{name}");
+    }
+    let mut unnamed = served.clone();
+    unnamed["access_paths"][0]["name"] = json!("by_guess");
+    assert!(serde_json::from_value::<DescribeResult>(unnamed).is_err());
 
     let mut unknown = served;
     unknown["access_paths"][0]["status"] = json!("half");

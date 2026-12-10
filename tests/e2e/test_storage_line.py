@@ -215,6 +215,11 @@ def test_describe_names_the_backends_this_run_is_assembled_from(tmp_path):
         "semantic_search": None,
         "lineage": state,
         "media_range": "files",
+        # The reads of structure answer from current state.
+        "by_key": state,
+        "by_type": state,
+        "adjacency": state,
+        "types": state,
     }
     # The backend named for the log is where the log is.
     holds_log = {"file": tmp_path / "tenant-a" / "log.jsonl", "sqlite": tmp_path / "engram.db"}

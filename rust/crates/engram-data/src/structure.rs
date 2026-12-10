@@ -14,7 +14,7 @@ use engram_contract::{ItemId, Position, Version};
 use engram_kernel::{FieldValue, ItemValue, ItemView};
 use serde::{Deserialize, Serialize};
 
-use crate::keys::{self, DEFAULT_DOMAIN};
+use crate::keys::{self, DEFAULT_DOMAIN, Way};
 use crate::ports::{Direction, StateError, StateView};
 use crate::record::{LogRecord, RecordedDerivation, RecordedEffect, RecordedFieldValue};
 use crate::state::{self, Change};
@@ -129,6 +129,67 @@ pub async fn node_at(
         Some(bytes) => stored_id("node key", bytes).map(Some),
         None => Ok(None),
     }
+}
+
+/// One page of a type's current nodes in key order: the keys that start
+/// with `prefix`, after the key `after`, at most `limit` of them.
+pub async fn node_page(
+    view: &dyn StateView,
+    type_number: u64,
+    prefix: &str,
+    after: Option<&str>,
+    limit: usize,
+) -> Result<Vec<(String, ItemId)>, StateError> {
+    view.scan(
+        &keys::node_keys(DEFAULT_DOMAIN, type_number, prefix, after),
+        Direction::Ascending,
+        limit,
+    )
+    .await?
+    .into_iter()
+    .map(|(key, value)| {
+        let node_key = keys::node_key_of(DEFAULT_DOMAIN, type_number, &key)
+            .ok_or_else(|| StateError::Corrupt("a node key does not parse".to_owned()))?;
+        Ok((node_key, stored_id("node key", value)?))
+    })
+    .collect()
+}
+
+/// One edge as it stands at an item.
+#[derive(Clone, Debug)]
+pub struct Adjacent {
+    pub type_number: u64,
+    /// The item at the edge's other end.
+    pub peer: ItemId,
+    pub edge: ItemId,
+}
+
+/// The first `limit` edges that stand at an item one way, of one type when
+/// given, in the order of their type and of the item at their other end.
+pub async fn edges_at(
+    view: &dyn StateView,
+    item: &ItemId,
+    way: Way,
+    type_number: Option<u64>,
+    limit: usize,
+) -> Result<Vec<Adjacent>, StateError> {
+    view.scan(
+        &keys::adjacent_at(item, way, type_number),
+        Direction::Ascending,
+        limit,
+    )
+    .await?
+    .into_iter()
+    .map(|(entry, _)| {
+        let (type_number, peer, edge) = keys::adjacent_parts(item, way, &entry)
+            .ok_or_else(|| StateError::Corrupt("an adjacency key does not parse".to_owned()))?;
+        Ok(Adjacent {
+            type_number,
+            peer,
+            edge,
+        })
+    })
+    .collect()
 }
 
 /// The current edge of a type between two items.

@@ -152,6 +152,24 @@ pub fn node_key(domain: &str, type_number: u64, node_key: &str) -> Vec<u8> {
     )
 }
 
+/// The node keys of a type that start with `prefix`, after the key `after`
+/// when given. A key holds no zero byte, so byte order is key order.
+pub fn node_keys(domain: &str, type_number: u64, prefix: &str, after: Option<&str>) -> KeyRange {
+    let mut range = starting_with(node_key(domain, type_number, prefix));
+    if let Some(after) = after {
+        // A cursor before the prefix does not widen the range.
+        range.start = range
+            .start
+            .max(just_after(node_key(domain, type_number, after)));
+    }
+    range
+}
+
+/// The key of a node, from the entry that leads to it under its type.
+pub fn node_key_of(domain: &str, type_number: u64, entry: &[u8]) -> Option<String> {
+    text(entry.strip_prefix(node_key(domain, type_number, "").as_slice())?)
+}
+
 /// The edge of a declared type from one item to another.
 pub fn ends(domain: &str, type_number: u64, from: &ItemId, to: &ItemId) -> Vec<u8> {
     key(
@@ -188,6 +206,34 @@ pub fn adjacent(
 /// Every edge that stands at an item, in either direction.
 pub fn adjacency(item: &ItemId) -> KeyRange {
     starting_with(key(ADJACENT, &[item.as_bytes(), b""]))
+}
+
+/// The edges that stand at an item one way: all of them, or those of one
+/// type.
+pub fn adjacent_at(item: &ItemId, way: Way, type_number: Option<u64>) -> KeyRange {
+    let way = [way.byte()];
+    starting_with(match type_number {
+        Some(number) => key(
+            ADJACENT,
+            &[item.as_bytes(), &way, &number.to_be_bytes(), b""],
+        ),
+        None => key(ADJACENT, &[item.as_bytes(), &way, b""]),
+    })
+}
+
+/// What an adjacency entry at `item` one way says: the number of the
+/// edge's type, the item at its other end, and the edge.
+pub fn adjacent_parts(item: &ItemId, way: Way, entry: &[u8]) -> Option<(u64, ItemId, ItemId)> {
+    let rest =
+        entry.strip_prefix(key(ADJACENT, &[item.as_bytes(), &[way.byte()], b""]).as_slice())?;
+    let (number, rest) = rest.split_first_chunk::<8>()?;
+    let mut parts = rest.strip_prefix(&[SEP])?.split(|byte| *byte == SEP);
+    let peer = ItemId::try_from(text(parts.next()?)?).ok()?;
+    let edge = ItemId::try_from(text(parts.next()?)?).ok()?;
+    parts
+        .next()
+        .is_none()
+        .then_some((u64::from_be_bytes(*number), peer, edge))
 }
 
 /// The identifier of the edge an adjacency key names: its last part. Item

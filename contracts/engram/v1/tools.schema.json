@@ -108,6 +108,27 @@
       }
     },
     {
+      "name": "node_read",
+      "description": "Read one node or edge. Name a node by {type, key}, or a node or an edge by {id}. The reply carries the item: its item_id, kind (node or edge), type, a node's key or an edge's two ends (from and to, as item_ids), its version, and its fields as {name, type, value}. sources_total counts what it was drawn from and sources carries the first five citations, each with its state (current, stale or source_deleted) and where the source is now; item_lineage lists the rest. Pass version with {id} to read an earlier version; latest_version and deleted then say where the item stands now. A type that is not declared is refused with type_not_found and the declared node types. Nothing current at the address is not_found; an {id} whose item was deleted answers deleted with the version the deletion left. A text or a media item is not a node: read it with text_read or media_stat.",
+      "input_schema": {
+        "$ref": "graph.schema.json#/$defs/NodeReadRequest"
+      }
+    },
+    {
+      "name": "node_list",
+      "description": "List the current nodes of one declared node type in key order. key_prefix keeps only the keys that start with it. Each row carries the node's item_id, key and version; read a row with node_read. total counts every current node of the type, with or without a prefix. The reply always carries total and partial; when partial is true, next is the cursor to pass for the following page. A limit above 200 is refused with limit_too_large rather than truncated. A type that is not a declared node type is refused with type_not_found and the declared node types; a declared type with no nodes answers an empty page. Text and media items are listed with item_list.",
+      "input_schema": {
+        "$ref": "graph.schema.json#/$defs/NodeListRequest"
+      }
+    },
+    {
+      "name": "graph_walk",
+      "description": "Follow edges from one item, step by step. from names the starting item: a node by {type, key}, or a node, a text or a media item by {id}. direction says which edges to follow at each item: out (the default) for edges leaving it, in for edges arriving at it, both for either. edge_types keeps only edges of the named types. depth is how many steps to take (default 1, at most 3) and limit how many edges to return (default 50, at most 200); more of either is refused with limit_too_large. The reply lists the edges followed (item_id, type, from, to) and the items reached (item_id, type, a node's key or a text's path, version), each with depth: the step it was reached at, 1 for the starting item's own edges. An item is reached once, so a walk stops even where edges form a ring. When the limit stops the walk, partial is true and stopped_at names the step it stopped in; every step before it is complete. An edge type that is not declared is refused with type_not_found and the declared edge types. Read what a walk reached with node_read or text_read.",
+      "input_schema": {
+        "$ref": "graph.schema.json#/$defs/GraphWalkRequest"
+      }
+    },
+    {
       "name": "describe",
       "description": "Start here: what this store offers you now, with every tool on this face, the limits in force and whether each way of reading works. The reply names the service, you (tenant, subject and the verbs your token grants), the position it reflects, each tool with the first sentence of its description, the limits (text body, media and range bytes, citations per item, page sizes) and the nine access paths with a status each: ready answers and reflects every committed write; stale answers but may miss writes after its watermark; degraded refuses until repaired; unsupported has no provider installed and is refused with unsupported. If a tool listed here is not loaded in your session yet, search your tools for its bare name. It needs only the read verb and carries nothing that was stored.",
       "input_schema": {

@@ -453,6 +453,29 @@ async fn cited(
     found.ok_or_else(|| unreachable_citation(citation))
 }
 
+/// How many sources a value's provenance cites, and the first `most` of
+/// them as `sources` rows.
+pub(crate) async fn first_sources(
+    view: &dyn StateView,
+    derivations: &[RecordedDerivation],
+    most: usize,
+) -> Result<(u64, Vec<SourceEntry>), ReadError> {
+    let total: usize = derivations
+        .iter()
+        .map(|record| record.citations.len())
+        .sum();
+    let mut first = Vec::new();
+    'records: for record in derivations {
+        for citation in &record.citations {
+            if first.len() == most {
+                break 'records;
+            }
+            first.push(source_entry(view, record, citation).await?);
+        }
+    }
+    Ok((offset::wire(total), first))
+}
+
 /// The state of a stored citation.
 pub(crate) async fn state_of(
     view: &dyn StateView,

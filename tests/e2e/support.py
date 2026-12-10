@@ -38,6 +38,9 @@ TOOLS = [
     "type_define",
     "type_list",
     "graph_write",
+    "node_read",
+    "node_list",
+    "graph_walk",
     "describe",
 ]
 

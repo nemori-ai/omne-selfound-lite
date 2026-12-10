@@ -16,6 +16,7 @@
     reason = "each test binary uses a different part of this shared module, so an expectation would fail in some"
 )]
 
+pub(crate) mod graph;
 pub(crate) mod lineage;
 pub(crate) mod mem;
 pub(crate) mod picture;

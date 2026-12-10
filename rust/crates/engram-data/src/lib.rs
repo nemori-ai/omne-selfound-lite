@@ -24,6 +24,7 @@ pub mod seal;
 pub mod search;
 pub mod state;
 pub mod structure;
+pub mod walk;
 pub mod writer;
 
 pub use commit::{Answer, IdSource, UuidIds};
