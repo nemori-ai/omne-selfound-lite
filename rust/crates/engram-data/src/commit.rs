@@ -56,6 +56,9 @@ pub(crate) struct Deciding<'a> {
     /// The content role, when the composition has one.
     pub content: Option<&'a dyn ContentStore>,
     pub model: &'a ActiveModel,
+    /// Whether the batch changes the definition of the model's domain: the
+    /// only kind of batch that writes the domain's covenant and changesets.
+    pub governing: bool,
 }
 
 /// One batch to settle: who asks for it, under which operation id.
@@ -210,7 +213,7 @@ impl Deciding<'_> {
         // What the batch names is judged before anything is said about it:
         // an earlier answer under its operation id, the bytes it registers,
         // the kernel's refusal. The effects are judged again once known.
-        if let Err(refusal) = authorize::targets(state, &self.model.domain, caller, batch).await {
+        if let Err(refusal) = authorize::targets(state, self.judged(), caller, batch).await {
             return Settled::Decided(refusal);
         }
         let request = match self
@@ -315,10 +318,9 @@ impl Deciding<'_> {
         settled: &[RecordedSettled],
     ) -> Result<(), Answer> {
         let unchanged = unchanged_items(settled, effects);
-        let domain = &self.model.domain;
         authorize::allowed(
             state,
-            domain,
+            self.judged(),
             asked.caller,
             asked.batch,
             effects,
@@ -361,6 +363,14 @@ impl Deciding<'_> {
             })));
         }
         Ok(request)
+    }
+
+    /// Where the batch is judged.
+    fn judged(&self) -> authorize::Judged<'_> {
+        authorize::Judged {
+            domain: &self.model.domain,
+            governing: self.governing,
+        }
     }
 
     /// The schema version a batch is judged against: the system domain's

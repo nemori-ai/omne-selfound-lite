@@ -91,7 +91,9 @@
         "base_too_old",
         "text_not_found",
         "text_ambiguous",
-        "domain_not_found"
+        "domain_not_found",
+        "stale",
+        "changeset_closed"
       ]
     },
     "Origin": {

@@ -1,0 +1,291 @@
+//! `model_read` and `model_change`: a domain's definition as it stands, and
+//! changing it through changesets. What a changeset may do in which state
+//! is the data plane's; this face parses the request and words the answer.
+
+use engram_boundary::{BoundaryError, Principal};
+use engram_contract::{
+    ChangesetDraft, ChangesetStatus, ErrorCode, ModelChangeRequest, ModelChangeRequestAction,
+    ModelChangeResult, ModelChangeResultOutcome, ModelReadRequest, ModelReadResult,
+    ModelReadResultOutcome, TypeListResult,
+};
+use engram_data::Source;
+use engram_data::graph::list_types;
+use engram_data::model::{
+    self, Apply, Changed, Changeset, Draft, Governing, LIFETIME_SECONDS, Status,
+};
+use engram_data::read::ReadError;
+use serde_json::Value;
+
+use crate::access::caller;
+use crate::{TenantRuntime, attribution, parse, to_value};
+
+fn unreadable(error: &impl std::fmt::Debug) -> BoundaryError {
+    BoundaryError::Named(
+        ErrorCode::Maintenance,
+        format!("the domain's definition cannot be read: {error:?}"),
+    )
+}
+
+fn invalid(message: impl Into<String>) -> BoundaryError {
+    BoundaryError::InvalidRequest(message.into())
+}
+
+fn status(status: Status) -> ChangesetStatus {
+    match status {
+        Status::Open => ChangesetStatus::Open,
+        Status::Committed => ChangesetStatus::Committed,
+        Status::Abandoned => ChangesetStatus::Abandoned,
+    }
+}
+
+/// A changeset's draft in the shape `model_read` gives it.
+fn drafted(changeset: Changeset) -> Result<ChangesetDraft, BoundaryError> {
+    let types = changeset
+        .draft
+        .types
+        .into_iter()
+        .map(serde_json::from_value)
+        .collect::<Result<_, _>>()
+        .map_err(|error| unreadable(&error))?;
+    let constraints = changeset
+        .draft
+        .constraints
+        .into_iter()
+        .map(|constraint| match constraint {
+            Value::Object(constraint) => Ok(constraint),
+            other => Err(unreadable(&other)),
+        })
+        .collect::<Result<_, _>>()?;
+    Ok(ChangesetDraft {
+        changeset: changeset.id,
+        status: status(changeset.status),
+        base_schema: changeset.base.schema,
+        base_covenant: changeset.base.covenant,
+        types,
+        constraints,
+        policy: changeset.draft.policy,
+        expires_at: format!("unix:{}", changeset.expires_at),
+    })
+}
+
+/// `model_read`: the definition of the read's domain as it stands, or one
+/// changeset's draft and status.
+pub(crate) async fn read(source: &Source<'_>, arguments: Value) -> Result<Value, BoundaryError> {
+    let request: ModelReadRequest = parse(arguments)?;
+    let domain = source.scope.domain();
+    let served = list_types(source.view, source.scope, request.at_least.as_ref())
+        .await
+        .map_err(|error: ReadError| BoundaryError::Named(error.code, error.message))?;
+    let (types, schema_version, position) = match served {
+        TypeListResult::Served {
+            types,
+            schema_version,
+            position,
+        } => (types, schema_version, position),
+        TypeListResult::NotCaughtUp {
+            requested,
+            watermark,
+        } => {
+            return Err(BoundaryError::Named(
+                ErrorCode::NotCaughtUp,
+                format!(
+                    "the state stands at {} and the read asked for {}",
+                    watermark.0, requested.0
+                ),
+            ));
+        }
+    };
+    let mut result = ModelReadResult {
+        outcome: ModelReadResultOutcome::Served,
+        domain: engram_contract::Domain::try_from(domain).map_err(|error| unreadable(&error))?,
+        position,
+        schema_version: None,
+        covenant_version: None,
+        types: Vec::new(),
+        constraints: Vec::new(),
+        policy: serde_json::Map::new(),
+        changeset: None,
+    };
+    if let Some(id) = request.changeset {
+        match model::changeset(source.view, domain, &id)
+            .await
+            .map_err(|error| unreadable(&error))?
+        {
+            Some(changeset) => result.changeset = Some(drafted(changeset)?),
+            None => result.outcome = ModelReadResultOutcome::NotFound,
+        }
+        return Ok(to_value(&result));
+    }
+    let covenant = model::covenant(source.view, domain)
+        .await
+        .map_err(|error| unreadable(&error))?;
+    result.schema_version = Some(schema_version);
+    result.types = types;
+    if let Some(covenant) = covenant {
+        result.covenant_version = Some(covenant.version);
+        result.policy = covenant.policy;
+        result.constraints = covenant
+            .constraints
+            .into_iter()
+            .filter_map(|constraint| match constraint {
+                Value::Object(constraint) => Some(constraint),
+                _ => None,
+            })
+            .collect();
+    } else {
+        result.covenant_version = Some(0);
+    }
+    Ok(to_value(&result))
+}
+
+/// Whether a facet the request names says anything: `null`, `{}` and `[]`
+/// say nothing.
+fn says_something(value: Option<&Value>) -> bool {
+    match value {
+        None | Some(Value::Null) => false,
+        Some(Value::Object(map)) => !map.is_empty(),
+        Some(Value::Array(items)) => !items.is_empty(),
+        Some(_) => true,
+    }
+}
+
+fn now() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |elapsed| elapsed.as_secs())
+}
+
+/// `model_change` in the domain `domain`: propose a draft, activate or
+/// abandon a changeset.
+pub(crate) async fn change(
+    runtime: &TenantRuntime,
+    principal: &Principal,
+    domain: &str,
+    arguments: Value,
+) -> Result<Value, BoundaryError> {
+    let request: ModelChangeRequest = parse(arguments)?;
+    for (facet, value) in [
+        ("query", request.query.as_ref()),
+        ("ownership", request.ownership.as_ref()),
+        ("lifecycle", request.lifecycle.as_ref()),
+    ] {
+        if says_something(value) {
+            return Err(BoundaryError::Named(
+                ErrorCode::Unsupported,
+                format!(
+                    "`{facet}` cannot be declared here: this deployment does not keep that facet \
+                     of a covenant"
+                ),
+            ));
+        }
+    }
+    let caller = caller(principal);
+    let governing = Governing {
+        tenant: &principal.tenant,
+        writer: &runtime.writer,
+        states: runtime.states.as_ref(),
+        log: runtime.log.as_ref(),
+        domain,
+        caller: &caller,
+        attribution: attribution(&principal.subject, "model_change"),
+        now: now(),
+    };
+    let id = request.changeset.as_ref().map(|id| id.as_str());
+    let action = request.action.unwrap_or(ModelChangeRequestAction::Propose);
+    let changed = if action == ModelChangeRequestAction::Propose {
+        let draft = Draft {
+            types: request.types.iter().map(to_value).collect(),
+            constraints: request.constraints.into_iter().map(Value::Object).collect(),
+            policy: request.policy,
+        };
+        let lifetime = request
+            .lifetime_seconds
+            .map_or(LIFETIME_SECONDS, std::num::NonZeroU64::get);
+        let apply = if request.apply.is_some() {
+            Apply::IfRelaxing
+        } else {
+            Apply::OnActivation
+        };
+        governing.propose(id, draft, lifetime, apply).await
+    } else {
+        if !(request.types.is_empty()
+            && request.constraints.is_empty()
+            && request.policy.is_empty()
+            && request.apply.is_none()
+            && request.lifetime_seconds.is_none())
+        {
+            return Err(invalid(
+                "activate and abandon take only a changeset; a draft is given with propose",
+            ));
+        }
+        let id = id.ok_or_else(|| invalid("activate and abandon name the changeset"))?;
+        if action == ModelChangeRequestAction::Activate {
+            governing.activate(id).await
+        } else {
+            governing.abandon(id).await
+        }
+    };
+    let changed = changed.map_err(|refused| BoundaryError::Named(refused.code, refused.message))?;
+    Ok(to_value(&result_of(changed)))
+}
+
+/// A change's answer in the shape `model_change` gives.
+fn result_of(changed: Changed) -> ModelChangeResult {
+    let result = |outcome, changeset, position, state| ModelChangeResult {
+        outcome,
+        changeset,
+        status: state,
+        position,
+        schema_version: None,
+        covenant_version: None,
+        violations: Vec::new(),
+    };
+    match changed {
+        Changed::Proposed {
+            changeset,
+            position,
+        } => result(
+            ModelChangeResultOutcome::Proposed,
+            changeset,
+            position,
+            ChangesetStatus::Open,
+        ),
+        Changed::Activated {
+            changeset,
+            position,
+            schema_version,
+            covenant_version,
+        } => ModelChangeResult {
+            schema_version: Some(schema_version),
+            covenant_version: Some(covenant_version),
+            ..result(
+                ModelChangeResultOutcome::Activated,
+                changeset,
+                position,
+                ChangesetStatus::Committed,
+            )
+        },
+        Changed::Abandoned {
+            changeset,
+            position,
+        } => result(
+            ModelChangeResultOutcome::Abandoned,
+            changeset,
+            position,
+            ChangesetStatus::Abandoned,
+        ),
+        Changed::Rejected {
+            changeset,
+            position,
+            violations,
+        } => ModelChangeResult {
+            violations,
+            ..result(
+                ModelChangeResultOutcome::Rejected,
+                changeset,
+                position,
+                ChangesetStatus::Open,
+            )
+        },
+    }
+}

@@ -16,6 +16,7 @@ pub mod graph;
 pub mod keys;
 pub mod lineage;
 pub mod locate;
+pub mod model;
 pub mod offset;
 pub mod overlay;
 pub mod passage;

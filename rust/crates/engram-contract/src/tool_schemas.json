@@ -2199,6 +2199,169 @@
         "type": "object"
       },
       "name": "domain_create"
+    },
+    {
+      "description": "Read a domain's definition as it stands: its types, constraints and policy, with the schema and covenant versions; or, with changeset, that changeset's draft and status. Needs read in that domain.",
+      "input_schema": {
+        "additionalProperties": false,
+        "description": "A domain's definition as it stands: its types, constraints and policy, and the versions they are at; with changeset, that changeset's draft and status instead.",
+        "properties": {
+          "at_least": {
+            "description": "Log position. 0 is the empty log; every accepted write appends one record.",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "changeset": {
+            "minLength": 1,
+            "type": "string"
+          },
+          "domain": {
+            "description": "A domain of the tenant: its own paths, types and rules. A request without one is in the default domain, named default. A name is lowercase letters, digits and hyphens, and starts with a letter or a digit.",
+            "maxLength": 63,
+            "minLength": 1,
+            "type": "string"
+          }
+        },
+        "type": "object"
+      },
+      "name": "model_read"
+    },
+    {
+      "description": "Change a domain's definition through a changeset: propose a draft of types, constraints and policy, then activate it, or abandon it. Activation applies the whole draft at once, and only while the definition it was based on still stands; otherwise stale. With apply if_relaxing a draft that only relaxes is activated at once. Needs define in that domain.",
+      "input_schema": {
+        "additionalProperties": false,
+        "description": "Change a domain's definition through a changeset. propose opens one with a draft, or replaces the draft of an open one named by changeset; activate makes an open changeset's draft the definition when the definition it was based on still stands, else stale; abandon closes it. apply if_relaxing activates a new draft at once when it only relaxes; a draft that does not stays open. A changeset not touched before its lifetime ends is abandoned at the next touch. query, ownership and lifecycle are not declarable here.",
+        "properties": {
+          "action": {
+            "enum": [
+              "propose",
+              "activate",
+              "abandon"
+            ],
+            "type": "string"
+          },
+          "apply": {
+            "enum": [
+              "if_relaxing"
+            ],
+            "type": "string"
+          },
+          "changeset": {
+            "minLength": 1,
+            "type": "string"
+          },
+          "constraints": {
+            "items": {
+              "type": "object"
+            },
+            "type": "array"
+          },
+          "domain": {
+            "description": "A domain of the tenant: its own paths, types and rules. A request without one is in the default domain, named default. A name is lowercase letters, digits and hyphens, and starts with a letter or a digit.",
+            "maxLength": 63,
+            "minLength": 1,
+            "type": "string"
+          },
+          "lifecycle": {},
+          "lifetime_seconds": {
+            "minimum": 1,
+            "type": "integer"
+          },
+          "ownership": {},
+          "policy": {
+            "type": "object"
+          },
+          "query": {},
+          "types": {
+            "items": {
+              "additionalProperties": false,
+              "description": "One type as a draft would have it: the same shape type_define takes. A type the draft does not name keeps what it has.",
+              "properties": {
+                "fields": {
+                  "items": {
+                    "additionalProperties": false,
+                    "description": "One field of a type: its name, its value type and whether every node or edge of the type must carry it. An absent required means optional.",
+                    "properties": {
+                      "name": {
+                        "description": "The name of a declared field of a type.",
+                        "maxLength": 128,
+                        "minLength": 1,
+                        "type": "string"
+                      },
+                      "required": {
+                        "type": "boolean"
+                      },
+                      "value": {
+                        "description": "The value type of a declared field. time is an RFC 3339 timestamp.",
+                        "enum": [
+                          "text",
+                          "integer",
+                          "number",
+                          "boolean",
+                          "time"
+                        ],
+                        "type": "string"
+                      }
+                    },
+                    "required": [
+                      "name",
+                      "value"
+                    ],
+                    "type": "object"
+                  },
+                  "maxItems": 64,
+                  "type": "array"
+                },
+                "from": {
+                  "items": {
+                    "description": "The name of a node type or an edge type in this space. `text` and `media` are the two built-in node types and cannot be declared.",
+                    "maxLength": 128,
+                    "minLength": 1,
+                    "type": "string"
+                  },
+                  "maxItems": 64,
+                  "minItems": 1,
+                  "type": "array"
+                },
+                "kind": {
+                  "description": "Whether a declared type is a node type or an edge type.",
+                  "enum": [
+                    "node",
+                    "edge"
+                  ],
+                  "type": "string"
+                },
+                "name": {
+                  "description": "The name of a node type or an edge type in this space. `text` and `media` are the two built-in node types and cannot be declared.",
+                  "maxLength": 128,
+                  "minLength": 1,
+                  "type": "string"
+                },
+                "to": {
+                  "items": {
+                    "description": "The name of a node type or an edge type in this space. `text` and `media` are the two built-in node types and cannot be declared.",
+                    "maxLength": 128,
+                    "minLength": 1,
+                    "type": "string"
+                  },
+                  "maxItems": 64,
+                  "minItems": 1,
+                  "type": "array"
+                }
+              },
+              "required": [
+                "kind",
+                "name"
+              ],
+              "type": "object"
+            },
+            "maxItems": 256,
+            "type": "array"
+          }
+        },
+        "type": "object"
+      },
+      "name": "model_change"
     }
   ]
 }

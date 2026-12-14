@@ -48,6 +48,7 @@ use tokio::time::{Duration, Instant, sleep, timeout};
 
 mod access;
 mod domains;
+mod model;
 
 /// One tenant's services. A writer is tenant-scoped by construction.
 pub struct TenantRuntime {
@@ -119,7 +120,7 @@ impl Runtime {
 pub const INSTRUCTIONS: &str = include_str!("../../../../contracts/engram/v1/instructions.md");
 
 /// The agent tools the contract declares, in its order.
-const EXPOSED_TOOLS: [&str; 25] = [
+const EXPOSED_TOOLS: [&str; 27] = [
     "text_write",
     "text_append",
     "text_read",
@@ -145,6 +146,8 @@ const EXPOSED_TOOLS: [&str; 25] = [
     "access_grant",
     "access_list",
     "domain_create",
+    "model_read",
+    "model_change",
 ];
 
 #[derive(Debug)]
@@ -331,6 +334,7 @@ impl EngramMcp {
         let domain = domain.as_str();
         match tool {
             "type_define" => declare_type(&runtime, principal, domain, arguments).await,
+            "model_change" => model::change(&runtime, principal, domain, arguments).await,
             "graph_write" => write_graph(&runtime, principal, domain, arguments).await,
             "text_edit" => edit_text(&runtime, principal, domain, arguments).await,
             "changes" => feed(&runtime, principal, domain, arguments).await,
@@ -424,7 +428,7 @@ impl EngramMcp {
                     .await,
                 )
             }
-            "type_list" | "node_read" | "node_list" | "graph_walk" => {
+            "type_list" | "node_read" | "node_list" | "graph_walk" | "model_read" => {
                 read_structure(&source, tool, arguments).await
             }
             "item_locate" => locate_range(&source, parse(arguments)?).await,
@@ -603,6 +607,7 @@ async fn read_structure(
     arguments: Value,
 ) -> Result<Value, BoundaryError> {
     match tool {
+        "model_read" => model::read(source, arguments).await,
         "type_list" => {
             let request: TypeListRequest = parse(arguments)?;
             answered(list_types(source.view, source.scope, request.at_least.as_ref()).await)

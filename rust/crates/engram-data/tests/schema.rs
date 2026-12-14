@@ -76,9 +76,12 @@ fn declared_types_are_read_back_as_the_schema_they_left() {
         (schema.version, schema.next_type, schema.next_field),
         (3, 6, 3)
     );
+    // Every domain's covenant and changeset types come first; they are not
+    // declared and take no number from the counter.
+    let (fixed, declared) = schema.types.split_at(2);
+    assert_eq!(fixed, engram_kernel::Schema::domain_types().as_slice());
     assert_eq!(
-        schema
-            .types
+        declared
             .iter()
             .map(|decl| (decl.name.as_str(), decl.number, decl.kind))
             .collect::<Vec<_>>(),

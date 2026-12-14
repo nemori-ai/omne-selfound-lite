@@ -360,6 +360,10 @@ enum StructRequest<'a> {
         node_type: &'a str,
         key: &'a str,
         payload: &'a Form,
+        // Absent unless the write names one, so the requests that never did
+        // keep the fingerprint they always had.
+        #[serde(skip_serializing_if = "Option::is_none")]
+        based_on: &'a Option<Version>,
     },
     Edge {
         kind: &'a str,
@@ -596,6 +600,7 @@ pub(crate) fn resolve(envelope: &Envelope) -> Result<(&'static Kind, Read), Viol
             minted: item_id.clone(),
             fields: given(fields),
             claim: claimed(envelope, derivation)?,
+            based_on: envelope.based_on.clone(),
         }),
         (Form::Node { .. }, _) => {
             return Err(refusal(envelope, "a node write targets a key".to_owned()));
@@ -687,6 +692,7 @@ pub fn canonical_request(envelope: &Envelope) -> Result<String, Violation> {
             node_type,
             key,
             payload: &form,
+            based_on: &envelope.based_on,
         }),
         Target::Ends {
             edge_type,

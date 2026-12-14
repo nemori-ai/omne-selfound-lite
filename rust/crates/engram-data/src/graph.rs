@@ -13,7 +13,7 @@ use engram_contract::{
     GraphItemKind, ItemId, NodeKey, NodeListResult, NodeReadResult, NodeRef, NodeSummary, Position,
     Timestamp, TypeDeclaration, TypeKind as WireTypeKind, TypeListResult, TypeName, Version,
 };
-use engram_kernel::{BUILT_IN, FieldType, Schema, TypeDecl, TypeKind};
+use engram_kernel::{BUILT_IN, FieldType, Schema, TypeDecl, TypeKind, reserved_name};
 
 use crate::lineage;
 use crate::offset;
@@ -190,7 +190,7 @@ pub(crate) fn declared<'a>(
 ) -> Result<&'a TypeDecl, ReadError> {
     schema
         .find(name)
-        .filter(|decl| decl.kind == kind)
+        .filter(|decl| decl.kind == kind && !reserved_name(&decl.name))
         .ok_or_else(|| {
             let what = match kind {
                 TypeKind::Node => "node",
@@ -199,7 +199,7 @@ pub(crate) fn declared<'a>(
             let mut names: Vec<&str> = schema
                 .types
                 .iter()
-                .filter(|decl| decl.kind == kind)
+                .filter(|decl| decl.kind == kind && !reserved_name(&decl.name))
                 .map(|decl| decl.name.as_str())
                 .collect();
             names.sort_unstable();

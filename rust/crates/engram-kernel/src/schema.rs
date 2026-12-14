@@ -34,6 +34,12 @@ pub const BOUNDARY_TYPE: &str = "_boundary";
 /// The node type of a domain the tenant created: its key is the domain's
 /// name, and its being there is all it says.
 pub const DOMAIN_TYPE: &str = "_domain";
+/// The node type, in every domain, of the domain's covenant: one node, keyed
+/// `current`, whose versions are the covenant's versions.
+pub const COVENANT_TYPE: &str = "_covenant";
+/// The node type, in every domain, of a changeset: a draft of the domain's
+/// definition, keyed by its identifier.
+pub const CHANGESET_TYPE: &str = "_changeset";
 
 /// Fields of a system type, numbered from `first`: each by its name and
 /// whether it is required. Every field holds text.
@@ -96,6 +102,51 @@ impl Schema {
     }
 }
 
+impl Schema {
+    /// The fixed types every domain other than the system's has besides
+    /// those it declares: its covenant and its changesets. They are not
+    /// declared and cannot be, and are written only by changing the domain's
+    /// definition.
+    pub fn domain_types() -> Vec<TypeDecl> {
+        let covenant = TypeDecl {
+            number: SYSTEM_BASE + 3,
+            kind: TypeKind::Node,
+            name: COVENANT_TYPE.to_owned(),
+            fields: system_fields(
+                8,
+                &[
+                    ("constraints", true),
+                    ("policy", true),
+                    ("changeset", false),
+                ],
+            ),
+            from: Vec::new(),
+            to: Vec::new(),
+        };
+        let changeset = TypeDecl {
+            number: SYSTEM_BASE + 4,
+            kind: TypeKind::Node,
+            name: CHANGESET_TYPE.to_owned(),
+            fields: system_fields(
+                11,
+                &[
+                    ("status", true),
+                    ("base_schema", true),
+                    ("base_covenant", true),
+                    ("types", true),
+                    ("constraints", true),
+                    ("policy", true),
+                    ("expires_at", true),
+                    ("covenant_version", false),
+                ],
+            ),
+            from: Vec::new(),
+            to: Vec::new(),
+        };
+        vec![covenant, changeset]
+    }
+}
+
 /// Whether a type name is reserved for the system types.
 pub fn reserved_name(name: &str) -> bool {
     name.starts_with('_')
@@ -129,7 +180,8 @@ impl Schema {
         self.types.iter().find(|decl| decl.name == name)
     }
 
-    /// The number a node type of this name has: a built-in or a declared one.
+    /// The number a node type of this name has: a built-in or a declared
+    /// one. No edge ends at a node of a system type.
     fn node_type(&self, name: &str) -> Option<u64> {
         BUILT_IN
             .iter()
@@ -137,7 +189,7 @@ impl Schema {
             .map(|(_, number)| *number)
             .or_else(|| {
                 self.find(name)
-                    .filter(|decl| decl.kind == TypeKind::Node)
+                    .filter(|decl| decl.kind == TypeKind::Node && !reserved_name(&decl.name))
                     .map(|decl| decl.number)
             })
     }
@@ -150,7 +202,7 @@ impl Schema {
             .chain(
                 self.types
                     .iter()
-                    .filter(|decl| decl.kind == TypeKind::Node)
+                    .filter(|decl| decl.kind == TypeKind::Node && !reserved_name(&decl.name))
                     .map(|decl| decl.name.as_str()),
             )
             .collect();

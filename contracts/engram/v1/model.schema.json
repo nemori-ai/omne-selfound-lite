@@ -11,6 +11,112 @@
       "required": ["name"],
       "additionalProperties": false
     },
+    "TypeDraft": {
+      "description": "One type as a draft would have it: the same shape type_define takes. A type the draft does not name keeps what it has.",
+      "type": "object",
+      "properties": {
+        "kind": { "$ref": "graph.schema.json#/$defs/TypeKind" },
+        "name": { "$ref": "graph.schema.json#/$defs/TypeName" },
+        "fields": {
+          "type": "array",
+          "items": { "$ref": "graph.schema.json#/$defs/FieldDeclaration" },
+          "maxItems": 64
+        },
+        "from": {
+          "type": "array",
+          "items": { "$ref": "graph.schema.json#/$defs/TypeName" },
+          "minItems": 1,
+          "maxItems": 64
+        },
+        "to": {
+          "type": "array",
+          "items": { "$ref": "graph.schema.json#/$defs/TypeName" },
+          "minItems": 1,
+          "maxItems": 64
+        }
+      },
+      "required": ["kind", "name"],
+      "additionalProperties": false
+    },
+    "ModelChangeRequest": {
+      "description": "Change a domain's definition through a changeset. propose opens one with a draft, or replaces the draft of an open one named by changeset; activate makes an open changeset's draft the definition when the definition it was based on still stands, else stale; abandon closes it. apply if_relaxing activates a new draft at once when it only relaxes; a draft that does not stays open. A changeset not touched before its lifetime ends is abandoned at the next touch. query, ownership and lifecycle are not declarable here.",
+      "type": "object",
+      "properties": {
+        "domain": { "$ref": "common.schema.json#/$defs/Domain" },
+        "action": { "type": "string", "enum": ["propose", "activate", "abandon"] },
+        "changeset": { "type": "string", "minLength": 1 },
+        "types": { "type": "array", "items": { "$ref": "#/$defs/TypeDraft" }, "maxItems": 256 },
+        "constraints": { "type": "array", "items": { "type": "object" } },
+        "policy": { "type": "object" },
+        "query": {},
+        "ownership": {},
+        "lifecycle": {},
+        "apply": { "type": "string", "enum": ["if_relaxing"] },
+        "lifetime_seconds": { "type": "integer", "minimum": 1 }
+      },
+      "additionalProperties": false
+    },
+    "ChangesetStatus": {
+      "type": "string",
+      "enum": ["open", "committed", "abandoned"]
+    },
+    "ModelChangeResult": {
+      "description": "Where the changeset stands after the call. proposed: it is open with this draft. activated: its draft is the definition from position on, at schema_version and covenant_version; activating it again returns the same. abandoned: it is closed. rejected: the draft was not activated, violations say why, and the changeset stays open. stale and changeset_closed are errors.",
+      "type": "object",
+      "properties": {
+        "outcome": { "type": "string", "enum": ["proposed", "activated", "abandoned", "rejected"] },
+        "changeset": { "type": "string" },
+        "status": { "$ref": "#/$defs/ChangesetStatus" },
+        "position": { "$ref": "common.schema.json#/$defs/Position" },
+        "covenant_version": { "type": "integer", "minimum": 0 },
+        "schema_version": { "type": "integer", "minimum": 0 },
+        "violations": { "type": "array", "items": { "$ref": "common.schema.json#/$defs/Violation" } }
+      },
+      "required": ["outcome", "changeset", "status", "position"],
+      "additionalProperties": false
+    },
+    "ModelReadRequest": {
+      "description": "A domain's definition as it stands: its types, constraints and policy, and the versions they are at; with changeset, that changeset's draft and status instead.",
+      "type": "object",
+      "properties": {
+        "domain": { "$ref": "common.schema.json#/$defs/Domain" },
+        "changeset": { "type": "string", "minLength": 1 },
+        "at_least": { "$ref": "common.schema.json#/$defs/Position" }
+      },
+      "additionalProperties": false
+    },
+    "ChangesetDraft": {
+      "type": "object",
+      "properties": {
+        "changeset": { "type": "string" },
+        "status": { "$ref": "#/$defs/ChangesetStatus" },
+        "base_schema": { "type": "integer", "minimum": 0 },
+        "base_covenant": { "type": "integer", "minimum": 0 },
+        "types": { "type": "array", "items": { "$ref": "#/$defs/TypeDraft" } },
+        "constraints": { "type": "array", "items": { "type": "object" } },
+        "policy": { "type": "object" },
+        "expires_at": { "type": "string" }
+      },
+      "required": ["changeset", "status", "base_schema", "base_covenant", "types", "constraints", "policy", "expires_at"],
+      "additionalProperties": false
+    },
+    "ModelReadResult": {
+      "description": "served: the definition at position. A changeset that does not exist is not_found.",
+      "type": "object",
+      "properties": {
+        "outcome": { "type": "string", "enum": ["served", "not_found"] },
+        "domain": { "$ref": "common.schema.json#/$defs/Domain" },
+        "position": { "$ref": "common.schema.json#/$defs/Position" },
+        "schema_version": { "type": "integer", "minimum": 0 },
+        "covenant_version": { "type": "integer", "minimum": 0 },
+        "types": { "type": "array", "items": { "$ref": "graph.schema.json#/$defs/TypeDeclaration" } },
+        "constraints": { "type": "array", "items": { "type": "object" } },
+        "policy": { "type": "object" },
+        "changeset": { "$ref": "#/$defs/ChangesetDraft" }
+      },
+      "required": ["outcome", "domain", "position"],
+      "additionalProperties": false
+    },
     "DomainCreateResult": {
       "description": "applied: the domain exists from position on. unchanged: it already did; position is where it was created, 0 for the default domain.",
       "type": "object",

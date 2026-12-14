@@ -7,7 +7,7 @@
 //! [`crate::fold`], and by nothing else.
 
 use engram_contract::{ItemId, Path, Position, Version};
-use engram_kernel::Schema;
+use engram_kernel::{SYSTEM_DOMAIN, Schema};
 use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
 
@@ -208,10 +208,14 @@ pub async fn type_count(
     }
 }
 
-/// The declared types of a domain as they stand, in name order, with the
-/// schema version and the counters.
+/// The types of a domain as they stand, with the schema version and the
+/// counters: in a domain other than the system's, its covenant and
+/// changeset types first, then the declared ones in name order.
 pub async fn schema(view: &dyn StateView, domain: &str) -> Result<Schema, StateError> {
     let mut schema = Schema::empty();
+    if domain != SYSTEM_DOMAIN {
+        schema.types = Schema::domain_types();
+    }
     if let Some(bytes) = view.get(&keys::schema(domain)).await? {
         let mark: SchemaMark = decode("schema mark", &bytes)?;
         schema.version = mark.version;

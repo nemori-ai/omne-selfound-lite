@@ -24,7 +24,7 @@ use engram_data::changes::{Asked, changes};
 use engram_data::locate::{Address, Located, locate};
 use engram_data::scope::ReadScope;
 use engram_data::{Answer, Source, keys, state, structure};
-use engram_kernel::{Batch, DOMAIN_TYPE, Envelope, GRANT_TYPE, Target};
+use engram_kernel::{Batch, DOMAIN_TYPE, Envelope, GRANT_TYPE, Ref, Target};
 use serde_json::json;
 
 fn owner() -> Caller {
@@ -214,4 +214,85 @@ fn an_entry_kept_before_domains_reads_as_in_its_domain() {
             .domain,
         "_system"
     );
+}
+
+/// C21: an edge end named by identifier in another domain is refused by
+/// name when the caller reads it there, and is not there when it does not.
+#[test]
+fn an_edge_end_in_another_domain_is_named_when_it_is_read_there() {
+    let rig = Rig::new();
+    applied(&create(&rig, "research"));
+    let here = settled(&write_in(&rig, "default", "notes/a.md", "here"));
+    let there = settled(&write_in(&rig, "research", "notes/b.md", "there"));
+    let declare = Envelope {
+        kind: "type_declare".to_owned(),
+        target: Target::Type {
+            name: "cites".to_owned(),
+        },
+        payload: json!({"form": "type", "kind": "edge", "fields": [], "from": ["text"], "to": ["text"]}),
+        based_on: None,
+        attribution: attribution("owner", "tool:type_define"),
+    };
+    applied(&wait(rig.writer.settle_in(
+        "default",
+        None,
+        &one(declare),
+        &owner(),
+    )));
+    let edge = || Envelope {
+        kind: "edge_put".to_owned(),
+        target: Target::Ends {
+            edge_type: "cites".to_owned(),
+            from: Ref::Item(here.clone()),
+            to: Ref::Item(there.clone()),
+            item_id: ItemId::try_from(rig.writer.mint_item_id()).unwrap(),
+        },
+        payload: json!({"form": "edge", "fields": []}),
+        based_on: None,
+        attribution: attribution("owner", "tool:graph_write"),
+    };
+    match wait(
+        rig.writer
+            .settle_in("default", None, &one(edge()), &owner()),
+    ) {
+        Answer::NotServable { code, message } => {
+            assert_eq!(code, ErrorCode::InvalidRequest);
+            assert!(message.contains("`research`"), "{message}");
+        }
+        other => panic!("an end in another domain is named: {other:?}"),
+    }
+    // Who writes in default but reads nothing in research is not told.
+    let bob = Caller {
+        identity: engram_access::Identity {
+            tenant: tenant(),
+            actor: engram_access::Party {
+                name: "bob".to_owned(),
+                groups: std::collections::BTreeSet::new(),
+            },
+            kind: engram_access::Kind::Human,
+            on_behalf_of: None,
+        },
+        initial: [Verb::Read, Verb::Write]
+            .into_iter()
+            .map(|verb| Grant {
+                holder: Holder::Principal("bob".to_owned()),
+                scope: Scope::Domain("default".to_owned()),
+                verb,
+            })
+            .collect(),
+    };
+    match wait(rig.writer.settle_in("default", None, &one(edge()), &bob)) {
+        Answer::Rejected { violations } => assert_eq!(violations[0].code, ErrorCode::NotFound),
+        other => panic!("an end the caller does not read is not there: {other:?}"),
+    }
+}
+
+fn settled(answer: &Answer) -> ItemId {
+    match answer {
+        Answer::Applied { receipt, .. } => match &receipt.settled[0] {
+            engram_data::record::RecordedSettled::Item { item_id, .. } => item_id.clone(),
+            other @ engram_data::record::RecordedSettled::Type { .. } => panic!("{other:?}"),
+        },
+        other => panic!("{other:?}"),
+    }
 }

@@ -33,6 +33,7 @@ use crate::authorize::Caller;
 use crate::commit::{Answer, Asked, Deciding, IdSource, Landed, Settled};
 use crate::domain;
 use crate::fold::catch_up;
+use crate::model::{self, Based};
 use crate::offset;
 use crate::overlay::Overlay;
 use crate::ports::{
@@ -123,8 +124,25 @@ enum Message {
 /// tenant's domains are kept.
 #[derive(Clone)]
 enum JudgedIn {
-    Domain(String),
+    /// A domain of the tenant. A governing batch changes the domain's
+    /// definition: it alone may write the domain's covenant and changesets,
+    /// and, when it says what it was based on, is answered `stale` unless
+    /// the definition still stands there.
+    Domain {
+        name: String,
+        writes: Writes,
+    },
     System,
+}
+
+/// What a batch judged in a domain writes.
+#[derive(Clone, Copy)]
+enum Writes {
+    /// Items, nodes, edges and declarations of types.
+    Content,
+    /// The domain's definition, judged against the one it was based on when
+    /// it says.
+    Definition(Option<Based>),
 }
 
 struct Job {
@@ -231,9 +249,17 @@ impl Writer {
         batch: &Batch,
         caller: &Caller,
     ) -> Answer {
-        let domain = self.model.domain.clone();
-        self.enqueue(operation, batch, caller, JudgedIn::Domain(domain))
-            .await
+        let name = self.model.domain.clone();
+        self.enqueue(
+            operation,
+            batch,
+            caller,
+            JudgedIn::Domain {
+                name,
+                writes: Writes::Content,
+            },
+        )
+        .await
     }
 
     /// Commit one batch in the domain `domain` for `caller`, as [`settle`]
@@ -252,7 +278,34 @@ impl Writer {
             operation,
             batch,
             caller,
-            JudgedIn::Domain(domain.to_owned()),
+            JudgedIn::Domain {
+                name: domain.to_owned(),
+                writes: Writes::Content,
+            },
+        )
+        .await
+    }
+
+    /// Commit one batch that changes the definition of the domain `domain`
+    /// for `caller`: the only kind of batch that writes the domain's
+    /// covenant and changesets. With `based`, it is answered `stale` unless
+    /// the domain's schema and covenant versions are still those at its
+    /// place in the commit order.
+    pub async fn govern_in(
+        &self,
+        domain: &str,
+        based: Option<Based>,
+        batch: &Batch,
+        caller: &Caller,
+    ) -> Answer {
+        self.enqueue(
+            None,
+            batch,
+            caller,
+            JudgedIn::Domain {
+                name: domain.to_owned(),
+                writes: Writes::Definition(based),
+            },
         )
         .await
     }
@@ -560,31 +613,17 @@ impl Task {
         let mut state = Overlay::new(view);
         let mut group = Group::default();
         for job in jobs {
-            let model = match &job.judged_in {
-                JudgedIn::Domain(name) => {
-                    match domain::exists(&state, name).await {
-                        Ok(true) => {}
-                        Ok(false) => {
-                            group.outcomes.push(Outcome::Answered(not_servable(
-                                ErrorCode::DomainNotFound,
-                                format!("there is no domain `{name}`"),
-                            )));
+            let (model, governing) = match &job.judged_in {
+                JudgedIn::Domain { name, writes } => {
+                    match self.model_in(&state, name, *writes).await {
+                        Ok(model) => (model, matches!(writes, Writes::Definition(_))),
+                        Err(answer) => {
+                            group.outcomes.push(Outcome::Answered(answer));
                             continue;
                         }
-                        Err(error) => {
-                            group.outcomes.push(Outcome::Answered(not_servable(
-                                ErrorCode::Maintenance,
-                                format!("cannot read the tenant's domains: {error:?}"),
-                            )));
-                            continue;
-                        }
-                    }
-                    ActiveModel {
-                        domain: name.clone(),
-                        ..self.model.clone()
                     }
                 }
-                JudgedIn::System => system.clone(),
+                JudgedIn::System => (system.clone(), false),
             };
             let asked = Asked {
                 operation: job.operation.clone(),
@@ -596,6 +635,7 @@ impl Task {
                 log: self.stores.log.as_ref(),
                 content: self.stores.content.as_deref(),
                 model: &model,
+                governing,
             };
             let settled = deciding.settle(&asked, &state, &group.records).await;
             group.outcomes.push(match settled {
@@ -610,6 +650,56 @@ impl Task {
             });
         }
         group
+    }
+
+    /// The model a batch judged in the domain `name` is decided under, or
+    /// what it is answered without being decided: the domain is not there,
+    /// or the definition the batch was based on no longer stands at its
+    /// place in the commit order.
+    async fn model_in(
+        &self,
+        state: &dyn StateView,
+        name: &str,
+        writes: Writes,
+    ) -> Result<ActiveModel, Answer> {
+        match domain::exists(state, name).await {
+            Ok(true) => {}
+            Ok(false) => {
+                return Err(not_servable(
+                    ErrorCode::DomainNotFound,
+                    format!("there is no domain `{name}`"),
+                ));
+            }
+            Err(error) => {
+                return Err(not_servable(
+                    ErrorCode::Maintenance,
+                    format!("cannot read the tenant's domains: {error:?}"),
+                ));
+            }
+        }
+        if let Writes::Definition(Some(based)) = writes {
+            let now = model::based(state, name).await.map_err(|error| {
+                not_servable(
+                    ErrorCode::Maintenance,
+                    format!("cannot read the domain's definition: {error:?}"),
+                )
+            })?;
+            if now != based {
+                return Err(Answer::Conflict {
+                    code: ErrorCode::Stale,
+                    message: format!(
+                        "the change was based on schema version {} and covenant version {}; \
+                         `{name}` now stands at {} and {}",
+                        based.schema, based.covenant, now.schema, now.covenant
+                    ),
+                    details: std::collections::HashMap::new(),
+                });
+            }
+        }
+        Ok(ActiveModel {
+            domain: name.to_owned(),
+            ..self.model.clone()
+        })
     }
 
     /// The lease this writer commits under, asked for when it has none.

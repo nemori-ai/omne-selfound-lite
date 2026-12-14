@@ -16,7 +16,7 @@ use engram_contract::{ErrorCode, ItemId, Version};
 
 use crate::decide::{Attempt, Session, Settles, Wanted, bump, held_by_edges, misread};
 use crate::kinds::Read;
-use crate::schema::BUILT_IN;
+use crate::schema::{BUILT_IN, reserved_name};
 use crate::{
     Citation, Derivation, DerivationClaim, FieldType, FieldValue, ItemValue, ItemView, Ref, Schema,
     TypeDecl, TypeKind, Violation,
@@ -34,6 +34,9 @@ pub(crate) struct NodeWrite {
     pub minted: ItemId,
     pub fields: Vec<(String, FieldValue)>,
     pub claim: Option<DerivationClaim>,
+    /// The version of the node this write was worked out against, when it
+    /// says: the write is refused unless that version is current.
+    pub based_on: Option<Version>,
 }
 
 /// An edge write as its kind read it.
@@ -84,7 +87,7 @@ fn declared<'a>(schema: &'a Schema, name: &str, kind: TypeKind) -> Result<&'a Ty
             let mut names: Vec<&str> = schema
                 .types
                 .iter()
-                .filter(|decl| decl.kind == kind)
+                .filter(|decl| decl.kind == kind && !reserved_name(&decl.name))
                 .map(|decl| decl.name.as_str())
                 .collect();
             names.sort_unstable();
@@ -353,6 +356,19 @@ pub(crate) fn put_node(session: &Session, read: &Read) -> Attempt {
         Err(refused) => return Ok(Err(refused)),
     };
     let current = session.known_key(decl.number, &write.key)?;
+    if let Some(base) = &write.based_on {
+        let standing = current.map(|view| view.version.get());
+        if standing != Some(base.get()) {
+            let now = standing.map_or_else(
+                || "no current node has this key".to_owned(),
+                |version| format!("the current version is {version}"),
+            );
+            return Ok(Err(refuse(
+                ErrorCode::VersionConflict,
+                format!("based on version {}; {now}", base.get()),
+            )));
+        }
+    }
     let value = ItemValue::Node {
         type_number: decl.number,
         key: write.key.clone(),

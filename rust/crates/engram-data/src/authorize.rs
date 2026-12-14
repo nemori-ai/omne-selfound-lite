@@ -23,7 +23,7 @@ use engram_access::{
 use engram_contract::{ErrorCode, ItemId, Path, TenantId};
 use engram_kernel::{
     AtomicOp, BOUNDARY_TYPE, BUILT_IN, Batch, DOMAIN_TYPE, FieldValue, GRANT_TYPE, ItemValue, Ref,
-    SYSTEM_DOMAIN, Schema, Target as EnvelopeTarget,
+    SYSTEM_DOMAIN, Schema, Target as EnvelopeTarget, reserved_name,
 };
 use serde_json::{Value, json};
 use sha2::{Digest as _, Sha256};
@@ -66,6 +66,34 @@ impl Caller {
                 on_behalf_of: None,
             },
         }
+    }
+}
+
+/// Where a batch is judged: the domain it writes, and whether it changes
+/// that domain's definition. Only a change of the definition writes the
+/// domain's covenant and changesets, and it needs `define` there.
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct Judged<'a> {
+    pub domain: &'a str,
+    pub governing: bool,
+}
+
+impl Judged<'_> {
+    /// What writing a node or an edge of `type_name` takes here.
+    fn on_type(self, type_name: &str) -> Result<(Verb, Target), Answer> {
+        if !reserved_name(type_name) {
+            return Ok((Verb::Write, address(self.domain, type_name, None)));
+        }
+        if self.governing {
+            return Ok((
+                Verb::Define,
+                Target::Scope(Scope::Domain(self.domain.to_owned())),
+            ));
+        }
+        Err(invalid(format!(
+            "`{type_name}` is a system type: only a change of the domain's definition \
+             (model_change) writes it"
+        )))
     }
 }
 
@@ -501,13 +529,14 @@ fn by_identifier(batch: &Batch) -> BTreeSet<ItemId> {
 /// What one effect needs: [`wanted`] for one effect.
 async fn wanted(
     view: &dyn StateView,
-    domain: &str,
+    judged: Judged<'_>,
     schema: &Schema,
     named: &BTreeSet<ItemId>,
     effect: &AtomicOp,
 ) -> Result<Vec<Need>, Answer> {
+    let domain = judged.domain;
     let context = Needs {
-        domain,
+        judged,
         system: domain == SYSTEM_DOMAIN,
         schema,
         named,
@@ -591,7 +620,7 @@ async fn wanted(
 
 /// What one effect's writes need, worked out in one domain.
 struct Needs<'a> {
-    domain: &'a str,
+    judged: Judged<'a>,
     /// Whether the domain is the system's, which keeps its own nodes only.
     system: bool,
     schema: &'a Schema,
@@ -636,10 +665,8 @@ impl Needs<'_> {
         }
         let name = type_name(self.schema, number)
             .ok_or_else(|| invalid(format!("type number {number} is not declared")))?;
-        Ok(vec![self.item(
-            act(Verb::Write, address(self.domain, &name, None)),
-            Some(item_id),
-        )])
+        let (verb, at) = self.judged.on_type(&name)?;
+        Ok(vec![self.item(act(verb, at), Some(item_id))])
     }
 }
 
@@ -647,11 +674,12 @@ impl Needs<'_> {
 /// would have made it so.
 async fn standing(
     view: &dyn StateView,
-    domain: &str,
+    judged: Judged<'_>,
     schema: &Schema,
     named: &BTreeSet<ItemId>,
     item_id: &ItemId,
 ) -> Result<Vec<Need>, Answer> {
+    let domain = judged.domain;
     if let Some(entry) = structure::entry(view, item_id)
         .await
         .map_err(|error| unreadable(&error))?
@@ -660,7 +688,7 @@ async fn standing(
             item_id: item_id.clone(),
             version: entry.version,
         };
-        return Box::pin(wanted(view, domain, schema, named, &delete)).await;
+        return Box::pin(wanted(view, judged, schema, named, &delete)).await;
     }
     let Some(entry) = state::item(view, item_id)
         .await
@@ -801,10 +829,11 @@ fn not_found(batch: &Batch, index: usize) -> Answer {
 /// by [`allowed`].
 pub(crate) async fn targets(
     view: &dyn StateView,
-    domain: &str,
+    judged: Judged<'_>,
     caller: &Caller,
     batch: &Batch,
 ) -> Result<(), Answer> {
+    let domain = judged.domain;
     if domain == SYSTEM_DOMAIN {
         return Ok(());
     }
@@ -846,9 +875,7 @@ pub(crate) async fn targets(
                 Verb::Define,
                 Target::Scope(Scope::Domain(domain.to_owned())),
             )],
-            EnvelopeTarget::Key { node_type, .. } => {
-                vec![(Verb::Write, address(domain, node_type, None))]
-            }
+            EnvelopeTarget::Key { node_type, .. } => vec![judged.on_type(node_type)?],
             EnvelopeTarget::Ends {
                 edge_type,
                 from,
@@ -862,7 +889,22 @@ pub(crate) async fn targets(
                         Ref::Item(item_id) => {
                             match current_address(view, &schema, domain, item_id).await? {
                                 Found::Nothing => {}
-                                Found::Hidden => return Err(not_found(batch, index)),
+                                Found::Hidden => {
+                                    // An end of another domain the caller
+                                    // reads there is named; one it does not
+                                    // read is not there.
+                                    if let Some((other, at)) = home(view, item_id).await?
+                                        && other != domain
+                                        && judge(Verb::Read, at) == Decision::Allowed
+                                    {
+                                        return Err(invalid(format!(
+                                            "the end `{}` is in domain `{other}`: an edge joins \
+                                             two nodes of one domain",
+                                            item_id.as_str()
+                                        )));
+                                    }
+                                    return Err(not_found(batch, index));
+                                }
                                 Found::At(at) => {
                                     if judge(Verb::Read, at) != Decision::Allowed {
                                         return Err(not_found(batch, index));
@@ -931,11 +973,42 @@ async fn current_address(
     if entry.domain != domain {
         return Ok(Found::Hidden);
     }
-    Ok(
-        type_name(schema, entry.type_number).map_or(Found::Hidden, |name| {
+    // The domain's covenant and changesets are not reached by identifier.
+    Ok(type_name(schema, entry.type_number)
+        .filter(|name| !reserved_name(name))
+        .map_or(Found::Hidden, |name| {
             Found::At(address(domain, &name, None))
-        }),
-    )
+        }))
+}
+
+/// The domain an item or a node is in, and its address there; `None` for
+/// an identifier nothing has, or a node of a system type.
+async fn home(view: &dyn StateView, item_id: &ItemId) -> Result<Option<(String, Target)>, Answer> {
+    if let Some(entry) = state::item(view, item_id)
+        .await
+        .map_err(|error| unreadable(&error))?
+    {
+        let at = address(&entry.domain, kind_name(entry.kind), Some(&entry.path));
+        return Ok(Some((entry.domain, at)));
+    }
+    let Some(entry) = structure::entry(view, item_id)
+        .await
+        .map_err(|error| unreadable(&error))?
+    else {
+        return Ok(None);
+    };
+    if entry.domain == SYSTEM_DOMAIN {
+        return Ok(None);
+    }
+    let schema = state::schema(view, &entry.domain)
+        .await
+        .map_err(|error| unreadable(&error))?;
+    Ok(type_name(&schema, entry.type_number)
+        .filter(|name| !reserved_name(name))
+        .map(|name| {
+            let at = address(&entry.domain, &name, None);
+            (entry.domain, at)
+        }))
 }
 
 /// The first envelope of a general batch that names a grant or a boundary
@@ -963,12 +1036,13 @@ async fn names_a_hidden_node(
 /// effect, is `caller`'s to make in `domain`, judged in `view`.
 pub(crate) async fn allowed(
     view: &dyn StateView,
-    domain: &str,
+    judged: Judged<'_>,
     caller: &Caller,
     batch: &Batch,
     effects: &[AtomicOp],
     unchanged: &[ItemId],
 ) -> Result<(), Answer> {
+    let domain = judged.domain;
     let schema = if domain == SYSTEM_DOMAIN {
         Schema::system()
     } else {
@@ -984,10 +1058,10 @@ pub(crate) async fn allowed(
     let named = by_identifier(batch);
     let mut needs = Vec::new();
     for effect in effects {
-        needs.extend(wanted(view, domain, &schema, &named, effect).await?);
+        needs.extend(wanted(view, judged, &schema, &named, effect).await?);
     }
     for item_id in unchanged {
-        needs.extend(standing(view, domain, &schema, &named, item_id).await?);
+        needs.extend(standing(view, judged, &schema, &named, item_id).await?);
     }
     let (kept, boundaries) = in_force_parts(view, caller)
         .await

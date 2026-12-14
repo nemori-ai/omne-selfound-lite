@@ -1,0 +1,558 @@
+//! Changing a domain's definition through changesets, on the real commit
+//! path.
+//!
+//! Guards C17 and the data-plane half of C21: every cell of the changeset
+//! table answers as the table says; an activation based on a definition
+//! that moved is `stale` and changes nothing; activating twice answers the
+//! first activation, also after a restart; an activation whose record is
+//! in the log is the definition after a crash before it was applied; two
+//! interleaved activations never leave a view whose types come from one
+//! changeset and whose covenant from another; a draft is not served; only
+//! a change of the definition writes the covenant and changesets, and it
+//! needs `define`. Flipping the covenant and the types in two records, not
+//! checking the base, flipping a committed changeset again, or serving a
+//! draft turns one of these red.
+
+#![expect(
+    clippy::unwrap_used,
+    reason = "in a test a failed unwrap is the failing assertion"
+)]
+
+mod common;
+
+use std::sync::Arc;
+use std::sync::atomic::Ordering;
+
+use common::mem::{MemLog, MemStates, Rig, attribution, tenant, wait};
+use engram_access::{Grant, Holder, Identity, Kind, Party, Scope, Verb};
+use engram_contract::{ErrorCode, ItemId, ItemRef, NodeReadResult, NodeRef, TenantId};
+use engram_data::authorize::Caller;
+use engram_data::model::{
+    self, Apply, Changed, Changeset, Draft, Governing, LIFETIME_SECONDS, Refused, Status,
+};
+use engram_data::ports::{StateStore, StateView};
+use engram_data::{Answer, WriterLimits, catch_up, state};
+use engram_kernel::{Batch, COVENANT_TYPE, Envelope, Target};
+use serde_json::{Map, Value, json};
+
+const DOMAIN: &str = "default";
+const NOW: u64 = 1_000_000;
+
+struct Fixture {
+    rig: Rig,
+    tenant: TenantId,
+    owner: Caller,
+}
+
+impl Fixture {
+    fn new() -> Self {
+        Self::on(Rig::new())
+    }
+
+    fn on(rig: Rig) -> Self {
+        Self {
+            rig,
+            tenant: tenant(),
+            owner: Caller::owner(tenant()),
+        }
+    }
+
+    fn as_caller<'a>(&'a self, caller: &'a Caller, now: u64) -> Governing<'a> {
+        Governing {
+            tenant: &self.tenant,
+            writer: &self.rig.writer,
+            states: self.rig.states.as_ref(),
+            log: self.rig.log.as_ref(),
+            domain: DOMAIN,
+            caller,
+            attribution: attribution("owner", "tool:model_change"),
+            now,
+        }
+    }
+
+    fn at(&self, now: u64) -> Governing<'_> {
+        self.as_caller(&self.owner, now)
+    }
+
+    fn propose(&self, id: Option<&str>, draft: Draft) -> Result<Changed, Refused> {
+        wait(
+            self.at(NOW)
+                .propose(id, draft, LIFETIME_SECONDS, Apply::OnActivation),
+        )
+    }
+
+    fn activate(&self, id: &str) -> Result<Changed, Refused> {
+        wait(self.at(NOW).activate(id))
+    }
+
+    fn abandon(&self, id: &str) -> Result<Changed, Refused> {
+        wait(self.at(NOW).abandon(id))
+    }
+
+    fn changeset(&self, id: &str) -> Changeset {
+        let view = self.rig.view();
+        wait(model::changeset(view.as_ref(), DOMAIN, id))
+            .unwrap()
+            .unwrap()
+    }
+}
+
+/// A draft of one node type `task` with these optional text fields.
+fn task(fields: &[&str]) -> Draft {
+    task_with(fields, &[])
+}
+
+/// The same, with the fields in `required` required.
+fn task_with(fields: &[&str], required: &[&str]) -> Draft {
+    let fields: Vec<Value> = fields
+        .iter()
+        .map(|name| json!({"name": name, "value": "text", "required": required.contains(name)}))
+        .collect();
+    Draft {
+        types: vec![json!({"kind": "node", "name": "task", "fields": fields})],
+        constraints: Vec::new(),
+        policy: Map::new(),
+    }
+}
+
+fn proposed(changed: Result<Changed, Refused>) -> String {
+    match changed {
+        Ok(Changed::Proposed { changeset, .. }) => changeset,
+        other => panic!("expected a proposed changeset, got {other:?}"),
+    }
+}
+
+fn refused(changed: Result<Changed, Refused>, code: ErrorCode) {
+    match changed {
+        Err(refusal) => assert_eq!(refusal.code, code, "{}", refusal.message),
+        Ok(other) => panic!("expected {code:?}, got {other:?}"),
+    }
+}
+
+/// The fields of `task` as the schema of `view` declares them, or `None`
+/// when it declares no `task`.
+fn task_fields(view: &dyn StateView) -> Option<Vec<String>> {
+    let schema = wait(state::schema(view, DOMAIN)).unwrap();
+    schema
+        .find("task")
+        .map(|decl| decl.fields.iter().map(|field| field.name.clone()).collect())
+}
+
+/// The fields of `task` a draft declares.
+fn drafted_fields(draft: &Draft) -> Option<Vec<String>> {
+    draft
+        .types
+        .iter()
+        .find(|ty| ty["name"] == "task")
+        .map(|ty| {
+            ty["fields"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .map(|field| field["name"].as_str().unwrap().to_owned())
+                .collect()
+        })
+}
+
+#[test]
+fn every_cell_of_the_changeset_table_answers_as_the_table_says() {
+    let fixture = Fixture::new();
+
+    // Open: a draft is proposed, then replaced; activating it while its
+    // base stands commits it.
+    let first = proposed(fixture.propose(None, task(&["title"])));
+    let again = proposed(fixture.propose(Some(&first), task(&["title", "due"])));
+    assert_eq!(first, again, "replacing a draft keeps the changeset");
+    let Ok(Changed::Activated {
+        position,
+        schema_version,
+        covenant_version,
+        ..
+    }) = fixture.activate(&first)
+    else {
+        panic!("a fresh activation commits")
+    };
+    assert_eq!((schema_version, covenant_version), (1, 1));
+    assert_eq!(
+        task_fields(fixture.rig.view().as_ref()),
+        Some(vec!["title".to_owned(), "due".to_owned()]),
+        "the replaced draft is what was activated"
+    );
+
+    // Committed: activating again answers the first activation; a new
+    // draft or an abandon is refused as closed.
+    match fixture.activate(&first) {
+        Ok(Changed::Activated {
+            position: again,
+            schema_version: 1,
+            covenant_version: 1,
+            ..
+        }) => assert_eq!(again.0, position.0),
+        other => panic!("activating a committed changeset again: {other:?}"),
+    }
+    refused(
+        fixture.propose(Some(&first), task(&["x"])),
+        ErrorCode::ChangesetClosed,
+    );
+    refused(fixture.abandon(&first), ErrorCode::ChangesetClosed);
+
+    // Abandoned: closed to a draft and to activation; abandoning again
+    // answers where it was closed.
+    let dropped = proposed(fixture.propose(None, task(&["title", "due", "owner"])));
+    let Ok(Changed::Abandoned { position, .. }) = fixture.abandon(&dropped) else {
+        panic!("an open changeset is abandoned")
+    };
+    match fixture.abandon(&dropped) {
+        Ok(Changed::Abandoned {
+            position: again, ..
+        }) => assert_eq!(again.0, position.0),
+        other => panic!("abandoning again: {other:?}"),
+    }
+    refused(
+        fixture.propose(Some(&dropped), task(&["x"])),
+        ErrorCode::ChangesetClosed,
+    );
+    refused(fixture.activate(&dropped), ErrorCode::ChangesetClosed);
+
+    // Open past its lifetime: the next touch abandons it with a record of
+    // its own, then answers as abandoned.
+    let late = proposed(wait(fixture.at(NOW).propose(
+        None,
+        task(&["title", "due", "late"]),
+        10,
+        Apply::OnActivation,
+    )));
+    let before = fixture.rig.log.len();
+    refused(
+        wait(fixture.at(NOW + 11).activate(&late)),
+        ErrorCode::ChangesetClosed,
+    );
+    assert_eq!(fixture.rig.log.len(), before + 1, "expiry is a record");
+    assert_eq!(fixture.changeset(&late).status, Status::Abandoned);
+
+    // Open but not conforming: making `title` required tightens, so the
+    // activation is refused with the kernel's violation and stays open.
+    let tight = proposed(fixture.propose(None, task_with(&["title", "due"], &["title"])));
+    match fixture.activate(&tight) {
+        Ok(Changed::Rejected { violations, .. }) => {
+            assert_eq!(violations[0].code, ErrorCode::EvolutionNotRelaxing);
+        }
+        other => panic!("a tightening draft is rejected: {other:?}"),
+    }
+    assert_eq!(fixture.changeset(&tight).status, Status::Open);
+
+    // A draft that only relaxes, with if_relaxing, is activated at once and
+    // never open; one that does not stays open.
+    let relaxing = wait(fixture.at(NOW).propose(
+        None,
+        task(&["title", "due", "notes"]),
+        LIFETIME_SECONDS,
+        Apply::IfRelaxing,
+    ));
+    let Ok(Changed::Activated { changeset, .. }) = relaxing else {
+        panic!("a relaxing draft is activated at once: {relaxing:?}")
+    };
+    let at_once = fixture.changeset(&changeset);
+    assert_eq!(
+        (at_once.status, at_once.version.unwrap().get()),
+        (Status::Committed, 1)
+    );
+    let held = wait(fixture.at(NOW).propose(
+        None,
+        task_with(&["title", "due", "notes"], &["title"]),
+        LIFETIME_SECONDS,
+        Apply::IfRelaxing,
+    ));
+    let Ok(Changed::Rejected { changeset, .. }) = held else {
+        panic!("a tightening draft stays open: {held:?}")
+    };
+    assert_eq!(fixture.changeset(&changeset).status, Status::Open);
+
+    refused(fixture.activate("nowhere"), ErrorCode::NotFound);
+}
+
+/// Conversion item 3: an activation based on a definition that moved is
+/// `stale`, and the definition is what the other activation left.
+#[test]
+fn an_activation_based_on_a_moved_definition_is_stale_and_changes_nothing() {
+    let fixture = Fixture::new();
+    let one = proposed(fixture.propose(None, task(&["title"])));
+    let other = proposed(fixture.propose(None, task(&["other"])));
+    assert!(matches!(
+        fixture.activate(&one),
+        Ok(Changed::Activated { .. })
+    ));
+    let before = fixture.rig.log.len();
+    refused(fixture.activate(&other), ErrorCode::Stale);
+    assert_eq!(
+        fixture.rig.log.len(),
+        before,
+        "a stale activation is not a record"
+    );
+    assert_eq!(fixture.changeset(&other).status, Status::Open);
+    let view = fixture.rig.view();
+    assert_eq!(task_fields(view.as_ref()), Some(vec!["title".to_owned()]));
+    let covenant = wait(model::covenant(view.as_ref(), DOMAIN))
+        .unwrap()
+        .unwrap();
+    assert_eq!(covenant.changeset.as_deref(), Some(one.as_str()));
+    // A view held keeps the writer from applying.
+    drop(view);
+
+    // Proposed again, it is based on the definition as it stands now.
+    proposed(fixture.propose(Some(&other), task(&["title", "other"])));
+    assert!(matches!(
+        fixture.activate(&other),
+        Ok(Changed::Activated {
+            covenant_version: 2,
+            ..
+        })
+    ));
+}
+
+/// Conversion item 4: retried and restarted, an activation converges.
+#[test]
+fn an_activation_retried_or_restarted_is_the_same_activation() {
+    let fixture = Fixture::new();
+    let id = proposed(fixture.propose(None, task(&["title"])));
+    let first = fixture.activate(&id).unwrap();
+    let records = fixture.rig.log.len();
+    let second = fixture.activate(&id).unwrap();
+    assert_eq!(format!("{first:?}"), format!("{second:?}"));
+    assert_eq!(fixture.rig.log.len(), records, "a retry writes nothing");
+
+    // What a restarted process folds from the log is the same definition.
+    assert_eq!(fixture.rig.refold().raw, fixture.rig.snapshot().raw);
+    let restarted = Fixture::on(Rig::over(
+        Arc::clone(&fixture.rig.log),
+        Arc::new(MemStates::default()),
+        64,
+        WriterLimits::default(),
+    ));
+    let view = restarted.rig.view();
+    assert_eq!(task_fields(view.as_ref()), Some(vec!["title".to_owned()]));
+    drop(view);
+    assert_eq!(
+        format!("{:?}", restarted.activate(&id).unwrap()),
+        format!("{first:?}")
+    );
+}
+
+/// An activation whose record is in the log is the definition after a
+/// crash that kept the state from taking it.
+#[test]
+fn an_activation_in_the_log_is_the_definition_after_a_crash() {
+    let fixture = Fixture::new();
+    let id = proposed(fixture.propose(None, task(&["title"])));
+    fixture.rig.states.failing.store(true, Ordering::SeqCst);
+    assert!(matches!(
+        fixture.activate(&id),
+        Ok(Changed::Activated { .. })
+    ));
+    assert_eq!(
+        task_fields(fixture.rig.view().as_ref()),
+        None,
+        "the state did not take the activation"
+    );
+
+    let restarted = Fixture::on(Rig::over(
+        Arc::clone(&fixture.rig.log),
+        Arc::new(MemStates::default()),
+        64,
+        WriterLimits::default(),
+    ));
+    let view = restarted.rig.view();
+    assert_eq!(task_fields(view.as_ref()), Some(vec!["title".to_owned()]));
+    let covenant = wait(model::covenant(view.as_ref(), DOMAIN))
+        .unwrap()
+        .unwrap();
+    assert_eq!(covenant.changeset.as_deref(), Some(id.as_str()));
+}
+
+/// Conversion item 2: at every position of the log, the covenant names a
+/// committed changeset whose covenant version it is, and the types read
+/// are that changeset's draft.
+#[test]
+fn interleaved_activations_never_show_half_a_definition() {
+    let fixture = Fixture::new();
+    let one = proposed(fixture.propose(None, task(&["title"])));
+    let other = proposed(fixture.propose(None, task(&["title", "due"])));
+    fixture.activate(&one).unwrap();
+    refused(fixture.activate(&other), ErrorCode::Stale);
+    proposed(fixture.propose(Some(&other), task(&["title", "due"])));
+    let third = proposed(fixture.propose(None, task(&["title", "due", "owner"])));
+    fixture.activate(&other).unwrap();
+    proposed(fixture.propose(Some(&third), task(&["title", "due", "owner"])));
+    fixture.activate(&third).unwrap();
+
+    let records = fixture.rig.log.records();
+    for through in 0..=records.len() {
+        let log = MemLog::default();
+        for record in &records[..through] {
+            log.push(record);
+        }
+        let states = MemStates::default();
+        wait(catch_up(&tenant(), &log, &states)).unwrap();
+        let view = wait(states.view(&tenant())).unwrap();
+        let view = view.as_ref();
+        let types = task_fields(view);
+        let Some(covenant) = wait(model::covenant(view, DOMAIN)).unwrap() else {
+            assert_eq!(types, None, "through {through}: types without a covenant");
+            continue;
+        };
+        let named = covenant.changeset.as_deref().unwrap();
+        let changeset = wait(model::changeset(view, DOMAIN, named))
+            .unwrap()
+            .unwrap();
+        assert_eq!(changeset.status, Status::Committed, "through {through}");
+        assert_eq!(
+            changeset.covenant_version,
+            Some(covenant.version),
+            "through {through}"
+        );
+        assert_eq!(
+            types,
+            drafted_fields(&changeset.draft),
+            "through {through}: the types and the covenant come from one changeset"
+        );
+    }
+}
+
+/// Conversion item 5: while a changeset is open, writes and reads go by
+/// the definition that stands.
+#[test]
+fn a_draft_is_not_served() {
+    let fixture = Fixture::new();
+    proposed(fixture.propose(None, task(&["title"])));
+    assert_eq!(task_fields(fixture.rig.view().as_ref()), None);
+    let node = Envelope {
+        kind: "node_put".to_owned(),
+        target: Target::Key {
+            node_type: "task".to_owned(),
+            key: "t1".to_owned(),
+            item_id: ItemId::try_from(fixture.rig.writer.mint_item_id()).unwrap(),
+        },
+        payload: json!({"form": "node", "fields": []}),
+        based_on: None,
+        attribution: attribution("owner", "tool:graph_write"),
+    };
+    let answer = wait(fixture.rig.writer.settle_in(
+        DOMAIN,
+        None,
+        &Batch {
+            envelopes: vec![node],
+        },
+        &fixture.owner,
+    ));
+    match answer {
+        Answer::Rejected { violations } => {
+            assert_eq!(violations[0].code, ErrorCode::TypeNotFound);
+        }
+        other => panic!("a type only a draft declares is not there: {other:?}"),
+    }
+}
+
+/// C21 at the data plane: a batch that does not change the definition
+/// cannot write the covenant; no edge type ends at a system type; and
+/// changing the definition needs `define`.
+#[test]
+fn only_a_change_of_the_definition_writes_it_and_it_needs_define() {
+    let fixture = Fixture::new();
+    let covenant = Envelope {
+        kind: "node_put".to_owned(),
+        target: Target::Key {
+            node_type: COVENANT_TYPE.to_owned(),
+            key: model::COVENANT_KEY.to_owned(),
+            item_id: ItemId::try_from(fixture.rig.writer.mint_item_id()).unwrap(),
+        },
+        payload: json!({"form": "node", "fields": []}),
+        based_on: None,
+        attribution: attribution("owner", "tool:graph_write"),
+    };
+    let answer = wait(fixture.rig.writer.settle_in(
+        DOMAIN,
+        None,
+        &Batch {
+            envelopes: vec![covenant],
+        },
+        &fixture.owner,
+    ));
+    match answer {
+        Answer::NotServable { code, message } => {
+            assert_eq!(code, ErrorCode::InvalidRequest);
+            assert!(message.contains("model_change"), "{message}");
+        }
+        other => panic!("a general batch does not write the covenant: {other:?}"),
+    }
+
+    let edge = Draft {
+        types: vec![
+            json!({"kind": "edge", "name": "rules", "from": ["_covenant"], "to": ["text"]}),
+        ],
+        constraints: Vec::new(),
+        policy: Map::new(),
+    };
+    let id = proposed(fixture.propose(None, edge));
+    match fixture.activate(&id) {
+        Ok(Changed::Rejected { violations, .. }) => {
+            assert_eq!(violations[0].code, ErrorCode::TypeNotFound);
+        }
+        other => panic!("no edge ends at a system type: {other:?}"),
+    }
+
+    // The covenant's node is not read by identifier.
+    let kept = proposed(fixture.propose(None, task(&["title"])));
+    assert!(matches!(
+        fixture.activate(&kept),
+        Ok(Changed::Activated { .. })
+    ));
+    let covenant = {
+        let view = fixture.rig.view();
+        let number = wait(state::schema(view.as_ref(), DOMAIN))
+            .unwrap()
+            .find(COVENANT_TYPE)
+            .unwrap()
+            .number;
+        wait(engram_data::structure::node_in(
+            view.as_ref(),
+            DOMAIN,
+            number,
+            model::COVENANT_KEY,
+        ))
+        .unwrap()
+        .unwrap()
+    };
+    let reader = fixture.rig.reader();
+    let read = wait(engram_data::graph::read_node(
+        &reader.source(),
+        &NodeRef::ItemRef(ItemRef { id: covenant }),
+        None,
+        None,
+    ))
+    .unwrap();
+    assert!(matches!(read, NodeReadResult::NotFound { .. }), "{read:?}");
+    drop(reader);
+
+    let writer = Caller {
+        identity: Identity {
+            tenant: tenant(),
+            actor: Party {
+                name: "wren".to_owned(),
+                groups: std::collections::BTreeSet::new(),
+            },
+            kind: Kind::Human,
+            on_behalf_of: None,
+        },
+        initial: vec![Grant {
+            holder: Holder::Principal("wren".to_owned()),
+            scope: Scope::Tenant,
+            verb: Verb::Write,
+        }],
+    };
+    let as_writer = fixture.as_caller(&writer, NOW);
+    refused(
+        wait(as_writer.propose(None, task(&["x"]), LIFETIME_SECONDS, Apply::OnActivation)),
+        ErrorCode::NoGrant,
+    );
+    refused(wait(as_writer.activate(&id)), ErrorCode::NoGrant);
+}

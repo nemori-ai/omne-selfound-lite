@@ -16,7 +16,7 @@ use engram_contract::{
 };
 use serde_json::{Value, json};
 
-const ERROR_CODES: [&str; 40] = [
+const ERROR_CODES: [&str; 42] = [
     "invalid_request",
     "no_grant",
     "not_found",
@@ -57,6 +57,8 @@ const ERROR_CODES: [&str; 40] = [
     "text_not_found",
     "text_ambiguous",
     "domain_not_found",
+    "stale",
+    "changeset_closed",
 ];
 
 const COMMON_SCHEMA: &str = include_str!("../../../../contracts/engram/v1/common.schema.json");
@@ -233,7 +235,9 @@ fn every_tool_carries_a_fully_inlined_schema() {
             "describe",
             "access_grant",
             "access_list",
-            "domain_create"
+            "domain_create",
+            "model_read",
+            "model_change"
         ]
     );
     for (name, schema) in &tools {
@@ -292,6 +296,19 @@ fn tool_schemas_agree_with_their_request_types() {
         ),
         ("access_list", json!({})),
         ("domain_create", json!({"name": "research"})),
+        (
+            "model_read",
+            json!({"domain": "research", "changeset": "c1"}),
+        ),
+        (
+            "model_change",
+            json!({
+                "domain": "research",
+                "types": [{"kind": "node", "name": "task", "fields": [{"name": "title", "value": "text"}]}],
+                "apply": "if_relaxing",
+                "lifetime_seconds": 60
+            }),
+        ),
         (
             "text_edit",
             json!({"item_id": "i1", "based_on": 1, "edits": [{"before": 0, "new_text": "x"}]}),
@@ -379,6 +396,12 @@ fn parses_as_its_request(name: &str, sample: Value) {
         }
         "domain_create" => {
             serde_json::from_value::<engram_contract::DomainCreateRequest>(sample).unwrap();
+        }
+        "model_read" => {
+            serde_json::from_value::<engram_contract::ModelReadRequest>(sample).unwrap();
+        }
+        "model_change" => {
+            serde_json::from_value::<engram_contract::ModelChangeRequest>(sample).unwrap();
         }
         other => panic!("unexpected tool {other}"),
     }
