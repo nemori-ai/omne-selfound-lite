@@ -3,6 +3,7 @@ resolver = "3"
 members = [
     "crates/engram-contract",
     "crates/engram-kernel",
+    "crates/engram-access",
     "crates/engram-data",
     "crates/engram-index-tantivy",
     "crates/engram-store-fs",

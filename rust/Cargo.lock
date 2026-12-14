@@ -687,6 +687,13 @@ dependencies = [
 ]
 
 [[package]]
+name = "engram-access"
+version = "0.1.0"
+dependencies = [
+ "engram-contract",
+]
+
+[[package]]
 name = "engram-boundary"
 version = "0.1.0"
 dependencies = [
