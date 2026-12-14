@@ -14,7 +14,7 @@
 | 投影引擎 | 把日志按位置应用到每个旁路视图，维护各自的水位 | [投影与读面](../domains/projection-and-read/README.md) |
 | 读面 | 准入（声明了吗，有授予吗，追平了吗），取候选，对照现行图复核，有界返回；按区间读原件字节；按位置续读变更；换算区间 | [投影与读面](../domains/projection-and-read/README.md) |
 | 模型治理 | Domain、covenant、schema、知识策略、声明包与 changeset 的生命周期，原子激活 | [模型治理](../domains/model-governance/README.md) |
-| 边界层 | 认证主体与它所代表的主体，按授予表判定，把线上请求解析成契约类型，把领域错误映射成线上错误 | [边界层](../domains/access-boundary/README.md) |
+| 边界层 | 认证主体与它所代表的主体，拥有授予判定并给出每次读的读范围，把线上请求解析成契约类型，把领域错误映射成线上错误 | [边界层](../domains/access-boundary/README.md) |
 | MCP 面 | 面向任意 agent 宿主的工具面，按地址可达 | [产品壳](../domains/product-shell/README.md) |
 | plugin 面 | `omne-harness-lite` 的一份 plugin 资产，用那个宿主的拓展点 | [产品壳](../domains/product-shell/README.md) |
 | 服务进程 | 两张面与控制台背后的进程。监督子服务，运行写入门、宿主事件 spool、抽取协调与控制台接口 | [产品壳](../domains/product-shell/README.md) |
