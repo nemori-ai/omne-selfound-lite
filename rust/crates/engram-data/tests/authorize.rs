@@ -28,7 +28,9 @@ use std::pin::Pin;
 use common::mem::{Rig, all, attribution, path, wait};
 use engram_access::{Boundary, Grant, Holder, Identity, Kind, Party, Scope, Verb};
 use engram_contract::{ErrorCode, ItemId};
-use engram_data::authorize::{Caller, boundary_key, boundary_payload, grant_key, grant_payload};
+use engram_data::authorize::{
+    Caller, boundary_key, boundary_payload, grant_key, grant_payload, may_write_media,
+};
 use engram_data::record::{AttributionRecordActorKind, RecordedSettled};
 use engram_data::{Address, Answer, list_versions};
 use engram_kernel::{BOUNDARY_TYPE, Batch, Envelope, GRANT_TYPE, Target};
@@ -304,6 +306,61 @@ fn a_write_by_identifier_is_not_found_unless_the_caller_can_read_it() {
     }
     let reader = person("dave", &[], &[(prefix("notes/"), Verb::Read)]);
     assert!(no_grant(&edit(&reader)).contains("`write`"));
+}
+
+fn of_kind(name: &str) -> Scope {
+    Scope::Type {
+        domain: "default".to_owned(),
+        name: name.to_owned(),
+    }
+}
+
+#[test]
+fn a_grant_on_a_kind_reaches_items_of_that_kind_by_identifier() {
+    let rig = Rig::new();
+    let owner = owner();
+    let item = settled_item(&write(&rig, &owner, "notes/a.md"));
+    let edit = |by: &Caller| {
+        let envelope =
+            common::mem::Driver::edit_envelope(&item, 1, json!([{"before": 0, "new_text": "x"}]));
+        wait(rig.writer.settle(None, &one(envelope), by))
+    };
+    let texts = person(
+        "erin",
+        &[],
+        &[
+            (of_kind("text"), Verb::Read),
+            (of_kind("text"), Verb::Write),
+        ],
+    );
+    applied(&edit(&texts));
+    let media = person(
+        "finn",
+        &[],
+        &[
+            (of_kind("media"), Verb::Read),
+            (of_kind("media"), Verb::Write),
+        ],
+    );
+    match edit(&media) {
+        Answer::Rejected { violations } => assert_eq!(violations[0].code, ErrorCode::NotFound),
+        other => panic!("a media grant does not reach a text: {other:?}"),
+    }
+}
+
+#[test]
+fn only_a_caller_who_may_write_some_media_may_upload_bytes() {
+    let rig = Rig::new();
+    let view = rig.view();
+    let may = |caller: &Caller| wait(may_write_media(view.as_ref(), caller)).unwrap();
+    assert!(may(&person(
+        "gus",
+        &[],
+        &[(prefix("pictures/"), Verb::Write)]
+    )));
+    assert!(may(&person("gil", &[], &[(of_kind("media"), Verb::Write)])));
+    assert!(!may(&person("hal", &[], &[(of_kind("text"), Verb::Write)])));
+    assert!(!may(&person("ida", &[], &[(Scope::Tenant, Verb::Read)])));
 }
 
 #[test]
