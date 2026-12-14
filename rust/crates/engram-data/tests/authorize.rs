@@ -334,6 +334,8 @@ fn a_grant_on_a_kind_reaches_items_of_that_kind_by_identifier() {
         ],
     );
     applied(&edit(&texts));
+    // A new text is written under the text type's grant too.
+    applied(&write(&rig, &texts, "notes/b.md"));
     let media = person(
         "finn",
         &[],
@@ -346,6 +348,7 @@ fn a_grant_on_a_kind_reaches_items_of_that_kind_by_identifier() {
         Answer::Rejected { violations } => assert_eq!(violations[0].code, ErrorCode::NotFound),
         other => panic!("a media grant does not reach a text: {other:?}"),
     }
+    assert!(no_grant(&write(&rig, &media, "notes/c.md")).contains("notes/c.md"));
 }
 
 #[test]
