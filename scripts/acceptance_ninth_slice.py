@@ -357,7 +357,9 @@ def face() -> tuple[bool, str]:
 
 
 def decision() -> tuple[bool, str]:
-    cases = re.search(r"const CASES: usize = ([\d_]+);", DECIDE_CASES.read_text(encoding="utf-8"))
+    cases = re.search(
+        r"const CASES: [ui](?:size|\d+) = ([\d_]+);", DECIDE_CASES.read_text(encoding="utf-8")
+    )
     count = int(cases.group(1).replace("_", "")) if cases else 0
     run = ran(
         ["cargo", "test", "--manifest-path", "rust/Cargo.toml", "-p", "engram-access"], seconds=1800
