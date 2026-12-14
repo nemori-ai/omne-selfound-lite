@@ -231,6 +231,7 @@ impl Settings {
                     text_history: History::Versioned,
                     media_bytes_immutable: true,
                 },
+                covenant: engram_kernel::constraint::Covenant::default(),
             },
             // One PUT never carries more than an object may hold.
             media_put_bytes: env_u64("ENGRAM_MEDIA_PUT_BYTES", DEFAULT_MEDIA_PUT_BYTES)?

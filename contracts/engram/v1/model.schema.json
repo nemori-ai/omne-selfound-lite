@@ -11,6 +11,38 @@
       "required": ["name"],
       "additionalProperties": false
     },
+    "Severity": {
+      "description": "How a violated rule weighs: error rejects the write; warning and info let it through and are told on the receipt.",
+      "type": "string",
+      "enum": ["error", "warning", "info"]
+    },
+    "Guard": {
+      "description": "A layer-2 rule: a CEL program that must be true of every value of on_type that is written. It reads the value's fields by name as self; a guard on an edge type also reads its ends' fields as from and to. No clock, no randomness, at most 1,000 iterations per evaluation. A program that fails, runs out of iterations or is not a boolean rejects the write under guard.error or guard.budget.",
+      "type": "object",
+      "properties": {
+        "kind": { "type": "string", "enum": ["guard"] },
+        "name": { "type": "string", "minLength": 1, "maxLength": 64 },
+        "on_type": { "$ref": "graph.schema.json#/$defs/TypeName" },
+        "program": { "type": "string", "minLength": 1, "maxLength": 4096 },
+        "severity": { "$ref": "#/$defs/Severity" }
+      },
+      "required": ["kind", "name", "on_type", "program"],
+      "additionalProperties": false
+    },
+    "Constraint": {
+      "description": "One rule of a domain's covenant.",
+      "$ref": "#/$defs/Guard"
+    },
+    "GuardCheck": {
+      "description": "What registration can tell of a guard: always_accepts or always_rejects when it reads no field and so holds for every value or for none; undecided otherwise.",
+      "type": "object",
+      "properties": {
+        "guard": { "type": "string" },
+        "liveness": { "type": "string", "enum": ["always_accepts", "always_rejects", "undecided"] }
+      },
+      "required": ["guard", "liveness"],
+      "additionalProperties": false
+    },
     "TypeDraft": {
       "description": "One type as a draft would have it: the same shape type_define takes. A type the draft does not name keeps what it has.",
       "type": "object",
@@ -46,7 +78,7 @@
         "action": { "type": "string", "enum": ["propose", "activate", "abandon"] },
         "changeset": { "type": "string", "minLength": 1 },
         "types": { "type": "array", "items": { "$ref": "#/$defs/TypeDraft" }, "maxItems": 256 },
-        "constraints": { "type": "array", "items": { "type": "object" } },
+        "constraints": { "type": "array", "items": { "$ref": "#/$defs/Constraint" }, "maxItems": 256 },
         "policy": { "type": "object" },
         "query": {},
         "ownership": {},
@@ -70,7 +102,8 @@
         "position": { "$ref": "common.schema.json#/$defs/Position" },
         "covenant_version": { "type": "integer", "minimum": 0 },
         "schema_version": { "type": "integer", "minimum": 0 },
-        "violations": { "type": "array", "items": { "$ref": "common.schema.json#/$defs/Violation" } }
+        "violations": { "type": "array", "items": { "$ref": "common.schema.json#/$defs/Violation" } },
+        "checks": { "type": "array", "items": { "$ref": "#/$defs/GuardCheck" } }
       },
       "required": ["outcome", "changeset", "status", "position"],
       "additionalProperties": false
@@ -93,7 +126,7 @@
         "base_schema": { "type": "integer", "minimum": 0 },
         "base_covenant": { "type": "integer", "minimum": 0 },
         "types": { "type": "array", "items": { "$ref": "#/$defs/TypeDraft" } },
-        "constraints": { "type": "array", "items": { "type": "object" } },
+        "constraints": { "type": "array", "items": { "$ref": "#/$defs/Constraint" }, "maxItems": 256 },
         "policy": { "type": "object" },
         "expires_at": { "type": "string" }
       },
@@ -110,7 +143,7 @@
         "schema_version": { "type": "integer", "minimum": 0 },
         "covenant_version": { "type": "integer", "minimum": 0 },
         "types": { "type": "array", "items": { "$ref": "graph.schema.json#/$defs/TypeDeclaration" } },
-        "constraints": { "type": "array", "items": { "type": "object" } },
+        "constraints": { "type": "array", "items": { "$ref": "#/$defs/Constraint" }, "maxItems": 256 },
         "policy": { "type": "object" },
         "changeset": { "$ref": "#/$defs/ChangesetDraft" }
       },

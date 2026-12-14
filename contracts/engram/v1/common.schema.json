@@ -93,7 +93,8 @@
         "text_ambiguous",
         "domain_not_found",
         "stale",
-        "changeset_closed"
+        "changeset_closed",
+        "constraint_violated"
       ]
     },
     "Origin": {
@@ -122,14 +123,18 @@
       "additionalProperties": false
     },
     "Violation": {
-      "description": "A named reason a mutation was rejected. element says which element of a graph write the reason is about. details carries what a caller needs to put it right, such as the names that would have been accepted.",
+      "description": "A named reason a mutation was rejected. element says which element of a graph write the reason is about. details carries what a caller needs to put it right, such as the names that would have been accepted. A violation of a domain's covenant also names its rule: the layer (2 for a guard, 3 for a shape), the rule's name, its severity, and the aggregation key that violations of one rule on one type share.",
       "type": "object",
       "properties": {
         "code": { "$ref": "#/$defs/ErrorCode" },
         "message": { "type": "string" },
         "path": { "$ref": "#/$defs/Path" },
         "element": { "$ref": "#/$defs/ElementRef" },
-        "details": { "type": "object", "additionalProperties": { "type": "string" } }
+        "details": { "type": "object", "additionalProperties": { "type": "string" } },
+        "layer": { "type": "integer", "minimum": 1, "maximum": 3 },
+        "rule": { "type": "string", "minLength": 1 },
+        "severity": { "type": "string", "enum": ["error", "warning", "info"] },
+        "aggregation_key": { "type": "string", "minLength": 1 }
       },
       "required": ["code", "message"],
       "additionalProperties": false

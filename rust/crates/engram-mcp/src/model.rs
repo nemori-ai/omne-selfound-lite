@@ -4,9 +4,9 @@
 
 use engram_boundary::{BoundaryError, Principal};
 use engram_contract::{
-    ChangesetDraft, ChangesetStatus, ErrorCode, ModelChangeRequest, ModelChangeRequestAction,
-    ModelChangeResult, ModelChangeResultOutcome, ModelReadRequest, ModelReadResult,
-    ModelReadResultOutcome, TypeListResult,
+    ChangesetDraft, ChangesetStatus, Constraint, ErrorCode, GuardCheck, GuardCheckLiveness,
+    ModelChangeRequest, ModelChangeRequestAction, ModelChangeResult, ModelChangeResultOutcome,
+    ModelReadRequest, ModelReadResult, ModelReadResultOutcome, TypeListResult,
 };
 use engram_data::Source;
 use engram_data::graph::list_types;
@@ -14,6 +14,7 @@ use engram_data::model::{
     self, Apply, Changed, Changeset, Draft, Governing, LIFETIME_SECONDS, Status,
 };
 use engram_data::read::ReadError;
+use engram_kernel::constraint::Liveness;
 use serde_json::Value;
 
 use crate::access::caller;
@@ -47,15 +48,7 @@ fn drafted(changeset: Changeset) -> Result<ChangesetDraft, BoundaryError> {
         .map(serde_json::from_value)
         .collect::<Result<_, _>>()
         .map_err(|error| unreadable(&error))?;
-    let constraints = changeset
-        .draft
-        .constraints
-        .into_iter()
-        .map(|constraint| match constraint {
-            Value::Object(constraint) => Ok(constraint),
-            other => Err(unreadable(&other)),
-        })
-        .collect::<Result<_, _>>()?;
+    let constraints = kept_constraints(changeset.draft.constraints)?;
     Ok(ChangesetDraft {
         changeset: changeset.id,
         status: status(changeset.status),
@@ -124,14 +117,7 @@ pub(crate) async fn read(source: &Source<'_>, arguments: Value) -> Result<Value,
     if let Some(covenant) = covenant {
         result.covenant_version = Some(covenant.version);
         result.policy = covenant.policy;
-        result.constraints = covenant
-            .constraints
-            .into_iter()
-            .filter_map(|constraint| match constraint {
-                Value::Object(constraint) => Some(constraint),
-                _ => None,
-            })
-            .collect();
+        result.constraints = kept_constraints(covenant.constraints)?;
     } else {
         result.covenant_version = Some(0);
     }
@@ -192,10 +178,11 @@ pub(crate) async fn change(
     };
     let id = request.changeset.as_ref().map(|id| id.as_str());
     let action = request.action.unwrap_or(ModelChangeRequestAction::Propose);
+    let mut checked = None;
     let changed = if action == ModelChangeRequestAction::Propose {
         let draft = Draft {
             types: request.types.iter().map(to_value).collect(),
-            constraints: request.constraints.into_iter().map(Value::Object).collect(),
+            constraints: request.constraints.iter().map(to_value).collect(),
             policy: request.policy,
         };
         let lifetime = request
@@ -206,6 +193,7 @@ pub(crate) async fn change(
         } else {
             Apply::OnActivation
         };
+        checked = Some(draft.clone());
         governing.propose(id, draft, lifetime, apply).await
     } else {
         if !(request.types.is_empty()
@@ -226,7 +214,33 @@ pub(crate) async fn change(
         }
     };
     let changed = changed.map_err(|refused| BoundaryError::Named(refused.code, refused.message))?;
-    Ok(to_value(&result_of(changed)))
+    let mut result = result_of(changed);
+    // What registration tells of the draft's guards, once the draft is in.
+    if let Some(draft) = checked {
+        result.checks = governing
+            .checks(&draft)
+            .await
+            .map_err(|refused| BoundaryError::Named(refused.code, refused.message))?
+            .into_iter()
+            .map(|check| GuardCheck {
+                guard: check.guard,
+                liveness: match check.liveness {
+                    Liveness::AlwaysAccepts => GuardCheckLiveness::AlwaysAccepts,
+                    Liveness::AlwaysRejects => GuardCheckLiveness::AlwaysRejects,
+                    Liveness::Undecided => GuardCheckLiveness::Undecided,
+                },
+            })
+            .collect();
+    }
+    Ok(to_value(&result))
+}
+
+/// A covenant's constraints as they were kept, in the contract's shape.
+fn kept_constraints(kept: Vec<Value>) -> Result<Vec<Constraint>, BoundaryError> {
+    kept.into_iter()
+        .map(serde_json::from_value)
+        .collect::<Result<_, _>>()
+        .map_err(|error| unreadable(&error))
 }
 
 /// A change's answer in the shape `model_change` gives.
@@ -239,6 +253,7 @@ fn result_of(changed: Changed) -> ModelChangeResult {
         schema_version: None,
         covenant_version: None,
         violations: Vec::new(),
+        checks: Vec::new(),
     };
     match changed {
         Changed::Proposed {

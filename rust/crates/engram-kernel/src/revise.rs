@@ -54,6 +54,7 @@ fn refuse(path: Option<&Path>, code: ErrorCode, message: String) -> Violation {
         path: path.cloned(),
         message,
         details: Vec::new(),
+        rule: None,
     }
 }
 

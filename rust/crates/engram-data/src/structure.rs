@@ -90,7 +90,7 @@ fn decode<T: serde::de::DeserializeOwned>(family: &str, bytes: &[u8]) -> Result<
         .map_err(|error| StateError::Corrupt(format!("a stored {family} does not decode: {error}")))
 }
 
-fn stored_id(family: &str, bytes: Vec<u8>) -> Result<ItemId, StateError> {
+pub(crate) fn stored_id(family: &str, bytes: Vec<u8>) -> Result<ItemId, StateError> {
     String::from_utf8(bytes)
         .ok()
         .and_then(|text| ItemId::try_from(text).ok())

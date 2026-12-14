@@ -816,6 +816,7 @@ fn not_found(batch: &Batch, index: usize) -> Answer {
         path: None,
         message: "the identifier names no current item".to_owned(),
         details: Vec::new(),
+        rule: None,
     };
     Answer::Rejected {
         violations: vec![on_the_wire(violation, batch)],

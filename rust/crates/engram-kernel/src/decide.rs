@@ -16,8 +16,9 @@
 use std::collections::BTreeMap;
 use std::num::NonZeroU64;
 
-use engram_contract::{ErrorCode, ItemId, Path, Version};
+use engram_contract::{ErrorCode, ItemId, Path, Version, Warning, WarningCode};
 
+use crate::constraint::{Covenant, Severity};
 use crate::edit;
 use crate::kinds::{self, Kind, Read};
 use crate::schema::{Change, declare};
@@ -57,6 +58,7 @@ fn begin(model: &ActiveModel, envelopes: Vec<Result<Readable, Violation>>) -> Se
         settled: Vec::new(),
         declared: Vec::new(),
         violations: Vec::new(),
+        warnings: Vec::new(),
     }
 }
 
@@ -100,6 +102,8 @@ pub struct Session {
     settled: Vec<Settled>,
     declared: Vec<TypeStanding>,
     violations: Vec<Violation>,
+    /// What the covenant noted of the batch without refusing it.
+    warnings: Vec<Warning>,
 }
 
 /// What one admissible envelope comes to.
@@ -121,12 +125,15 @@ pub(crate) enum Settles {
     },
     /// A declaration that found everything it asks for already standing.
     Standing(TypeDecl),
-    /// Write a whole node or edge.
+    /// Write a whole node or edge. `findings` are what the covenant's
+    /// guards say of the value: an error among them rejects the batch, a
+    /// warning or a note goes on the receipt.
     PutStruct {
         item_id: ItemId,
         version: Version,
         schema_version: u64,
         value: ItemValue,
+        findings: Vec<Violation>,
     },
     /// Delete a node or an edge; `value` is what it held.
     DropStruct {
@@ -277,6 +284,7 @@ impl Session {
                     path,
                     message,
                     details: Vec::new(),
+                    rule: None,
                 });
                 self.index += 1;
             }
@@ -307,7 +315,7 @@ impl Session {
         if self.violations.is_empty() {
             Step::Done(Verdict::Accept {
                 effects: std::mem::take(&mut self.effects),
-                warnings: Vec::new(),
+                warnings: std::mem::take(&mut self.warnings),
                 settled: std::mem::take(&mut self.settled),
                 declared: std::mem::take(&mut self.declared),
             })
@@ -617,6 +625,69 @@ impl Session {
         });
     }
 
+    /// Take what the covenant found of the current envelope: errors are
+    /// the batch's violations, the rest its warnings.
+    fn found(&mut self, findings: Vec<Violation>) {
+        for mut finding in findings {
+            let severity = finding
+                .rule
+                .as_ref()
+                .map_or(Severity::Error, |rule| rule.severity);
+            if severity == Severity::Error {
+                finding.index = self.index;
+                self.violations.push(finding);
+            } else {
+                let rule = finding.rule.as_ref().map_or_else(String::new, |rule| {
+                    format!(
+                        "{} ({}, {}): ",
+                        rule.name,
+                        rule.severity.as_str(),
+                        rule.aggregation_key
+                    )
+                });
+                self.warnings.push(Warning {
+                    code: WarningCode::try_from("constraint").expect("the code is non-empty"),
+                    message: format!("{rule}{}", finding.message),
+                });
+            }
+        }
+    }
+
+    /// Write a whole node or edge.
+    fn put_struct(
+        &mut self,
+        item_id: ItemId,
+        version: Version,
+        schema_version: u64,
+        value: ItemValue,
+    ) {
+        let view = ItemView {
+            item_id: item_id.clone(),
+            path: None,
+            version: version.clone(),
+            value: value.clone(),
+        };
+        // Versions run from 1 and a deleted item is never written again, so
+        // the first version is the one that creates.
+        let turn = (version.get() == 1).then_some(Edges::Gained);
+        self.place(&item_id, &value, Some(view), turn);
+        self.settled.push(Settled {
+            item_id: item_id.clone(),
+            version: version.clone(),
+        });
+        self.effects.push(AtomicOp::PutStruct {
+            item_id,
+            version,
+            schema_version,
+            value,
+        });
+    }
+
+    /// The covenant writes are judged by.
+    pub(crate) fn covenant(&self) -> &Covenant {
+        &self.model.covenant
+    }
+
     fn settle(&mut self, settles: Settles) {
         match settles {
             Settles::Put { node, vacates } => {
@@ -676,27 +747,10 @@ impl Session {
                 version,
                 schema_version,
                 value,
+                findings,
             } => {
-                let view = ItemView {
-                    item_id: item_id.clone(),
-                    path: None,
-                    version: version.clone(),
-                    value: value.clone(),
-                };
-                // Versions run from 1 and a deleted item is never written
-                // again, so the first version is the one that creates.
-                let turn = (version.get() == 1).then_some(Edges::Gained);
-                self.place(&item_id, &value, Some(view), turn);
-                self.settled.push(Settled {
-                    item_id: item_id.clone(),
-                    version: version.clone(),
-                });
-                self.effects.push(AtomicOp::PutStruct {
-                    item_id,
-                    version,
-                    schema_version,
-                    value,
-                });
+                self.found(findings);
+                self.put_struct(item_id, version, schema_version, value);
             }
             Settles::Edit {
                 item_id,
@@ -750,6 +804,7 @@ pub(crate) fn declare_type(session: &Session, read: &Read) -> Attempt {
             path: None,
             message: refused.message,
             details: refused.details,
+            rule: None,
         }),
     })
 }
@@ -770,6 +825,7 @@ pub(crate) fn misread() -> Violation {
         path: None,
         message: "an envelope was read as another kind's".to_owned(),
         details: Vec::new(),
+        rule: None,
     }
 }
 
@@ -810,6 +866,7 @@ pub(crate) fn held_by_edges(path: Option<&Path>, edges: u64) -> Violation {
             "{edges} current edge(s) end at this item; delete them first, then the item"
         ),
         details: vec![("edges".to_owned(), edges.to_string())],
+        rule: None,
     }
 }
 
@@ -1010,6 +1067,7 @@ fn violation(envelope: &Resolved, code: ErrorCode, message: impl Into<String>) -
         path: Some(envelope.path.clone()),
         message: message.into(),
         details: Vec::new(),
+        rule: None,
     }
 }
 
@@ -1269,6 +1327,7 @@ mod tests {
                 text_history: History::Versioned,
                 media_bytes_immutable: true,
             },
+            covenant: crate::constraint::Covenant::default(),
         }
     }
 

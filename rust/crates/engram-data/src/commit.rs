@@ -12,8 +12,10 @@ use std::collections::HashMap;
 use engram_access::Kind;
 use engram_contract::{
     ElementRef, ElementRefList, ErrorCode, ItemId, OperationId, Path, Position, Receipt,
-    SubmitResult, TenantId, Version, Violation as WireViolation,
+    SubmitResult, TenantId, Version, Violation as WireViolation, ViolationAggregationKey,
+    ViolationRule, ViolationSeverity,
 };
+use engram_kernel::constraint::{Layer, Severity};
 use engram_kernel::{
     ActiveModel, AtomicOp, Batch, ContentNeed, ItemValue, ItemView, Need, NodeValue, SYSTEM_DOMAIN,
     Schema, Step, Supplied, TypeStanding, Verdict, content_needs, start,
@@ -21,6 +23,7 @@ use engram_kernel::{
 
 use crate::authorize::{self, Caller};
 use crate::fold::fold;
+use crate::model;
 use crate::offset;
 use crate::ports::{ContentError, ContentStore, LogError, LogStore, StateError, StateView, Write};
 use crate::read::{ReadError, current_value, past_structure, past_value_among};
@@ -224,13 +227,13 @@ impl Deciding<'_> {
             Err(answered) => return *answered,
         };
 
-        let (effects, settled) = match self.decide(batch, state, pending).await {
+        let (effects, settled, warnings) = match self.decide(batch, state, pending).await {
             Verdict::Accept {
                 effects,
                 settled,
                 declared,
-                ..
-            } => (effects, came_to(settled, declared)),
+                warnings,
+            } => (effects, came_to(settled, declared), warnings),
             Verdict::Reject { violations } => {
                 return Settled::Decided(Answer::Rejected {
                     violations: violations
@@ -251,6 +254,9 @@ impl Deciding<'_> {
         if let Err(refusal) = self.allowed(asked, state, &effects, &settled).await {
             return Settled::Decided(refusal);
         }
+        if let Some(refused) = self.unkept(state, batch, &effects).await {
+            return refused;
+        }
         // Where the state this batch was decided against stands.
         let stands_at = state.watermark().0 + offset::wire(pending.len());
         if effects.is_empty() {
@@ -265,7 +271,7 @@ impl Deciding<'_> {
             position: Position::from(stands_at + 1),
             operation_id: operation,
             settled,
-            warnings: Vec::new(),
+            warnings,
         };
         let schema_version = match self.schema_version(state).await {
             Ok(version) => version,
@@ -363,6 +369,32 @@ impl Deciding<'_> {
             })));
         }
         Ok(request)
+    }
+
+    /// What a governing batch is refused with when what already stands
+    /// does not keep the covenant it puts.
+    async fn unkept(
+        &self,
+        state: &dyn StateView,
+        batch: &Batch,
+        effects: &[AtomicOp],
+    ) -> Option<Settled> {
+        if !self.governing {
+            return None;
+        }
+        match model::conformance(state, &self.model.domain, effects).await {
+            Ok(broken) if broken.is_empty() => None,
+            Ok(broken) => Some(Settled::Decided(Answer::Rejected {
+                violations: broken
+                    .into_iter()
+                    .map(|violation| on_the_wire(violation, batch))
+                    .collect(),
+            })),
+            Err(error) => Some(Settled::Answered(Answer::NotServable {
+                code: ErrorCode::Maintenance,
+                message: format!("cannot check what stands against the covenant: {error:?}"),
+            })),
+        }
     }
 
     /// Where the batch is judged.
@@ -629,13 +661,32 @@ fn element_of(batch: &Batch, index: usize) -> Option<ElementRef> {
 
 /// A kernel violation in the shape a caller receives.
 pub(crate) fn on_the_wire(violation: engram_kernel::Violation, batch: &Batch) -> WireViolation {
-    WireViolation {
+    let mut wire = WireViolation {
         code: violation.code,
         message: violation.message,
         path: violation.path,
         element: element_of(batch, violation.index),
         details: violation.details.into_iter().collect(),
+        layer: None,
+        rule: None,
+        severity: None,
+        aggregation_key: None,
+    };
+    if let Some(rule) = violation.rule {
+        wire.layer = std::num::NonZeroU64::new(match rule.layer {
+            Layer::Fields => 1,
+            Layer::Guards => 2,
+            Layer::Shapes => 3,
+        });
+        wire.rule = ViolationRule::try_from(rule.name).ok();
+        wire.severity = Some(match rule.severity {
+            Severity::Error => ViolationSeverity::Error,
+            Severity::Warning => ViolationSeverity::Warning,
+            Severity::Info => ViolationSeverity::Info,
+        });
+        wire.aggregation_key = ViolationAggregationKey::try_from(rule.aggregation_key).ok();
     }
+    wire
 }
 
 fn io_violation(envelope: &engram_kernel::Envelope, error: &ContentError) -> WireViolation {
@@ -658,6 +709,10 @@ fn violation_at(
         path: path.cloned(),
         element: None,
         details: HashMap::new(),
+        layer: None,
+        rule: None,
+        severity: None,
+        aggregation_key: None,
     }
 }
 

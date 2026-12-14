@@ -150,6 +150,7 @@ fn long_source(records: usize) -> (tempfile::TempDir, FileLog) {
             text_history: History::Versioned,
             media_bytes_immutable: true,
         },
+        covenant: engram_kernel::constraint::Covenant::default(),
     };
     tokio::task::block_in_place(|| {
         tokio::runtime::Handle::current().block_on(async {

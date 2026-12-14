@@ -26,6 +26,9 @@ sha2 = "0.10"
 fs2 = "0.4.3"
 uuid = { version = "1", features = ["v4"] }
 tempfile = "3"
+# The expression language of the layer-2 guards. Pinned: its evaluation is part
+# of what a covenant means.
+cel = "=0.16.1"
 schemars = "0.8.22"
 typify = "0.10.2"
 engram-contract = { path = "crates/engram-contract" }

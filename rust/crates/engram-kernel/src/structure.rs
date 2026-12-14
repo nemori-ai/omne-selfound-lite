@@ -14,6 +14,7 @@
 
 use engram_contract::{ErrorCode, ItemId, Version};
 
+use crate::constraint;
 use crate::decide::{Attempt, Session, Settles, Wanted, bump, held_by_edges, misread};
 use crate::kinds::Read;
 use crate::schema::{BUILT_IN, reserved_name};
@@ -65,6 +66,7 @@ fn refuse(code: ErrorCode, message: String) -> Violation {
         path: None,
         message,
         details: Vec::new(),
+        rule: None,
     }
 }
 
@@ -310,6 +312,7 @@ fn written(
     value: ItemValue,
     minted: &ItemId,
     schema_version: u64,
+    findings: Vec<Violation>,
 ) -> Settles {
     match current {
         Some(view) if view.value == value => Settles::Unchanged {
@@ -321,12 +324,14 @@ fn written(
             version: bump(&view.version),
             schema_version,
             value,
+            findings,
         },
         None => Settles::PutStruct {
             item_id: minted.clone(),
             version: Version::from(std::num::NonZeroU64::MIN),
             schema_version,
             value,
+            findings,
         },
     }
 }
@@ -369,13 +374,20 @@ pub(crate) fn put_node(session: &Session, read: &Read) -> Attempt {
             )));
         }
     }
+    let findings = session.covenant().judge(decl, &fields, None);
     let value = ItemValue::Node {
         type_number: decl.number,
         key: write.key.clone(),
         fields,
         derivations,
     };
-    Ok(Ok(written(current, value, &write.minted, schema.version)))
+    Ok(Ok(written(
+        current,
+        value,
+        &write.minted,
+        schema.version,
+        findings,
+    )))
 }
 
 /// The name of the node type a number stands for, for a refusal.
@@ -402,7 +414,7 @@ fn end(
     schema: &Schema,
     named: &Ref,
     which: &str,
-) -> Result<Result<(ItemId, u64), Violation>, Wanted> {
+) -> Result<Result<(ItemId, u64, ItemValue), Violation>, Wanted> {
     let nothing = || {
         with(
             refuse(
@@ -424,6 +436,7 @@ fn end(
                     ItemValue::Node { type_number, .. } => *type_number,
                     ItemValue::Edge { .. } => 0,
                 },
+                view.value.clone(),
             )),
         },
         Ref::Key { node_type, key } => {
@@ -435,10 +448,29 @@ fn end(
             };
             match session.known_key(decl.number, key)? {
                 None => Err(nothing()),
-                Some(view) => Ok((view.item_id.clone(), decl.number)),
+                Some(view) => Ok((view.item_id.clone(), decl.number, view.value.clone())),
             }
         }
     })
+}
+
+/// The fields of an edge's end as a guard reads them: a node's by name;
+/// a text or a media item has none a guard can read.
+fn end_fields(schema: &Schema, value: &ItemValue) -> constraint::Fields {
+    let ItemValue::Node {
+        type_number,
+        fields,
+        ..
+    } = value
+    else {
+        return constraint::Fields::new();
+    };
+    schema
+        .types
+        .iter()
+        .find(|decl| decl.number == *type_number)
+        .and_then(|decl| constraint::fields_of(decl, fields).ok())
+        .unwrap_or_default()
 }
 
 /// Write the edge of a declared type between two ends.
@@ -455,11 +487,11 @@ pub(crate) fn put_edge(session: &Session, read: &Read) -> Attempt {
         Ok(fields) => fields,
         Err(refused) => return Ok(Err(refused)),
     };
-    let (from, from_type) = match end(session, schema, &write.from, "from")? {
+    let (from, from_type, from_value) = match end(session, schema, &write.from, "from")? {
         Ok(found) => found,
         Err(refused) => return Ok(Err(refused)),
     };
-    let (to, to_type) = match end(session, schema, &write.to, "to")? {
+    let (to, to_type, to_value) = match end(session, schema, &write.to, "to")? {
         Ok(found) => found,
         Err(refused) => return Ok(Err(refused)),
     };
@@ -489,6 +521,14 @@ pub(crate) fn put_edge(session: &Session, read: &Read) -> Attempt {
         Err(refused) => return Ok(Err(refused)),
     };
     let current = session.known_ends(decl.number, &from, &to)?;
+    let covenant = session.covenant();
+    let findings = if covenant.guards(&decl.name) {
+        let from_fields = end_fields(schema, &from_value);
+        let to_fields = end_fields(schema, &to_value);
+        covenant.judge(decl, &fields, Some((&from_fields, &to_fields)))
+    } else {
+        Vec::new()
+    };
     let value = ItemValue::Edge {
         type_number: decl.number,
         from,
@@ -496,7 +536,13 @@ pub(crate) fn put_edge(session: &Session, read: &Read) -> Attempt {
         fields,
         derivations,
     };
-    Ok(Ok(written(current, value, &write.minted, schema.version)))
+    Ok(Ok(written(
+        current,
+        value,
+        &write.minted,
+        schema.version,
+        findings,
+    )))
 }
 
 /// Delete the node or the edge an identifier names, leaving its tombstone.

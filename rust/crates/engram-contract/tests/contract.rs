@@ -16,7 +16,7 @@ use engram_contract::{
 };
 use serde_json::{Value, json};
 
-const ERROR_CODES: [&str; 42] = [
+const ERROR_CODES: [&str; 43] = [
     "invalid_request",
     "no_grant",
     "not_found",
@@ -59,6 +59,7 @@ const ERROR_CODES: [&str; 42] = [
     "domain_not_found",
     "stale",
     "changeset_closed",
+    "constraint_violated",
 ];
 
 const COMMON_SCHEMA: &str = include_str!("../../../../contracts/engram/v1/common.schema.json");
@@ -305,6 +306,7 @@ fn tool_schemas_agree_with_their_request_types() {
             json!({
                 "domain": "research",
                 "types": [{"kind": "node", "name": "task", "fields": [{"name": "title", "value": "text"}]}],
+                "constraints": [{"kind": "guard", "name": "titled", "on_type": "task", "program": "has(self.title)", "severity": "warning"}],
                 "apply": "if_relaxing",
                 "lifetime_seconds": 60
             }),

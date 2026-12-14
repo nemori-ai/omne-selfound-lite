@@ -396,6 +396,7 @@ fn refusal(envelope: &Envelope, message: String) -> Violation {
         path: envelope.path().cloned(),
         message,
         details: Vec::new(),
+        rule: None,
     }
 }
 

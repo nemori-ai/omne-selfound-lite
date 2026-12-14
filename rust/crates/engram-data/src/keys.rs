@@ -183,6 +183,14 @@ pub fn ends(domain: &str, type_number: u64, from: &ItemId, to: &ItemId) -> Vec<u
     )
 }
 
+/// Every current edge of a declared type in a domain.
+pub fn edges_of_type(domain: &str, type_number: u64) -> KeyRange {
+    starting_with(key(
+        ENDS,
+        &[domain.as_bytes(), &type_number.to_be_bytes(), b""],
+    ))
+}
+
 /// One edge as it stands at one of its ends.
 pub fn adjacent(
     item: &ItemId,

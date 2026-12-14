@@ -15,13 +15,16 @@ use std::collections::HashMap;
 
 use engram_access::{Decision, Scope, Target as AccessTarget, Verb, Wanted, decide};
 use engram_contract::{ErrorCode, ItemId, Position, TenantId, Version, Violation};
+use engram_kernel::constraint;
 use engram_kernel::{
-    Attribution, Batch, CHANGESET_TYPE, COVENANT_TYPE, Envelope, Schema, Target, TypeDecl,
+    AtomicOp, Attribution, Batch, CHANGESET_TYPE, COVENANT_TYPE, Envelope, FieldValue, ItemValue,
+    Schema, Target, TypeDecl, Violation as KernelViolation,
 };
 use serde_json::{Map, Value, json};
 
 use crate::authorize::{Caller, in_force, no_grant};
 use crate::commit::Answer;
+use crate::keys;
 use crate::ports::{LogStore, StateError, StateStore, StateView};
 use crate::record::{RecordedFieldValue, RecordedSettled};
 use crate::seal::read_opened;
@@ -585,6 +588,43 @@ impl Governing<'_> {
             .await
     }
 
+    /// What registration says of each guard of `draft`, judged against the
+    /// domain's types as the draft would leave them.
+    ///
+    /// # Errors
+    /// `invalid_request` naming each constraint that cannot be registered
+    /// and why.
+    pub async fn checks(&self, draft: &Draft) -> Result<Vec<constraint::Check>, Refused> {
+        let view = self.view().await?;
+        let schema = state::schema(view.as_ref(), self.domain)
+            .await
+            .map_err(|error| Refused::unreadable(&error))?;
+        let mut kinds = type_kinds(&schema);
+        for drafted in &draft.types {
+            let name = drafted.get("name").and_then(Value::as_str);
+            let kind = match drafted.get("kind").and_then(Value::as_str) {
+                Some("node") => Some(engram_kernel::TypeKind::Node),
+                Some("edge") => Some(engram_kernel::TypeKind::Edge),
+                _ => None,
+            };
+            if let (Some(name), Some(kind)) = (name, kind) {
+                kinds.retain(|(kept, _)| kept != name);
+                kinds.push((name.to_owned(), kind));
+            }
+        }
+        constraint::compile(&draft.constraints, &kinds)
+            .map(|(_, checks)| checks)
+            .map_err(|problems| {
+                Refused::new(
+                    ErrorCode::InvalidRequest,
+                    format!(
+                        "the draft's constraints cannot be registered: {}",
+                        problems_said(&problems)
+                    ),
+                )
+            })
+    }
+
     /// Open a changeset with `draft`, or, with `id`, replace the draft of
     /// that open changeset; either way it is based on the definition as it
     /// stands and lives `lifetime` seconds from now. With
@@ -613,6 +653,8 @@ impl Governing<'_> {
             self.may_define(view.as_ref()).await?;
             None
         };
+        // A draft whose constraints cannot be registered changes nothing.
+        self.checks(&draft).await?;
         let base = {
             let view = self.view().await?;
             based(view.as_ref(), self.domain)
@@ -839,4 +881,221 @@ fn written(answer: Answer) -> Result<Position, Refused> {
         }
         Answer::NoGrant { message } => Err(Refused::new(ErrorCode::NoGrant, message)),
     }
+}
+
+/// The types of `schema` by name and kind, as a covenant is compiled
+/// against them.
+pub fn type_kinds(schema: &Schema) -> Vec<(String, engram_kernel::TypeKind)> {
+    schema
+        .types
+        .iter()
+        .filter(|decl| !engram_kernel::reserved_name(&decl.name))
+        .map(|decl| (decl.name.clone(), decl.kind))
+        .collect()
+}
+
+/// Compile a covenant's constraints for a domain of `schema`.
+///
+/// # Errors
+/// What keeps each constraint that cannot be registered from it.
+pub fn compiled(
+    constraints: &[Value],
+    schema: &Schema,
+) -> Result<(constraint::Covenant, Vec<constraint::Check>), Vec<constraint::Problem>> {
+    constraint::compile(constraints, &type_kinds(schema))
+}
+
+/// The problems of a draft's constraints, said in one sentence each.
+pub fn problems_said(problems: &[constraint::Problem]) -> String {
+    problems
+        .iter()
+        .map(|problem| {
+            format!(
+                "`{}`: {}: {}",
+                problem.constraint, problem.rule, problem.message
+            )
+        })
+        .collect::<Vec<_>>()
+        .join("; ")
+}
+
+/// The covenant that stands in `domain`, compiled against its schema: the
+/// empty one before a changeset was first activated there.
+///
+/// # Errors
+/// The view cannot be read, or the covenant kept there does not compile.
+pub async fn standing(
+    view: &dyn StateView,
+    domain: &str,
+) -> Result<(u64, constraint::Covenant), StateError> {
+    let Some(kept) = covenant(view, domain).await? else {
+        return Ok((0, constraint::Covenant::default()));
+    };
+    let schema = state::schema(view, domain).await?;
+    let (compiled, _) = compiled(&kept.constraints, &schema).map_err(|problems| {
+        StateError::Corrupt(format!(
+            "the covenant of `{domain}` does not compile: {}",
+            problems_said(&problems)
+        ))
+    })?;
+    Ok((kept.version, compiled))
+}
+
+/// The covenant a batch puts in its domain, when it puts one: the
+/// constraints of its covenant node.
+fn put_by(effects: &[AtomicOp]) -> Option<Result<Vec<Value>, String>> {
+    let decl = domain_type(COVENANT_TYPE);
+    let field = decl
+        .fields
+        .iter()
+        .find(|field| field.name == "constraints")?
+        .number;
+    effects.iter().find_map(|effect| match effect {
+        AtomicOp::PutStruct {
+            value:
+                ItemValue::Node {
+                    type_number,
+                    key,
+                    fields,
+                    ..
+                },
+            ..
+        } if *type_number == decl.number && key == COVENANT_KEY => {
+            let text = fields.iter().find_map(|(number, value)| match value {
+                FieldValue::Text(text) if *number == field => Some(text.as_str()),
+                _ => None,
+            });
+            Some(
+                text.ok_or_else(|| "the covenant puts no constraints".to_owned())
+                    .and_then(|text| {
+                        serde_json::from_str(text)
+                            .map_err(|error| format!("the constraints do not read: {error}"))
+                    }),
+            )
+        }
+        _ => None,
+    })
+}
+
+/// The schema of `domain` once `effects` declared their types.
+async fn schema_declared(
+    view: &dyn StateView,
+    domain: &str,
+    effects: &[AtomicOp],
+) -> Result<Schema, StateError> {
+    let mut schema = state::schema(view, domain).await?;
+    for effect in effects {
+        if let AtomicOp::PutType { decl, .. } = effect {
+            schema.types.retain(|kept| kept.number != decl.number);
+            schema.types.push(decl.clone());
+        }
+    }
+    Ok(schema)
+}
+
+fn violation(code: ErrorCode, message: String) -> KernelViolation {
+    KernelViolation {
+        index: 0,
+        code,
+        path: None,
+        message,
+        details: Vec::new(),
+        rule: None,
+    }
+}
+
+/// Whether what stands in `domain` keeps the covenant a governing batch
+/// puts: the error violations of its guards by every current node and
+/// edge of a guarded type, judged as a write of it would be. Nothing when
+/// the batch puts no covenant.
+///
+/// # Errors
+/// The view cannot be read.
+pub async fn conformance(
+    view: &dyn StateView,
+    domain: &str,
+    effects: &[AtomicOp],
+) -> Result<Vec<KernelViolation>, StateError> {
+    let Some(constraints) = put_by(effects) else {
+        return Ok(Vec::new());
+    };
+    let constraints = match constraints {
+        Ok(constraints) => constraints,
+        Err(message) => return Ok(vec![violation(ErrorCode::InvalidRequest, message)]),
+    };
+    let schema = schema_declared(view, domain, effects).await?;
+    let covenant = match compiled(&constraints, &schema) {
+        Ok((covenant, _)) => covenant,
+        Err(problems) => {
+            return Ok(vec![violation(
+                ErrorCode::InvalidRequest,
+                problems_said(&problems),
+            )]);
+        }
+    };
+    let mut found = Vec::new();
+    for decl in schema
+        .types
+        .iter()
+        .filter(|decl| covenant.guards(&decl.name))
+    {
+        let range = match decl.kind {
+            engram_kernel::TypeKind::Node => keys::node_keys(domain, decl.number, "", None),
+            engram_kernel::TypeKind::Edge => keys::edges_of_type(domain, decl.number),
+        };
+        for (_, value) in state::scan_all(view, range).await? {
+            let item_id = structure::stored_id("current value", value)?;
+            let Some(entry) = structure::entry(view, &item_id)
+                .await?
+                .filter(|e| !e.deleted)
+            else {
+                continue;
+            };
+            let fields = structure::kernel_fields(&entry.fields);
+            let ends = match (&entry.from, &entry.to) {
+                (Some(from), Some(to)) => Some((
+                    end_fields(view, &schema, from).await?,
+                    end_fields(view, &schema, to).await?,
+                )),
+                _ => None,
+            };
+            let ends = ends.as_ref().map(|(from, to)| (from, to));
+            for mut broken in covenant.judge(decl, &fields, ends) {
+                let error = broken
+                    .rule
+                    .as_ref()
+                    .is_none_or(|rule| rule.severity == constraint::Severity::Error);
+                if error {
+                    broken
+                        .details
+                        .push(("item_id".to_owned(), item_id.as_str().to_owned()));
+                    if let Some(key) = &entry.key {
+                        broken.details.push(("key".to_owned(), key.clone()));
+                    }
+                    found.push(broken);
+                }
+            }
+        }
+    }
+    Ok(found)
+}
+
+/// The fields of a stored node as a guard on an edge reads its end.
+async fn end_fields(
+    view: &dyn StateView,
+    schema: &Schema,
+    item_id: &ItemId,
+) -> Result<constraint::Fields, StateError> {
+    let Some(entry) = structure::entry(view, item_id).await? else {
+        return Ok(constraint::Fields::new());
+    };
+    let Some(decl) = schema
+        .types
+        .iter()
+        .find(|decl| decl.number == entry.type_number)
+    else {
+        return Ok(constraint::Fields::new());
+    };
+    constraint::fields_of(decl, &structure::kernel_fields(&entry.fields))
+        .map_err(|error| StateError::Corrupt(format!("a kept field does not read: {error}")))
 }

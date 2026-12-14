@@ -161,6 +161,8 @@ fn every_cell_of_the_changeset_table_answers_as_the_table_says() {
     // Open: a draft is proposed, then replaced; activating it while its
     // base stands commits it.
     let first = proposed(fixture.propose(None, task(&["title"])));
+    // Unless the request says, a changeset lives seven days from its touch.
+    assert_eq!(fixture.changeset(&first).expires_at, NOW + 7 * 24 * 60 * 60);
     let again = proposed(fixture.propose(Some(&first), task(&["title", "due"])));
     assert_eq!(first, again, "replacing a draft keeps the changeset");
     let Ok(Changed::Activated {

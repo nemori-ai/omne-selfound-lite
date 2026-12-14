@@ -72,6 +72,7 @@ fn serve(root: &FsPath) -> (Arc<FileLog>, Writer) {
             text_history: History::Versioned,
             media_bytes_immutable: true,
         },
+        covenant: engram_kernel::constraint::Covenant::default(),
     };
     let writer = wait(async {
         let writer = Writer::start(

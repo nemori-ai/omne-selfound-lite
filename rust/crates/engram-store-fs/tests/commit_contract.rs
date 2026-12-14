@@ -67,6 +67,7 @@ fn model(text_bytes: u64) -> ActiveModel {
             text_history: History::Versioned,
             media_bytes_immutable: true,
         },
+        covenant: engram_kernel::constraint::Covenant::default(),
     }
 }
 

@@ -24,6 +24,7 @@ use std::time::Duration;
 use engram_contract::{
     ErrorCode, OperationId, Position, SubmitResult, TenantId, Warning, WarningCode,
 };
+use engram_kernel::constraint::Covenant;
 use engram_kernel::{ActiveModel, Batch, SYSTEM_DOMAIN};
 use tokio::sync::mpsc::error::TrySendError;
 use tokio::sync::{mpsc, oneshot, watch};
@@ -187,6 +188,7 @@ impl Writer {
             holds_lease: Arc::new(AtomicBool::new(false)),
             landed,
             stopped: false,
+            covenants: std::sync::Mutex::new(std::collections::HashMap::new()),
         };
         let holds_lease = Arc::clone(&task.holds_lease);
         match task.acquire().await {
@@ -390,6 +392,9 @@ struct Task {
     /// Where the last committed group ends, for [`Writer::landed`].
     landed: watch::Sender<u64>,
     stopped: bool,
+    /// Each domain's covenant as last compiled, by its version: compiled
+    /// again only when an activation moved it.
+    covenants: std::sync::Mutex<std::collections::HashMap<String, (u64, Covenant)>>,
 }
 
 /// One batch of a group, settled and waiting for the group to land.
@@ -696,10 +701,44 @@ impl Task {
                 });
             }
         }
+        let covenant = self.covenant_in(state, name).await.map_err(|error| {
+            not_servable(
+                ErrorCode::Maintenance,
+                format!("cannot read the domain's covenant: {error:?}"),
+            )
+        })?;
         Ok(ActiveModel {
             domain: name.to_owned(),
+            covenant,
             ..self.model.clone()
         })
+    }
+
+    /// The covenant that stands in `domain` in `state`, compiled once per
+    /// version.
+    async fn covenant_in(
+        &self,
+        state: &dyn StateView,
+        domain: &str,
+    ) -> Result<Covenant, StateError> {
+        let version = model::covenant(state, domain)
+            .await?
+            .map_or(0, |covenant| covenant.version);
+        let cached = self
+            .covenants
+            .lock()
+            .ok()
+            .and_then(|cache| cache.get(domain).cloned());
+        if let Some((kept, covenant)) = cached
+            && kept == version
+        {
+            return Ok(covenant);
+        }
+        let (version, covenant) = model::standing(state, domain).await?;
+        if let Ok(mut cache) = self.covenants.lock() {
+            cache.insert(domain.to_owned(), (version, covenant.clone()));
+        }
+        Ok(covenant)
     }
 
     /// The lease this writer commits under, asked for when it has none.

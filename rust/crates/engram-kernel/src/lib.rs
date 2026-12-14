@@ -440,6 +440,9 @@ pub struct Violation {
     /// What a caller needs to put the request right, such as the names
     /// that would have been accepted.
     pub details: Vec<(String, String)>,
+    /// The covenant's rule it violates, for a violation of a guard or a
+    /// shape; `None` for what the schema and the kinds refuse.
+    pub rule: Option<Box<constraint::Rule>>,
 }
 
 /// A type as a declaration left it, and the schema version it stands at.
@@ -540,12 +543,15 @@ pub struct ActiveModel {
     pub domain: DomainId,
     pub limits: Limits,
     pub policy: Policy,
+    /// The domain's covenant as it stands, compiled.
+    pub covenant: constraint::Covenant,
 }
 
 /// The receipt a host will return for an accepted batch. The kernel does not
 /// mint it; this type documents the shape the host must fill.
 pub type AcceptedReceipt = Receipt;
 
+pub mod constraint;
 pub mod decide;
 pub mod edit;
 mod kinds;

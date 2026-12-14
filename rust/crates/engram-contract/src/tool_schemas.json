@@ -2252,8 +2252,50 @@
           },
           "constraints": {
             "items": {
+              "additionalProperties": false,
+              "description": "One rule of a domain's covenant.",
+              "properties": {
+                "kind": {
+                  "enum": [
+                    "guard"
+                  ],
+                  "type": "string"
+                },
+                "name": {
+                  "maxLength": 64,
+                  "minLength": 1,
+                  "type": "string"
+                },
+                "on_type": {
+                  "description": "The name of a node type or an edge type in this space. `text` and `media` are the two built-in node types and cannot be declared.",
+                  "maxLength": 128,
+                  "minLength": 1,
+                  "type": "string"
+                },
+                "program": {
+                  "maxLength": 4096,
+                  "minLength": 1,
+                  "type": "string"
+                },
+                "severity": {
+                  "description": "How a violated rule weighs: error rejects the write; warning and info let it through and are told on the receipt.",
+                  "enum": [
+                    "error",
+                    "warning",
+                    "info"
+                  ],
+                  "type": "string"
+                }
+              },
+              "required": [
+                "kind",
+                "name",
+                "on_type",
+                "program"
+              ],
               "type": "object"
             },
+            "maxItems": 256,
             "type": "array"
           },
           "domain": {
