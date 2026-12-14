@@ -190,21 +190,17 @@ def test_tenants_cannot_see_or_overwrite_each_other(daemon):
 
 
 def test_verbs_and_tokens_are_enforced_at_the_face(daemon):
-    write_only_missing = Mcp(daemon.address, token="not-a-token")
-    is_error, payload = write_only_missing.call_raw("text_read", {"path": "notes/a.md"})
-    assert is_error
-    assert payload["code"] == "no_grant"
+    # Without a usable credential no session opens: the handshake itself is
+    # refused (the ninth run's C3; before it, the call was refused instead).
+    for token in ("not-a-token", None):
+        with pytest.raises(AssertionError):
+            Mcp(daemon.address, token=token)
 
     reader = Mcp(daemon.address, token="token-a-read")
     is_error, payload = reader.call_raw("text_write", {"path": "notes/a.md", "body": "x"})
     assert is_error
     assert payload["code"] == "no_grant"
     assert reader.call("text_read", {"path": "notes/a.md"})["outcome"] == "not_found"
-
-    anonymous = Mcp(daemon.address, token=None)
-    is_error, payload = anonymous.call_raw("text_read", {"path": "notes/a.md"})
-    assert is_error
-    assert payload["code"] == "no_grant"
 
 
 def test_every_result_is_a_named_outcome(client):

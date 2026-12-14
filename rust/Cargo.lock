@@ -698,11 +698,13 @@ name = "engram-boundary"
 version = "0.1.0"
 dependencies = [
  "axum",
+ "engram-access",
  "engram-contract",
  "engram-data",
  "http",
  "serde",
  "serde_json",
+ "tempfile",
  "tokio",
 ]
 
@@ -821,6 +823,7 @@ name = "engramd"
 version = "0.1.0"
 dependencies = [
  "axum",
+ "engram-access",
  "engram-boundary",
  "engram-conformance",
  "engram-contract",
@@ -830,6 +833,7 @@ dependencies = [
  "engram-mcp",
  "engram-store-fs",
  "engram-store-sqlite",
+ "http",
  "rmcp",
  "serde_json",
  "tempfile",

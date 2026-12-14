@@ -20,7 +20,7 @@ fn debug_output_does_not_carry_a_token() {
         !rendered.contains(secret),
         "the token leaked into {rendered}"
     );
-    assert_eq!(rendered, "Tokens { grants: 1 }");
+    assert_eq!(rendered, "Tokens { identities: 1 }");
 }
 
 #[test]
@@ -32,6 +32,6 @@ fn the_sole_secret_is_given_only_for_a_one_token_table() {
     let one = Tokens::from_json(one).expect("the table parses");
     let two = Tokens::from_json(two).expect("the table parses");
 
-    assert_eq!(one.sole_secret(), Some("only"));
+    assert_eq!(one.sole_secret().as_deref(), Some("only"));
     assert_eq!(two.sole_secret(), None);
 }

@@ -1,34 +1,51 @@
-//! The credential and grant check at the boundary.
+//! The credential check at the boundary.
 //!
-//! A token maps to a tenant, a subject and a set of verbs. The tenant never
-//! comes from a request body; the principal the rest of the system sees is
-//! derived from the credential alone.
+//! A credential maps to an identity and the grants the deployment gives it
+//! (see [`identity`]). The tenant and the party an identity acts for never
+//! come from a request; the principal the rest of the system sees is derived
+//! from the credential alone. The file is read again when it changes, at
+//! most once a second, so issuing and revoking an identity needs no restart;
+//! a file that no longer parses leaves the last good one in force.
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::path::PathBuf;
+use std::sync::{Arc, Mutex, PoisonError, RwLock};
+use std::time::{Duration, Instant, SystemTime};
 
+pub use engram_access::Verb;
+use engram_access::{Decision, GrantSet, Identity, Scope, Target, Wanted, decide};
 use engram_contract::{Error, ErrorCode, TenantId};
 use http::HeaderMap;
-use serde::Deserialize;
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum Verb {
-    Read,
-    Write,
-}
+pub mod identity;
+use identity::{Authenticated, IdentityTable};
 
-#[derive(Clone, Debug)]
-pub struct Grant {
-    pub tenant: TenantId,
-    pub subject: String,
-    pub verbs: BTreeSet<Verb>,
-}
-
+/// Who a request comes from, as the rest of the system sees it.
 #[derive(Clone, Debug)]
 pub struct Principal {
     pub tenant: TenantId,
     pub subject: String,
-    pub verbs: BTreeSet<Verb>,
+    pub identity: Identity,
+    /// The grants the deployment gives the actor and the party it acts for.
+    pub initial: Vec<engram_access::Grant>,
+}
+
+impl Principal {
+    fn from(authenticated: Authenticated) -> Self {
+        Self {
+            tenant: authenticated.identity.tenant.clone(),
+            subject: authenticated.identity.actor.name.clone(),
+            identity: authenticated.identity,
+            initial: authenticated.initial,
+        }
+    }
+
+    /// The verbs this principal holds on its whole tenant.
+    pub fn tenant_verbs(&self) -> Vec<Verb> {
+        Verb::ALL
+            .into_iter()
+            .filter(|verb| authorize(self, *verb).is_ok())
+            .collect()
+    }
 }
 
 #[derive(Debug)]
@@ -59,77 +76,114 @@ impl BoundaryError {
     }
 }
 
-#[derive(Clone, Default)]
-pub struct Tokens {
-    grants: BTreeMap<String, Grant>,
+/// How often a changed file is looked at again.
+const RECHECK: Duration = Duration::from_secs(1);
+
+/// Where the table came from, so it can be read again.
+struct FileSource {
+    path: PathBuf,
+    modified: Option<SystemTime>,
+    checked: Instant,
 }
 
-// The keys are bearer tokens, so the rendering says how many there are and
-// nothing else.
+/// The identities a deployment knows, read again from their file when it
+/// changes.
+#[derive(Clone)]
+pub struct Tokens {
+    table: Arc<RwLock<Arc<IdentityTable>>>,
+    file: Option<Arc<Mutex<FileSource>>>,
+}
+
+// The table holds bearer secrets, so the rendering counts them.
 impl std::fmt::Debug for Tokens {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("Tokens")
-            .field("grants", &self.grants.len())
+            .field("identities", &self.current().entries().len())
             .finish()
     }
 }
 
-#[derive(Deserialize)]
-struct TokensFile {
-    tokens: BTreeMap<String, GrantEntry>,
-}
-
-#[derive(Deserialize)]
-struct GrantEntry {
-    tenant: String,
-    subject: String,
-    verbs: Vec<Verb>,
-}
-
 impl Tokens {
-    pub fn new(grants: impl IntoIterator<Item = (String, Grant)>) -> Self {
-        Self {
-            grants: grants.into_iter().collect(),
-        }
-    }
-
-    /// Parse the daemon's token table. The file shape is
-    /// `{"tokens": {"<secret>": {"tenant": ..., "subject": ..., "verbs": [...]}}}`.
+    /// A table that is not read again: the one the environment gave.
+    ///
+    /// # Errors
+    /// The text does not parse.
     pub fn from_json(text: &str) -> Result<Self, String> {
-        let parsed: TokensFile =
-            serde_json::from_str(text).map_err(|error| format!("tokens: {error}"))?;
-        let mut grants = BTreeMap::new();
-        for (secret, entry) in parsed.tokens {
-            if secret.is_empty() {
-                return Err("tokens: an empty token is not a credential".to_owned());
+        let table = IdentityTable::from_json(text)?;
+        Ok(Self {
+            table: Arc::new(RwLock::new(Arc::new(table))),
+            file: None,
+        })
+    }
+
+    /// A table read from `path` now and again whenever the file changes.
+    ///
+    /// # Errors
+    /// The file's text does not parse.
+    pub fn from_file(path: PathBuf, text: &str) -> Result<Self, String> {
+        let mut tokens = Self::from_json(text)?;
+        let modified = std::fs::metadata(&path)
+            .and_then(|meta| meta.modified())
+            .ok();
+        tokens.file = Some(Arc::new(Mutex::new(FileSource {
+            path,
+            modified,
+            checked: Instant::now(),
+        })));
+        Ok(tokens)
+    }
+
+    fn current(&self) -> Arc<IdentityTable> {
+        Arc::clone(&self.table.read().unwrap_or_else(PoisonError::into_inner))
+    }
+
+    /// Read the file again if it changed since it was last read, at most
+    /// once per [`RECHECK`]. A file that does not parse is reported on
+    /// standard error, by path and reason, and the table in force stays.
+    fn refresh(&self) {
+        let Some(file) = &self.file else { return };
+        let mut source = file.lock().unwrap_or_else(PoisonError::into_inner);
+        if source.checked.elapsed() < RECHECK {
+            return;
+        }
+        source.checked = Instant::now();
+        let modified = std::fs::metadata(&source.path)
+            .and_then(|meta| meta.modified())
+            .ok();
+        if modified == source.modified {
+            return;
+        }
+        source.modified = modified;
+        let read = std::fs::read_to_string(&source.path)
+            .map_err(|error| error.to_string())
+            .and_then(|text| IdentityTable::from_json(&text));
+        match read {
+            Ok(table) => {
+                *self.table.write().unwrap_or_else(PoisonError::into_inner) = Arc::new(table);
             }
-            let tenant = TenantId::try_from(entry.tenant)
-                .map_err(|error| format!("tokens: bad tenant: {error}"))?;
-            grants.insert(
-                secret,
-                Grant {
-                    tenant,
-                    subject: entry.subject,
-                    verbs: entry.verbs.into_iter().collect(),
-                },
-            );
+            Err(reason) => eprintln!(
+                "engramd: {} was not read again, the identities in force stay: {reason}",
+                source.path.display()
+            ),
         }
-        if grants.is_empty() {
-            return Err("tokens: at least one grant is required".to_owned());
-        }
-        Ok(Self { grants })
     }
 
-    pub fn grants(&self) -> impl Iterator<Item = &Grant> {
-        self.grants.values()
+    /// Every tenant some identity belongs to.
+    pub fn tenants(&self) -> std::collections::BTreeSet<TenantId> {
+        self.current().tenants()
     }
 
-    /// The secret of a table that holds exactly one token, the only way a
+    /// The table as it stands.
+    pub fn table(&self) -> Arc<IdentityTable> {
+        self.refresh();
+        self.current()
+    }
+
+    /// The secret of a table that holds exactly one identity, the only way a
     /// secret leaves the table. `engramd token` prints it for the owner.
-    pub fn sole_secret(&self) -> Option<&str> {
-        let mut secrets = self.grants.keys();
-        match (secrets.next(), secrets.next()) {
-            (Some(secret), None) => Some(secret),
+    pub fn sole_secret(&self) -> Option<String> {
+        match self.current().entries() {
+            [only] => Some(only.secret.clone()),
             _ => None,
         }
     }
@@ -145,21 +199,25 @@ impl Tokens {
             .strip_prefix("Bearer ")
             .or_else(|| header.strip_prefix("bearer "))
             .ok_or(BoundaryError::NoGrant)?;
-        let grant = self.grants.get(token).ok_or(BoundaryError::NoGrant)?;
-        Ok(Principal {
-            tenant: grant.tenant.clone(),
-            subject: grant.subject.clone(),
-            verbs: grant.verbs.clone(),
-        })
+        self.refresh();
+        self.current()
+            .authenticate(token)
+            .map(Principal::from)
+            .ok_or(BoundaryError::NoGrant)
     }
 }
 
-/// Check that the principal holds a verb.
+/// Check that the principal holds a verb on its whole tenant, from the
+/// grants the deployment gives it.
 pub fn authorize(principal: &Principal, verb: Verb) -> Result<(), BoundaryError> {
-    if principal.verbs.contains(&verb) {
-        Ok(())
-    } else {
-        Err(BoundaryError::NoGrant)
+    let grants = GrantSet::new(principal.initial.iter().cloned(), []);
+    let wanted = Wanted::Act {
+        verb,
+        at: Target::Scope(Scope::Tenant),
+    };
+    match decide(&principal.identity, &wanted, &grants) {
+        Decision::Allowed => Ok(()),
+        Decision::Refused(_) => Err(BoundaryError::NoGrant),
     }
 }
 

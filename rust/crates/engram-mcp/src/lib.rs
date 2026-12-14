@@ -251,6 +251,8 @@ impl EngramMcp {
                 commit_one(&runtime, &principal.subject, tool, write).await
             }
             Verb::Read => self.read(&runtime, principal, tool, arguments).await,
+            // The table above names no tool by these verbs.
+            Verb::Define | Verb::Erase | Verb::Share => Err(unknown_tool(tool)),
         }
     }
 
@@ -419,11 +421,12 @@ impl EngramMcp {
             tenant: principal.tenant.clone(),
             subject: principal.subject.clone(),
             verbs: principal
-                .verbs
-                .iter()
-                .map(|verb| match verb {
-                    Verb::Read => CallerVerb::Read,
-                    Verb::Write => CallerVerb::Write,
+                .tenant_verbs()
+                .into_iter()
+                .filter_map(|verb| match verb {
+                    Verb::Read => Some(CallerVerb::Read),
+                    Verb::Write => Some(CallerVerb::Write),
+                    Verb::Define | Verb::Erase | Verb::Share => None,
                 })
                 .collect(),
         };

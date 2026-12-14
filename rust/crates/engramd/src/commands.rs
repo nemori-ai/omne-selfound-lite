@@ -40,8 +40,7 @@ pub async fn import(startup: &Startup) -> Result<(), String> {
     }
     let from = FileLog::new(startup.data_root.clone());
     let mut seen = std::collections::BTreeSet::new();
-    for grant in tokens.grants() {
-        let tenant = grant.tenant.clone();
+    for tenant in tokens.tenants() {
         if !seen.insert(tenant.to_string()) {
             continue;
         }
@@ -75,8 +74,7 @@ pub async fn files(startup: &Startup, work: FilesWork) -> Result<(), String> {
     let log = assemble::file_log(&assemble::plan(&composition)?, &startup.data_root)?;
     let mut seen = std::collections::BTreeSet::new();
     let mut differing = 0;
-    for grant in tokens.grants() {
-        let tenant = grant.tenant.clone();
+    for tenant in tokens.tenants() {
         let name = tenant.to_string();
         if !seen.insert(name.clone()) {
             continue;
@@ -181,8 +179,7 @@ pub async fn rebuild_index(startup: &Startup) -> Result<(), String> {
     let log = Arc::clone(&assembled.log);
     let projector = Projector::new(index);
     let mut seen = std::collections::BTreeSet::new();
-    for grant in tokens.grants() {
-        let tenant = grant.tenant.clone();
+    for tenant in tokens.tenants() {
         if !seen.insert(tenant.to_string()) {
             continue;
         }
