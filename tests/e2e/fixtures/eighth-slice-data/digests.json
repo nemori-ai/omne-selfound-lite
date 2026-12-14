@@ -1,0 +1,10 @@
+{
+ "log_sha256": {
+  "tenant-a": "efd3f74b224d59cbdef1f7bf0ce7abcbc403d212919f14f9ad9894d1a6c2358b",
+  "tenant-b": "76e294091b4196773572bfb0ad3ba5cd04b5fac13114c48fece7d51dca05a31f"
+ },
+ "log_lines": {
+  "tenant-a": 18,
+  "tenant-b": 1
+ }
+}

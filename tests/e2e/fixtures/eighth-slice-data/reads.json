@@ -1,0 +1,2565 @@
+[
+ {
+  "token": "token-a",
+  "tool": "item_list",
+  "arguments": {
+   "limit": 200
+  },
+  "is_error": false,
+  "reply": {
+   "items": [
+    {
+     "item_id": "3d7b0fa4-657d-45c4-8ddf-c7bed312b0e9",
+     "kind": "text",
+     "origin": "original",
+     "path": "projects/alpha/minutes.md",
+     "version": 5
+    },
+    {
+     "item_id": "6859165d-d2b0-41f9-8f7e-650433e7383f",
+     "kind": "media",
+     "origin": "original",
+     "path": "projects/alpha/standup.wav",
+     "version": 1
+    },
+    {
+     "item_id": "f356eddf-034f-43f7-bc6f-7dfeb6953bf0",
+     "kind": "text",
+     "origin": "derived",
+     "path": "projects/alpha/summary.md",
+     "version": 1
+    },
+    {
+     "item_id": "a61b2a9a-8b68-4197-8fef-9d0a2b55f7ce",
+     "kind": "text",
+     "origin": "original",
+     "path": "projects/gamma/plan.md",
+     "version": 3
+    }
+   ],
+   "outcome": "served",
+   "partial": false,
+   "position": 18,
+   "total": 4
+  }
+ },
+ {
+  "token": "token-a",
+  "tool": "item_list",
+  "arguments": {
+   "prefix": "projects/alpha/",
+   "limit": 2
+  },
+  "is_error": false,
+  "reply": {
+   "items": [
+    {
+     "item_id": "3d7b0fa4-657d-45c4-8ddf-c7bed312b0e9",
+     "kind": "text",
+     "origin": "original",
+     "path": "projects/alpha/minutes.md",
+     "version": 5
+    },
+    {
+     "item_id": "6859165d-d2b0-41f9-8f7e-650433e7383f",
+     "kind": "media",
+     "origin": "original",
+     "path": "projects/alpha/standup.wav",
+     "version": 1
+    }
+   ],
+   "next": "projects/alpha/standup.wav",
+   "outcome": "served",
+   "partial": true,
+   "position": 18,
+   "total": 3
+  }
+ },
+ {
+  "token": "token-a",
+  "tool": "item_history",
+  "arguments": {
+   "item_id": "260667b5-ccc4-4d84-b840-d9197103c1f4",
+   "limit": 200
+  },
+  "is_error": false,
+  "reply": {
+   "deleted": true,
+   "entries": [
+    {
+     "change": "deleted",
+     "initiated_by": "agent-a",
+     "intent": "tool:item_delete",
+     "occurred_at": "unix:1797240720",
+     "path": "scratch/tmp.md",
+     "position": 18,
+     "version": 2
+    },
+    {
+     "change": "created",
+     "initiated_by": "agent-a",
+     "intent": "tool:text_write",
+     "occurred_at": "unix:1797240720",
+     "path": "scratch/tmp.md",
+     "position": 17,
+     "version": 1
+    }
+   ],
+   "item_id": "260667b5-ccc4-4d84-b840-d9197103c1f4",
+   "kind": "text",
+   "latest_version": 2,
+   "outcome": "served",
+   "partial": false,
+   "position": 18,
+   "total": 2
+  }
+ },
+ {
+  "token": "token-a",
+  "tool": "text_read",
+  "arguments": {
+   "item_id": "260667b5-ccc4-4d84-b840-d9197103c1f4",
+   "version": 2
+  },
+  "is_error": false,
+  "reply": {
+   "item_id": "260667b5-ccc4-4d84-b840-d9197103c1f4",
+   "outcome": "deleted",
+   "path": "scratch/tmp.md",
+   "position": 18,
+   "version": 2
+  }
+ },
+ {
+  "token": "token-a",
+  "tool": "item_lineage",
+  "arguments": {
+   "item_id": "260667b5-ccc4-4d84-b840-d9197103c1f4",
+   "version": 2,
+   "direction": "sources"
+  },
+  "is_error": false,
+  "reply": {
+   "item_id": "260667b5-ccc4-4d84-b840-d9197103c1f4",
+   "outcome": "deleted",
+   "path": "scratch/tmp.md",
+   "position": 18,
+   "version": 2
+  }
+ },
+ {
+  "token": "token-a",
+  "tool": "text_read",
+  "arguments": {
+   "item_id": "260667b5-ccc4-4d84-b840-d9197103c1f4",
+   "version": 1
+  },
+  "is_error": false,
+  "reply": {
+   "deleted": true,
+   "item": {
+    "body": "Scratch that will be deleted.",
+    "item_id": "260667b5-ccc4-4d84-b840-d9197103c1f4",
+    "path": "scratch/tmp.md",
+    "version": 1
+   },
+   "latest_version": 2,
+   "origin": "original",
+   "outcome": "served",
+   "position": 18,
+   "size": 29,
+   "sources_total": 0
+  }
+ },
+ {
+  "token": "token-a",
+  "tool": "item_lineage",
+  "arguments": {
+   "item_id": "260667b5-ccc4-4d84-b840-d9197103c1f4",
+   "version": 1,
+   "direction": "sources"
+  },
+  "is_error": false,
+  "reply": {
+   "direction": "sources",
+   "item_id": "260667b5-ccc4-4d84-b840-d9197103c1f4",
+   "origin": "original",
+   "outcome": "served",
+   "partial": false,
+   "position": 18,
+   "sources": [],
+   "total": 0,
+   "version": 1
+  }
+ },
+ {
+  "token": "token-a",
+  "tool": "item_lineage",
+  "arguments": {
+   "item_id": "260667b5-ccc4-4d84-b840-d9197103c1f4",
+   "direction": "derived"
+  },
+  "is_error": false,
+  "reply": {
+   "derived": [],
+   "direction": "derived",
+   "item_id": "260667b5-ccc4-4d84-b840-d9197103c1f4",
+   "origin": "original",
+   "outcome": "served",
+   "partial": false,
+   "position": 18,
+   "total": 0,
+   "version": 2
+  }
+ },
+ {
+  "token": "token-a",
+  "tool": "item_history",
+  "arguments": {
+   "item_id": "3d7b0fa4-657d-45c4-8ddf-c7bed312b0e9",
+   "limit": 200
+  },
+  "is_error": false,
+  "reply": {
+   "deleted": false,
+   "entries": [
+    {
+     "change": "written",
+     "initiated_by": "agent-a",
+     "intent": "tool:text_edit",
+     "occurred_at": "unix:1797240719",
+     "path": "projects/alpha/minutes.md",
+     "position": 8,
+     "version": 5
+    },
+    {
+     "change": "written",
+     "initiated_by": "agent-a",
+     "intent": "tool:text_edit",
+     "occurred_at": "unix:1797240719",
+     "path": "projects/alpha/minutes.md",
+     "position": 7,
+     "version": 4
+    },
+    {
+     "change": "written",
+     "initiated_by": "agent-a",
+     "intent": "tool:text_edit",
+     "occurred_at": "unix:1797240719",
+     "path": "projects/alpha/minutes.md",
+     "position": 3,
+     "version": 3
+    },
+    {
+     "change": "written",
+     "initiated_by": "agent-a",
+     "intent": "tool:text_edit",
+     "occurred_at": "unix:1797240719",
+     "path": "projects/alpha/minutes.md",
+     "position": 2,
+     "version": 2
+    },
+    {
+     "change": "created",
+     "initiated_by": "agent-a",
+     "intent": "tool:text_write",
+     "occurred_at": "unix:1797240719",
+     "path": "projects/alpha/minutes.md",
+     "position": 1,
+     "version": 1
+    }
+   ],
+   "item_id": "3d7b0fa4-657d-45c4-8ddf-c7bed312b0e9",
+   "kind": "text",
+   "latest_version": 5,
+   "outcome": "served",
+   "partial": false,
+   "position": 18,
+   "total": 5
+  }
+ },
+ {
+  "token": "token-a",
+  "tool": "text_read",
+  "arguments": {
+   "item_id": "3d7b0fa4-657d-45c4-8ddf-c7bed312b0e9",
+   "version": 5
+  },
+  "is_error": false,
+  "reply": {
+   "deleted": false,
+   "item": {
+    "body": "# Weekly\nDecision: ship the queue migration.\nOwner: Wu.\nRisk: rollback tested.\n",
+    "item_id": "3d7b0fa4-657d-45c4-8ddf-c7bed312b0e9",
+    "path": "projects/alpha/minutes.md",
+    "version": 5
+   },
+   "latest_version": 5,
+   "origin": "original",
+   "outcome": "served",
+   "position": 18,
+   "size": 79,
+   "sources_total": 0
+  }
+ },
+ {
+  "token": "token-a",
+  "tool": "item_lineage",
+  "arguments": {
+   "item_id": "3d7b0fa4-657d-45c4-8ddf-c7bed312b0e9",
+   "version": 5,
+   "direction": "sources"
+  },
+  "is_error": false,
+  "reply": {
+   "direction": "sources",
+   "item_id": "3d7b0fa4-657d-45c4-8ddf-c7bed312b0e9",
+   "origin": "original",
+   "outcome": "served",
+   "partial": false,
+   "position": 18,
+   "sources": [],
+   "total": 0,
+   "version": 5
+  }
+ },
+ {
+  "token": "token-a",
+  "tool": "text_read",
+  "arguments": {
+   "item_id": "3d7b0fa4-657d-45c4-8ddf-c7bed312b0e9",
+   "version": 4
+  },
+  "is_error": false,
+  "reply": {
+   "deleted": false,
+   "item": {
+    "body": "# Weekly\nDecision: ship the queue migration.\nOwner: Zhao.\nRisk: rollback tested.\n",
+    "item_id": "3d7b0fa4-657d-45c4-8ddf-c7bed312b0e9",
+    "path": "projects/alpha/minutes.md",
+    "version": 4
+   },
+   "latest_version": 5,
+   "origin": "original",
+   "outcome": "served",
+   "position": 18,
+   "size": 81,
+   "sources_total": 0
+  }
+ },
+ {
+  "token": "token-a",
+  "tool": "item_lineage",
+  "arguments": {
+   "item_id": "3d7b0fa4-657d-45c4-8ddf-c7bed312b0e9",
+   "version": 4,
+   "direction": "sources"
+  },
+  "is_error": false,
+  "reply": {
+   "direction": "sources",
+   "item_id": "3d7b0fa4-657d-45c4-8ddf-c7bed312b0e9",
+   "origin": "original",
+   "outcome": "served",
+   "partial": false,
+   "position": 18,
+   "sources": [],
+   "total": 0,
+   "version": 4
+  }
+ },
+ {
+  "token": "token-a",
+  "tool": "text_read",
+  "arguments": {
+   "item_id": "3d7b0fa4-657d-45c4-8ddf-c7bed312b0e9",
+   "version": 3
+  },
+  "is_error": false,
+  "reply": {
+   "deleted": false,
+   "item": {
+    "body": "# Weekly\nDecision: ship the queue migration.\nOwner: Zhao.\nRisk: rollback untested.\n",
+    "item_id": "3d7b0fa4-657d-45c4-8ddf-c7bed312b0e9",
+    "path": "projects/alpha/minutes.md",
+    "version": 3
+   },
+   "latest_version": 5,
+   "origin": "original",
+   "outcome": "served",
+   "position": 18,
+   "size": 83,
+   "sources_total": 0
+  }
+ },
+ {
+  "token": "token-a",
+  "tool": "item_lineage",
+  "arguments": {
+   "item_id": "3d7b0fa4-657d-45c4-8ddf-c7bed312b0e9",
+   "version": 3,
+   "direction": "sources"
+  },
+  "is_error": false,
+  "reply": {
+   "direction": "sources",
+   "item_id": "3d7b0fa4-657d-45c4-8ddf-c7bed312b0e9",
+   "origin": "original",
+   "outcome": "served",
+   "partial": false,
+   "position": 18,
+   "sources": [],
+   "total": 0,
+   "version": 3
+  }
+ },
+ {
+  "token": "token-a",
+  "tool": "text_read",
+  "arguments": {
+   "item_id": "3d7b0fa4-657d-45c4-8ddf-c7bed312b0e9",
+   "version": 2
+  },
+  "is_error": false,
+  "reply": {
+   "deleted": false,
+   "item": {
+    "body": "Decision: ship the queue migration.\nOwner: Zhao.\nRisk: rollback untested.\n",
+    "item_id": "3d7b0fa4-657d-45c4-8ddf-c7bed312b0e9",
+    "path": "projects/alpha/minutes.md",
+    "version": 2
+   },
+   "latest_version": 5,
+   "origin": "original",
+   "outcome": "served",
+   "position": 18,
+   "size": 74,
+   "sources_total": 0
+  }
+ },
+ {
+  "token": "token-a",
+  "tool": "item_lineage",
+  "arguments": {
+   "item_id": "3d7b0fa4-657d-45c4-8ddf-c7bed312b0e9",
+   "version": 2,
+   "direction": "sources"
+  },
+  "is_error": false,
+  "reply": {
+   "direction": "sources",
+   "item_id": "3d7b0fa4-657d-45c4-8ddf-c7bed312b0e9",
+   "origin": "original",
+   "outcome": "served",
+   "partial": false,
+   "position": 18,
+   "sources": [],
+   "total": 0,
+   "version": 2
+  }
+ },
+ {
+  "token": "token-a",
+  "tool": "text_read",
+  "arguments": {
+   "item_id": "3d7b0fa4-657d-45c4-8ddf-c7bed312b0e9",
+   "version": 1
+  },
+  "is_error": false,
+  "reply": {
+   "deleted": false,
+   "item": {
+    "body": "Decision: ship the queue migration.\nOwner: Lin.\nRisk: rollback untested.\n",
+    "item_id": "3d7b0fa4-657d-45c4-8ddf-c7bed312b0e9",
+    "path": "projects/alpha/minutes.md",
+    "version": 1
+   },
+   "latest_version": 5,
+   "origin": "original",
+   "outcome": "served",
+   "position": 18,
+   "size": 73,
+   "sources_total": 0
+  }
+ },
+ {
+  "token": "token-a",
+  "tool": "item_lineage",
+  "arguments": {
+   "item_id": "3d7b0fa4-657d-45c4-8ddf-c7bed312b0e9",
+   "version": 1,
+   "direction": "sources"
+  },
+  "is_error": false,
+  "reply": {
+   "direction": "sources",
+   "item_id": "3d7b0fa4-657d-45c4-8ddf-c7bed312b0e9",
+   "origin": "original",
+   "outcome": "served",
+   "partial": false,
+   "position": 18,
+   "sources": [],
+   "total": 0,
+   "version": 1
+  }
+ },
+ {
+  "token": "token-a",
+  "tool": "item_lineage",
+  "arguments": {
+   "item_id": "3d7b0fa4-657d-45c4-8ddf-c7bed312b0e9",
+   "direction": "derived"
+  },
+  "is_error": false,
+  "reply": {
+   "derived": [
+    {
+     "cites": [
+      {
+       "version": 2
+      }
+     ],
+     "cites_total": 1,
+     "item_id": "0f44d560-4ae1-4aa2-9749-1acd1cf005a2",
+     "key": "migrate-queue",
+     "kind": "extraction",
+     "processor": "agent-a",
+     "state": "stale",
+     "type": "task",
+     "version": 1
+    },
+    {
+     "cites": [
+      {
+       "range": {
+        "end": 34,
+        "start": 0,
+        "unit": "bytes"
+       },
+       "version": 2
+      }
+     ],
+     "cites_total": 1,
+     "item_id": "f356eddf-034f-43f7-bc6f-7dfeb6953bf0",
+     "kind": "summary",
+     "path": "projects/alpha/summary.md",
+     "processor": "agent-a",
+     "state": "current",
+     "version": 1
+    }
+   ],
+   "direction": "derived",
+   "item_id": "3d7b0fa4-657d-45c4-8ddf-c7bed312b0e9",
+   "origin": "original",
+   "outcome": "served",
+   "partial": false,
+   "position": 18,
+   "total": 2,
+   "version": 5
+  }
+ },
+ {
+  "token": "token-a",
+  "tool": "item_history",
+  "arguments": {
+   "item_id": "6859165d-d2b0-41f9-8f7e-650433e7383f",
+   "limit": 200
+  },
+  "is_error": false,
+  "reply": {
+   "deleted": false,
+   "entries": [
+    {
+     "change": "created",
+     "initiated_by": "agent-a",
+     "intent": "tool:media_write",
+     "occurred_at": "unix:1797240719",
+     "path": "projects/alpha/standup.wav",
+     "position": 9,
+     "version": 1
+    }
+   ],
+   "item_id": "6859165d-d2b0-41f9-8f7e-650433e7383f",
+   "kind": "media",
+   "latest_version": 1,
+   "outcome": "served",
+   "partial": false,
+   "position": 18,
+   "total": 1
+  }
+ },
+ {
+  "token": "token-a",
+  "tool": "media_stat",
+  "arguments": {
+   "item_id": "6859165d-d2b0-41f9-8f7e-650433e7383f",
+   "version": 1
+  },
+  "is_error": false,
+  "reply": {
+   "deleted": false,
+   "item": {
+    "digest": "sha256:4345361085c730756d843f13849c50a996fe2f1fac3a7ac05fb063bb743a423e",
+    "item_id": "6859165d-d2b0-41f9-8f7e-650433e7383f",
+    "media_type": "audio/wav",
+    "path": "projects/alpha/standup.wav",
+    "size": 5120,
+    "version": 1
+   },
+   "latest_version": 1,
+   "outcome": "served",
+   "position": 18
+  }
+ },
+ {
+  "token": "token-a",
+  "tool": "item_lineage",
+  "arguments": {
+   "item_id": "6859165d-d2b0-41f9-8f7e-650433e7383f",
+   "version": 1,
+   "direction": "sources"
+  },
+  "is_error": false,
+  "reply": {
+   "direction": "sources",
+   "item_id": "6859165d-d2b0-41f9-8f7e-650433e7383f",
+   "origin": "original",
+   "outcome": "served",
+   "partial": false,
+   "position": 18,
+   "sources": [],
+   "total": 0,
+   "version": 1
+  }
+ },
+ {
+  "token": "token-a",
+  "tool": "item_lineage",
+  "arguments": {
+   "item_id": "6859165d-d2b0-41f9-8f7e-650433e7383f",
+   "direction": "derived"
+  },
+  "is_error": false,
+  "reply": {
+   "derived": [],
+   "direction": "derived",
+   "item_id": "6859165d-d2b0-41f9-8f7e-650433e7383f",
+   "origin": "original",
+   "outcome": "served",
+   "partial": false,
+   "position": 18,
+   "total": 0,
+   "version": 1
+  }
+ },
+ {
+  "token": "token-a",
+  "tool": "item_history",
+  "arguments": {
+   "item_id": "a61b2a9a-8b68-4197-8fef-9d0a2b55f7ce",
+   "limit": 200
+  },
+  "is_error": false,
+  "reply": {
+   "deleted": false,
+   "entries": [
+    {
+     "change": "moved",
+     "initiated_by": "agent-a",
+     "intent": "tool:item_move",
+     "occurred_at": "unix:1797240719",
+     "path": "projects/gamma/plan.md",
+     "position": 16,
+     "version": 3
+    },
+    {
+     "change": "written",
+     "initiated_by": "agent-a",
+     "intent": "tool:text_append",
+     "occurred_at": "unix:1797240719",
+     "path": "projects/beta/plan.md",
+     "position": 5,
+     "version": 2
+    },
+    {
+     "change": "created",
+     "initiated_by": "agent-a",
+     "intent": "tool:text_write",
+     "occurred_at": "unix:1797240719",
+     "path": "projects/beta/plan.md",
+     "position": 4,
+     "version": 1
+    }
+   ],
+   "item_id": "a61b2a9a-8b68-4197-8fef-9d0a2b55f7ce",
+   "kind": "text",
+   "latest_version": 3,
+   "outcome": "served",
+   "partial": false,
+   "position": 18,
+   "total": 3
+  }
+ },
+ {
+  "token": "token-a",
+  "tool": "text_read",
+  "arguments": {
+   "item_id": "a61b2a9a-8b68-4197-8fef-9d0a2b55f7ce",
+   "version": 3
+  },
+  "is_error": false,
+  "reply": {
+   "deleted": false,
+   "item": {
+    "body": "Plan: repaint the east wall before winter. Budget approved.",
+    "item_id": "a61b2a9a-8b68-4197-8fef-9d0a2b55f7ce",
+    "path": "projects/gamma/plan.md",
+    "version": 3
+   },
+   "latest_version": 3,
+   "origin": "original",
+   "outcome": "served",
+   "position": 18,
+   "size": 59,
+   "sources_total": 0
+  }
+ },
+ {
+  "token": "token-a",
+  "tool": "item_lineage",
+  "arguments": {
+   "item_id": "a61b2a9a-8b68-4197-8fef-9d0a2b55f7ce",
+   "version": 3,
+   "direction": "sources"
+  },
+  "is_error": false,
+  "reply": {
+   "direction": "sources",
+   "item_id": "a61b2a9a-8b68-4197-8fef-9d0a2b55f7ce",
+   "origin": "original",
+   "outcome": "served",
+   "partial": false,
+   "position": 18,
+   "sources": [],
+   "total": 0,
+   "version": 3
+  }
+ },
+ {
+  "token": "token-a",
+  "tool": "text_read",
+  "arguments": {
+   "item_id": "a61b2a9a-8b68-4197-8fef-9d0a2b55f7ce",
+   "version": 2
+  },
+  "is_error": false,
+  "reply": {
+   "deleted": false,
+   "item": {
+    "body": "Plan: repaint the east wall before winter. Budget approved.",
+    "item_id": "a61b2a9a-8b68-4197-8fef-9d0a2b55f7ce",
+    "path": "projects/beta/plan.md",
+    "version": 2
+   },
+   "latest_version": 3,
+   "origin": "original",
+   "outcome": "served",
+   "position": 18,
+   "size": 59,
+   "sources_total": 0
+  }
+ },
+ {
+  "token": "token-a",
+  "tool": "item_lineage",
+  "arguments": {
+   "item_id": "a61b2a9a-8b68-4197-8fef-9d0a2b55f7ce",
+   "version": 2,
+   "direction": "sources"
+  },
+  "is_error": false,
+  "reply": {
+   "direction": "sources",
+   "item_id": "a61b2a9a-8b68-4197-8fef-9d0a2b55f7ce",
+   "origin": "original",
+   "outcome": "served",
+   "partial": false,
+   "position": 18,
+   "sources": [],
+   "total": 0,
+   "version": 2
+  }
+ },
+ {
+  "token": "token-a",
+  "tool": "text_read",
+  "arguments": {
+   "item_id": "a61b2a9a-8b68-4197-8fef-9d0a2b55f7ce",
+   "version": 1
+  },
+  "is_error": false,
+  "reply": {
+   "deleted": false,
+   "item": {
+    "body": "Plan: repaint the east wall before winter.",
+    "item_id": "a61b2a9a-8b68-4197-8fef-9d0a2b55f7ce",
+    "path": "projects/beta/plan.md",
+    "version": 1
+   },
+   "latest_version": 3,
+   "origin": "original",
+   "outcome": "served",
+   "position": 18,
+   "size": 42,
+   "sources_total": 0
+  }
+ },
+ {
+  "token": "token-a",
+  "tool": "item_lineage",
+  "arguments": {
+   "item_id": "a61b2a9a-8b68-4197-8fef-9d0a2b55f7ce",
+   "version": 1,
+   "direction": "sources"
+  },
+  "is_error": false,
+  "reply": {
+   "direction": "sources",
+   "item_id": "a61b2a9a-8b68-4197-8fef-9d0a2b55f7ce",
+   "origin": "original",
+   "outcome": "served",
+   "partial": false,
+   "position": 18,
+   "sources": [],
+   "total": 0,
+   "version": 1
+  }
+ },
+ {
+  "token": "token-a",
+  "tool": "item_lineage",
+  "arguments": {
+   "item_id": "a61b2a9a-8b68-4197-8fef-9d0a2b55f7ce",
+   "direction": "derived"
+  },
+  "is_error": false,
+  "reply": {
+   "derived": [
+    {
+     "cites": [
+      {
+       "version": 1
+      }
+     ],
+     "cites_total": 1,
+     "item_id": "f356eddf-034f-43f7-bc6f-7dfeb6953bf0",
+     "kind": "summary",
+     "path": "projects/alpha/summary.md",
+     "processor": "agent-a",
+     "state": "stale",
+     "version": 1
+    }
+   ],
+   "direction": "derived",
+   "item_id": "a61b2a9a-8b68-4197-8fef-9d0a2b55f7ce",
+   "origin": "original",
+   "outcome": "served",
+   "partial": false,
+   "position": 18,
+   "total": 1,
+   "version": 3
+  }
+ },
+ {
+  "token": "token-a",
+  "tool": "item_history",
+  "arguments": {
+   "item_id": "f356eddf-034f-43f7-bc6f-7dfeb6953bf0",
+   "limit": 200
+  },
+  "is_error": false,
+  "reply": {
+   "deleted": false,
+   "entries": [
+    {
+     "change": "created",
+     "initiated_by": "agent-a",
+     "intent": "tool:text_write",
+     "occurred_at": "unix:1797240719",
+     "path": "projects/alpha/summary.md",
+     "position": 6,
+     "version": 1
+    }
+   ],
+   "item_id": "f356eddf-034f-43f7-bc6f-7dfeb6953bf0",
+   "kind": "text",
+   "latest_version": 1,
+   "outcome": "served",
+   "partial": false,
+   "position": 18,
+   "total": 1
+  }
+ },
+ {
+  "token": "token-a",
+  "tool": "text_read",
+  "arguments": {
+   "item_id": "f356eddf-034f-43f7-bc6f-7dfeb6953bf0",
+   "version": 1
+  },
+  "is_error": false,
+  "reply": {
+   "deleted": false,
+   "item": {
+    "body": "The queue migration ships; Zhao owns it.",
+    "item_id": "f356eddf-034f-43f7-bc6f-7dfeb6953bf0",
+    "path": "projects/alpha/summary.md",
+    "version": 1
+   },
+   "latest_version": 1,
+   "origin": "derived",
+   "outcome": "served",
+   "position": 18,
+   "size": 40,
+   "sources_total": 2
+  }
+ },
+ {
+  "token": "token-a",
+  "tool": "item_lineage",
+  "arguments": {
+   "item_id": "f356eddf-034f-43f7-bc6f-7dfeb6953bf0",
+   "version": 1,
+   "direction": "sources"
+  },
+  "is_error": false,
+  "reply": {
+   "direction": "sources",
+   "item_id": "f356eddf-034f-43f7-bc6f-7dfeb6953bf0",
+   "origin": "derived",
+   "outcome": "served",
+   "partial": false,
+   "position": 18,
+   "sources": [
+    {
+     "item_id": "3d7b0fa4-657d-45c4-8ddf-c7bed312b0e9",
+     "kind": "summary",
+     "latest_version": 5,
+     "processor": "agent-a",
+     "range": {
+      "end": 34,
+      "start": 0,
+      "unit": "bytes"
+     },
+     "range_now": {
+      "end": 43,
+      "start": 9,
+      "unit": "bytes"
+     },
+     "source_kind": "text",
+     "source_path": "projects/alpha/minutes.md",
+     "span": {
+      "end": 39,
+      "start": 0
+     },
+     "state": "current",
+     "version": 2
+    },
+    {
+     "item_id": "a61b2a9a-8b68-4197-8fef-9d0a2b55f7ce",
+     "kind": "summary",
+     "latest_version": 3,
+     "processor": "agent-a",
+     "source_kind": "text",
+     "source_path": "projects/gamma/plan.md",
+     "span": {
+      "end": 39,
+      "start": 0
+     },
+     "state": "stale",
+     "version": 1
+    }
+   ],
+   "total": 2,
+   "version": 1
+  }
+ },
+ {
+  "token": "token-a",
+  "tool": "item_lineage",
+  "arguments": {
+   "item_id": "f356eddf-034f-43f7-bc6f-7dfeb6953bf0",
+   "direction": "derived"
+  },
+  "is_error": false,
+  "reply": {
+   "derived": [],
+   "direction": "derived",
+   "item_id": "f356eddf-034f-43f7-bc6f-7dfeb6953bf0",
+   "origin": "derived",
+   "outcome": "served",
+   "partial": false,
+   "position": 18,
+   "total": 0,
+   "version": 1
+  }
+ },
+ {
+  "token": "token-a",
+  "tool": "text_read",
+  "arguments": {
+   "path": "projects/alpha/minutes.md"
+  },
+  "is_error": false,
+  "reply": {
+   "item": {
+    "body": "# Weekly\nDecision: ship the queue migration.\nOwner: Wu.\nRisk: rollback tested.\n",
+    "item_id": "3d7b0fa4-657d-45c4-8ddf-c7bed312b0e9",
+    "path": "projects/alpha/minutes.md",
+    "version": 5
+   },
+   "origin": "original",
+   "outcome": "served",
+   "position": 18,
+   "size": 79,
+   "sources_total": 0
+  }
+ },
+ {
+  "token": "token-a",
+  "tool": "media_stat",
+  "arguments": {
+   "path": "projects/alpha/standup.wav"
+  },
+  "is_error": false,
+  "reply": {
+   "item": {
+    "digest": "sha256:4345361085c730756d843f13849c50a996fe2f1fac3a7ac05fb063bb743a423e",
+    "item_id": "6859165d-d2b0-41f9-8f7e-650433e7383f",
+    "media_type": "audio/wav",
+    "path": "projects/alpha/standup.wav",
+    "size": 5120,
+    "version": 1
+   },
+   "outcome": "served",
+   "position": 18
+  }
+ },
+ {
+  "token": "token-a",
+  "tool": "text_read",
+  "arguments": {
+   "path": "projects/alpha/summary.md"
+  },
+  "is_error": false,
+  "reply": {
+   "item": {
+    "body": "The queue migration ships; Zhao owns it.",
+    "item_id": "f356eddf-034f-43f7-bc6f-7dfeb6953bf0",
+    "path": "projects/alpha/summary.md",
+    "version": 1
+   },
+   "origin": "derived",
+   "outcome": "served",
+   "position": 18,
+   "size": 40,
+   "sources_total": 2
+  }
+ },
+ {
+  "token": "token-a",
+  "tool": "text_read",
+  "arguments": {
+   "path": "projects/gamma/plan.md"
+  },
+  "is_error": false,
+  "reply": {
+   "item": {
+    "body": "Plan: repaint the east wall before winter. Budget approved.",
+    "item_id": "a61b2a9a-8b68-4197-8fef-9d0a2b55f7ce",
+    "path": "projects/gamma/plan.md",
+    "version": 3
+   },
+   "origin": "original",
+   "outcome": "served",
+   "position": 18,
+   "size": 59,
+   "sources_total": 0
+  }
+ },
+ {
+  "token": "token-a",
+  "tool": "changes",
+  "arguments": {
+   "limit": 100
+  },
+  "is_error": false,
+  "reply": {
+   "changes": [
+    {
+     "by": {
+      "subject": "agent-a"
+     },
+     "change": "created",
+     "intent": "tool:text_write",
+     "item_id": "3d7b0fa4-657d-45c4-8ddf-c7bed312b0e9",
+     "kind": "text",
+     "occurred_at": "unix:1797240719",
+     "path": "projects/alpha/minutes.md",
+     "position": 1,
+     "ranges": [],
+     "ranges_total": 0,
+     "version": 1
+    },
+    {
+     "by": {
+      "subject": "agent-a"
+     },
+     "change": "edited",
+     "intent": "tool:text_edit",
+     "item_id": "3d7b0fa4-657d-45c4-8ddf-c7bed312b0e9",
+     "kind": "text",
+     "occurred_at": "unix:1797240719",
+     "path": "projects/alpha/minutes.md",
+     "position": 2,
+     "ranges": [
+      {
+       "end": 47,
+       "start": 36
+      }
+     ],
+     "ranges_total": 1,
+     "version": 2
+    },
+    {
+     "by": {
+      "subject": "agent-a"
+     },
+     "change": "edited",
+     "intent": "tool:text_edit",
+     "item_id": "3d7b0fa4-657d-45c4-8ddf-c7bed312b0e9",
+     "kind": "text",
+     "occurred_at": "unix:1797240719",
+     "path": "projects/alpha/minutes.md",
+     "position": 3,
+     "ranges": [
+      {
+       "end": 8,
+       "start": 0
+      }
+     ],
+     "ranges_total": 1,
+     "version": 3
+    },
+    {
+     "by": {
+      "subject": "agent-a"
+     },
+     "change": "created",
+     "intent": "tool:text_write",
+     "item_id": "a61b2a9a-8b68-4197-8fef-9d0a2b55f7ce",
+     "kind": "text",
+     "occurred_at": "unix:1797240719",
+     "path": "projects/beta/plan.md",
+     "position": 4,
+     "ranges": [],
+     "ranges_total": 0,
+     "version": 1
+    },
+    {
+     "by": {
+      "subject": "agent-a"
+     },
+     "change": "appended",
+     "intent": "tool:text_append",
+     "item_id": "a61b2a9a-8b68-4197-8fef-9d0a2b55f7ce",
+     "kind": "text",
+     "occurred_at": "unix:1797240719",
+     "path": "projects/beta/plan.md",
+     "position": 5,
+     "ranges": [
+      {
+       "end": 58,
+       "start": 42
+      }
+     ],
+     "ranges_total": 1,
+     "version": 2
+    },
+    {
+     "by": {
+      "subject": "agent-a"
+     },
+     "change": "created",
+     "intent": "tool:text_write",
+     "item_id": "f356eddf-034f-43f7-bc6f-7dfeb6953bf0",
+     "kind": "text",
+     "occurred_at": "unix:1797240719",
+     "path": "projects/alpha/summary.md",
+     "position": 6,
+     "ranges": [],
+     "ranges_total": 0,
+     "version": 1
+    },
+    {
+     "by": {
+      "subject": "agent-a"
+     },
+     "change": "edited",
+     "intent": "tool:text_edit",
+     "item_id": "3d7b0fa4-657d-45c4-8ddf-c7bed312b0e9",
+     "kind": "text",
+     "occurred_at": "unix:1797240719",
+     "path": "projects/alpha/minutes.md",
+     "position": 7,
+     "ranges": [
+      {
+       "end": 79,
+       "start": 58
+      }
+     ],
+     "ranges_total": 1,
+     "version": 4
+    },
+    {
+     "by": {
+      "subject": "agent-a"
+     },
+     "change": "edited",
+     "intent": "tool:text_edit",
+     "item_id": "3d7b0fa4-657d-45c4-8ddf-c7bed312b0e9",
+     "kind": "text",
+     "occurred_at": "unix:1797240719",
+     "path": "projects/alpha/minutes.md",
+     "position": 8,
+     "ranges": [
+      {
+       "end": 54,
+       "start": 45
+      }
+     ],
+     "ranges_total": 1,
+     "version": 5
+    },
+    {
+     "by": {
+      "subject": "agent-a"
+     },
+     "change": "created",
+     "intent": "tool:media_write",
+     "item_id": "6859165d-d2b0-41f9-8f7e-650433e7383f",
+     "kind": "media",
+     "occurred_at": "unix:1797240719",
+     "path": "projects/alpha/standup.wav",
+     "position": 9,
+     "ranges": [],
+     "ranges_total": 0,
+     "version": 1
+    },
+    {
+     "by": {
+      "subject": "agent-a"
+     },
+     "change": "declared",
+     "intent": "tool:type_define",
+     "kind": "type",
+     "occurred_at": "unix:1797240719",
+     "position": 10,
+     "ranges": [],
+     "ranges_total": 0,
+     "type": "task"
+    },
+    {
+     "by": {
+      "subject": "agent-a"
+     },
+     "change": "declared",
+     "intent": "tool:type_define",
+     "kind": "type",
+     "occurred_at": "unix:1797240719",
+     "position": 11,
+     "ranges": [],
+     "ranges_total": 0,
+     "type": "person"
+    },
+    {
+     "by": {
+      "subject": "agent-a"
+     },
+     "change": "declared",
+     "intent": "tool:type_define",
+     "kind": "type",
+     "occurred_at": "unix:1797240719",
+     "position": 12,
+     "ranges": [],
+     "ranges_total": 0,
+     "type": "owned_by"
+    },
+    {
+     "by": {
+      "subject": "agent-a"
+     },
+     "change": "declared",
+     "intent": "tool:type_define",
+     "kind": "type",
+     "occurred_at": "unix:1797240719",
+     "position": 13,
+     "ranges": [],
+     "ranges_total": 0,
+     "type": "depends_on"
+    },
+    {
+     "by": {
+      "subject": "agent-a"
+     },
+     "change": "created",
+     "intent": "tool:graph_write",
+     "item_id": "0f44d560-4ae1-4aa2-9749-1acd1cf005a2",
+     "key": "migrate-queue",
+     "kind": "node",
+     "occurred_at": "unix:1797240719",
+     "position": 14,
+     "ranges": [],
+     "ranges_total": 0,
+     "type": "task",
+     "version": 1
+    },
+    {
+     "by": {
+      "subject": "agent-a"
+     },
+     "change": "created",
+     "intent": "tool:graph_write",
+     "item_id": "d8ddac22-148a-48f0-b880-7c24799c6c75",
+     "key": "test-rollback",
+     "kind": "node",
+     "occurred_at": "unix:1797240719",
+     "position": 14,
+     "ranges": [],
+     "ranges_total": 0,
+     "type": "task",
+     "version": 1
+    },
+    {
+     "by": {
+      "subject": "agent-a"
+     },
+     "change": "created",
+     "intent": "tool:graph_write",
+     "item_id": "9ee4cdb9-eaec-45ce-9be5-8a29e29fbbb9",
+     "key": "zhao",
+     "kind": "node",
+     "occurred_at": "unix:1797240719",
+     "position": 14,
+     "ranges": [],
+     "ranges_total": 0,
+     "type": "person",
+     "version": 1
+    },
+    {
+     "by": {
+      "subject": "agent-a"
+     },
+     "change": "created",
+     "from": "0f44d560-4ae1-4aa2-9749-1acd1cf005a2",
+     "intent": "tool:graph_write",
+     "item_id": "75354fc7-db18-48e4-bab0-3b978666cfca",
+     "kind": "edge",
+     "occurred_at": "unix:1797240719",
+     "position": 14,
+     "ranges": [],
+     "ranges_total": 0,
+     "to": "9ee4cdb9-eaec-45ce-9be5-8a29e29fbbb9",
+     "type": "owned_by",
+     "version": 1
+    },
+    {
+     "by": {
+      "subject": "agent-a"
+     },
+     "change": "created",
+     "from": "0f44d560-4ae1-4aa2-9749-1acd1cf005a2",
+     "intent": "tool:graph_write",
+     "item_id": "e35809a8-e2f4-4509-9b40-957c14476622",
+     "kind": "edge",
+     "occurred_at": "unix:1797240719",
+     "position": 14,
+     "ranges": [],
+     "ranges_total": 0,
+     "to": "d8ddac22-148a-48f0-b880-7c24799c6c75",
+     "type": "depends_on",
+     "version": 1
+    },
+    {
+     "by": {
+      "subject": "agent-a"
+     },
+     "change": "declared",
+     "intent": "tool:type_define",
+     "kind": "type",
+     "occurred_at": "unix:1797240719",
+     "position": 15,
+     "ranges": [],
+     "ranges_total": 0,
+     "type": "task"
+    },
+    {
+     "by": {
+      "subject": "agent-a"
+     },
+     "change": "moved",
+     "intent": "tool:item_move",
+     "item_id": "a61b2a9a-8b68-4197-8fef-9d0a2b55f7ce",
+     "kind": "text",
+     "occurred_at": "unix:1797240719",
+     "path": "projects/gamma/plan.md",
+     "position": 16,
+     "ranges": [],
+     "ranges_total": 0,
+     "version": 3
+    },
+    {
+     "by": {
+      "subject": "agent-a"
+     },
+     "change": "created",
+     "intent": "tool:text_write",
+     "item_id": "260667b5-ccc4-4d84-b840-d9197103c1f4",
+     "kind": "text",
+     "occurred_at": "unix:1797240720",
+     "path": "scratch/tmp.md",
+     "position": 17,
+     "ranges": [],
+     "ranges_total": 0,
+     "version": 1
+    },
+    {
+     "by": {
+      "subject": "agent-a"
+     },
+     "change": "deleted",
+     "intent": "tool:item_delete",
+     "item_id": "260667b5-ccc4-4d84-b840-d9197103c1f4",
+     "kind": "text",
+     "occurred_at": "unix:1797240720",
+     "path": "scratch/tmp.md",
+     "position": 18,
+     "ranges": [],
+     "ranges_total": 0,
+     "version": 2
+    }
+   ],
+   "head": 18,
+   "next": 18,
+   "outcome": "served",
+   "partial": false
+  }
+ },
+ {
+  "token": "token-a",
+  "tool": "changes",
+  "arguments": {
+   "prefix": "projects/alpha/",
+   "limit": 100
+  },
+  "is_error": false,
+  "reply": {
+   "changes": [
+    {
+     "by": {
+      "subject": "agent-a"
+     },
+     "change": "created",
+     "intent": "tool:text_write",
+     "item_id": "3d7b0fa4-657d-45c4-8ddf-c7bed312b0e9",
+     "kind": "text",
+     "occurred_at": "unix:1797240719",
+     "path": "projects/alpha/minutes.md",
+     "position": 1,
+     "ranges": [],
+     "ranges_total": 0,
+     "version": 1
+    },
+    {
+     "by": {
+      "subject": "agent-a"
+     },
+     "change": "edited",
+     "intent": "tool:text_edit",
+     "item_id": "3d7b0fa4-657d-45c4-8ddf-c7bed312b0e9",
+     "kind": "text",
+     "occurred_at": "unix:1797240719",
+     "path": "projects/alpha/minutes.md",
+     "position": 2,
+     "ranges": [
+      {
+       "end": 47,
+       "start": 36
+      }
+     ],
+     "ranges_total": 1,
+     "version": 2
+    },
+    {
+     "by": {
+      "subject": "agent-a"
+     },
+     "change": "edited",
+     "intent": "tool:text_edit",
+     "item_id": "3d7b0fa4-657d-45c4-8ddf-c7bed312b0e9",
+     "kind": "text",
+     "occurred_at": "unix:1797240719",
+     "path": "projects/alpha/minutes.md",
+     "position": 3,
+     "ranges": [
+      {
+       "end": 8,
+       "start": 0
+      }
+     ],
+     "ranges_total": 1,
+     "version": 3
+    },
+    {
+     "by": {
+      "subject": "agent-a"
+     },
+     "change": "created",
+     "intent": "tool:text_write",
+     "item_id": "f356eddf-034f-43f7-bc6f-7dfeb6953bf0",
+     "kind": "text",
+     "occurred_at": "unix:1797240719",
+     "path": "projects/alpha/summary.md",
+     "position": 6,
+     "ranges": [],
+     "ranges_total": 0,
+     "version": 1
+    },
+    {
+     "by": {
+      "subject": "agent-a"
+     },
+     "change": "edited",
+     "intent": "tool:text_edit",
+     "item_id": "3d7b0fa4-657d-45c4-8ddf-c7bed312b0e9",
+     "kind": "text",
+     "occurred_at": "unix:1797240719",
+     "path": "projects/alpha/minutes.md",
+     "position": 7,
+     "ranges": [
+      {
+       "end": 79,
+       "start": 58
+      }
+     ],
+     "ranges_total": 1,
+     "version": 4
+    },
+    {
+     "by": {
+      "subject": "agent-a"
+     },
+     "change": "edited",
+     "intent": "tool:text_edit",
+     "item_id": "3d7b0fa4-657d-45c4-8ddf-c7bed312b0e9",
+     "kind": "text",
+     "occurred_at": "unix:1797240719",
+     "path": "projects/alpha/minutes.md",
+     "position": 8,
+     "ranges": [
+      {
+       "end": 54,
+       "start": 45
+      }
+     ],
+     "ranges_total": 1,
+     "version": 5
+    },
+    {
+     "by": {
+      "subject": "agent-a"
+     },
+     "change": "created",
+     "intent": "tool:media_write",
+     "item_id": "6859165d-d2b0-41f9-8f7e-650433e7383f",
+     "kind": "media",
+     "occurred_at": "unix:1797240719",
+     "path": "projects/alpha/standup.wav",
+     "position": 9,
+     "ranges": [],
+     "ranges_total": 0,
+     "version": 1
+    }
+   ],
+   "head": 18,
+   "next": 18,
+   "outcome": "served",
+   "partial": false
+  }
+ },
+ {
+  "token": "token-a",
+  "tool": "search",
+  "arguments": {
+   "query": "queue",
+   "mode": "literal"
+  },
+  "is_error": false,
+  "reply": {
+   "coverage": {
+    "head": 18,
+    "readiness": "ready"
+   },
+   "hits": [
+    {
+     "item_id": "3d7b0fa4-657d-45c4-8ddf-c7bed312b0e9",
+     "match_ranges": [
+      {
+       "end": 32,
+       "start": 28
+      }
+     ],
+     "path": "projects/alpha/minutes.md",
+     "range": {
+      "end": 77,
+      "start": 0
+     },
+     "snippet": {
+      "range": {
+       "end": 77,
+       "start": 0
+      },
+      "text": "# Weekly\nDecision: ship the queue migration.\nOwner: Wu.\nRisk: rollback tested."
+     },
+     "version": 5
+    },
+    {
+     "derived_from": {
+      "sources": [
+       {
+        "item_id": "3d7b0fa4-657d-45c4-8ddf-c7bed312b0e9",
+        "range": {
+         "end": 34,
+         "start": 0,
+         "unit": "bytes"
+        },
+        "state": "current",
+        "version": 2
+       },
+       {
+        "item_id": "a61b2a9a-8b68-4197-8fef-9d0a2b55f7ce",
+        "state": "stale",
+        "version": 1
+       }
+      ],
+      "total": 2
+     },
+     "item_id": "f356eddf-034f-43f7-bc6f-7dfeb6953bf0",
+     "match_ranges": [
+      {
+       "end": 8,
+       "start": 4
+      }
+     ],
+     "path": "projects/alpha/summary.md",
+     "range": {
+      "end": 39,
+      "start": 0
+     },
+     "snippet": {
+      "range": {
+       "end": 39,
+       "start": 0
+      },
+      "text": "The queue migration ships; Zhao owns it."
+     },
+     "version": 1
+    }
+   ],
+   "mode": "literal",
+   "outcome": "served",
+   "partial": false,
+   "position": 18,
+   "total": 2
+  }
+ },
+ {
+  "token": "token-a",
+  "tool": "search",
+  "arguments": {
+   "query": "queue"
+  },
+  "is_error": false,
+  "reply": {
+   "coverage": {
+    "head": 18,
+    "readiness": "ready"
+   },
+   "hits": [
+    {
+     "derived_from": {
+      "sources": [
+       {
+        "item_id": "3d7b0fa4-657d-45c4-8ddf-c7bed312b0e9",
+        "range": {
+         "end": 34,
+         "start": 0,
+         "unit": "bytes"
+        },
+        "state": "current",
+        "version": 2
+       },
+       {
+        "item_id": "a61b2a9a-8b68-4197-8fef-9d0a2b55f7ce",
+        "state": "stale",
+        "version": 1
+       }
+      ],
+      "total": 2
+     },
+     "item_id": "f356eddf-034f-43f7-bc6f-7dfeb6953bf0",
+     "match_ranges": [
+      {
+       "end": 8,
+       "start": 4
+      }
+     ],
+     "path": "projects/alpha/summary.md",
+     "range": {
+      "end": 39,
+      "start": 0
+     },
+     "score": 0.5833989381790161,
+     "snippet": {
+      "range": {
+       "end": 39,
+       "start": 0
+      },
+      "text": "The queue migration ships; Zhao owns it."
+     },
+     "version": 1
+    },
+    {
+     "item_id": "3d7b0fa4-657d-45c4-8ddf-c7bed312b0e9",
+     "match_ranges": [
+      {
+       "end": 32,
+       "start": 28
+      }
+     ],
+     "path": "projects/alpha/minutes.md",
+     "range": {
+      "end": 77,
+      "start": 0
+     },
+     "score": 0.48376724123954773,
+     "snippet": {
+      "range": {
+       "end": 77,
+       "start": 0
+      },
+      "text": "# Weekly\nDecision: ship the queue migration.\nOwner: Wu.\nRisk: rollback tested."
+     },
+     "version": 5
+    }
+   ],
+   "mode": "keyword",
+   "outcome": "served",
+   "partial": false,
+   "position": 18,
+   "total": 2
+  }
+ },
+ {
+  "token": "token-a",
+  "tool": "search",
+  "arguments": {
+   "query": "Zhao",
+   "mode": "literal"
+  },
+  "is_error": false,
+  "reply": {
+   "coverage": {
+    "head": 18,
+    "readiness": "ready"
+   },
+   "hits": [
+    {
+     "derived_from": {
+      "sources": [
+       {
+        "item_id": "3d7b0fa4-657d-45c4-8ddf-c7bed312b0e9",
+        "range": {
+         "end": 34,
+         "start": 0,
+         "unit": "bytes"
+        },
+        "state": "current",
+        "version": 2
+       },
+       {
+        "item_id": "a61b2a9a-8b68-4197-8fef-9d0a2b55f7ce",
+        "state": "stale",
+        "version": 1
+       }
+      ],
+      "total": 2
+     },
+     "item_id": "f356eddf-034f-43f7-bc6f-7dfeb6953bf0",
+     "match_ranges": [
+      {
+       "end": 30,
+       "start": 27
+      }
+     ],
+     "path": "projects/alpha/summary.md",
+     "range": {
+      "end": 39,
+      "start": 0
+     },
+     "snippet": {
+      "range": {
+       "end": 39,
+       "start": 0
+      },
+      "text": "The queue migration ships; Zhao owns it."
+     },
+     "version": 1
+    }
+   ],
+   "mode": "literal",
+   "outcome": "served",
+   "partial": false,
+   "position": 18,
+   "total": 1
+  }
+ },
+ {
+  "token": "token-a",
+  "tool": "search",
+  "arguments": {
+   "query": "Zhao"
+  },
+  "is_error": false,
+  "reply": {
+   "coverage": {
+    "head": 18,
+    "readiness": "ready"
+   },
+   "hits": [
+    {
+     "derived_from": {
+      "sources": [
+       {
+        "item_id": "3d7b0fa4-657d-45c4-8ddf-c7bed312b0e9",
+        "range": {
+         "end": 34,
+         "start": 0,
+         "unit": "bytes"
+        },
+        "state": "current",
+        "version": 2
+       },
+       {
+        "item_id": "a61b2a9a-8b68-4197-8fef-9d0a2b55f7ce",
+        "state": "stale",
+        "version": 1
+       }
+      ],
+      "total": 2
+     },
+     "item_id": "f356eddf-034f-43f7-bc6f-7dfeb6953bf0",
+     "match_ranges": [
+      {
+       "end": 30,
+       "start": 27
+      }
+     ],
+     "path": "projects/alpha/summary.md",
+     "range": {
+      "end": 39,
+      "start": 0
+     },
+     "score": 0.9475897550582886,
+     "snippet": {
+      "range": {
+       "end": 39,
+       "start": 0
+      },
+      "text": "The queue migration ships; Zhao owns it."
+     },
+     "version": 1
+    }
+   ],
+   "mode": "keyword",
+   "outcome": "served",
+   "partial": false,
+   "position": 18,
+   "total": 1
+  }
+ },
+ {
+  "token": "token-a",
+  "tool": "search",
+  "arguments": {
+   "query": "absent-term",
+   "mode": "literal"
+  },
+  "is_error": false,
+  "reply": {
+   "coverage": {
+    "head": 18,
+    "readiness": "ready"
+   },
+   "hits": [],
+   "mode": "literal",
+   "outcome": "served",
+   "partial": false,
+   "position": 18,
+   "total": 0
+  }
+ },
+ {
+  "token": "token-a",
+  "tool": "search",
+  "arguments": {
+   "query": "absent-term"
+  },
+  "is_error": false,
+  "reply": {
+   "coverage": {
+    "head": 18,
+    "readiness": "ready"
+   },
+   "hits": [],
+   "mode": "keyword",
+   "outcome": "served",
+   "partial": false,
+   "position": 18,
+   "total": 0
+  }
+ },
+ {
+  "token": "token-a",
+  "tool": "type_list",
+  "arguments": {},
+  "is_error": false,
+  "reply": {
+   "outcome": "served",
+   "position": 18,
+   "schema_version": 5,
+   "types": [
+    {
+     "builtin": true,
+     "count": 3,
+     "fields": [],
+     "kind": "node",
+     "name": "text"
+    },
+    {
+     "builtin": true,
+     "count": 1,
+     "fields": [],
+     "kind": "node",
+     "name": "media"
+    },
+    {
+     "builtin": false,
+     "count": 1,
+     "fields": [],
+     "from": [
+      "task"
+     ],
+     "kind": "edge",
+     "name": "depends_on",
+     "to": [
+      "task"
+     ]
+    },
+    {
+     "builtin": false,
+     "count": 1,
+     "fields": [],
+     "from": [
+      "task"
+     ],
+     "kind": "edge",
+     "name": "owned_by",
+     "to": [
+      "person"
+     ]
+    },
+    {
+     "builtin": false,
+     "count": 1,
+     "fields": [
+      {
+       "name": "title",
+       "required": true,
+       "value": "text"
+      }
+     ],
+     "kind": "node",
+     "name": "person"
+    },
+    {
+     "builtin": false,
+     "count": 2,
+     "fields": [
+      {
+       "name": "title",
+       "required": true,
+       "value": "text"
+      },
+      {
+       "name": "due",
+       "required": false,
+       "value": "time"
+      }
+     ],
+     "kind": "node",
+     "name": "task"
+    }
+   ]
+  }
+ },
+ {
+  "token": "token-b",
+  "tool": "item_list",
+  "arguments": {
+   "limit": 200
+  },
+  "is_error": false,
+  "reply": {
+   "items": [
+    {
+     "item_id": "e98bc983-a315-4e4c-9f88-f0626bafdcbf",
+     "kind": "text",
+     "origin": "original",
+     "path": "projects/alpha/minutes.md",
+     "version": 1
+    }
+   ],
+   "outcome": "served",
+   "partial": false,
+   "position": 1,
+   "total": 1
+  }
+ },
+ {
+  "token": "token-b",
+  "tool": "item_list",
+  "arguments": {
+   "prefix": "projects/alpha/",
+   "limit": 2
+  },
+  "is_error": false,
+  "reply": {
+   "items": [
+    {
+     "item_id": "e98bc983-a315-4e4c-9f88-f0626bafdcbf",
+     "kind": "text",
+     "origin": "original",
+     "path": "projects/alpha/minutes.md",
+     "version": 1
+    }
+   ],
+   "outcome": "served",
+   "partial": false,
+   "position": 1,
+   "total": 1
+  }
+ },
+ {
+  "token": "token-b",
+  "tool": "item_history",
+  "arguments": {
+   "item_id": "e98bc983-a315-4e4c-9f88-f0626bafdcbf",
+   "limit": 200
+  },
+  "is_error": false,
+  "reply": {
+   "deleted": false,
+   "entries": [
+    {
+     "change": "created",
+     "initiated_by": "agent-b",
+     "intent": "tool:text_write",
+     "occurred_at": "unix:1797240720",
+     "path": "projects/alpha/minutes.md",
+     "position": 1,
+     "version": 1
+    }
+   ],
+   "item_id": "e98bc983-a315-4e4c-9f88-f0626bafdcbf",
+   "kind": "text",
+   "latest_version": 1,
+   "outcome": "served",
+   "partial": false,
+   "position": 1,
+   "total": 1
+  }
+ },
+ {
+  "token": "token-b",
+  "tool": "text_read",
+  "arguments": {
+   "item_id": "e98bc983-a315-4e4c-9f88-f0626bafdcbf",
+   "version": 1
+  },
+  "is_error": false,
+  "reply": {
+   "deleted": false,
+   "item": {
+    "body": "Tenant B keeps its own minutes.",
+    "item_id": "e98bc983-a315-4e4c-9f88-f0626bafdcbf",
+    "path": "projects/alpha/minutes.md",
+    "version": 1
+   },
+   "latest_version": 1,
+   "origin": "original",
+   "outcome": "served",
+   "position": 1,
+   "size": 31,
+   "sources_total": 0
+  }
+ },
+ {
+  "token": "token-b",
+  "tool": "item_lineage",
+  "arguments": {
+   "item_id": "e98bc983-a315-4e4c-9f88-f0626bafdcbf",
+   "version": 1,
+   "direction": "sources"
+  },
+  "is_error": false,
+  "reply": {
+   "direction": "sources",
+   "item_id": "e98bc983-a315-4e4c-9f88-f0626bafdcbf",
+   "origin": "original",
+   "outcome": "served",
+   "partial": false,
+   "position": 1,
+   "sources": [],
+   "total": 0,
+   "version": 1
+  }
+ },
+ {
+  "token": "token-b",
+  "tool": "item_lineage",
+  "arguments": {
+   "item_id": "e98bc983-a315-4e4c-9f88-f0626bafdcbf",
+   "direction": "derived"
+  },
+  "is_error": false,
+  "reply": {
+   "derived": [],
+   "direction": "derived",
+   "item_id": "e98bc983-a315-4e4c-9f88-f0626bafdcbf",
+   "origin": "original",
+   "outcome": "served",
+   "partial": false,
+   "position": 1,
+   "total": 0,
+   "version": 1
+  }
+ },
+ {
+  "token": "token-b",
+  "tool": "text_read",
+  "arguments": {
+   "path": "projects/alpha/minutes.md"
+  },
+  "is_error": false,
+  "reply": {
+   "item": {
+    "body": "Tenant B keeps its own minutes.",
+    "item_id": "e98bc983-a315-4e4c-9f88-f0626bafdcbf",
+    "path": "projects/alpha/minutes.md",
+    "version": 1
+   },
+   "origin": "original",
+   "outcome": "served",
+   "position": 1,
+   "size": 31,
+   "sources_total": 0
+  }
+ },
+ {
+  "token": "token-b",
+  "tool": "changes",
+  "arguments": {
+   "limit": 100
+  },
+  "is_error": false,
+  "reply": {
+   "changes": [
+    {
+     "by": {
+      "subject": "agent-b"
+     },
+     "change": "created",
+     "intent": "tool:text_write",
+     "item_id": "e98bc983-a315-4e4c-9f88-f0626bafdcbf",
+     "kind": "text",
+     "occurred_at": "unix:1797240720",
+     "path": "projects/alpha/minutes.md",
+     "position": 1,
+     "ranges": [],
+     "ranges_total": 0,
+     "version": 1
+    }
+   ],
+   "head": 1,
+   "next": 1,
+   "outcome": "served",
+   "partial": false
+  }
+ },
+ {
+  "token": "token-b",
+  "tool": "changes",
+  "arguments": {
+   "prefix": "projects/alpha/",
+   "limit": 100
+  },
+  "is_error": false,
+  "reply": {
+   "changes": [
+    {
+     "by": {
+      "subject": "agent-b"
+     },
+     "change": "created",
+     "intent": "tool:text_write",
+     "item_id": "e98bc983-a315-4e4c-9f88-f0626bafdcbf",
+     "kind": "text",
+     "occurred_at": "unix:1797240720",
+     "path": "projects/alpha/minutes.md",
+     "position": 1,
+     "ranges": [],
+     "ranges_total": 0,
+     "version": 1
+    }
+   ],
+   "head": 1,
+   "next": 1,
+   "outcome": "served",
+   "partial": false
+  }
+ },
+ {
+  "token": "token-b",
+  "tool": "search",
+  "arguments": {
+   "query": "queue",
+   "mode": "literal"
+  },
+  "is_error": false,
+  "reply": {
+   "coverage": {
+    "head": 1,
+    "readiness": "ready"
+   },
+   "hits": [],
+   "mode": "literal",
+   "outcome": "served",
+   "partial": false,
+   "position": 1,
+   "total": 0
+  }
+ },
+ {
+  "token": "token-b",
+  "tool": "search",
+  "arguments": {
+   "query": "queue"
+  },
+  "is_error": false,
+  "reply": {
+   "coverage": {
+    "head": 1,
+    "readiness": "ready"
+   },
+   "hits": [],
+   "mode": "keyword",
+   "outcome": "served",
+   "partial": false,
+   "position": 1,
+   "total": 0
+  }
+ },
+ {
+  "token": "token-b",
+  "tool": "search",
+  "arguments": {
+   "query": "Zhao",
+   "mode": "literal"
+  },
+  "is_error": false,
+  "reply": {
+   "coverage": {
+    "head": 1,
+    "readiness": "ready"
+   },
+   "hits": [],
+   "mode": "literal",
+   "outcome": "served",
+   "partial": false,
+   "position": 1,
+   "total": 0
+  }
+ },
+ {
+  "token": "token-b",
+  "tool": "search",
+  "arguments": {
+   "query": "Zhao"
+  },
+  "is_error": false,
+  "reply": {
+   "coverage": {
+    "head": 1,
+    "readiness": "ready"
+   },
+   "hits": [],
+   "mode": "keyword",
+   "outcome": "served",
+   "partial": false,
+   "position": 1,
+   "total": 0
+  }
+ },
+ {
+  "token": "token-b",
+  "tool": "search",
+  "arguments": {
+   "query": "absent-term",
+   "mode": "literal"
+  },
+  "is_error": false,
+  "reply": {
+   "coverage": {
+    "head": 1,
+    "readiness": "ready"
+   },
+   "hits": [],
+   "mode": "literal",
+   "outcome": "served",
+   "partial": false,
+   "position": 1,
+   "total": 0
+  }
+ },
+ {
+  "token": "token-b",
+  "tool": "search",
+  "arguments": {
+   "query": "absent-term"
+  },
+  "is_error": false,
+  "reply": {
+   "coverage": {
+    "head": 1,
+    "readiness": "ready"
+   },
+   "hits": [],
+   "mode": "keyword",
+   "outcome": "served",
+   "partial": false,
+   "position": 1,
+   "total": 0
+  }
+ },
+ {
+  "token": "token-b",
+  "tool": "type_list",
+  "arguments": {},
+  "is_error": false,
+  "reply": {
+   "outcome": "served",
+   "position": 1,
+   "schema_version": 0,
+   "types": [
+    {
+     "builtin": true,
+     "count": 1,
+     "fields": [],
+     "kind": "node",
+     "name": "text"
+    },
+    {
+     "builtin": true,
+     "count": 0,
+     "fields": [],
+     "kind": "node",
+     "name": "media"
+    }
+   ]
+  }
+ },
+ {
+  "token": "token-a",
+  "tool": "node_list",
+  "arguments": {
+   "type": "task"
+  },
+  "is_error": false,
+  "reply": {
+   "nodes": [
+    {
+     "item_id": "0f44d560-4ae1-4aa2-9749-1acd1cf005a2",
+     "key": "migrate-queue",
+     "version": 1
+    },
+    {
+     "item_id": "d8ddac22-148a-48f0-b880-7c24799c6c75",
+     "key": "test-rollback",
+     "version": 1
+    }
+   ],
+   "outcome": "served",
+   "partial": false,
+   "position": 18,
+   "total": 2
+  }
+ },
+ {
+  "token": "token-a",
+  "tool": "node_list",
+  "arguments": {
+   "type": "person"
+  },
+  "is_error": false,
+  "reply": {
+   "nodes": [
+    {
+     "item_id": "9ee4cdb9-eaec-45ce-9be5-8a29e29fbbb9",
+     "key": "zhao",
+     "version": 1
+    }
+   ],
+   "outcome": "served",
+   "partial": false,
+   "position": 18,
+   "total": 1
+  }
+ },
+ {
+  "token": "token-a",
+  "tool": "node_read",
+  "arguments": {
+   "node": {
+    "type": "task",
+    "key": "migrate-queue"
+   }
+  },
+  "is_error": false,
+  "reply": {
+   "item": {
+    "fields": [
+     {
+      "name": "title",
+      "type": "text",
+      "value": "Migrate the queue"
+     }
+    ],
+    "item_id": "0f44d560-4ae1-4aa2-9749-1acd1cf005a2",
+    "key": "migrate-queue",
+    "kind": "node",
+    "schema_version": 4,
+    "type": "task",
+    "version": 1
+   },
+   "outcome": "served",
+   "position": 18,
+   "sources": [
+    {
+     "item_id": "3d7b0fa4-657d-45c4-8ddf-c7bed312b0e9",
+     "kind": "extraction",
+     "latest_version": 5,
+     "processor": "agent-a",
+     "source_kind": "text",
+     "source_path": "projects/alpha/minutes.md",
+     "state": "stale",
+     "version": 2
+    }
+   ],
+   "sources_total": 1
+  }
+ },
+ {
+  "token": "token-a",
+  "tool": "graph_walk",
+  "arguments": {
+   "from": {
+    "type": "task",
+    "key": "migrate-queue"
+   },
+   "depth": 2
+  },
+  "is_error": false,
+  "reply": {
+   "edges": [
+    {
+     "depth": 1,
+     "from": "0f44d560-4ae1-4aa2-9749-1acd1cf005a2",
+     "item_id": "75354fc7-db18-48e4-bab0-3b978666cfca",
+     "to": "9ee4cdb9-eaec-45ce-9be5-8a29e29fbbb9",
+     "type": "owned_by"
+    },
+    {
+     "depth": 1,
+     "from": "0f44d560-4ae1-4aa2-9749-1acd1cf005a2",
+     "item_id": "e35809a8-e2f4-4509-9b40-957c14476622",
+     "to": "d8ddac22-148a-48f0-b880-7c24799c6c75",
+     "type": "depends_on"
+    }
+   ],
+   "items": [
+    {
+     "depth": 1,
+     "item_id": "9ee4cdb9-eaec-45ce-9be5-8a29e29fbbb9",
+     "key": "zhao",
+     "type": "person",
+     "version": 1
+    },
+    {
+     "depth": 1,
+     "item_id": "d8ddac22-148a-48f0-b880-7c24799c6c75",
+     "key": "test-rollback",
+     "type": "task",
+     "version": 1
+    }
+   ],
+   "outcome": "served",
+   "partial": false,
+   "position": 18,
+   "start": "0f44d560-4ae1-4aa2-9749-1acd1cf005a2"
+  }
+ },
+ {
+  "token": "token-a",
+  "tool": "item_locate",
+  "arguments": {
+   "item_id": "3d7b0fa4-657d-45c4-8ddf-c7bed312b0e9",
+   "version": 2,
+   "range": {
+    "start": 0,
+    "end": 34
+   }
+  },
+  "is_error": false,
+  "reply": {
+   "outcome": "served",
+   "position": 18,
+   "range": {
+    "end": 43,
+    "start": 9
+   },
+   "state": "at",
+   "version": 5
+  }
+ }
+]

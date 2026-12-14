@@ -260,7 +260,7 @@ class Mcp:
 FIXTURES = REPO / "tests" / "e2e" / "fixtures"
 # Each holds `data/` as its program left it, `reads.json` (every read that
 # program's successor answered on it) and `digests.json` (its logs' digests).
-OLD_DIRECTORIES = ["third-slice-data", "fifth-slice-data"]
+OLD_DIRECTORIES = ["third-slice-data", "fifth-slice-data", "eighth-slice-data"]
 
 _DAEMON_ADDRESS = re.compile(r"http://127\.0\.0\.1:\d+")
 
