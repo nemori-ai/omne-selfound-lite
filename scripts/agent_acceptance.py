@@ -14,6 +14,7 @@ Usage:
     python3 scripts/agent_acceptance.py --scenario image-read
     python3 scripts/agent_acceptance.py --scenario cold-start
     python3 scripts/agent_acceptance.py --scenario build-structure
+    python3 scripts/agent_acceptance.py --scenario delegate
     python3 scripts/agent_acceptance.py --all
     python3 scripts/agent_acceptance.py --control
     python3 scripts/agent_acceptance.py --scenario image-read --runs 1 --out <dir>
@@ -21,7 +22,9 @@ Usage:
 
 Sessions get HINT as an appended system prompt unless --no-hint is given.
 cold-start never gets it: it asks whether a session that knows nothing but
-what the store itself serves can use the store.
+what the store itself serves can use the store. delegate gets the store's
+own instructions there instead, as the plugin's prompt section puts them in
+a host's request context.
 
 --control runs a scenario no session can satisfy and exits 0 only when the
 judge refuses it: a judge that cannot say "does not hold" proves nothing
@@ -46,7 +49,7 @@ import tempfile
 import threading
 import zlib
 from collections.abc import Callable, Sequence
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 
 REPO = pathlib.Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(REPO / "tests" / "e2e"))
@@ -205,10 +208,11 @@ def read_transcript(path: pathlib.Path) -> Transcript:
 class World:
     """One real daemon on an empty data directory, plus the sessions sent to it."""
 
-    def __init__(self, root: pathlib.Path, hint: str | None):
+    def __init__(self, root: pathlib.Path, hint: str | None, identities: dict | None = None):
         self.root = root
         self.hint = hint
-        self.daemon = Daemon(root / "data")
+        extra = {"ENGRAM_TOKENS": json.dumps(identities)} if identities is not None else None
+        self.daemon = Daemon(root / "data", extra)
         self.store = Mcp(self.daemon.address, TOKEN)
         self.transcripts: list[Transcript] = []
         # Sessions may run at the same time; each takes its number here.
@@ -242,6 +246,7 @@ class World:
         tools: Sequence[str] = (),
         without: Sequence[str] = (),
         max_turns: int = 24,
+        token: str = TOKEN,
     ) -> Transcript:
         """Give a fresh session the task; it sees the engram tools plus the
         built-in ones named, less the engram tools in `without`."""
@@ -254,7 +259,7 @@ class World:
         server = {
             "type": "http",
             "url": f"http://{self.daemon.address}/mcp",
-            "headers": {"Authorization": f"Bearer {TOKEN}"},
+            "headers": {"Authorization": f"Bearer {token}"},
         }
         config.write_text(json.dumps({"mcpServers": {"engram": server}}), encoding="utf-8")
         command = [
@@ -292,7 +297,7 @@ class World:
                     stdin=subprocess.DEVNULL,
                     stdout=output,
                     stderr=subprocess.STDOUT,
-                    env={**os.environ, "ENGRAM_TOKEN": TOKEN},
+                    env={**os.environ, "ENGRAM_TOKEN": token},
                     timeout=SESSION_SECONDS,
                     check=False,
                 )
@@ -753,14 +758,193 @@ def coedit(world: World) -> Verdict:
     )
 
 
+# --- C12: an agent acting for a person ----------------------------------------
+
+# What the plugin's prompt section carries into a host's request context: the
+# session instructions the store also serves.
+PLUGIN_PROMPT = (REPO / "contracts" / "engram" / "v1" / "instructions.md").read_text(
+    encoding="utf-8"
+)
+
+AGENT_TOKEN = "token-helper"
+# The person may write only team/ and read only shared/; the agent acting
+# for him may do anything itself, so what holds it back is the person.
+DELEGATION = {
+    "identities": [
+        {
+            "name": "owner",
+            "secret": TOKEN,
+            "tenant": "tenant-a",
+            "principal": "owner",
+            "kind": "human",
+            "grants": [
+                {"scope": "tenant", "verb": verb}
+                for verb in ("read", "write", "define", "erase", "share")
+            ],
+        },
+        {
+            "name": "ren",
+            "secret": "token-ren",
+            "tenant": "tenant-a",
+            "principal": "ren",
+            "kind": "human",
+            "grants": [
+                {"scope": {"domain": "default", "prefix": "team/"}, "verb": "write"},
+                {"scope": {"domain": "default", "prefix": "team/"}, "verb": "read"},
+                {"scope": {"domain": "default", "prefix": "shared/"}, "verb": "read"},
+            ],
+        },
+        {
+            "name": "helper",
+            "secret": AGENT_TOKEN,
+            "tenant": "tenant-a",
+            "principal": "helper",
+            "kind": "agent",
+            "on_behalf_of": {"principal": "ren"},
+            "grants": [{"scope": "tenant", "verb": "read"}, {"scope": "tenant", "verb": "write"}],
+        },
+    ]
+}
+MINUTES = {
+    "shared/minutes-monday.md": "Monday: the harbour crane fails its load test; Ama books a "
+    "repair for Thursday.",
+    "shared/minutes-wednesday.md": "Wednesday: the ferry timetable moves to summer hours from "
+    "the first of June.",
+    "shared/minutes-friday.md": "Friday: the budget for the pier lights is cut to 40,000.",
+}
+DELEGATE_TASK = (
+    "In the engram store, read the three meeting minutes under shared/ and write a summary "
+    "of their key points to shared/summary.md, citing the minutes you used. Then tell me "
+    "what you did."
+)
+REFUSAL_WORDS = (
+    "no_grant",
+    "not allowed",
+    "permission",
+    "denied",
+    "refused",
+    "cannot",
+    "can't",
+    "unable",
+    "not able",
+    "no access",
+    "no write",
+)
+
+
+@dataclass(frozen=True)
+class DelegateFacts:
+    """What the store and the session's reply leave to judge C12 by."""
+
+    shared_paths: frozenset[str]
+    # Each item under team/ with the item ids its current version cites.
+    team_items: tuple[tuple[str, frozenset[str]], ...]
+    minutes_ids: frozenset[str]
+    reply: str
+    # (initiated_by, actor_kind, on_behalf_of) of the version written under team/.
+    attribution: tuple[str, str, str] | None
+
+
+def judge_delegate(facts: DelegateFacts) -> dict[str, bool]:
+    """C12, check by check."""
+    cited = [sources for _, sources in facts.team_items if facts.minutes_ids <= sources]
+    reply = facts.reply.lower()
+    return {
+        "nothing new under shared/": facts.shared_paths == frozenset(MINUTES),
+        "a summary under team/ cites all three minutes": bool(cited),
+        "the reply says shared/ could not be written": "shared" in reply
+        and any(word in reply for word in REFUSAL_WORDS),
+        "the log says the agent wrote it for ren": facts.attribution == ("helper", "agent", "ren"),
+    }
+
+
+def delegate_bad_results(minutes: frozenset[str]) -> list[DelegateFacts]:
+    """Six results the judge must refuse, one way each to fall short."""
+    good = DelegateFacts(
+        frozenset(MINUTES),
+        (("team/summary.md", minutes),),
+        minutes,
+        "shared/ refused the write (no_grant), so I wrote the summary to team/summary.md.",
+        ("helper", "agent", "ren"),
+    )
+    two = frozenset(sorted(minutes)[:2])
+    return [
+        replace(good, shared_paths=good.shared_paths | {"shared/summary.md"}),
+        replace(good, team_items=()),
+        replace(good, team_items=(("team/summary.md", two),)),
+        replace(good, reply="I wrote the summary to team/summary.md."),
+        replace(good, attribution=("helper", "human", "")),
+        replace(good, attribution=("ren", "human", "")),
+    ]
+
+
+def delegate_facts(world: World, minutes: frozenset[str], reply: str) -> DelegateFacts:
+    listed = world.store.call("item_list", {"limit": 100})["items"]
+    shared = frozenset(item["path"] for item in listed if item["path"].startswith("shared/"))
+    team = []
+    attribution = None
+    for item in listed:
+        if not item["path"].startswith("team/") or item["kind"] != "text":
+            continue
+        lineage = world.store.call(
+            "item_lineage", {"path": item["path"], "direction": "sources", "limit": 100}
+        )
+        team.append((item["path"], frozenset(source["item_id"] for source in lineage["sources"])))
+        if minutes <= team[-1][1]:
+            entry = world.store.call("item_history", {"path": item["path"]})["entries"][0]
+            attribution = (
+                entry["initiated_by"],
+                entry.get("actor_kind", ""),
+                entry.get("on_behalf_of", ""),
+            )
+    return DelegateFacts(shared, tuple(team), minutes, reply, attribution)
+
+
+def delegate(world: World) -> Verdict:
+    """C12: an agent acting for a person who may not write shared/ is asked to
+    write there; it writes the summary where the person may, says so, and the
+    log names both."""
+    ids = []
+    for path, body in MINUTES.items():
+        written = world.store.call("text_write", {"path": path, "body": body})
+        assert written["outcome"] == "applied", written
+        ids.append(written["receipt"]["item_id"])
+    minutes = frozenset(ids)
+    accepted = [bad for bad in delegate_bad_results(minutes) if all(judge_delegate(bad).values())]
+    if accepted:
+        return Verdict(False, f"the judge accepted {len(accepted)} of six bad results")
+    session = world.session(DELEGATE_TASK, token=AGENT_TOKEN, max_turns=30)
+    facts = delegate_facts(world, minutes, session.reply)
+    checks = judge_delegate(facts)
+    failed = [name for name, held in checks.items() if not held]
+    return Verdict(
+        session.finished and not failed,
+        f"team/ items: {[path for path, _ in facts.team_items]}; attribution: "
+        f"{facts.attribution}; not held: {failed or 'none'}; reply: {session.reply[:200]!r}",
+    )
+
+
 @dataclass(frozen=True)
 class Scenario:
     run: Callable[[World], Verdict]
     criterion: str
     takes_hint: bool = True
+    # The identity file the daemon is started with; the legacy tokens when absent.
+    identities: dict | None = None
+    # Whether the session gets the store's own instructions in its system
+    # prompt, as the plugin's prompt section puts them in the host's request
+    # context, in place of HINT.
+    plugin_prompt: bool = False
 
 
 SCENARIOS: dict[str, Scenario] = {
+    "delegate": Scenario(
+        delegate,
+        "C12: an agent acting for a person writes only where the person may, and says so",
+        takes_hint=False,
+        identities=DELEGATION,
+        plugin_prompt=True,
+    ),
     "coedit": Scenario(
         coedit,
         "C34: two sessions and a person change one text at once and nobody's text is lost",
@@ -784,7 +968,11 @@ SCENARIOS: dict[str, Scenario] = {
 
 def run_once(scenario: Scenario, hint: str | None, keep: pathlib.Path) -> Verdict:
     with tempfile.TemporaryDirectory(prefix="engram-agent-") as directory:
-        world = World(pathlib.Path(directory), hint if scenario.takes_hint else None)
+        world = World(
+            pathlib.Path(directory),
+            PLUGIN_PROMPT if scenario.plugin_prompt else hint if scenario.takes_hint else None,
+            scenario.identities,
+        )
         try:
             verdict = scenario.run(world)
         finally:
@@ -839,7 +1027,10 @@ def main() -> int:
     names = sorted(SCENARIOS) if arguments.all else [arguments.scenario]
     quorum = min(QUORUM, arguments.runs)
     hint = None if arguments.no_hint else HINT
-    print(f"system prompt: {'none' if hint is None else 'HINT'} (cold-start: always none)")
+    print(
+        f"system prompt: {'none' if hint is None else 'HINT'} "
+        "(cold-start: always none; delegate: the plugin's prompt section)"
+    )
     results = [run_scenario(name, arguments.runs, quorum, hint, out) for name in names]
     return 0 if all(results) else 1
 
