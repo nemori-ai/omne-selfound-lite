@@ -179,6 +179,11 @@ impl GrantSet {
         }
     }
 
+    /// Whether any inheritance boundary is in force, in any domain.
+    pub fn has_boundaries(&self) -> bool {
+        !self.boundaries.is_empty()
+    }
+
     /// The grants a party holds for `verb`, its own and its groups'.
     fn held<'a>(&'a self, party: &'a Party, verb: Verb) -> impl Iterator<Item = &'a Scope> + 'a {
         let holders: Vec<Holder> = party.holders().collect();
@@ -485,6 +490,36 @@ pub fn within_areas(areas: &[Vec<Area>], path: &str) -> bool {
     areas
         .iter()
         .all(|party| party.iter().any(|area| area.holds(path)))
+}
+
+/// Whether `identity` reads anything in `domain`: every party it acts as
+/// holds a grant of `read` whose scope reaches into that domain, whatever
+/// part of it. A caller of whom this is not so is told no more about the
+/// domain than about one that does not exist.
+pub fn reads_in(identity: &Identity, domain: &str, grants: &GrantSet) -> bool {
+    let party_reads = |party: &Party| {
+        grants.held(party, Verb::Read).any(|scope| match scope {
+            Scope::Tenant => true,
+            Scope::Domain(other)
+            | Scope::Prefix { domain: other, .. }
+            | Scope::Type { domain: other, .. } => other == domain,
+        })
+    };
+    party_reads(&identity.actor) && identity.on_behalf_of.as_ref().is_none_or(party_reads)
+}
+
+/// Whether `identity` may do `verb` to some item of `type_name`, in any
+/// domain: every party it acts as holds a grant of `verb` whose scope
+/// reaches such items somewhere. A type that has paths is reached by a
+/// prefix too.
+pub fn holds_anywhere(identity: &Identity, verb: Verb, type_name: &str, grants: &GrantSet) -> bool {
+    let party_holds = |party: &Party| {
+        grants.held(party, verb).any(|scope| match scope {
+            Scope::Tenant | Scope::Domain(_) | Scope::Prefix { .. } => true,
+            Scope::Type { name, .. } => name == type_name,
+        })
+    };
+    party_holds(&identity.actor) && identity.on_behalf_of.as_ref().is_none_or(party_holds)
 }
 
 /// Where `identity` can reach with `verb` among the paths of `domain`,

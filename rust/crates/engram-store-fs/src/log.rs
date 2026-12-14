@@ -2,7 +2,7 @@
 //! lease on `log.lock` and `log.lease`. The copy of the texts kept as files
 //! is brought along from here, after an append and when the lease is taken.
 
-use std::collections::HashMap;
+use std::collections::{BTreeSet, HashMap};
 use std::fs::{self, File, OpenOptions};
 use std::io::{Read, Seek, SeekFrom, Write as _};
 use std::path::PathBuf;
@@ -11,6 +11,7 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use async_trait::async_trait;
 use engram_contract::{OperationId, Position, TenantId};
+use engram_data::keys::DEFAULT_DOMAIN;
 use engram_data::offset;
 use engram_data::ports::{AcquireError, Lease, LogError, LogStore};
 use engram_data::record::LogRecord;
@@ -260,16 +261,43 @@ impl LogFiles {
         Ok(Position::from(head.unwrap_or(0)))
     }
 
-    /// The tenant's copy of the texts as files, opened once per handle.
-    fn mirror(&self, tenant: &TenantId) -> Result<Arc<Mirror>, LogError> {
+    /// The tenant's copies of the texts as files, one per domain: the
+    /// default domain's in the tenant's directory, and each other one's
+    /// under `domains/<name>`. A copy is opened once per handle; those of
+    /// `also` are opened, and made, if they are not there yet.
+    fn mirrors(&self, tenant: &TenantId, also: &[&str]) -> Result<Vec<Arc<Mirror>>, LogError> {
         let dir = self.ensure_dir(tenant)?;
-        let mut mirrors = self.mirrors.lock().unwrap_or_else(PoisonError::into_inner);
-        if let Some(mirror) = mirrors.get(&dir) {
-            return Ok(Arc::clone(mirror));
+        let mut domains = BTreeSet::from([DEFAULT_DOMAIN.to_owned()]);
+        if let Ok(entries) = fs::read_dir(dir.join(DOMAINS)) {
+            domains.extend(
+                entries
+                    .flatten()
+                    .filter_map(|entry| entry.file_name().to_str().map(str::to_owned)),
+            );
         }
-        let mirror = Arc::new(Mirror::open(&dir).map_err(log_io)?);
-        mirrors.insert(dir, Arc::clone(&mirror));
-        Ok(mirror)
+        // A name that starts with `_` is the system's, which keeps no texts.
+        domains.extend(
+            also.iter()
+                .filter(|domain| !domain.starts_with('_'))
+                .map(|domain| (*domain).to_owned()),
+        );
+        let mut open = self.mirrors.lock().unwrap_or_else(PoisonError::into_inner);
+        domains
+            .into_iter()
+            .map(|domain| {
+                let base = if domain == DEFAULT_DOMAIN {
+                    dir.clone()
+                } else {
+                    dir.join(DOMAINS).join(&domain)
+                };
+                if let Some(mirror) = open.get(&base) {
+                    return Ok(Arc::clone(mirror));
+                }
+                let mirror = Arc::new(Mirror::open_domain(&base, &domain).map_err(log_io)?);
+                open.insert(base, Arc::clone(&mirror));
+                Ok(mirror)
+            })
+            .collect()
     }
 
     /// The record at one position, for the copy to read a text version
@@ -321,22 +349,30 @@ impl LogFiles {
     /// The copy is derived: a failure here leaves it behind, to be caught
     /// up at the next append or lease, and never fails the append.
     fn mirror_appended(&self, tenant: &TenantId, before: u64, records: &[SealedRecord]) {
-        let Ok(mirror) = self.mirror(tenant) else {
+        let Ok(opened) = records
+            .iter()
+            .map(SealedRecord::open)
+            .collect::<Result<Vec<_>, _>>()
+        else {
             return;
         };
-        if mirror.mark() != before || before == 0 {
-            let _ = self.catch_mirror_up(tenant, &mirror);
+        let domains: Vec<&str> = opened.iter().map(|record| record.domain.as_str()).collect();
+        let Ok(mirrors) = self.mirrors(tenant, &domains) else {
             return;
-        }
-        for sealed in records {
-            let Ok(record) = sealed.open() else {
-                return;
-            };
-            if mirror
-                .apply(&record, &|at| self.record_at(tenant, at))
-                .is_err()
-            {
-                return;
+        };
+        for mirror in mirrors {
+            // A copy just made stands at 0 and is folded from the start.
+            if mirror.mark() != before || before == 0 {
+                let _ = self.catch_mirror_up(tenant, &mirror);
+                continue;
+            }
+            for record in &opened {
+                if mirror
+                    .apply(record, &|at| self.record_at(tenant, at))
+                    .is_err()
+                {
+                    break;
+                }
             }
         }
     }
@@ -639,8 +675,10 @@ impl LogFiles {
         // And it brings the copy of the texts up to the log, which may take
         // as long as the log is and holds nobody else up. A copy that cannot
         // be brought up stays behind and is not a reason to refuse the lease.
-        if let Ok(mirror) = self.mirror(tenant) {
-            let _ = self.catch_mirror_up(tenant, &mirror);
+        if let Ok(mirrors) = self.mirrors(tenant, &[]) {
+            for mirror in mirrors {
+                let _ = self.catch_mirror_up(tenant, &mirror);
+            }
         }
         Ok(lease)
     }
@@ -698,11 +736,15 @@ impl FileLog {
         tenant: &TenantId,
     ) -> Result<(Position, Vec<Skipped>), LogError> {
         self.run(tenant, |files, tenant| {
-            let mirror = files.mirror(tenant)?;
-            mirror.reset().map_err(log_io)?;
-            files.catch_mirror_up(tenant, &mirror)?;
-            let skipped = mirror.skipped().map_err(log_io)?;
-            Ok((Position::from(mirror.mark()), skipped))
+            let mut through = 0;
+            let mut skipped = Vec::new();
+            for mirror in files.mirrors(tenant, &[])? {
+                mirror.reset().map_err(log_io)?;
+                files.catch_mirror_up(tenant, &mirror)?;
+                through = through.max(mirror.mark());
+                skipped.extend(named_in(&mirror, mirror.skipped().map_err(log_io)?));
+            }
+            Ok((Position::from(through), skipped))
         })
         .await
     }
@@ -712,17 +754,31 @@ impl FileLog {
     /// caller holds the tenant's lease.
     pub async fn check_files(&self, tenant: &TenantId) -> Result<(Drift, Vec<Skipped>), LogError> {
         self.run(tenant, |files, tenant| {
-            let mirror = files.mirror(tenant)?;
-            let scratch = files
-                .tenant_dir(tenant)?
-                .join(format!("files.check-{}", uuid::Uuid::new_v4().simple()));
-            let compared = files.compare_with_the_log(tenant, &mirror, &scratch);
-            // The scratch copy goes whether or not the comparison was made;
-            // a comparison that was made left one to remove.
-            let removed = fs::remove_dir_all(&scratch);
-            let drift = compared?;
-            removed.map_err(log_io)?;
-            Ok((drift, mirror.skipped().map_err(log_io)?))
+            let mut drift = Drift::default();
+            let mut skipped = Vec::new();
+            for mirror in files.mirrors(tenant, &[])? {
+                let scratch = files
+                    .tenant_dir(tenant)?
+                    .join(format!("files.check-{}", uuid::Uuid::new_v4().simple()));
+                let compared = files.compare_with_the_log(tenant, &mirror, &scratch);
+                // The scratch copy goes whether or not the comparison was
+                // made; a comparison that was made left one to remove.
+                let removed = fs::remove_dir_all(&scratch);
+                let found = compared?;
+                removed.map_err(log_io)?;
+                let name = |paths: Vec<String>| {
+                    paths
+                        .into_iter()
+                        .map(|path| in_domain(&mirror, &path))
+                        .collect::<Vec<_>>()
+                };
+                drift.through = drift.through.max(found.through);
+                drift.changed.extend(name(found.changed));
+                drift.missing.extend(name(found.missing));
+                drift.unexpected.extend(name(found.unexpected));
+                skipped.extend(named_in(&mirror, mirror.skipped().map_err(log_io)?));
+            }
+            Ok((drift, skipped))
         })
         .await
     }
@@ -817,4 +873,26 @@ impl LogStore for FileLog {
         })
         .await
     }
+}
+
+/// Where the copies of the other domains than the default one live, under
+/// the tenant's directory.
+const DOMAINS: &str = "domains";
+
+/// A path of a domain's copy as a report names it: as it is for the
+/// default domain, after the domain's name for another.
+fn in_domain(mirror: &Mirror, path: &str) -> String {
+    if mirror.domain() == DEFAULT_DOMAIN {
+        path.to_owned()
+    } else {
+        format!("{}:{path}", mirror.domain())
+    }
+}
+
+/// A copy's skipped items, their paths as a report names them.
+fn named_in(mirror: &Mirror, skipped: Vec<Skipped>) -> impl Iterator<Item = Skipped> + '_ {
+    skipped.into_iter().map(|mut item| {
+        item.path = in_domain(mirror, &item.path);
+        item
+    })
 }

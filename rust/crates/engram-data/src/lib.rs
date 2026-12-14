@@ -10,6 +10,7 @@ pub mod composition;
 #[cfg(debug_assertions)]
 mod crash;
 pub mod describe;
+pub mod domain;
 pub mod fold;
 pub mod graph;
 pub mod keys;

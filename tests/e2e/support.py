@@ -47,6 +47,7 @@ TOOLS = [
     "describe",
     "access_grant",
     "access_list",
+    "domain_create",
 ]
 
 # The storage compositions the suites can run on. `file` is the minimal one:

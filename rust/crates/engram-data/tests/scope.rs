@@ -339,7 +339,7 @@ fn a_reader_lists_searches_and_follows_only_what_it_may_read() {
             _ => some += 1,
         }
         let view = rig.view();
-        let scope = wait(ReadScope::of(view.as_ref(), &case.reader)).unwrap();
+        let scope = wait(ReadScope::of(view.as_ref(), &case.reader, "default")).unwrap();
         drop(view);
 
         for prefix in PREFIXES {
@@ -425,16 +425,19 @@ fn a_keyword_search_filters_each_kind_by_where_that_kind_is_read() {
             verb: Verb::Read,
         }],
     };
-    let media_only = ReadScope::initial(&reads(Scope::Type {
-        domain: "default".to_owned(),
-        name: "media".to_owned(),
-    }));
+    let media_only = ReadScope::initial(
+        &reads(Scope::Type {
+            domain: "default".to_owned(),
+            name: "media".to_owned(),
+        }),
+        "default",
+    );
     assert!(matches!(media_only.seen(ItemKind::Media), Seen::Everything));
     assert!(
         matches!(media_only.seen(ItemKind::Text), Seen::Parties(_)),
         "every media path read says nothing of where text is read"
     );
-    let tenant = ReadScope::initial(&reads(Scope::Tenant));
+    let tenant = ReadScope::initial(&reads(Scope::Tenant), "default");
     assert!(matches!(tenant.seen(ItemKind::Text), Seen::Everything));
     assert!(tenant.sees_everything());
     assert!(!media_only.sees_everything());
@@ -480,7 +483,7 @@ fn at(path: &str) -> Path {
 /// through on either half of its test, turns this red.
 #[test]
 fn each_question_a_read_asks_its_scope_is_answered_by_the_grants() {
-    let scope = ReadScope::initial(&notes_and_tasks());
+    let scope = ReadScope::initial(&notes_and_tasks(), "default");
     assert!(!scope.sees_everything());
     assert!(scope.sees_item(ItemKind::Text, &at("notes/a.md")));
     assert!(!scope.sees_item(ItemKind::Text, &at("other/a.md")));
@@ -488,7 +491,7 @@ fn each_question_a_read_asks_its_scope_is_answered_by_the_grants() {
     assert!(!scope.sees_type("person"), "a type no grant names");
     assert!(!scope.sees_type("_grant"), "a system type");
     assert!(
-        !ReadScope::initial(&owner()).sees_type("_grant"),
+        !ReadScope::initial(&owner(), "default").sees_type("_grant"),
         "a system type, even to the owner"
     );
 
@@ -517,7 +520,7 @@ fn each_question_a_read_asks_its_scope_is_answered_by_the_grants() {
         }],
         ..notes_and_tasks()
     };
-    let media = ReadScope::initial(&media);
+    let media = ReadScope::initial(&media, "default");
     assert!(media.admit_path(&at("other/a.png")).is_ok());
     assert_eq!(
         refused(media.admit_item(ItemKind::Text, &at("other/a.md"))),
@@ -580,7 +583,7 @@ fn an_identifier_and_a_digest_are_seen_where_what_they_name_is_read() {
     common::mem::applied(rig.delete("notes/r.png", None));
 
     let view = rig.view();
-    let scope = ReadScope::initial(&notes_and_tasks());
+    let scope = ReadScope::initial(&notes_and_tasks(), "default");
     let sees = |item_id: &ItemId| wait(scope.sees(view.as_ref(), item_id)).unwrap();
     assert!(sees(&note));
     assert!(!sees(&other));
@@ -599,7 +602,7 @@ fn an_identifier_and_a_digest_are_seen_where_what_they_name_is_read() {
     assert!(gives(0), "a media item under notes/");
     assert!(!gives(1), "only an item the reader cannot see holds them");
     assert!(!gives(2), "only a deleted item holds them");
-    let tenant = ReadScope::initial(&owner);
+    let tenant = ReadScope::initial(&owner, "default");
     assert!(wait(tenant.sees_media(view.as_ref(), common::mem::media_digest(1).as_str())).unwrap());
 }
 
@@ -684,7 +687,7 @@ fn reads_by_identifier_by_kind_and_by_walk_give_a_narrow_reader_what_it_reads() 
     use engram_data::walk::{Walk, walk};
 
     let (rig, other) = tasks_secrets_and_items();
-    let scope = ReadScope::initial(&notes_tasks_and_about());
+    let scope = ReadScope::initial(&notes_tasks_and_about(), "default");
     let view = rig.view();
     let source = Source {
         tenant: &common::mem::tenant(),
@@ -863,7 +866,7 @@ fn a_keyword_hit_is_a_current_text_the_reader_reads() {
         candidate(&also.item_id, &also.version),
     ];
 
-    let scope = ReadScope::initial(&notes_and_tasks());
+    let scope = ReadScope::initial(&notes_and_tasks(), "default");
     let view = rig.view();
     let (mut hits, mut cursor, mut pages) = (Vec::new(), None, 0);
     loop {
@@ -950,7 +953,7 @@ fn a_revocation_is_in_the_feed_of_whoever_may_share_there() {
         Answer::Applied { .. }
     ));
 
-    let scope = ReadScope::initial(&owner);
+    let scope = ReadScope::initial(&owner, "default");
     let view = rig.view();
     let source = Source {
         tenant: &common::mem::tenant(),

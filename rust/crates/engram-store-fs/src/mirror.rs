@@ -23,6 +23,7 @@ use std::io::{self, Read as _};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 
+use engram_data::keys::DEFAULT_DOMAIN;
 use engram_data::record::{LogRecord, RecordedEffect, RecordedValue, Sha256Hex, sha256_hex};
 use engram_data::revision::{Replay, Replayed};
 use serde::{Deserialize, Serialize};
@@ -173,6 +174,9 @@ enum Standing {
 pub struct Mirror {
     base: PathBuf,
     case: Case,
+    /// The domain whose texts the copy holds; records of other domains
+    /// only move its mark on.
+    domain: String,
     /// The log position the copy stands at.
     mark: AtomicU64,
 }
@@ -205,9 +209,16 @@ fn absent_is_none<T>(read: io::Result<T>) -> io::Result<Option<T>> {
 }
 
 impl Mirror {
-    /// Open the copy under `base`, asking the file system whether it tells
-    /// upper from lower case.
+    /// Open the default domain's copy under `base`, asking the file system
+    /// whether it tells upper from lower case.
     pub fn open(base: &Path) -> io::Result<Self> {
+        Self::open_domain(base, DEFAULT_DOMAIN)
+    }
+
+    /// Open the copy of `domain`'s texts under `base`, as [`open`] does.
+    ///
+    /// [`open`]: Self::open
+    pub fn open_domain(base: &Path, domain: &str) -> io::Result<Self> {
         let meta = base.join(META);
         fs::create_dir_all(&meta)?;
         let probe = meta.join("CaseProbe");
@@ -218,14 +229,22 @@ impl Mirror {
             Case::Told
         };
         fs::remove_file(&probe)?;
-        Self::open_as(base, case)
+        Self::open_domain_as(base, domain, case)
     }
 
-    /// Open the copy under `base`, treating names as the caller says.
+    /// Open the default domain's copy under `base`, treating names as the
+    /// caller says.
     pub fn open_as(base: &Path, case: Case) -> io::Result<Self> {
+        Self::open_domain_as(base, DEFAULT_DOMAIN, case)
+    }
+
+    /// Open the copy of `domain`'s texts under `base`, treating names as
+    /// the caller says.
+    pub fn open_domain_as(base: &Path, domain: &str, case: Case) -> io::Result<Self> {
         let mirror = Self {
             base: base.to_path_buf(),
             case,
+            domain: domain.to_owned(),
             mark: AtomicU64::new(0),
         };
         mirror.make_dirs()?;
@@ -253,6 +272,11 @@ impl Mirror {
     }
 
     /// Whether names that differ only in case are different files here.
+    /// The domain whose texts the copy holds.
+    pub fn domain(&self) -> &str {
+        &self.domain
+    }
+
     pub fn case(&self) -> Case {
         self.case
     }
@@ -306,7 +330,12 @@ impl Mirror {
         record: &LogRecord,
         earlier: &dyn Fn(u64) -> io::Result<LogRecord>,
     ) -> io::Result<()> {
-        for effect in &record.effects {
+        let effects: &[RecordedEffect] = if record.domain == self.domain {
+            &record.effects
+        } else {
+            &[]
+        };
+        for effect in effects {
             match effect {
                 RecordedEffect::PutNode {
                     item_id,

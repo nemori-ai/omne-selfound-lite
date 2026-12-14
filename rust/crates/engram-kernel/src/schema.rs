@@ -31,6 +31,9 @@ const SYSTEM_BASE: u64 = 1 << 62;
 pub const GRANT_TYPE: &str = "_grant";
 /// The node type of an inheritance boundary: a prefix of a domain.
 pub const BOUNDARY_TYPE: &str = "_boundary";
+/// The node type of a domain the tenant created: its key is the domain's
+/// name, and its being there is all it says.
+pub const DOMAIN_TYPE: &str = "_domain";
 
 /// Fields of a system type, numbered from `first`: each by its name and
 /// whether it is required. Every field holds text.
@@ -76,11 +79,19 @@ impl Schema {
             from: Vec::new(),
             to: Vec::new(),
         };
+        let domain = TypeDecl {
+            number: SYSTEM_BASE + 2,
+            kind: TypeKind::Node,
+            name: DOMAIN_TYPE.to_owned(),
+            fields: Vec::new(),
+            from: Vec::new(),
+            to: Vec::new(),
+        };
         Self {
             version: 0,
-            next_type: SYSTEM_BASE + 2,
+            next_type: SYSTEM_BASE + 3,
             next_field: SYSTEM_BASE + 8,
-            types: vec![grant, boundary],
+            types: vec![grant, boundary, domain],
         }
     }
 }

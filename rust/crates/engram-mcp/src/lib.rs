@@ -47,6 +47,7 @@ use serde_json::{Value, json};
 use tokio::time::{Duration, Instant, sleep, timeout};
 
 mod access;
+mod domains;
 
 /// One tenant's services. A writer is tenant-scoped by construction.
 pub struct TenantRuntime {
@@ -118,7 +119,7 @@ impl Runtime {
 pub const INSTRUCTIONS: &str = include_str!("../../../../contracts/engram/v1/instructions.md");
 
 /// The agent tools the contract declares, in its order.
-const EXPOSED_TOOLS: [&str; 24] = [
+const EXPOSED_TOOLS: [&str; 25] = [
     "text_write",
     "text_append",
     "text_read",
@@ -143,6 +144,7 @@ const EXPOSED_TOOLS: [&str; 24] = [
     "describe",
     "access_grant",
     "access_list",
+    "domain_create",
 ];
 
 #[derive(Debug)]
@@ -151,12 +153,12 @@ pub struct EngramMcp {
     tokens: Tokens,
 }
 
-/// Where the caller reads in the domain this program serves: the path
+/// Where the caller reads in the read's domain: the path
 /// prefixes its grants reach and the declared types it reads.
 async fn reads_in(source: &Source<'_>) -> Result<ReadSummary, ReadError> {
-    let schema = engram_data::state::schema(source.view).await?;
+    let schema = engram_data::state::schema(source.view, source.scope.domain()).await?;
     Ok(ReadSummary {
-        domain: engram_data::keys::DEFAULT_DOMAIN.to_owned(),
+        domain: source.scope.domain().to_owned(),
         prefixes: source.scope.scan(""),
         types: schema
             .types
@@ -167,12 +169,56 @@ async fn reads_in(source: &Source<'_>) -> Result<ReadSummary, ReadError> {
     })
 }
 
-/// What one read by `principal` may see in `view`.
+/// The domain a call works in: the one its arguments name, or the default
+/// one. A name of the wrong shape is refused; a domain the tenant does not
+/// have, or that the caller reads nothing in, is answered the same way.
+async fn domain_of(
+    runtime: &TenantRuntime,
+    principal: &Principal,
+    arguments: &Value,
+) -> Result<String, BoundaryError> {
+    let name = match arguments.get("domain") {
+        None | Some(Value::Null) => return Ok(engram_data::keys::DEFAULT_DOMAIN.to_owned()),
+        Some(Value::String(name)) => name.clone(),
+        Some(_) => {
+            return Err(BoundaryError::InvalidRequest(
+                "domain is a domain's name".to_owned(),
+            ));
+        }
+    };
+    if !engram_data::domain::well_formed(&name) {
+        return Err(BoundaryError::InvalidRequest(format!(
+            "`{name}` is not a domain name: lowercase letters, digits and hyphens, starting with \
+             a letter or a digit"
+        )));
+    }
+    if name == engram_data::keys::DEFAULT_DOMAIN {
+        return Ok(name);
+    }
+    let view = open_view(runtime, &principal.tenant).await?;
+    let view = view.as_ref();
+    let exists = engram_data::domain::exists(view, &name)
+        .await
+        .map_err(|error| {
+            BoundaryError::Named(
+                ErrorCode::Maintenance,
+                format!("the tenant's domains cannot be read: {error:?}"),
+            )
+        })?;
+    if exists && read_scope(view, principal, &name).await?.reads_in_domain() {
+        Ok(name)
+    } else {
+        Err(access::domain_not_found(&name))
+    }
+}
+
+/// What one read by `principal` in `domain` may see in `view`.
 async fn read_scope(
     view: &dyn StateView,
     principal: &Principal,
+    domain: &str,
 ) -> Result<ReadScope, BoundaryError> {
-    ReadScope::of(view, &access::caller(principal))
+    ReadScope::of(view, &access::caller(principal), domain)
         .await
         .map_err(|error| {
             BoundaryError::Named(
@@ -274,17 +320,28 @@ impl EngramMcp {
         let tenant = principal.tenant.clone();
         let runtime = self.runtime.tenant(&tenant).ok_or(BoundaryError::NoGrant)?;
         match tool {
-            "type_define" => declare_type(&runtime, principal, arguments).await,
-            "graph_write" => write_graph(&runtime, principal, arguments).await,
-            "text_edit" => edit_text(&runtime, principal, arguments).await,
-            "access_grant" => access::grant(&runtime, &self.tokens, principal, arguments).await,
-            "access_list" => access::list(&runtime, principal, arguments).await,
-            "changes" => feed(&runtime, principal, arguments).await,
+            "access_grant" => {
+                return access::grant(&runtime, &self.tokens, principal, arguments).await;
+            }
+            "access_list" => return access::list(&runtime, principal, arguments).await,
+            "domain_create" => return domains::create(&runtime, principal, arguments).await,
+            _ => {}
+        }
+        let domain = domain_of(&runtime, principal, &arguments).await?;
+        let domain = domain.as_str();
+        match tool {
+            "type_define" => declare_type(&runtime, principal, domain, arguments).await,
+            "graph_write" => write_graph(&runtime, principal, domain, arguments).await,
+            "text_edit" => edit_text(&runtime, principal, domain, arguments).await,
+            "changes" => feed(&runtime, principal, domain, arguments).await,
             "text_write" | "text_append" | "media_write" | "item_move" | "item_delete" => {
                 let write = write_of(tool, arguments)?;
-                commit_one(&runtime, principal, tool, write).await
+                commit_one(&runtime, principal, domain, tool, write).await
             }
-            _ => self.read(&runtime, principal, tool, arguments).await,
+            _ => {
+                self.read(&runtime, principal, domain, tool, arguments)
+                    .await
+            }
         }
     }
 
@@ -293,6 +350,7 @@ impl EngramMcp {
         &self,
         runtime: &TenantRuntime,
         principal: &Principal,
+        domain: &str,
         tool: &str,
         arguments: Value,
     ) -> Result<Value, BoundaryError> {
@@ -302,7 +360,7 @@ impl EngramMcp {
         let view = open_view(runtime, tenant).await?;
         let view = view.as_ref();
         // What the read may see, from the grants in force in this view.
-        let scope = read_scope(view, principal).await?;
+        let scope = read_scope(view, principal, domain).await?;
         let source = Source {
             tenant,
             view,
@@ -848,12 +906,18 @@ struct Write {
 async fn settle(
     runtime: &TenantRuntime,
     principal: &Principal,
+    domain: &str,
     operation: Option<engram_contract::OperationId>,
     envelopes: Vec<Envelope>,
 ) -> Result<Answer, BoundaryError> {
     let answer = runtime
         .writer
-        .settle(operation, &Batch { envelopes }, &access::caller(principal))
+        .settle_in(
+            domain,
+            operation,
+            &Batch { envelopes },
+            &access::caller(principal),
+        )
         .await;
     match answer {
         Answer::NoGrant { message } => Err(BoundaryError::Named(ErrorCode::NoGrant, message)),
@@ -866,6 +930,7 @@ async fn settle(
 async fn commit_one(
     runtime: &TenantRuntime,
     principal: &Principal,
+    domain: &str,
     tool: &str,
     write: Write,
 ) -> Result<Value, BoundaryError> {
@@ -883,7 +948,14 @@ async fn commit_one(
         based_on: write.based_on,
         attribution: attribution(subject, tool),
     };
-    let answer = settle(runtime, principal, write.operation_id, vec![envelope]).await?;
+    let answer = settle(
+        runtime,
+        principal,
+        domain,
+        write.operation_id,
+        vec![envelope],
+    )
+    .await?;
     Ok(to_value(&engram_contract::SubmitResult::from(answer)))
 }
 
@@ -897,6 +969,7 @@ const LOOK_AGAIN: Duration = Duration::from_millis(250);
 async fn feed(
     runtime: &TenantRuntime,
     principal: &Principal,
+    domain: &str,
     arguments: Value,
 ) -> Result<Value, BoundaryError> {
     let request: ChangesRequest = parse(arguments)?;
@@ -921,7 +994,7 @@ async fn feed(
     loop {
         let page = {
             let view = open_view(runtime, tenant).await?;
-            let scope = read_scope(view.as_ref(), principal).await?;
+            let scope = read_scope(view.as_ref(), principal, domain).await?;
             let source = Source {
                 tenant,
                 view: view.as_ref(),
@@ -955,6 +1028,7 @@ const EDITS_PER_CALL: usize = 64;
 async fn edit_text(
     runtime: &TenantRuntime,
     principal: &Principal,
+    domain: &str,
     arguments: Value,
 ) -> Result<Value, BoundaryError> {
     let request: TextEditRequest = parse(arguments)?;
@@ -988,7 +1062,14 @@ async fn edit_text(
         based_on: Some(request.based_on),
         attribution: attribution(&principal.subject, "text_edit"),
     };
-    let answer = settle(runtime, principal, request.operation_id, vec![envelope]).await?;
+    let answer = settle(
+        runtime,
+        principal,
+        domain,
+        request.operation_id,
+        vec![envelope],
+    )
+    .await?;
     Ok(to_value(&edit_result(answer)))
 }
 
@@ -1106,6 +1187,7 @@ fn structure_payload(
 async fn write_graph(
     runtime: &TenantRuntime,
     principal: &Principal,
+    domain: &str,
     arguments: Value,
 ) -> Result<Value, BoundaryError> {
     let request: GraphWriteRequest = parse(arguments)?;
@@ -1150,7 +1232,7 @@ async fn write_graph(
             attribution: attribution(&principal.subject, "graph_write"),
         });
     }
-    let answer = settle(runtime, principal, request.operation_id, envelopes).await?;
+    let answer = settle(runtime, principal, domain, request.operation_id, envelopes).await?;
     Ok(to_value(&graph_result(answer, nodes)))
 }
 
@@ -1220,6 +1302,7 @@ fn graph_result(answer: Answer, nodes: usize) -> GraphWriteResult {
 async fn declare_type(
     runtime: &TenantRuntime,
     principal: &Principal,
+    domain: &str,
     arguments: Value,
 ) -> Result<Value, BoundaryError> {
     let request: TypeDefineRequest = parse(arguments)?;
@@ -1238,16 +1321,27 @@ async fn declare_type(
         based_on: None,
         attribution: attribution(&principal.subject, "type_define"),
     };
-    let answer = settle(runtime, principal, request.operation_id, vec![envelope]).await?;
+    let answer = settle(
+        runtime,
+        principal,
+        domain,
+        request.operation_id,
+        vec![envelope],
+    )
+    .await?;
     let view = open_view(runtime, &principal.tenant).await?;
-    let result = type_result(view.as_ref(), answer)
+    let result = type_result(view.as_ref(), domain, answer)
         .await
         .map_err(|error| BoundaryError::Named(error.code, error.message))?;
     Ok(to_value(&result))
 }
 
 /// A declaration's answer in the shape `type_define` gives.
-async fn type_result(view: &dyn StateView, answer: Answer) -> Result<TypeDefineResult, ReadError> {
+async fn type_result(
+    view: &dyn StateView,
+    domain: &str,
+    answer: Answer,
+) -> Result<TypeDefineResult, ReadError> {
     fn standing(settled: &[RecordedSettled]) -> Result<(&RecordedType, u64), ReadError> {
         settled
             .iter()
@@ -1269,7 +1363,7 @@ async fn type_result(view: &dyn StateView, answer: Answer) -> Result<TypeDefineR
             let (kept, schema_version) = standing(&receipt.settled)?;
             TypeDefineResult::Applied {
                 receipt: TypeReceipt {
-                    type_: type_as_it_stands(view, kept).await?,
+                    type_: type_as_it_stands(view, domain, kept).await?,
                     schema_version,
                     position: receipt.position,
                     operation_id: receipt.operation_id,
@@ -1281,7 +1375,7 @@ async fn type_result(view: &dyn StateView, answer: Answer) -> Result<TypeDefineR
             let (kept, schema_version) = standing(&receipt.settled)?;
             TypeDefineResult::Replayed {
                 receipt: TypeReceipt {
-                    type_: type_as_it_stands(view, kept).await?,
+                    type_: type_as_it_stands(view, domain, kept).await?,
                     schema_version,
                     position: receipt.position,
                     operation_id: receipt.operation_id,
@@ -1292,7 +1386,7 @@ async fn type_result(view: &dyn StateView, answer: Answer) -> Result<TypeDefineR
         Answer::Unchanged { settled, position } => {
             let (kept, schema_version) = standing(&settled)?;
             TypeDefineResult::Unchanged {
-                type_: type_as_it_stands(view, kept).await?,
+                type_: type_as_it_stands(view, domain, kept).await?,
                 schema_version,
                 position,
             }

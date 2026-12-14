@@ -109,6 +109,12 @@
             ],
             "type": "object"
           },
+          "domain": {
+            "description": "A domain of the tenant: its own paths, types and rules. A request without one is in the default domain, named default. A name is lowercase letters, digits and hyphens, and starts with a letter or a digit.",
+            "maxLength": 63,
+            "minLength": 1,
+            "type": "string"
+          },
           "item_id": {
             "description": "Opaque identifier the server mints for an item.",
             "maxLength": 64,
@@ -240,6 +246,12 @@
             ],
             "type": "object"
           },
+          "domain": {
+            "description": "A domain of the tenant: its own paths, types and rules. A request without one is in the default domain, named default. A name is lowercase letters, digits and hyphens, and starts with a letter or a digit.",
+            "maxLength": 63,
+            "minLength": 1,
+            "type": "string"
+          },
           "operation_id": {
             "description": "Caller-supplied identifier that makes a retried write return its original receipt.",
             "maxLength": 128,
@@ -271,6 +283,12 @@
             "description": "Log position. 0 is the empty log; every accepted write appends one record.",
             "minimum": 0,
             "type": "integer"
+          },
+          "domain": {
+            "description": "A domain of the tenant: its own paths, types and rules. A request without one is in the default domain, named default. A name is lowercase letters, digits and hyphens, and starts with a letter or a digit.",
+            "maxLength": 63,
+            "minLength": 1,
+            "type": "string"
           },
           "end": {
             "minimum": 0,
@@ -319,6 +337,12 @@
             "minLength": 1,
             "type": "string"
           },
+          "domain": {
+            "description": "A domain of the tenant: its own paths, types and rules. A request without one is in the default domain, named default. A name is lowercase letters, digits and hyphens, and starts with a letter or a digit.",
+            "maxLength": 63,
+            "minLength": 1,
+            "type": "string"
+          },
           "kind": {
             "enum": [
               "text",
@@ -354,6 +378,12 @@
             "description": "Content digest written as sha256:<64 lowercase hex characters>.",
             "maxLength": 71,
             "minLength": 71,
+            "type": "string"
+          },
+          "domain": {
+            "description": "A domain of the tenant: its own paths, types and rules. A request without one is in the default domain, named default. A name is lowercase letters, digits and hyphens, and starts with a letter or a digit.",
+            "maxLength": 63,
+            "minLength": 1,
             "type": "string"
           },
           "media_type": {
@@ -402,6 +432,12 @@
             "minimum": 0,
             "type": "integer"
           },
+          "domain": {
+            "description": "A domain of the tenant: its own paths, types and rules. A request without one is in the default domain, named default. A name is lowercase letters, digits and hyphens, and starts with a letter or a digit.",
+            "maxLength": 63,
+            "minLength": 1,
+            "type": "string"
+          },
           "item_id": {
             "description": "Opaque identifier the server mints for an item.",
             "maxLength": 64,
@@ -434,6 +470,12 @@
             "description": "Log position. 0 is the empty log; every accepted write appends one record.",
             "minimum": 0,
             "type": "integer"
+          },
+          "domain": {
+            "description": "A domain of the tenant: its own paths, types and rules. A request without one is in the default domain, named default. A name is lowercase letters, digits and hyphens, and starts with a letter or a digit.",
+            "maxLength": 63,
+            "minLength": 1,
+            "type": "string"
           },
           "end": {
             "minimum": 0,
@@ -481,6 +523,12 @@
             "type": "integer"
           },
           "cursor": {
+            "type": "string"
+          },
+          "domain": {
+            "description": "A domain of the tenant: its own paths, types and rules. A request without one is in the default domain, named default. A name is lowercase letters, digits and hyphens, and starts with a letter or a digit.",
+            "maxLength": 63,
+            "minLength": 1,
             "type": "string"
           },
           "limit": {
@@ -539,6 +587,12 @@
             "minimum": 1,
             "type": "integer"
           },
+          "domain": {
+            "description": "A domain of the tenant: its own paths, types and rules. A request without one is in the default domain, named default. A name is lowercase letters, digits and hyphens, and starts with a letter or a digit.",
+            "maxLength": 63,
+            "minLength": 1,
+            "type": "string"
+          },
           "from": {
             "description": "Item path. Text and media share one path space; one path holds at most one current item.",
             "maxLength": 1024,
@@ -583,6 +637,12 @@
             "minimum": 1,
             "type": "integer"
           },
+          "domain": {
+            "description": "A domain of the tenant: its own paths, types and rules. A request without one is in the default domain, named default. A name is lowercase letters, digits and hyphens, and starts with a letter or a digit.",
+            "maxLength": 63,
+            "minLength": 1,
+            "type": "string"
+          },
           "item_id": {
             "description": "Opaque identifier the server mints for an item.",
             "maxLength": 64,
@@ -621,6 +681,12 @@
             "description": "Per-item version. A new item starts at 1 and each accepted mutation increments it.",
             "minimum": 1,
             "type": "integer"
+          },
+          "domain": {
+            "description": "A domain of the tenant: its own paths, types and rules. A request without one is in the default domain, named default. A name is lowercase letters, digits and hyphens, and starts with a letter or a digit.",
+            "maxLength": 63,
+            "minLength": 1,
+            "type": "string"
           },
           "item_id": {
             "description": "Opaque identifier the server mints for an item.",
@@ -665,6 +731,12 @@
             ],
             "type": "string"
           },
+          "domain": {
+            "description": "A domain of the tenant: its own paths, types and rules. A request without one is in the default domain, named default. A name is lowercase letters, digits and hyphens, and starts with a letter or a digit.",
+            "maxLength": 63,
+            "minLength": 1,
+            "type": "string"
+          },
           "item_id": {
             "description": "Opaque identifier the server mints for an item.",
             "maxLength": 64,
@@ -700,6 +772,12 @@
         "additionalProperties": false,
         "description": "Declare a node type or an edge type, or add to one already declared. An edge type names the types its two ends may have. Declaring again what is already declared changes nothing. Only relaxing changes are accepted for an existing type: a new optional field, a required field made optional, a further end type.",
         "properties": {
+          "domain": {
+            "description": "A domain of the tenant: its own paths, types and rules. A request without one is in the default domain, named default. A name is lowercase letters, digits and hyphens, and starts with a letter or a digit.",
+            "maxLength": 63,
+            "minLength": 1,
+            "type": "string"
+          },
           "fields": {
             "items": {
               "additionalProperties": false,
@@ -796,6 +874,12 @@
             "description": "Log position. 0 is the empty log; every accepted write appends one record.",
             "minimum": 0,
             "type": "integer"
+          },
+          "domain": {
+            "description": "A domain of the tenant: its own paths, types and rules. A request without one is in the default domain, named default. A name is lowercase letters, digits and hyphens, and starts with a letter or a digit.",
+            "maxLength": 63,
+            "minLength": 1,
+            "type": "string"
           }
         },
         "type": "object"
@@ -808,6 +892,12 @@
         "additionalProperties": false,
         "description": "Write nodes and edges in one call: all of them are accepted or none is. Nodes are judged before edges, each list in the order given. At most 200 elements in all.",
         "properties": {
+          "domain": {
+            "description": "A domain of the tenant: its own paths, types and rules. A request without one is in the default domain, named default. A name is lowercase letters, digits and hyphens, and starts with a letter or a digit.",
+            "maxLength": 63,
+            "minLength": 1,
+            "type": "string"
+          },
           "edges": {
             "items": {
               "additionalProperties": false,
@@ -1411,6 +1501,12 @@
             "minimum": 0,
             "type": "integer"
           },
+          "domain": {
+            "description": "A domain of the tenant: its own paths, types and rules. A request without one is in the default domain, named default. A name is lowercase letters, digits and hyphens, and starts with a letter or a digit.",
+            "maxLength": 63,
+            "minLength": 1,
+            "type": "string"
+          },
           "node": {
             "description": "How a call names a node or an edge end: by identifier, which reaches any current item (a node, an edge, a text or a media item), or by type and key, which reaches a node of a declared type.",
             "oneOf": [
@@ -1485,6 +1581,12 @@
             "minLength": 1,
             "type": "string"
           },
+          "domain": {
+            "description": "A domain of the tenant: its own paths, types and rules. A request without one is in the default domain, named default. A name is lowercase letters, digits and hyphens, and starts with a letter or a digit.",
+            "maxLength": 63,
+            "minLength": 1,
+            "type": "string"
+          },
           "key_prefix": {
             "maxLength": 256,
             "type": "string"
@@ -1529,6 +1631,12 @@
               "in",
               "both"
             ],
+            "type": "string"
+          },
+          "domain": {
+            "description": "A domain of the tenant: its own paths, types and rules. A request without one is in the default domain, named default. A name is lowercase letters, digits and hyphens, and starts with a letter or a digit.",
+            "maxLength": 63,
+            "minLength": 1,
             "type": "string"
           },
           "edge_types": {
@@ -1704,6 +1812,12 @@
             ],
             "type": "object"
           },
+          "domain": {
+            "description": "A domain of the tenant: its own paths, types and rules. A request without one is in the default domain, named default. A name is lowercase letters, digits and hyphens, and starts with a letter or a digit.",
+            "maxLength": 63,
+            "minLength": 1,
+            "type": "string"
+          },
           "edits": {
             "items": {
               "description": "One replacement, named in one of three ways: by the text it replaces, by a byte range, or by an insert point.",
@@ -1812,6 +1926,12 @@
         "additionalProperties": false,
         "description": "Read what changed after a log position. An absent since means 0, the empty log; a since past the log head is refused. prefix keeps only text and media items whose path starts with it. An absent limit means 100, and more is refused. wait_ms asks the read to wait up to that long for a change when there is none yet; more than 30000 is refused.",
         "properties": {
+          "domain": {
+            "description": "A domain of the tenant: its own paths, types and rules. A request without one is in the default domain, named default. A name is lowercase letters, digits and hyphens, and starts with a letter or a digit.",
+            "maxLength": 63,
+            "minLength": 1,
+            "type": "string"
+          },
           "limit": {
             "minimum": 1,
             "type": "integer"
@@ -1845,6 +1965,12 @@
             "description": "Log position. 0 is the empty log; every accepted write appends one record.",
             "minimum": 0,
             "type": "integer"
+          },
+          "domain": {
+            "description": "A domain of the tenant: its own paths, types and rules. A request without one is in the default domain, named default. A name is lowercase letters, digits and hyphens, and starts with a letter or a digit.",
+            "maxLength": 63,
+            "minLength": 1,
+            "type": "string"
           },
           "item_id": {
             "description": "Opaque identifier the server mints for an item.",
@@ -1901,6 +2027,12 @@
             "description": "Log position. 0 is the empty log; every accepted write appends one record.",
             "minimum": 0,
             "type": "integer"
+          },
+          "domain": {
+            "description": "A domain of the tenant: its own paths, types and rules. A request without one is in the default domain, named default. A name is lowercase letters, digits and hyphens, and starts with a letter or a digit.",
+            "maxLength": 63,
+            "minLength": 1,
+            "type": "string"
           }
         },
         "type": "object"
@@ -2047,6 +2179,26 @@
         "type": "object"
       },
       "name": "access_list"
+    },
+    {
+      "description": "Create a domain: a space of its own paths, types and rules, empty at first. Every other tool takes an optional domain; without one it works in the default domain. Needs define on the tenant or on that domain. Creating one that exists returns unchanged with where it was created.",
+      "input_schema": {
+        "additionalProperties": false,
+        "description": "Create a domain of the tenant: a space of its own paths, types and rules, empty at first.",
+        "properties": {
+          "name": {
+            "description": "A domain of the tenant: its own paths, types and rules. A request without one is in the default domain, named default. A name is lowercase letters, digits and hyphens, and starts with a letter or a digit.",
+            "maxLength": 63,
+            "minLength": 1,
+            "type": "string"
+          }
+        },
+        "required": [
+          "name"
+        ],
+        "type": "object"
+      },
+      "name": "domain_create"
     }
   ]
 }

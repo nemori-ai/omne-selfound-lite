@@ -22,14 +22,13 @@ use engram_access::{
 };
 use engram_contract::{ErrorCode, ItemId, Path, TenantId};
 use engram_kernel::{
-    AtomicOp, BOUNDARY_TYPE, BUILT_IN, Batch, FieldValue, GRANT_TYPE, ItemValue, Ref,
+    AtomicOp, BOUNDARY_TYPE, BUILT_IN, Batch, DOMAIN_TYPE, FieldValue, GRANT_TYPE, ItemValue, Ref,
     SYSTEM_DOMAIN, Schema, Target as EnvelopeTarget,
 };
 use serde_json::{Value, json};
 use sha2::{Digest as _, Sha256};
 
 use crate::commit::{Answer, on_the_wire};
-use crate::keys::DEFAULT_DOMAIN;
 use crate::ports::{StateError, StateView};
 use crate::record::RecordedFieldValue;
 use crate::state;
@@ -366,22 +365,20 @@ pub async fn in_force_parts(
     Ok((grants, boundaries))
 }
 
-/// Whether `caller` may write a media item somewhere in `view`: every party
-/// it acts as has a grant of `write` that reaches some media path.
+/// Whether `caller` may write a media item somewhere in `view`, in any
+/// domain: every party it acts as has a grant of `write` that reaches some
+/// media path.
 ///
 /// # Errors
 /// The view's grants cannot be read.
 pub async fn may_write_media(view: &dyn StateView, caller: &Caller) -> Result<bool, StateError> {
     let grants = in_force(view, caller).await?;
-    Ok(engram_access::areas(
+    Ok(engram_access::holds_anywhere(
         &caller.identity,
         Verb::Write,
-        DEFAULT_DOMAIN,
         "media",
         &grants,
-    )
-    .iter()
-    .all(|party| !party.is_empty()))
+    ))
 }
 
 /// One thing a batch needs, and whether the batch named it by identifier.
@@ -447,7 +444,11 @@ fn value_kind_name(value: &ItemValue) -> &'static str {
 
 /// What it takes to keep or remove a node of a system type with these
 /// fields; `None` when the fields do not make one.
-fn system_need(type_number: u64, fields: &[(u64, String)]) -> Option<Vec<(Wanted, bool)>> {
+fn system_need(
+    type_number: u64,
+    key: Option<&str>,
+    fields: &[(u64, String)],
+) -> Option<Vec<(Wanted, bool)>> {
     if type_number == system_number(GRANT_TYPE) {
         let grant = grant_of(fields)?;
         let at = Target::Scope(grant.scope);
@@ -462,6 +463,10 @@ fn system_need(type_number: u64, fields: &[(u64, String)]) -> Option<Vec<(Wanted
             prefix: boundary.prefix,
         });
         Some(vec![(act(Verb::Share, at), true)])
+    } else if type_number == system_number(DOMAIN_TYPE) {
+        // Creating a domain is defining it. A domain is never taken back.
+        let at = Target::Scope(Scope::Domain(key?.to_owned()));
+        Some(vec![(act(Verb::Define, at), false)])
     } else {
         None
     }
@@ -501,16 +506,123 @@ async fn wanted(
     named: &BTreeSet<ItemId>,
     effect: &AtomicOp,
 ) -> Result<Vec<Need>, Answer> {
-    let system = domain == SYSTEM_DOMAIN;
-    let need = |wanted, item: Option<&ItemId>| Need {
-        wanted,
-        above_boundaries: false,
-        by_identifier: item.filter(|item| named.contains(*item)).cloned(),
+    let context = Needs {
+        domain,
+        system: domain == SYSTEM_DOMAIN,
+        schema,
+        named,
     };
-    let structure_of = |item_id: &ItemId, number: u64, texts: Vec<(u64, String)>| {
-        if system {
-            let needs = system_need(number, &texts)
-                .ok_or_else(|| invalid("the system domain keeps grants and boundaries only"))?;
+    if context.system
+        && !matches!(
+            effect,
+            AtomicOp::PutStruct { .. } | AtomicOp::DeleteStruct { .. }
+        )
+    {
+        return Err(invalid(
+            "the system domain keeps grants, boundaries and domains only",
+        ));
+    }
+    match effect {
+        AtomicOp::PutNode(node) => {
+            let kind = value_kind_name(&node.value);
+            let mut needs = vec![context.item(
+                act(Verb::Write, address(domain, kind, Some(&node.path))),
+                Some(&node.item_id),
+            )];
+            // A move also writes where the item leaves.
+            let current = state::item(view, &node.item_id)
+                .await
+                .map_err(|error| unreadable(&error))?;
+            if let Some(entry) = current.filter(|entry| !entry.deleted && entry.path != node.path) {
+                needs.push(context.item(
+                    act(
+                        Verb::Write,
+                        address(domain, kind_name(entry.kind), Some(&entry.path)),
+                    ),
+                    Some(&node.item_id),
+                ));
+            }
+            Ok(needs)
+        }
+        AtomicOp::EditText { item_id, path, .. } => Ok(vec![context.item(
+            act(Verb::Write, address(domain, "text", Some(path))),
+            Some(item_id),
+        )]),
+        AtomicOp::DeleteNode { item_id, path, .. } => {
+            let kind = state::item(view, item_id)
+                .await
+                .map_err(|error| unreadable(&error))?
+                .map_or("text", |entry| kind_name(entry.kind));
+            Ok(vec![context.item(
+                act(Verb::Write, address(domain, kind, Some(path))),
+                Some(item_id),
+            )])
+        }
+        AtomicOp::PutType { .. } => Ok(vec![context.item(
+            act(
+                Verb::Define,
+                Target::Scope(Scope::Domain(domain.to_owned())),
+            ),
+            None,
+        )]),
+        AtomicOp::PutStruct { item_id, value, .. } => {
+            let number = value_type(value)
+                .ok_or_else(|| invalid("a structure put holds a node or an edge"))?;
+            let key = match value {
+                ItemValue::Node { key, .. } => Some(key.as_str()),
+                _ => None,
+            };
+            context.structure(item_id, number, key, &value_texts(value))
+        }
+        AtomicOp::DeleteStruct { item_id, .. } => {
+            let entry = structure::entry(view, item_id)
+                .await
+                .map_err(|error| unreadable(&error))?
+                .ok_or_else(|| invalid("a structure delete names no node or edge"))?;
+            context.structure(
+                item_id,
+                entry.type_number,
+                None,
+                &stored_texts(&entry.fields),
+            )
+        }
+    }
+}
+
+/// What one effect's writes need, worked out in one domain.
+struct Needs<'a> {
+    domain: &'a str,
+    /// Whether the domain is the system's, which keeps its own nodes only.
+    system: bool,
+    schema: &'a Schema,
+    /// The items the batch named by identifier.
+    named: &'a BTreeSet<ItemId>,
+}
+
+impl Needs<'_> {
+    /// The need for one write, saying whether the batch named the item.
+    fn item(&self, wanted: Wanted, item: Option<&ItemId>) -> Need {
+        Need {
+            wanted,
+            above_boundaries: false,
+            by_identifier: item.filter(|item| self.named.contains(*item)).cloned(),
+        }
+    }
+
+    /// What writing a node or an edge takes: none in the system domain,
+    /// which keeps grants, boundaries and domains only; elsewhere the write
+    /// on the declared type.
+    fn structure(
+        &self,
+        item_id: &ItemId,
+        number: u64,
+        key: Option<&str>,
+        texts: &[(u64, String)],
+    ) -> Result<Vec<Need>, Answer> {
+        if self.system {
+            let needs = system_need(number, key, texts).ok_or_else(|| {
+                invalid("the system domain keeps grants, boundaries and domains only")
+            })?;
             return Ok(needs
                 .into_iter()
                 .map(|(wanted, above_boundaries)| Need {
@@ -522,78 +634,12 @@ async fn wanted(
                 })
                 .collect());
         }
-        let name = type_name(schema, number)
+        let name = type_name(self.schema, number)
             .ok_or_else(|| invalid(format!("type number {number} is not declared")))?;
-        Ok(vec![need(
-            act(Verb::Write, address(domain, &name, None)),
+        Ok(vec![self.item(
+            act(Verb::Write, address(self.domain, &name, None)),
             Some(item_id),
         )])
-    };
-    if system
-        && !matches!(
-            effect,
-            AtomicOp::PutStruct { .. } | AtomicOp::DeleteStruct { .. }
-        )
-    {
-        return Err(invalid(
-            "the system domain keeps grants and boundaries only",
-        ));
-    }
-    match effect {
-        AtomicOp::PutNode(node) => {
-            let kind = value_kind_name(&node.value);
-            let mut needs = vec![need(
-                act(Verb::Write, address(domain, kind, Some(&node.path))),
-                Some(&node.item_id),
-            )];
-            // A move also writes where the item leaves.
-            let current = state::item(view, &node.item_id)
-                .await
-                .map_err(|error| unreadable(&error))?;
-            if let Some(entry) = current.filter(|entry| !entry.deleted && entry.path != node.path) {
-                needs.push(need(
-                    act(
-                        Verb::Write,
-                        address(domain, kind_name(entry.kind), Some(&entry.path)),
-                    ),
-                    Some(&node.item_id),
-                ));
-            }
-            Ok(needs)
-        }
-        AtomicOp::EditText { item_id, path, .. } => Ok(vec![need(
-            act(Verb::Write, address(domain, "text", Some(path))),
-            Some(item_id),
-        )]),
-        AtomicOp::DeleteNode { item_id, path, .. } => {
-            let kind = state::item(view, item_id)
-                .await
-                .map_err(|error| unreadable(&error))?
-                .map_or("text", |entry| kind_name(entry.kind));
-            Ok(vec![need(
-                act(Verb::Write, address(domain, kind, Some(path))),
-                Some(item_id),
-            )])
-        }
-        AtomicOp::PutType { .. } => Ok(vec![need(
-            act(
-                Verb::Define,
-                Target::Scope(Scope::Domain(domain.to_owned())),
-            ),
-            None,
-        )]),
-        AtomicOp::PutStruct { item_id, value, .. } => {
-            let number = value_type(value)
-                .ok_or_else(|| invalid("a structure put holds a node or an edge"))?;
-            structure_of(item_id, number, value_texts(value))
-        }
-        AtomicOp::DeleteStruct { item_id, .. } => {
-            let entry = structure::entry(view, item_id)
-                .await
-                .map_err(|error| unreadable(&error))?
-                .ok_or_else(|| invalid("a structure delete names no node or edge"))?;
-            structure_of(item_id, entry.type_number, stored_texts(&entry.fields))
-        }
     }
 }
 
@@ -769,7 +815,7 @@ pub(crate) async fn targets(
     let refuse = |missing: &Missing| Answer::NoGrant {
         message: no_grant(&caller.identity, missing, &grants),
     };
-    let schema = state::schema(view)
+    let schema = state::schema(view, domain)
         .await
         .map_err(|error| unreadable(&error))?;
     for (index, envelope) in batch.envelopes.iter().enumerate() {
@@ -866,6 +912,10 @@ async fn current_address(
         .await
         .map_err(|error| unreadable(&error))?
     {
+        // An item of another domain is not there for this batch.
+        if entry.domain != domain {
+            return Ok(Found::Hidden);
+        }
         return Ok(Found::At(address(
             domain,
             kind_name(entry.kind),
@@ -878,6 +928,9 @@ async fn current_address(
     else {
         return Ok(Found::Nothing);
     };
+    if entry.domain != domain {
+        return Ok(Found::Hidden);
+    }
     Ok(
         type_name(schema, entry.type_number).map_or(Found::Hidden, |name| {
             Found::At(address(domain, &name, None))
@@ -919,7 +972,7 @@ pub(crate) async fn allowed(
     let schema = if domain == SYSTEM_DOMAIN {
         Schema::system()
     } else {
-        state::schema(view)
+        state::schema(view, domain)
             .await
             .map_err(|error| unreadable(&error))?
     };

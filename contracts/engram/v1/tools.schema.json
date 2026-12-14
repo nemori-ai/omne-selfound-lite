@@ -169,6 +169,13 @@
       "input_schema": {
         "$ref": "access.schema.json#/$defs/AccessListRequest"
       }
+    },
+    {
+      "name": "domain_create",
+      "description": "Create a domain: a space of its own paths, types and rules, empty at first. Every other tool takes an optional domain; without one it works in the default domain. Needs define on the tenant or on that domain. Creating one that exists returns unchanged with where it was created.",
+      "input_schema": {
+        "$ref": "model.schema.json#/$defs/DomainCreateRequest"
+      }
     }
   ]
 }

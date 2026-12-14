@@ -16,7 +16,7 @@ use engram_contract::{
 };
 use serde_json::{Value, json};
 
-const ERROR_CODES: [&str; 39] = [
+const ERROR_CODES: [&str; 40] = [
     "invalid_request",
     "no_grant",
     "not_found",
@@ -56,6 +56,7 @@ const ERROR_CODES: [&str; 39] = [
     "base_too_old",
     "text_not_found",
     "text_ambiguous",
+    "domain_not_found",
 ];
 
 const COMMON_SCHEMA: &str = include_str!("../../../../contracts/engram/v1/common.schema.json");
@@ -231,7 +232,8 @@ fn every_tool_carries_a_fully_inlined_schema() {
             "item_locate",
             "describe",
             "access_grant",
-            "access_list"
+            "access_list",
+            "domain_create"
         ]
     );
     for (name, schema) in &tools {
@@ -289,6 +291,7 @@ fn tool_schemas_agree_with_their_request_types() {
             json!({"action": "grant", "scope": {"kind": "tenant"}}),
         ),
         ("access_list", json!({})),
+        ("domain_create", json!({"name": "research"})),
         (
             "text_edit",
             json!({"item_id": "i1", "based_on": 1, "edits": [{"before": 0, "new_text": "x"}]}),
@@ -373,6 +376,9 @@ fn parses_as_its_request(name: &str, sample: Value) {
         }
         "access_list" => {
             serde_json::from_value::<engram_contract::AccessListRequest>(sample).unwrap();
+        }
+        "domain_create" => {
+            serde_json::from_value::<engram_contract::DomainCreateRequest>(sample).unwrap();
         }
         other => panic!("unexpected tool {other}"),
     }

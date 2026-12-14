@@ -11,13 +11,13 @@
 
 use engram_access::{
     Address, Area, Decision, GrantSet, Identity, Missing, Scope, Target, Verb, Wanted, areas,
-    decide, reach,
+    decide, reach, reads_in,
 };
 use engram_contract::{ErrorCode, ItemId, Path};
 use engram_kernel::reserved_name;
 
 use crate::authorize::{Caller, in_force, no_grant};
-use crate::keys::{self, DEFAULT_DOMAIN};
+use crate::keys;
 use crate::ports::{Seen, StateError, StateView};
 use crate::read::ReadError;
 use crate::state::{self, ItemKind};
@@ -29,6 +29,8 @@ use crate::structure;
 pub struct ReadScope {
     identity: Identity,
     grants: GrantSet,
+    /// The domain the read is in: every address it judges is there.
+    domain: String,
     /// Whether the caller reads every path and every type of the domain,
     /// worked out once: such a read asks nothing per item.
     everything: bool,
@@ -47,35 +49,53 @@ impl ReadScope {
     ///
     /// # Errors
     /// The view's grants cannot be read.
-    pub async fn of(view: &dyn StateView, caller: &Caller) -> Result<Self, StateError> {
+    pub async fn of(
+        view: &dyn StateView,
+        caller: &Caller,
+        domain: &str,
+    ) -> Result<Self, StateError> {
         Ok(Self::new(
             caller.identity.clone(),
             in_force(view, caller).await?,
+            domain,
         ))
     }
 
-    fn new(identity: Identity, grants: GrantSet) -> Self {
+    fn new(identity: Identity, grants: GrantSet, domain: &str) -> Self {
         let mut scope = Self {
             identity,
             grants,
+            domain: domain.to_owned(),
             everything: false,
         };
         scope.everything = scope.sees_every_path(ItemKind::Text)
             && scope.sees_every_path(ItemKind::Media)
             && scope.decide(
                 Verb::Read,
-                Target::Scope(Scope::Domain(DEFAULT_DOMAIN.to_owned())),
+                Target::Scope(Scope::Domain(scope.domain.clone())),
             ) == Decision::Allowed;
         scope
     }
 
     /// The scope the deployment's grants alone give `caller`, before any
     /// grant is kept in the store.
-    pub fn initial(caller: &Caller) -> Self {
+    pub fn initial(caller: &Caller, domain: &str) -> Self {
         Self::new(
             caller.identity.clone(),
             GrantSet::new(caller.initial.iter().cloned(), []),
+            domain,
         )
+    }
+
+    /// The domain the read is in.
+    pub fn domain(&self) -> &str {
+        &self.domain
+    }
+
+    /// Whether the caller reads anything in the read's domain: one who does
+    /// not is told no more about it than about a domain that does not exist.
+    pub fn reads_in_domain(&self) -> bool {
+        reads_in(&self.identity, &self.domain, &self.grants)
     }
 
     pub fn identity(&self) -> &Identity {
@@ -93,9 +113,9 @@ impl ReadScope {
         }
     }
 
-    fn at_path(kind: &str, path: &Path) -> Target {
+    fn at_path(&self, kind: &str, path: &Path) -> Target {
         Target::Address(Address {
-            domain: DEFAULT_DOMAIN.to_owned(),
+            domain: self.domain.clone(),
             type_name: kind.to_owned(),
             path: Some(path.as_str().to_owned()),
         })
@@ -103,7 +123,7 @@ impl ReadScope {
 
     /// Whether the text or media item of `kind` at `path` is seen.
     pub fn sees_item(&self, kind: ItemKind, path: &Path) -> bool {
-        self.everything || self.reads(Self::at_path(kind_name(kind), path)).is_ok()
+        self.everything || self.reads(self.at_path(kind_name(kind), path)).is_ok()
     }
 
     /// Whether the nodes or edges of the declared type `type_name` are seen.
@@ -113,7 +133,7 @@ impl ReadScope {
             && (self.everything
                 || self
                     .reads(Target::Address(Address {
-                        domain: DEFAULT_DOMAIN.to_owned(),
+                        domain: self.domain.clone(),
                         type_name: type_name.to_owned(),
                         path: None,
                     }))
@@ -127,8 +147,8 @@ impl ReadScope {
     /// # Errors
     /// `no_grant`, saying whose grant falls short.
     pub fn admit_path(&self, path: &Path) -> Result<(), ReadError> {
-        let text = self.reads(Self::at_path("text", path));
-        let media = self.reads(Self::at_path("media", path));
+        let text = self.reads(self.at_path("text", path));
+        let media = self.reads(self.at_path("media", path));
         match (text, media) {
             (Ok(()), _) | (_, Ok(())) => Ok(()),
             (Err(missing), Err(_)) => Err(self.refusal(&missing)),
@@ -141,7 +161,7 @@ impl ReadScope {
     /// # Errors
     /// `no_grant`, saying whose grant falls short.
     pub fn admit_item(&self, kind: ItemKind, path: &Path) -> Result<(), ReadError> {
-        self.reads(Self::at_path(kind_name(kind), path))
+        self.reads(self.at_path(kind_name(kind), path))
             .map_err(|missing| self.refusal(&missing))
     }
 
@@ -157,7 +177,7 @@ impl ReadScope {
             ));
         }
         self.reads(Target::Address(Address {
-            domain: DEFAULT_DOMAIN.to_owned(),
+            domain: self.domain.clone(),
             type_name: type_name.to_owned(),
             path: None,
         }))
@@ -177,7 +197,7 @@ impl ReadScope {
         reach(
             &self.identity,
             Verb::Read,
-            DEFAULT_DOMAIN,
+            &self.domain,
             &["text", "media"],
             &self.grants,
         )
@@ -190,7 +210,7 @@ impl ReadScope {
         areas(
             &self.identity,
             Verb::Read,
-            DEFAULT_DOMAIN,
+            &self.domain,
             kind_name(kind),
             &self.grants,
         )
@@ -204,13 +224,17 @@ impl ReadScope {
     /// # Errors
     /// The view cannot be read.
     pub async fn sees(&self, view: &dyn StateView, item_id: &ItemId) -> Result<bool, StateError> {
+        // An item of another domain is not in this read's.
         if let Some(entry) = state::item(view, item_id).await? {
-            return Ok(self.sees_item(entry.kind, &entry.path));
+            return Ok(entry.domain == self.domain && self.sees_item(entry.kind, &entry.path));
         }
         let Some(entry) = structure::entry(view, item_id).await? else {
             return Ok(true);
         };
-        let schema = state::schema(view).await?;
+        if entry.domain != self.domain {
+            return Ok(false);
+        }
+        let schema = state::schema(view, &self.domain).await?;
         Ok(schema
             .types
             .iter()
@@ -232,7 +256,12 @@ impl ReadScope {
     /// # Errors
     /// The view cannot be read.
     pub async fn sees_media(&self, view: &dyn StateView, digest: &str) -> Result<bool, StateError> {
-        if self.sees_every_path(ItemKind::Media) {
+        // Bytes are kept once for every domain, so only a caller who reads
+        // the whole tenant, with no boundary anywhere, is not asked which
+        // item holds them.
+        if !self.grants.has_boundaries()
+            && self.decide(Verb::Read, Target::Scope(Scope::Tenant)) == Decision::Allowed
+        {
             return Ok(true);
         }
         for (_, bytes) in state::scan_all(view, keys::items()).await? {
@@ -241,11 +270,21 @@ impl ReadScope {
                 .media
                 .as_ref()
                 .is_some_and(|media| media.digest == digest);
-            if holds && !entry.deleted && self.sees_item(ItemKind::Media, &entry.path) {
+            if holds
+                && !entry.deleted
+                && self
+                    .in_domain(&entry.domain)
+                    .sees_item(ItemKind::Media, &entry.path)
+            {
                 return Ok(true);
             }
         }
         Ok(false)
+    }
+
+    /// The same caller and grants reading in `domain`.
+    fn in_domain(&self, domain: &str) -> Self {
+        Self::new(self.identity.clone(), self.grants.clone(), domain)
     }
 
     /// Where the caller sees, as a keyword search filters by it: nothing to

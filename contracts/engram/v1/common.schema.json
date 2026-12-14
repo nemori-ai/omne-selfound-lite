@@ -8,6 +8,12 @@
       "minLength": 1,
       "maxLength": 64
     },
+    "Domain": {
+      "description": "A domain of the tenant: its own paths, types and rules. A request without one is in the default domain, named default. A name is lowercase letters, digits and hyphens, and starts with a letter or a digit.",
+      "type": "string",
+      "minLength": 1,
+      "maxLength": 63
+    },
     "Path": {
       "description": "Item path. Text and media share one path space; one path holds at most one current item.",
       "type": "string",
@@ -84,7 +90,8 @@
         "edit_conflict",
         "base_too_old",
         "text_not_found",
-        "text_ambiguous"
+        "text_ambiguous",
+        "domain_not_found"
       ]
     },
     "Origin": {

@@ -1252,6 +1252,6 @@ fn owner() -> engram_data::authorize::Caller {
 /// grants alone.
 pub(crate) fn everything() -> &'static engram_data::scope::ReadScope {
     static EVERYTHING: std::sync::LazyLock<engram_data::scope::ReadScope> =
-        std::sync::LazyLock::new(|| engram_data::scope::ReadScope::initial(&owner()));
+        std::sync::LazyLock::new(|| engram_data::scope::ReadScope::initial(&owner(), "default"));
     &EVERYTHING
 }

@@ -1,0 +1,26 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://omne-selfound.local/contracts/engram/v1/model.schema.json",
+  "$defs": {
+    "DomainCreateRequest": {
+      "description": "Create a domain of the tenant: a space of its own paths, types and rules, empty at first.",
+      "type": "object",
+      "properties": {
+        "name": { "$ref": "common.schema.json#/$defs/Domain" }
+      },
+      "required": ["name"],
+      "additionalProperties": false
+    },
+    "DomainCreateResult": {
+      "description": "applied: the domain exists from position on. unchanged: it already did; position is where it was created, 0 for the default domain.",
+      "type": "object",
+      "properties": {
+        "outcome": { "type": "string", "enum": ["applied", "unchanged"] },
+        "domain": { "$ref": "common.schema.json#/$defs/Domain" },
+        "position": { "$ref": "common.schema.json#/$defs/Position" }
+      },
+      "required": ["outcome", "domain", "position"],
+      "additionalProperties": false
+    }
+  }
+}

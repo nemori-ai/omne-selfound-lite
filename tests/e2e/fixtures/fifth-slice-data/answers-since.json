@@ -1,5 +1,5 @@
 {
- "why": "These recorded answers gave the state of one citation: derived/summary.md cites bytes 0..36 of notes/alpha.md at version 2. Version 3 of notes/alpha.md added text after byte 72 and left those bytes alone. The program that made the recording judged a citation by whether its source was written again at all, and said stale. A citation of a byte range is now judged by that range: it is current while no later version has touched the range, and a sources row then says where the range is in the source's latest version. reads.json is the recording and is not changed; each entry here names one recorded read and the members of its reply that the rule changed, as they were and as they are.",
+ "why": "These recorded answers gave the state of one citation: derived/summary.md cites bytes 0..36 of notes/alpha.md at version 2. Version 3 of notes/alpha.md added text after byte 72 and left those bytes alone. The program that made the recording judged a citation by whether its source was written again at all, and said stale. A citation of a byte range is now judged by that range: it is current while no later version has touched the range, and a sources row then says where the range is in the source's latest version. reads.json is the recording and is not changed; each entry here names one recorded read and the members of its reply that the rule changed, as they were and as they are. Every change now names the domain it happened in, and a keyword search is answered from an index whose documents carry their domain: the side-band's format went up by one, so an index an earlier program built is discarded and built again from the log. A rebuilt index answers with the same passages in the same order; its scores are worked out over its own segment, so they can differ from the ones an index built record by record gave. reads.json is the recording and is not changed; each entry here names one recorded read and the members of its reply that the rule changed, as they were and as they are now.",
  "answers": [
   {
    "token": "token-a",
@@ -139,6 +139,84 @@
     "/hits/0/derived_from/sources/0/state": {
      "was": "stale",
      "now": "current"
+    }
+   }
+  },
+  {
+   "token": "token-a",
+   "tool": "search",
+   "arguments": {
+    "query": "harbor"
+   },
+   "members": {
+    "/hits/0/score": {
+     "was": 1.707201600074768,
+     "now": 1.4761326313018799
+    },
+    "/hits/1/score": {
+     "was": 1.3335436582565308,
+     "now": 1.1435871124267578
+    }
+   }
+  },
+  {
+   "token": "token-a",
+   "tool": "search",
+   "arguments": {
+    "query": "keepers"
+   },
+   "members": {
+    "/hits/0/score": {
+     "was": 0.9369575381278992,
+     "now": 1.1435871124267578
+    },
+    "/hits/1/score": {
+     "was": 0.9369575381278992,
+     "now": 1.1435871124267578
+    }
+   }
+  },
+  {
+   "token": "token-a",
+   "tool": "search",
+   "arguments": {
+    "query": "潮汐表"
+   },
+   "members": {
+    "/hits/0/score": {
+     "was": 2.1720707416534424,
+     "now": 2.3588953018188477
+    }
+   }
+  },
+  {
+   "token": "token-a",
+   "tool": "search",
+   "arguments": {
+    "query": "bell rang"
+   },
+   "members": {
+    "/hits/0/score": {
+     "was": 3.7500128746032715,
+     "now": 4.201024532318115
+    },
+    "/hits/1/score": {
+     "was": 3.570108413696289,
+     "now": 3.9929957389831543
+    }
+   }
+  },
+  {
+   "token": "token-a",
+   "tool": "search",
+   "arguments": {
+    "query": "harbor",
+    "origin": "derived"
+   },
+   "members": {
+    "/hits/0/score": {
+     "was": 2.4013843536376953,
+     "now": 2.48336124420166
     }
    }
   }

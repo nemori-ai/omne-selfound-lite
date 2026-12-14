@@ -38,6 +38,7 @@ fn op(item: &str, path: &str, text: &str) -> IndexOp {
     IndexOp::ReplaceItem {
         item_id: ItemId::try_from(item).unwrap(),
         passages: vec![PassageDoc {
+            domain: "default".to_owned(),
             path: Path::try_from(path).unwrap(),
             version: Version::from(std::num::NonZeroU64::new(1).unwrap()),
             start: 0,
@@ -50,6 +51,7 @@ fn op(item: &str, path: &str, text: &str) -> IndexOp {
 
 fn query(text: &str) -> KeywordQuery {
     KeywordQuery {
+        domain: "default".to_owned(),
         text: text.to_owned(),
         all_terms: true,
         prefix: None,
@@ -237,6 +239,45 @@ pub async fn only_what_the_reader_sees_is_matched_and_counted(index: &dyn Keywor
         found.sort();
         assert_eq!(found, wanted, "{prefix:?} less {except:?}");
     }
+}
+
+/// A search is in one domain: the same path in two domains is two items,
+/// and each domain's search matches and counts only its own.
+pub async fn a_search_matches_only_in_its_domain(index: &dyn KeywordIndex) {
+    let a = tenant("tenant-a");
+    let in_domain = |item: &str, domain: &str| {
+        let IndexOp::ReplaceItem {
+            item_id,
+            mut passages,
+        } = op(item, "notes/a.md", "tide table");
+        domain.clone_into(&mut passages[0].domain);
+        IndexOp::ReplaceItem { item_id, passages }
+    };
+    let ops = [in_domain("d1", "default"), in_domain("r1", "research")];
+    index.apply(&a, &ops, &mark(2)).await.unwrap();
+    for (domain, item) in [("default", "d1"), ("research", "r1")] {
+        let page = index
+            .search(
+                &a,
+                &KeywordQuery {
+                    domain: domain.to_owned(),
+                    ..query("tide")
+                },
+            )
+            .await
+            .unwrap();
+        let found: Vec<String> = page
+            .candidates
+            .iter()
+            .map(|candidate| candidate.item_id.to_string())
+            .collect();
+        assert_eq!((page.total, found), (1, vec![item.to_owned()]), "{domain}");
+    }
+    let elsewhere = KeywordQuery {
+        domain: "other".to_owned(),
+        ..query("tide")
+    };
+    assert_eq!(index.search(&a, &elsewhere).await.unwrap().total, 0);
 }
 
 /// A search for any of its terms still needs one of them in a passage when

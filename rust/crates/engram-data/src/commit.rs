@@ -369,7 +369,7 @@ impl Deciding<'_> {
         if self.model.domain == SYSTEM_DOMAIN {
             return Ok(Schema::system().version);
         }
-        state::schema_version(state).await
+        state::schema_version(state, &self.model.domain).await
     }
 
     /// The kernel's verdict on a batch, every need answered from committed
@@ -377,6 +377,7 @@ impl Deciding<'_> {
     async fn decide(&self, batch: &Batch, state: &dyn StateView, pending: &[LogRecord]) -> Verdict {
         let committed = Committed {
             view: state,
+            domain: &self.model.domain,
             log: self.log,
             tenant: self.tenant,
             pending,
@@ -391,10 +392,12 @@ impl Deciding<'_> {
                         Some(Need::ItemVersion { item_id, version }) => {
                             committed.at_version(item_id, version).await
                         }
-                        Some(Need::Schema { .. }) => match state::schema(state).await {
-                            Ok(schema) => Supplied::Schema(schema),
-                            Err(error) => Supplied::Unreadable(format!("{error:?}")),
-                        },
+                        Some(Need::Schema { .. }) => {
+                            match state::schema(state, &self.model.domain).await {
+                                Ok(schema) => Supplied::Schema(schema),
+                                Err(error) => Supplied::Unreadable(format!("{error:?}")),
+                            }
+                        }
                         Some(Need::NodeByKey {
                             domain,
                             type_number,
@@ -670,6 +673,8 @@ fn same_or_conflict(operation: &OperationId, request: &str, record: &LogRecord) 
 /// record that wrote them, among the group's pending records or in the log.
 struct Committed<'a> {
     view: &'a dyn StateView,
+    /// The domain the batch is judged in: where its paths and edges are.
+    domain: &'a str,
     log: &'a dyn LogStore,
     tenant: &'a TenantId,
     pending: &'a [LogRecord],
@@ -678,7 +683,7 @@ struct Committed<'a> {
 impl Committed<'_> {
     /// The current item at a path.
     async fn at_path(&self, path: &Path) -> Supplied {
-        let reference = match state::at_path(self.view, path).await {
+        let reference = match state::at_path(self.view, self.domain, path).await {
             Ok(Some(reference)) => reference,
             Ok(None) => return Supplied::Item(None),
             Err(error) => return unreadable(&error),
@@ -773,7 +778,7 @@ impl Committed<'_> {
 
     /// The current edge of a type between two items.
     async fn edge(&self, type_number: u64, from: &ItemId, to: &ItemId) -> Supplied {
-        match structure::edge_at(self.view, type_number, from, to).await {
+        match structure::edge_at(self.view, self.domain, type_number, from, to).await {
             Ok(Some(item_id)) => match self.structure(&item_id).await {
                 Ok(view) => Supplied::Item(view),
                 Err(reason) => Supplied::Unreadable(reason),

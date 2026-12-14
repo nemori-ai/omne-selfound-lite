@@ -19,7 +19,7 @@ use serde_json::{Map, Value, json};
 use typify::{TypeSpace, TypeSpacePatch, TypeSpaceSettings};
 
 /// Definition files merged into one contract namespace, in this order.
-const DEFINITION_FILES: [&str; 10] = [
+const DEFINITION_FILES: [&str; 11] = [
     "common.schema.json",
     "text.schema.json",
     "media.schema.json",
@@ -30,6 +30,7 @@ const DEFINITION_FILES: [&str; 10] = [
     "graph.schema.json",
     "edit.schema.json",
     "access.schema.json",
+    "model.schema.json",
 ];
 
 /// The log record's shapes. They are not wire types and are rendered apart.

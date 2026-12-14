@@ -31,6 +31,7 @@ use tokio::time::Instant;
 
 use crate::authorize::Caller;
 use crate::commit::{Answer, Asked, Deciding, IdSource, Landed, Settled};
+use crate::domain;
 use crate::fold::catch_up;
 use crate::offset;
 use crate::overlay::Overlay;
@@ -117,11 +118,12 @@ enum Message {
     Stop(oneshot::Sender<()>),
 }
 
-/// The domain a batch is judged in: the one this writer serves, or the
-/// system domain, where grants and inheritance boundaries are kept.
-#[derive(Clone, Copy)]
+/// The domain a batch is judged in: a domain of the tenant, by name, or
+/// the system domain, where grants, inheritance boundaries and the
+/// tenant's domains are kept.
+#[derive(Clone)]
 enum JudgedIn {
-    Served,
+    Domain(String),
     System,
 }
 
@@ -229,8 +231,30 @@ impl Writer {
         batch: &Batch,
         caller: &Caller,
     ) -> Answer {
-        self.enqueue(operation, batch, caller, JudgedIn::Served)
+        let domain = self.model.domain.clone();
+        self.enqueue(operation, batch, caller, JudgedIn::Domain(domain))
             .await
+    }
+
+    /// Commit one batch in the domain `domain` for `caller`, as [`settle`]
+    /// does in the default one. A domain the tenant does not have is
+    /// answered `domain_not_found`.
+    ///
+    /// [`settle`]: Self::settle
+    pub async fn settle_in(
+        &self,
+        domain: &str,
+        operation: Option<OperationId>,
+        batch: &Batch,
+        caller: &Caller,
+    ) -> Answer {
+        self.enqueue(
+            operation,
+            batch,
+            caller,
+            JudgedIn::Domain(domain.to_owned()),
+        )
+        .await
     }
 
     /// Commit one batch of the system domain for `caller`: grants and
@@ -533,25 +557,47 @@ impl Task {
             domain: SYSTEM_DOMAIN.to_owned(),
             ..self.model.clone()
         };
-        let deciding = |model| Deciding {
-            tenant: &self.tenant,
-            log: self.stores.log.as_ref(),
-            content: self.stores.content.as_deref(),
-            model,
-        };
         let mut state = Overlay::new(view);
         let mut group = Group::default();
         for job in jobs {
-            let model = match job.judged_in {
-                JudgedIn::Served => &self.model,
-                JudgedIn::System => &system,
+            let model = match &job.judged_in {
+                JudgedIn::Domain(name) => {
+                    match domain::exists(&state, name).await {
+                        Ok(true) => {}
+                        Ok(false) => {
+                            group.outcomes.push(Outcome::Answered(not_servable(
+                                ErrorCode::DomainNotFound,
+                                format!("there is no domain `{name}`"),
+                            )));
+                            continue;
+                        }
+                        Err(error) => {
+                            group.outcomes.push(Outcome::Answered(not_servable(
+                                ErrorCode::Maintenance,
+                                format!("cannot read the tenant's domains: {error:?}"),
+                            )));
+                            continue;
+                        }
+                    }
+                    ActiveModel {
+                        domain: name.clone(),
+                        ..self.model.clone()
+                    }
+                }
+                JudgedIn::System => system.clone(),
             };
             let asked = Asked {
                 operation: job.operation.clone(),
                 batch: &job.batch,
                 caller: &job.caller,
             };
-            let settled = deciding(model).settle(&asked, &state, &group.records).await;
+            let deciding = Deciding {
+                tenant: &self.tenant,
+                log: self.stores.log.as_ref(),
+                content: self.stores.content.as_deref(),
+                model: &model,
+            };
+            let settled = deciding.settle(&asked, &state, &group.records).await;
             group.outcomes.push(match settled {
                 Settled::Answered(answer) => Outcome::Answered(answer),
                 Settled::Decided(answer) => Outcome::Decided(answer),

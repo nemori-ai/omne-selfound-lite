@@ -229,6 +229,7 @@ fn schema() -> Schema {
     builder.add_u64_field("start", STORED);
     builder.add_u64_field("end", STORED);
     builder.add_text_field("origin", STRING);
+    builder.add_text_field("domain", STRING);
     builder.add_text_field(
         "terms",
         TextOptions::default().set_indexing_options(
@@ -391,6 +392,7 @@ impl Indexes {
             let end = schema.get_field("end").map_err(io)?;
             let terms = schema.get_field("terms").map_err(io)?;
             let origin = schema.get_field("origin").map_err(io)?;
+            let domain = schema.get_field("domain").map_err(io)?;
             for op in ops {
                 let IndexOp::ReplaceItem { item_id, passages } = op;
                 writer.delete_term(Term::from_field_text(item, item_id));
@@ -398,6 +400,7 @@ impl Indexes {
                     writer
                         .add_document(doc!(
                             item => item_id.to_string(),
+                            domain => passage.domain.clone(),
                             path => passage.path.to_string(),
                             version => passage.version.0.get(),
                             start => passage.start,
@@ -458,27 +461,8 @@ impl Indexes {
             handle.refresh()?;
             let searcher = handle.reader.searcher();
             let schema = handle.index.schema();
-            let terms = schema.get_field("terms").map_err(io)?;
             let path = schema.get_field("path").map_err(io)?;
-            let occurrence = if query.all_terms {
-                Occur::Must
-            } else {
-                Occur::Should
-            };
-            // The terms are one required clause of their own: beside a filter
-            // clause of the outer query, should-clauses would be optional, and
-            // a passage with none of the terms would match and be counted.
-            let terms_clause: Vec<(Occur, Box<dyn Query>)> = wanted
-                .iter()
-                .map(|term| {
-                    let term = Term::from_field_text(terms, term);
-                    let query: Box<dyn Query> =
-                        Box::new(TermQuery::new(term, IndexRecordOption::WithFreqs));
-                    (occurrence, query)
-                })
-                .collect();
-            let mut clauses: Vec<(Occur, Box<dyn Query>)> =
-                vec![(Occur::Must, Box::new(BooleanQuery::new(terms_clause)))];
+            let mut clauses = terms_and_domain(&schema, &wanted, query)?;
             if let Some(prefix) = &query.prefix {
                 clauses.push((Occur::Must, under(prefix, path)));
             }
@@ -564,6 +548,46 @@ fn origin_term(origin: Origin) -> &'static str {
 
 /// One clause of a boolean query.
 type Clause = (Occur, Box<dyn Query>);
+
+/// The first clauses of a search: its terms, and the domain it is in.
+///
+/// The terms are one required clause of their own: beside a filter clause
+/// of the outer query, should-clauses would be optional, and a passage with
+/// none of the terms would match and be counted. The domain clause, like
+/// the reader's areas, filters and adds nothing to a passage's score.
+fn terms_and_domain(
+    schema: &Schema,
+    wanted: &[String],
+    query: &KeywordQuery,
+) -> Result<Vec<Clause>, IndexError> {
+    let terms = schema.get_field("terms").map_err(io)?;
+    let domain = schema.get_field("domain").map_err(io)?;
+    let occurrence = if query.all_terms {
+        Occur::Must
+    } else {
+        Occur::Should
+    };
+    let each: Vec<Clause> = wanted
+        .iter()
+        .map(|term| {
+            let term = Term::from_field_text(terms, term);
+            let query: Box<dyn Query> =
+                Box::new(TermQuery::new(term, IndexRecordOption::WithFreqs));
+            (occurrence, query)
+        })
+        .collect();
+    let in_domain = TermQuery::new(
+        Term::from_field_text(domain, &query.domain),
+        IndexRecordOption::Basic,
+    );
+    Ok(vec![
+        (Occur::Must, Box::new(BooleanQuery::new(each))),
+        (
+            Occur::Must,
+            Box::new(ConstScoreQuery::new(Box::new(in_domain), 0.0)),
+        ),
+    ])
+}
 
 /// The clauses that keep a search to where its reader sees: for each party,
 /// a path in one of its areas, each a prefix less the prefixes cut out of

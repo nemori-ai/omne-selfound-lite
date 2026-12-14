@@ -6,6 +6,7 @@
       "description": "Ask what the store offers this caller now. Nothing is required; at_least asks for a view no older than a position.",
       "type": "object",
       "properties": {
+        "domain": { "$ref": "common.schema.json#/$defs/Domain" },
         "at_least": {
           "$ref": "common.schema.json#/$defs/Position"
         }

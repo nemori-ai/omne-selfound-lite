@@ -39,6 +39,7 @@
       "description": "List items under a path prefix in lexicographic order. An absent limit means 50; more than 200 is refused, never truncated.",
       "type": "object",
       "properties": {
+        "domain": { "$ref": "common.schema.json#/$defs/Domain" },
         "prefix": {
           "type": "string",
           "maxLength": 1024
@@ -127,6 +128,7 @@
       "description": "Move the item at one path to another. The item keeps its id and its value; its version increments. Supplying based_on makes a stale base a version conflict. item_id names the item the caller read at from: the move is refused when from holds another item.",
       "type": "object",
       "properties": {
+        "domain": { "$ref": "common.schema.json#/$defs/Domain" },
         "from": {
           "$ref": "common.schema.json#/$defs/Path"
         },
@@ -153,6 +155,7 @@
       "description": "Logically delete one item: the text or media item at a path, or the node or edge an item_id names. Supply path, item_id, or both: with both, the item at the path is deleted only when it is the item item_id names. The deletion is the item's last version; earlier versions stay readable by item id and version. An item that current edges still end at is refused with has_edges.",
       "type": "object",
       "properties": {
+        "domain": { "$ref": "common.schema.json#/$defs/Domain" },
         "path": {
           "$ref": "common.schema.json#/$defs/Path"
         },
@@ -228,6 +231,7 @@
       "description": "List the versions of one item, newest first. Address the item by path (the current item there) or by item_id (also reaches deleted items); supplying both or neither is refused with invalid_request. cursor is a version number: the page holds versions older than it. An absent limit means 50; more than 200 is refused, never truncated.",
       "type": "object",
       "properties": {
+        "domain": { "$ref": "common.schema.json#/$defs/Domain" },
         "path": {
           "$ref": "common.schema.json#/$defs/Path"
         },

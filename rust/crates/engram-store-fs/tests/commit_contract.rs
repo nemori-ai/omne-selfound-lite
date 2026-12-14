@@ -1116,9 +1116,12 @@ fn owner() -> engram_data::authorize::Caller {
 fn everything() -> &'static engram_data::scope::ReadScope {
     static EVERYTHING: std::sync::LazyLock<engram_data::scope::ReadScope> =
         std::sync::LazyLock::new(|| {
-            engram_data::scope::ReadScope::initial(&engram_data::authorize::Caller::owner(
-                engram_contract::TenantId::try_from("owner").expect("a tenant id"),
-            ))
+            engram_data::scope::ReadScope::initial(
+                &engram_data::authorize::Caller::owner(
+                    engram_contract::TenantId::try_from("owner").expect("a tenant id"),
+                ),
+                "default",
+            )
         });
     &EVERYTHING
 }

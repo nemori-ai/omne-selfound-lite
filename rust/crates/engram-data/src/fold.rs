@@ -19,7 +19,7 @@ use std::collections::BTreeSet;
 use engram_contract::{ItemId, Path, Position, TenantId, Version};
 use engram_kernel::SYSTEM_DOMAIN;
 
-use crate::keys::{self, DEFAULT_DOMAIN, Way};
+use crate::keys::{self, Way};
 use crate::overlay::Overlay;
 use crate::ports::{LoadError, LogError, LogStore, StateError, StateStore, StateView, Write};
 use crate::record::{
@@ -55,16 +55,9 @@ impl From<StateError> for FoldError {
 /// The writes one committed record makes, read against `view`: the state
 /// just before the record. A record's later effects see its earlier ones.
 pub async fn fold(view: &dyn StateView, record: &LogRecord) -> Result<Vec<Write>, FoldError> {
-    // The keys of current state are those of the domain this program
-    // serves and of the system domain, which holds only its own nodes; a
-    // record judged in another does not belong in them.
+    // A record writes the keys of the domain it was judged in. The system
+    // domain holds only its own nodes.
     let system = record.domain == SYSTEM_DOMAIN;
-    if !system && record.domain != DEFAULT_DOMAIN {
-        return Err(FoldError::Refused(format!(
-            "record {} was judged in domain `{}`; this program serves `{DEFAULT_DOMAIN}`",
-            record.position, record.domain
-        )));
-    }
     let mut overlay = Overlay::new(view);
     let mut writes = Vec::new();
     for (index, effect) in record.effects.iter().enumerate() {
@@ -101,12 +94,13 @@ pub async fn fold(view: &dyn StateView, record: &LogRecord) -> Result<Vec<Write>
                 version,
             } => delete(&overlay, &row, item_id, path, version).await?,
             RecordedEffect::PutKeyedNode { .. } | RecordedEffect::PutEdge { .. } => {
-                let (item_id, entry) = structure::entry_of(effect).ok_or_else(|| {
-                    FoldError::Refused(format!(
-                        "record {} writes structure that does not read as a node or an edge",
-                        record.position
-                    ))
-                })?;
+                let (item_id, entry) =
+                    structure::entry_of(effect, row.domain).ok_or_else(|| {
+                        FoldError::Refused(format!(
+                            "record {} writes structure that does not read as a node or an edge",
+                            record.position
+                        ))
+                    })?;
                 put_structure(&overlay, &row, item_id, entry).await?
             }
             RecordedEffect::DeleteStructure { item_id, version } => {
@@ -119,11 +113,11 @@ pub async fn fold(view: &dyn StateView, record: &LogRecord) -> Result<Vec<Write>
                 next_field,
             } => vec![
                 Write::Put(
-                    keys::type_named(DEFAULT_DOMAIN, &type_.name),
+                    keys::type_named(&record.domain, &type_.name),
                     state::encode(type_),
                 ),
                 Write::Put(
-                    keys::schema(DEFAULT_DOMAIN),
+                    keys::schema(&record.domain),
                     state::encode(&state::SchemaMark {
                         version: *schema_version,
                         next_type: *next_type,
@@ -314,7 +308,7 @@ async fn put(
     let mut writes = Vec::new();
     let change = match &old {
         Some(old) if &old.path != path => {
-            free_path(view, &old.path, item_id, &mut writes).await?;
+            free_path(view, row.domain, &old.path, item_id, &mut writes).await?;
             Change::Moved
         }
         Some(_) => Change::Written,
@@ -372,7 +366,7 @@ async fn put(
         _ => version.clone(),
     };
     writes.push(Write::Put(
-        keys::path(DEFAULT_DOMAIN, path),
+        keys::path(row.domain, path),
         state::encode(&PathEntry {
             item_id: item_id.clone(),
             version: version.clone(),
@@ -384,6 +378,7 @@ async fn put(
         keys::item(item_id),
         state::encode(&ItemEntry {
             kind,
+            domain: row.domain.to_owned(),
             path: path.clone(),
             version: version.clone(),
             deleted: false,
@@ -421,11 +416,12 @@ async fn delete(
     let mut writes = Vec::new();
     recite(item_id, &old.derivations, &[], &mut writes);
     writes.push(Write::Delete(keys::body(item_id)));
-    free_path(view, path, item_id, &mut writes).await?;
+    free_path(view, row.domain, path, item_id, &mut writes).await?;
     writes.push(Write::Put(
         keys::item(item_id),
         state::encode(&ItemEntry {
             kind: old.kind,
+            domain: row.domain.to_owned(),
             path: path.clone(),
             version: version.clone(),
             deleted: true,
@@ -483,7 +479,7 @@ async fn recount(
     tally: Tally,
     writes: &mut Vec<Write>,
 ) -> Result<(), StateError> {
-    let count = state::type_count_in(view, domain, type_number).await?;
+    let count = state::type_count(view, domain, type_number).await?;
     let count = match tally {
         Tally::More => count.saturating_add(1),
         Tally::Fewer => count.saturating_sub(1),
@@ -587,15 +583,16 @@ async fn delete_structure(
 /// Free a path, but only if it still names this item.
 async fn free_path(
     view: &dyn StateView,
+    domain: &str,
     path: &Path,
     item_id: &ItemId,
     writes: &mut Vec<Write>,
 ) -> Result<(), StateError> {
-    if state::at_path(view, path)
+    if state::at_path(view, domain, path)
         .await?
         .is_some_and(|entry| &entry.item_id == item_id)
     {
-        writes.push(Write::Delete(keys::path(DEFAULT_DOMAIN, path)));
+        writes.push(Write::Delete(keys::path(domain, path)));
     }
     Ok(())
 }

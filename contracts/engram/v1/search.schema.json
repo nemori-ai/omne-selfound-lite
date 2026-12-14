@@ -84,6 +84,7 @@
       "description": "Find stored text by content. mode keyword applies the index's segmentation and normalization; mode literal matches bytes exactly and case-sensitively. Results are bounded: a limit above the ceiling is refused with limit_too_large, and a query beyond the length ceiling is refused with query_too_large.",
       "type": "object",
       "properties": {
+        "domain": { "$ref": "common.schema.json#/$defs/Domain" },
         "query": { "type": "string", "minLength": 1 },
         "mode": {
           "type": "string",

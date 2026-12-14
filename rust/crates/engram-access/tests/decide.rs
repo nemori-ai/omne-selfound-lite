@@ -17,7 +17,7 @@ use std::collections::BTreeSet;
 
 use engram_access::{
     Address, Boundary, Decision, Grant, GrantSet, Holder, Identity, Kind, Missing, Party, Reach,
-    Scope, Target, Verb, Wanted, Whose, areas, decide, reach, within_areas,
+    Scope, Target, Verb, Wanted, Whose, areas, decide, reach, reads_in, within_areas,
 };
 use engram_contract::TenantId;
 
@@ -679,4 +679,95 @@ fn a_scope_covers_what_lies_at_or_below_it() {
     for (outer, inner, expected) in table {
         assert_eq!(outer.covers(&inner), expected, "{outer:?} covers {inner:?}");
     }
+}
+
+#[test]
+fn a_party_reads_in_a_domain_when_some_read_grant_reaches_into_it() {
+    let bob = person("bob", &["team"]);
+    let who = |on_behalf_of: Option<Party>| Identity {
+        tenant: TenantId::try_from("t").unwrap(),
+        actor: bob.clone(),
+        kind: if on_behalf_of.is_some() {
+            Kind::Agent
+        } else {
+            Kind::Human
+        },
+        on_behalf_of,
+    };
+    let to_bob = |scope: Scope, verb: Verb| grant(Holder::Principal("bob".into()), scope, verb);
+    let research = |name: &str| Scope::Type {
+        domain: "research".into(),
+        name: name.into(),
+    };
+    let cases = [
+        (vec![to_bob(Scope::Tenant, Verb::Read)], true, true),
+        (
+            vec![to_bob(Scope::Domain("research".into()), Verb::Read)],
+            true,
+            false,
+        ),
+        (
+            vec![to_bob(
+                Scope::Prefix {
+                    domain: "research".into(),
+                    prefix: "a/".into(),
+                },
+                Verb::Read,
+            )],
+            true,
+            false,
+        ),
+        (vec![to_bob(research("task"), Verb::Read)], true, false),
+        (
+            vec![to_bob(Scope::Domain("research".into()), Verb::Write)],
+            false,
+            false,
+        ),
+        (
+            vec![grant(
+                Holder::Group("team".into()),
+                Scope::Domain("research".into()),
+                Verb::Read,
+            )],
+            true,
+            false,
+        ),
+        (vec![], false, false),
+    ];
+    for (held, in_research, in_default) in cases {
+        let grants = GrantSet::new(held.clone(), []);
+        assert_eq!(
+            reads_in(&who(None), "research", &grants),
+            in_research,
+            "{held:?}"
+        );
+        assert_eq!(
+            reads_in(&who(None), "default", &grants),
+            in_default,
+            "{held:?}"
+        );
+    }
+    // Acting for someone, both must read there.
+    let grants = GrantSet::new([to_bob(Scope::Tenant, Verb::Read)], []);
+    assert!(!reads_in(
+        &who(Some(person("ren", &[]))),
+        "research",
+        &grants
+    ));
+    let grants = GrantSet::new(
+        [
+            to_bob(Scope::Tenant, Verb::Read),
+            grant(
+                Holder::Principal("ren".into()),
+                research("task"),
+                Verb::Read,
+            ),
+        ],
+        [],
+    );
+    assert!(reads_in(
+        &who(Some(person("ren", &[]))),
+        "research",
+        &grants
+    ));
 }

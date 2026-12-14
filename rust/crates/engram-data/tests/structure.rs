@@ -37,7 +37,7 @@ use engram_kernel::Ref;
 use serde_json::json;
 
 fn number_of(rig: &Rig, name: &str) -> u64 {
-    wait(state::schema(rig.view().as_ref()))
+    wait(state::schema(rig.view().as_ref(), "default"))
         .unwrap()
         .find(name)
         .unwrap()
@@ -45,7 +45,12 @@ fn number_of(rig: &Rig, name: &str) -> u64 {
 }
 
 fn count(rig: &Rig, name: &str) -> u64 {
-    wait(state::type_count(rig.view().as_ref(), number_of(rig, name))).unwrap()
+    wait(state::type_count(
+        rig.view().as_ref(),
+        "default",
+        number_of(rig, name),
+    ))
+    .unwrap()
 }
 
 fn kept(rig: &Rig, item: &ItemId) -> StructEntry {
@@ -93,16 +98,17 @@ fn a_node_and_an_edge_are_kept_under_their_identifier_and_found_by_address() {
     let person = number_of(&rig, "person");
     let owns = number_of(&rig, "owns");
     assert_eq!(
-        wait(structure::node_at(view.as_ref(), person, "ada")).unwrap(),
+        wait(structure::node_in(view.as_ref(), "default", person, "ada")).unwrap(),
         Some(item_id("n-1"))
     );
     assert_eq!(
-        wait(structure::node_at(view.as_ref(), person, "bob")).unwrap(),
+        wait(structure::node_in(view.as_ref(), "default", person, "bob")).unwrap(),
         None
     );
     assert_eq!(
         wait(structure::edge_at(
             view.as_ref(),
+            "default",
             owns,
             &item_id("n-1"),
             &item_id("n-2")
@@ -114,6 +120,7 @@ fn a_node_and_an_edge_are_kept_under_their_identifier_and_found_by_address() {
     assert_eq!(
         wait(structure::edge_at(
             view.as_ref(),
+            "default",
             owns,
             &item_id("n-2"),
             &item_id("n-1")
@@ -474,7 +481,14 @@ fn no_run_of_batches_leaves_a_current_edge_without_an_end() {
                 4 => {
                     // Delete whichever node has this key now, if any.
                     let number = number_of(&rig, "person");
-                    match wait(structure::node_at(rig.view().as_ref(), number, a)).unwrap() {
+                    match wait(structure::node_in(
+                        rig.view().as_ref(),
+                        "default",
+                        number,
+                        a,
+                    ))
+                    .unwrap()
+                    {
                         Some(found) => drop_item(&found),
                         None => continue,
                     }

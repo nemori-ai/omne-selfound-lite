@@ -1,0 +1,166 @@
+{
+ "why": "Every change now names the domain it happened in, and a keyword search is answered from an index whose documents carry their domain: the side-band's format went up by one, so an index an earlier program built is discarded and built again from the log. A rebuilt index answers with the same passages in the same order; its scores are worked out over its own segment, so they can differ from the ones an index built record by record gave. reads.json is the recording and is not changed; each entry here names one recorded read and the members of its reply that the rule changed, as they were and as they are now.",
+ "answers": [
+  {
+   "token": "token-a",
+   "tool": "changes",
+   "arguments": {
+    "limit": 100
+   },
+   "members": {
+    "/changes/0/domain": {
+     "now": "default"
+    },
+    "/changes/1/domain": {
+     "now": "default"
+    },
+    "/changes/2/domain": {
+     "now": "default"
+    },
+    "/changes/3/domain": {
+     "now": "default"
+    },
+    "/changes/4/domain": {
+     "now": "default"
+    },
+    "/changes/5/domain": {
+     "now": "default"
+    },
+    "/changes/6/domain": {
+     "now": "default"
+    },
+    "/changes/7/domain": {
+     "now": "default"
+    },
+    "/changes/8/domain": {
+     "now": "default"
+    },
+    "/changes/9/domain": {
+     "now": "default"
+    },
+    "/changes/10/domain": {
+     "now": "default"
+    },
+    "/changes/11/domain": {
+     "now": "default"
+    },
+    "/changes/12/domain": {
+     "now": "default"
+    },
+    "/changes/13/domain": {
+     "now": "default"
+    },
+    "/changes/14/domain": {
+     "now": "default"
+    },
+    "/changes/15/domain": {
+     "now": "default"
+    },
+    "/changes/16/domain": {
+     "now": "default"
+    },
+    "/changes/17/domain": {
+     "now": "default"
+    },
+    "/changes/18/domain": {
+     "now": "default"
+    },
+    "/changes/19/domain": {
+     "now": "default"
+    },
+    "/changes/20/domain": {
+     "now": "default"
+    },
+    "/changes/21/domain": {
+     "now": "default"
+    }
+   }
+  },
+  {
+   "token": "token-a",
+   "tool": "changes",
+   "arguments": {
+    "prefix": "projects/alpha/",
+    "limit": 100
+   },
+   "members": {
+    "/changes/0/domain": {
+     "now": "default"
+    },
+    "/changes/1/domain": {
+     "now": "default"
+    },
+    "/changes/2/domain": {
+     "now": "default"
+    },
+    "/changes/3/domain": {
+     "now": "default"
+    },
+    "/changes/4/domain": {
+     "now": "default"
+    },
+    "/changes/5/domain": {
+     "now": "default"
+    },
+    "/changes/6/domain": {
+     "now": "default"
+    }
+   }
+  },
+  {
+   "token": "token-a",
+   "tool": "search",
+   "arguments": {
+    "query": "queue"
+   },
+   "members": {
+    "/hits/0/score": {
+     "was": 0.5833989381790161,
+     "now": 0.578702449798584
+    },
+    "/hits/1/score": {
+     "was": 0.48376724123954773,
+     "now": 0.4822520315647125
+    }
+   }
+  },
+  {
+   "token": "token-a",
+   "tool": "search",
+   "arguments": {
+    "query": "Zhao"
+   },
+   "members": {
+    "/hits/0/score": {
+     "was": 0.9475897550582886,
+     "now": 0.9831996560096741
+    }
+   }
+  },
+  {
+   "token": "token-b",
+   "tool": "changes",
+   "arguments": {
+    "limit": 100
+   },
+   "members": {
+    "/changes/0/domain": {
+     "now": "default"
+    }
+   }
+  },
+  {
+   "token": "token-b",
+   "tool": "changes",
+   "arguments": {
+    "prefix": "projects/alpha/",
+    "limit": 100
+   },
+   "members": {
+    "/changes/0/domain": {
+     "now": "default"
+    }
+   }
+  }
+ ]
+}

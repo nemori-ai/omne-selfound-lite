@@ -627,5 +627,6 @@ def test_the_third_runs_index_is_rebuilt_under_the_new_passage_rule(tmp_path):
         assert listed and {item["origin"] for item in listed} == {"original"}
     finally:
         server.stop()
-    assert "passages-v2" in json.loads(meta.read_text())["payload"]
+    # Rebuilt under the passage rule now in force (domains came at v3).
+    assert "passages-v3" in json.loads(meta.read_text())["payload"]
     assert (data / "tenant-a" / "log.jsonl").read_bytes() == log_before

@@ -21,6 +21,7 @@
       "description": "Register media bytes already uploaded to the content endpoint. The bytes never travel through this request.",
       "type": "object",
       "properties": {
+        "domain": { "$ref": "common.schema.json#/$defs/Domain" },
         "path": { "$ref": "common.schema.json#/$defs/Path" },
         "media_type": { "type": "string", "minLength": 1, "maxLength": 128 },
         "size": { "type": "integer", "minimum": 0 },
@@ -36,6 +37,7 @@
       "description": "Read a media item's metadata by address: either path (the current item there) or item_id, optionally with version (version requires item_id). Supplying both path and item_id, or neither, is refused with invalid_request.",
       "type": "object",
       "properties": {
+        "domain": { "$ref": "common.schema.json#/$defs/Domain" },
         "path": { "$ref": "common.schema.json#/$defs/Path" },
         "item_id": { "$ref": "common.schema.json#/$defs/ItemId" },
         "version": { "$ref": "common.schema.json#/$defs/Version" },
@@ -106,6 +108,7 @@
       "description": "Resolve a byte range of the media at an address: either path or item_id, optionally with version (version requires item_id). The bytes come from the content endpoint, not from this call.",
       "type": "object",
       "properties": {
+        "domain": { "$ref": "common.schema.json#/$defs/Domain" },
         "path": { "$ref": "common.schema.json#/$defs/Path" },
         "item_id": { "$ref": "common.schema.json#/$defs/ItemId" },
         "version": { "$ref": "common.schema.json#/$defs/Version" },

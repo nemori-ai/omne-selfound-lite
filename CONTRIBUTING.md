@@ -100,7 +100,7 @@ cargo run --quiet --manifest-path rust/Cargo.toml -p engramd -- identity list
 
 原件字节走内容端点。一次整传（`PUT /content/<摘要>`）最多 64 MiB，用 `ENGRAM_MEDIA_PUT_BYTES` 改；更大的分片传，一个原件最多 16 GiB（`ENGRAM_MEDIA_BYTES`），一片 8 MiB（`ENGRAM_PART_BYTES`），没人碰的上传留 24 小时（`ENGRAM_UPLOAD_SECONDS`）。这几个数 `describe` 都会报。
 
-文件目录后端担任日志时，每个租户的目录下有一份 `files/`：每条文本是同路径的一个文件，给人直接打开看。它是由日志折出来的副本，系统不从它读；手改它不改变任何读的结果。路径不能安全落成文件名的条目不写文件，记在旁边的 `files.skipped.json` 里。两个子命令都要先停掉服务进程：
+文件目录后端担任日志时，每个租户的目录下有一份 `files/`：默认域的每条文本是同路径的一个文件，给人直接打开看；别的域各在 `domains/<域名>/files/` 下。它是由日志折出来的副本，系统不从它读；手改它不改变任何读的结果。路径不能安全落成文件名的条目不写文件，记在旁边的 `files.skipped.json` 里。两个子命令都要先停掉服务进程：
 
 ```bash
 cargo run --quiet --manifest-path rust/Cargo.toml -p engramd -- check-files     # 与日志比，有不同时退出码非零并逐个列出
