@@ -465,7 +465,10 @@ impl Indexes {
             } else {
                 Occur::Should
             };
-            let mut clauses: Vec<(Occur, Box<dyn Query>)> = wanted
+            // The terms are one required clause of their own: beside a filter
+            // clause of the outer query, should-clauses would be optional, and
+            // a passage with none of the terms would match and be counted.
+            let terms_clause: Vec<(Occur, Box<dyn Query>)> = wanted
                 .iter()
                 .map(|term| {
                     let term = Term::from_field_text(terms, term);
@@ -474,6 +477,8 @@ impl Indexes {
                     (occurrence, query)
                 })
                 .collect();
+            let mut clauses: Vec<(Occur, Box<dyn Query>)> =
+                vec![(Occur::Must, Box::new(BooleanQuery::new(terms_clause)))];
             if let Some(prefix) = &query.prefix {
                 clauses.push((Occur::Must, under(prefix, path)));
             }

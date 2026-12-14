@@ -238,3 +238,38 @@ pub async fn only_what_the_reader_sees_is_matched_and_counted(index: &dyn Keywor
         assert_eq!(found, wanted, "{prefix:?} less {except:?}");
     }
 }
+
+/// A search for any of its terms still needs one of them in a passage when
+/// the reader's areas or a prefix narrow it: a filter does not make the
+/// terms optional.
+pub async fn a_filter_does_not_make_the_terms_optional(index: &dyn KeywordIndex) {
+    let a = tenant("tenant-a");
+    let ops = [
+        op("i1", "notes/a.md", "tide table"),
+        op("i2", "notes/b.md", "harbor crane"),
+    ];
+    index.apply(&a, &ops, &mark(2)).await.unwrap();
+    let any = |seen: Seen, prefix: Option<&str>| KeywordQuery {
+        all_terms: false,
+        seen,
+        prefix: prefix.map(|at| Path::try_from(at.to_owned()).unwrap()),
+        ..query("tide")
+    };
+    let area = Area {
+        prefix: "notes/".to_owned(),
+        except: Vec::new(),
+    };
+    for asked in [
+        any(Seen::Everything, None),
+        any(Seen::Parties(vec![vec![area]]), None),
+        any(Seen::Everything, Some("notes/")),
+    ] {
+        let page = index.search(&a, &asked).await.unwrap();
+        let found: Vec<String> = page
+            .candidates
+            .iter()
+            .map(|candidate| candidate.item_id.to_string())
+            .collect();
+        assert_eq!((page.total, found), (1, vec!["i1".to_owned()]), "{asked:?}");
+    }
+}
