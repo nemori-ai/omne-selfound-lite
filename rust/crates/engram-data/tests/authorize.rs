@@ -197,7 +197,13 @@ fn a_write_after_the_revocation_in_commit_order_is_refused() {
     assert!(no_grant(&answers[2]).contains("`bob`"), "{:?}", answers[2]);
 
     // A later group: refused as well.
-    assert!(no_grant(&write(&rig, &bob, "notes/d.md")).contains("notes/d.md"));
+    let refused = write(&rig, &bob, "notes/d.md");
+    assert!(no_grant(&refused).contains("notes/d.md"));
+    // A refusal says where the caller may act instead: here nowhere.
+    assert!(
+        no_grant(&refused).contains("it may `write` nowhere in `default`"),
+        "{refused:?}"
+    );
 }
 
 #[test]
@@ -224,6 +230,11 @@ fn an_agent_writes_only_where_it_and_the_party_it_acts_for_both_may() {
         no_grant(&refused).contains("the party the caller acts for, `bob`"),
         "{refused:?}"
     );
+    // ... and where the agent may write for bob instead.
+    assert!(
+        no_grant(&refused).ends_with("; it may `write` under `default:notes/`"),
+        "{refused:?}"
+    );
 
     // The other way round: the represented party may, the agent may not.
     let narrow = Caller {
@@ -234,6 +245,10 @@ fn an_agent_writes_only_where_it_and_the_party_it_acts_for_both_may() {
     let refused = write(&rig, &narrow, "plans/y.md");
     assert!(
         no_grant(&refused).contains("the caller `helper`"),
+        "{refused:?}"
+    );
+    assert!(
+        no_grant(&refused).ends_with("; it may `write` under `default:notes/`"),
         "{refused:?}"
     );
 
@@ -352,7 +367,14 @@ fn a_boundary_stops_the_grants_given_above_it() {
     let carol = person("carol", &[], &[(Scope::Tenant, Verb::Write)]);
     let set = bound(&rig, &owner, "secret/");
     applied(&set);
-    assert!(no_grant(&write(&rig, &carol, "secret/x.md")).contains("secret/x.md"));
+    let refused = write(&rig, &carol, "secret/x.md");
+    assert!(no_grant(&refused).contains("secret/x.md"));
+    // Her grant reaches every path; the boundary is why she may not, so the
+    // refusal does not offer anywhere else.
+    assert!(
+        !no_grant(&refused).contains("it may `write`"),
+        "{refused:?}"
+    );
     applied(&write(&rig, &carol, "open/x.md"));
     applied(&take_back(&rig, &owner, settled_item(&set)));
     applied(&write(&rig, &carol, "secret/x.md"));

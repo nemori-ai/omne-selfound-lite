@@ -228,7 +228,7 @@ fn may(caller: &Caller, wanted: &[Wanted], grants: &GrantSet) -> Result<(), Boun
         if let Decision::Refused(missing) = decide(&caller.identity, want, grants) {
             return Err(BoundaryError::Named(
                 ErrorCode::NoGrant,
-                no_grant(&caller.identity, &missing),
+                no_grant(&caller.identity, &missing, grants),
             ));
         }
     }

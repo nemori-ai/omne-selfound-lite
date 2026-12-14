@@ -139,6 +139,8 @@ def test_an_agent_acting_for_a_person_writes_where_both_may(home_daemon):
     elsewhere = refused(helper, "text_write", {"path": "plans/y.md", "body": "not for bob"})
     assert elsewhere["code"] == "no_grant"
     assert "`bob`" in elsewhere["message"], elsewhere
+    # The refusal says where the agent may write for bob instead.
+    assert elsewhere["message"].endswith("it may `write` under `default:notes/`"), elsewhere
 
     entry = owner.call("item_history", {"path": "notes/x.md"})["entries"][0]
     assert (entry["initiated_by"], entry["actor_kind"], entry.get("on_behalf_of")) == (

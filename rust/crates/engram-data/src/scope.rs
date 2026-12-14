@@ -165,7 +165,10 @@ impl ReadScope {
     }
 
     fn refusal(&self, missing: &Missing) -> ReadError {
-        ReadError::new(ErrorCode::NoGrant, no_grant(&self.identity, missing))
+        ReadError::new(
+            ErrorCode::NoGrant,
+            no_grant(&self.identity, missing, &self.grants),
+        )
     }
 
     /// The prefixes to scan for the paths under `requested` that may be

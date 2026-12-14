@@ -17,8 +17,8 @@ use std::collections::BTreeSet;
 use std::fmt::Write as _;
 
 use engram_access::{
-    Address, Boundary, Decision, Grant, GrantSet, Holder, Identity, Kind, Missing, Party, Scope,
-    Target, Verb, Wanted, Whose, decide,
+    Address, Boundary, Decision, Grant, GrantSet, Holder, Identity, Kind, Missing, Party, Reach,
+    Scope, Target, Verb, Wanted, Whose, decide, reach,
 };
 use engram_contract::{ErrorCode, ItemId, Path, TenantId};
 use engram_kernel::{
@@ -650,8 +650,63 @@ fn verb_on(verb: Verb, at: &Target) -> String {
     format!("`{}` on {place}", verb.as_str())
 }
 
-/// The refusal that says whose grant fell short and what it lacked.
-pub fn no_grant(identity: &Identity, missing: &Missing) -> String {
+/// The refusal that says whose grant fell short and what it lacked, and,
+/// for an item at a path, where the caller may do it instead.
+pub fn no_grant(identity: &Identity, missing: &Missing, grants: &GrantSet) -> String {
+    let mut refusal = lacking(identity, missing);
+    match missing {
+        Missing::Grant {
+            verb,
+            at:
+                Target::Address(Address {
+                    domain,
+                    type_name,
+                    path: Some(_),
+                }),
+            ..
+        } => refusal.push_str(&elsewhere(identity, *verb, domain, type_name, grants)),
+        Missing::Grant { .. } | Missing::OperatorKind => {}
+    }
+    refusal
+}
+
+/// The most prefixes a refusal names as where the caller may act.
+const NAMED_PREFIXES: usize = 5;
+
+/// Where the grants of every party let the caller do `verb` to items of
+/// `type_name` in `domain`. Nothing when they reach every path: a boundary
+/// is what stopped the request, and no other place is to be offered.
+fn elsewhere(
+    identity: &Identity,
+    verb: Verb,
+    domain: &str,
+    type_name: &str,
+    grants: &GrantSet,
+) -> String {
+    let verb_name = verb.as_str();
+    match reach(identity, verb, domain, &[type_name], grants) {
+        Reach::All => String::new(),
+        Reach::Prefixes(prefixes) if prefixes.is_empty() => {
+            format!("; it may `{verb_name}` nowhere in `{domain}`")
+        }
+        Reach::Prefixes(prefixes) => {
+            let named: Vec<String> = prefixes
+                .iter()
+                .take(NAMED_PREFIXES)
+                .map(|prefix| format!("`{domain}:{prefix}`"))
+                .collect();
+            let more = prefixes.len().saturating_sub(NAMED_PREFIXES);
+            let rest = if more == 0 {
+                String::new()
+            } else {
+                format!(" and {more} more")
+            };
+            format!("; it may `{verb_name}` under {}{rest}", named.join(", "))
+        }
+    }
+}
+
+fn lacking(identity: &Identity, missing: &Missing) -> String {
     match missing {
         Missing::Grant {
             whose: Whose::Actor,
@@ -712,7 +767,7 @@ pub(crate) async fn targets(
         .map_err(|error| unreadable(&error))?;
     let judge = |verb: Verb, at: Target| decide(&caller.identity, &act(verb, at), &grants);
     let refuse = |missing: &Missing| Answer::NoGrant {
-        message: no_grant(&caller.identity, missing),
+        message: no_grant(&caller.identity, missing, &grants),
     };
     let schema = state::schema(view)
         .await
@@ -909,7 +964,7 @@ pub(crate) async fn allowed(
             }
         }
         return Err(Answer::NoGrant {
-            message: no_grant(&caller.identity, &missing),
+            message: no_grant(&caller.identity, &missing, judged_by),
         });
     }
     Ok(())
