@@ -207,4 +207,34 @@ pub async fn only_what_the_reader_sees_is_matched_and_counted(index: &dyn Keywor
     let nobody = seen_by(vec![vec![area("", &[])], Vec::new()]);
     assert_eq!(index.search(&a, &nobody).await.unwrap().total, 0);
     assert_eq!(total(index, &a, "tide").await, 4);
+
+    // A prefix is literal, and only the paths that start with it are in
+    // its area: not a neighbour just after it, not one a pattern would
+    // match.
+    let b = tenant("tenant-b");
+    let near = [
+        op("j1", "a.b/x.md", "tide table"),
+        op("j2", "axb/y.md", "tide table"),
+        op("j3", "a.b0.md", "tide table"),
+        op("j4", "a.b", "tide table"),
+        op("j5", "a.b/é/z.md", "tide table"),
+    ];
+    index.apply(&b, &near, &mark(5)).await.unwrap();
+    for (prefix, except, wanted) in [
+        ("a.b/", &[][..], &["j1", "j5"][..]),
+        ("a.b", &[][..], &["j1", "j3", "j4", "j5"][..]),
+        ("a.b/", &["a.b/é/"][..], &["j1"][..]),
+    ] {
+        let page = index
+            .search(&b, &seen_by(vec![vec![area(prefix, except)]]))
+            .await
+            .unwrap();
+        let mut found: Vec<String> = page
+            .candidates
+            .iter()
+            .map(|candidate| candidate.item_id.to_string())
+            .collect();
+        found.sort();
+        assert_eq!(found, wanted, "{prefix:?} less {except:?}");
+    }
 }

@@ -27,7 +27,7 @@ use engram_data::authorize::{Caller, boundary_key, boundary_payload, grant_key, 
 use engram_data::changes::{Asked, changes};
 use engram_data::scope::ReadScope;
 use engram_data::search::{LiteralQuery, search_literal};
-use engram_data::{Answer, Source, list_items};
+use engram_data::{Answer, ItemKind, Seen, Source, list_items};
 use engram_kernel::{BOUNDARY_TYPE, Batch, Envelope, GRANT_TYPE, Target as EnvelopeTarget};
 
 const CASES: usize = 150;
@@ -384,4 +384,38 @@ fn a_reader_lists_searches_and_follows_only_what_it_may_read() {
         some > 20 && none > 5 && all > 5,
         "{some} partial, {none} empty, {all} whole"
     );
+}
+
+#[test]
+fn a_keyword_search_filters_each_kind_by_where_that_kind_is_read() {
+    let party = |name: &str| Party {
+        name: name.to_owned(),
+        groups: BTreeSet::new(),
+    };
+    let reads = |scope: Scope| Caller {
+        identity: Identity {
+            tenant: common::mem::tenant(),
+            actor: party("bob"),
+            kind: Kind::Human,
+            on_behalf_of: None,
+        },
+        initial: vec![Grant {
+            holder: Holder::Principal("bob".to_owned()),
+            scope,
+            verb: Verb::Read,
+        }],
+    };
+    let media_only = ReadScope::initial(&reads(Scope::Type {
+        domain: "default".to_owned(),
+        name: "media".to_owned(),
+    }));
+    assert!(matches!(media_only.seen(ItemKind::Media), Seen::Everything));
+    assert!(
+        matches!(media_only.seen(ItemKind::Text), Seen::Parties(_)),
+        "every media path read says nothing of where text is read"
+    );
+    let tenant = ReadScope::initial(&reads(Scope::Tenant));
+    assert!(matches!(tenant.seen(ItemKind::Text), Seen::Everything));
+    assert!(tenant.sees_everything());
+    assert!(!media_only.sees_everything());
 }

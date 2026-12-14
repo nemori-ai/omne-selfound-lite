@@ -14,7 +14,7 @@ use serde::{Deserialize, Serialize};
 use crate::lineage;
 use crate::offset;
 use crate::passage::passages;
-use crate::ports::{IndexError, KeywordQuery, Seen, StateView};
+use crate::ports::{IndexError, KeywordQuery, StateView};
 use crate::project::{Projector, Readiness, readiness};
 use crate::read::{ReadError, not_reached};
 use crate::scope::ReadScope;
@@ -383,7 +383,7 @@ pub async fn search_keyword(
                     text: query.text.clone(),
                     all_terms: query.all_terms,
                     prefix: query.prefix.clone(),
-                    seen: Seen::Parties(scope.areas(ItemKind::Text)),
+                    seen: scope.seen(ItemKind::Text),
                     origin: query.origin,
                     offset,
                     limit: want,

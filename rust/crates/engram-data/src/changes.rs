@@ -83,7 +83,15 @@ pub async fn changes(source: &Source<'_>, asked: Asked<'_>) -> Result<ChangesRes
     let mut page = Vec::new();
     let mut next = since;
     let mut looked = 0;
-    'records: while next < head.0 && looked < RECORDS_PER_READ {
+    // A reader who does not see everything passes over most of what it
+    // reads; it reads one log page a read, so its read costs what the whole
+    // tenant's does, and goes on from where it stopped.
+    let budget = if source.scope.sees_everything() {
+        RECORDS_PER_READ
+    } else {
+        LOG_PAGE
+    };
+    'records: while next < head.0 && looked < budget {
         let records = read_opened(
             source.log,
             source.tenant,
@@ -354,6 +362,11 @@ async fn changes_of(
 ) -> Result<Vec<Change>, ReadError> {
     let mut all = Vec::new();
     for effect in &record.effects {
+        // Only what the caller sees, where it is now: asked before anything
+        // else about the effect is read.
+        if !seen(source, effect).await? {
+            continue;
+        }
         let found = found_in(source, record, effect, schema).await?;
         let about = found.about;
         if let Some(prefix) = prefix {
@@ -365,15 +378,6 @@ async fn changes_of(
             if !(of_items && under) {
                 continue;
             }
-        }
-        // Only what the caller sees, where it is now.
-        let seen = match (&found.kind, &about.type_, &about.item_id) {
-            (ChangedKind::Type, Some(name), _) => source.scope.sees_type(name),
-            (_, _, Some(item_id)) => source.scope.sees(source.view, item_id).await?,
-            _ => false,
-        };
-        if !seen {
-            continue;
         }
         let asked = record.batch.get(found.envelope);
         let by = record
@@ -405,6 +409,20 @@ async fn changes_of(
         });
     }
     Ok(all)
+}
+
+/// Whether the caller sees what an effect changed: an item where it is now,
+/// a type by its name.
+async fn seen(source: &Source<'_>, effect: &RecordedEffect) -> Result<bool, ReadError> {
+    let item_id = match effect {
+        RecordedEffect::PutType { type_, .. } => return Ok(source.scope.sees_type(&type_.name)),
+        RecordedEffect::PutNode { item_id, .. }
+        | RecordedEffect::DeleteNode { item_id, .. }
+        | RecordedEffect::PutKeyedNode { item_id, .. }
+        | RecordedEffect::PutEdge { item_id, .. }
+        | RecordedEffect::DeleteStructure { item_id, .. } => item_id,
+    };
+    Ok(source.scope.sees(source.view, item_id).await?)
 }
 
 /// Who made a change, as its record says.

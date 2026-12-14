@@ -12,6 +12,7 @@
 //! that did not make the last commit loads it before it answers.
 
 use std::collections::HashMap;
+use std::ops::Bound;
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 
@@ -25,7 +26,9 @@ use engram_data::{
     Candidate, CandidatePage, IndexError, IndexMark, IndexOp, KeywordIndex, KeywordQuery,
 };
 use tantivy::collector::{Count, TopDocs};
-use tantivy::query::{BooleanQuery, ConstScoreQuery, Occur, Query, RegexQuery, TermQuery};
+use tantivy::query::{
+    AllQuery, BooleanQuery, ConstScoreQuery, InvertedIndexRangeQuery, Occur, Query, TermQuery,
+};
 use tantivy::schema::{
     FAST, IndexRecordOption, STORED, STRING, Schema, TextFieldIndexing, TextOptions, Value,
 };
@@ -472,11 +475,11 @@ impl Indexes {
                 })
                 .collect();
             if let Some(prefix) = &query.prefix {
-                clauses.push((Occur::Must, under(prefix, path)?));
+                clauses.push((Occur::Must, under(prefix, path)));
             }
             // Where the reader sees is part of the same query, so the count
             // is of what it sees.
-            let Some(filters) = seen_by(&query.seen, path)? else {
+            let Some(filters) = seen_by(&query.seen, path) else {
                 return Ok(CandidatePage {
                     candidates: Vec::new(),
                     total: 0,
@@ -561,45 +564,54 @@ type Clause = (Occur, Box<dyn Query>);
 /// a path in one of its areas, each a prefix less the prefixes cut out of
 /// it. They filter and add nothing to a passage's score. `None` when a party
 /// sees nothing at all.
-fn seen_by(seen: &Seen, path: tantivy::schema::Field) -> Result<Option<Vec<Clause>>, IndexError> {
+fn seen_by(seen: &Seen, path: tantivy::schema::Field) -> Option<Vec<Clause>> {
     let Seen::Parties(parties) = seen else {
-        return Ok(Some(Vec::new()));
+        return Some(Vec::new());
     };
     let mut clauses: Vec<Clause> = Vec::with_capacity(parties.len());
     for party in parties {
         if party.is_empty() {
-            return Ok(None);
+            return None;
         }
         let mut areas: Vec<Clause> = Vec::with_capacity(party.len());
         for area in party {
-            let mut parts = vec![(Occur::Must, under(&area.prefix, path)?)];
+            let mut parts = vec![(Occur::Must, under(&area.prefix, path))];
             for cut in &area.except {
-                parts.push((Occur::MustNot, under(cut, path)?));
+                parts.push((Occur::MustNot, under(cut, path)));
             }
             areas.push((Occur::Should, Box::new(BooleanQuery::new(parts))));
         }
         let filter = ConstScoreQuery::new(Box::new(BooleanQuery::new(areas)), 0.0);
         clauses.push((Occur::Must, Box::new(filter)));
     }
-    Ok(Some(clauses))
+    Some(clauses)
 }
 
-/// The paths that start with `prefix`.
-fn under(prefix: &str, path: tantivy::schema::Field) -> Result<Box<dyn Query>, IndexError> {
-    let pattern = format!("{}.*", regex_escape(prefix));
-    Ok(Box::new(
-        RegexQuery::from_pattern(&pattern, path)
-            .map_err(|error| IndexError::Io(error.to_string()))?,
+/// The paths that start with `prefix`: the path terms from `prefix` up to
+/// the least byte string after all of them. A range over the term
+/// dictionary, with no pattern to compile.
+fn under(prefix: &str, path: tantivy::schema::Field) -> Box<dyn Query> {
+    if prefix.is_empty() {
+        return Box::new(AllQuery);
+    }
+    let upper = past(prefix.as_bytes()).map_or(Bound::Unbounded, |bytes| {
+        Bound::Excluded(Term::from_field_bytes(path, &bytes))
+    });
+    Box::new(InvertedIndexRangeQuery::new(
+        Bound::Included(Term::from_field_text(path, prefix)),
+        upper,
     ))
 }
 
-fn regex_escape(literal: &str) -> String {
-    let mut escaped = String::with_capacity(literal.len());
-    for character in literal.chars() {
-        if "\\^$.|?*+()[]{}".contains(character) {
-            escaped.push('\\');
+/// The least byte string greater than every string that starts with
+/// `prefix`, if there is one.
+fn past(prefix: &[u8]) -> Option<Vec<u8>> {
+    let mut bytes = prefix.to_vec();
+    while let Some(last) = bytes.pop() {
+        if last < u8::MAX {
+            bytes.push(last + 1);
+            return Some(bytes);
         }
-        escaped.push(character);
     }
-    escaped
+    None
 }

@@ -18,7 +18,7 @@ use engram_kernel::reserved_name;
 
 use crate::authorize::{Caller, in_force, no_grant};
 use crate::keys::{self, DEFAULT_DOMAIN};
-use crate::ports::{StateError, StateView};
+use crate::ports::{Seen, StateError, StateView};
 use crate::read::ReadError;
 use crate::state::{self, ItemKind};
 use crate::structure;
@@ -29,6 +29,9 @@ use crate::structure;
 pub struct ReadScope {
     identity: Identity,
     grants: GrantSet,
+    /// Whether the caller reads every path and every type of the domain,
+    /// worked out once: such a read asks nothing per item.
+    everything: bool,
 }
 
 /// The type name an item of a kind is judged under.
@@ -45,19 +48,34 @@ impl ReadScope {
     /// # Errors
     /// The view's grants cannot be read.
     pub async fn of(view: &dyn StateView, caller: &Caller) -> Result<Self, StateError> {
-        Ok(Self {
-            identity: caller.identity.clone(),
-            grants: in_force(view, caller).await?,
-        })
+        Ok(Self::new(
+            caller.identity.clone(),
+            in_force(view, caller).await?,
+        ))
+    }
+
+    fn new(identity: Identity, grants: GrantSet) -> Self {
+        let mut scope = Self {
+            identity,
+            grants,
+            everything: false,
+        };
+        scope.everything = scope.sees_every_path(ItemKind::Text)
+            && scope.sees_every_path(ItemKind::Media)
+            && scope.decide(
+                Verb::Read,
+                Target::Scope(Scope::Domain(DEFAULT_DOMAIN.to_owned())),
+            ) == Decision::Allowed;
+        scope
     }
 
     /// The scope the deployment's grants alone give `caller`, before any
     /// grant is kept in the store.
     pub fn initial(caller: &Caller) -> Self {
-        Self {
-            identity: caller.identity.clone(),
-            grants: GrantSet::new(caller.initial.iter().cloned(), []),
-        }
+        Self::new(
+            caller.identity.clone(),
+            GrantSet::new(caller.initial.iter().cloned(), []),
+        )
     }
 
     pub fn identity(&self) -> &Identity {
@@ -85,20 +103,21 @@ impl ReadScope {
 
     /// Whether the text or media item of `kind` at `path` is seen.
     pub fn sees_item(&self, kind: ItemKind, path: &Path) -> bool {
-        self.reads(Self::at_path(kind_name(kind), path)).is_ok()
+        self.everything || self.reads(Self::at_path(kind_name(kind), path)).is_ok()
     }
 
     /// Whether the nodes or edges of the declared type `type_name` are seen.
     /// A system type's never are.
     pub fn sees_type(&self, type_name: &str) -> bool {
         !reserved_name(type_name)
-            && self
-                .reads(Target::Address(Address {
-                    domain: DEFAULT_DOMAIN.to_owned(),
-                    type_name: type_name.to_owned(),
-                    path: None,
-                }))
-                .is_ok()
+            && (self.everything
+                || self
+                    .reads(Target::Address(Address {
+                        domain: DEFAULT_DOMAIN.to_owned(),
+                        type_name: type_name.to_owned(),
+                        path: None,
+                    }))
+                    .is_ok())
     }
 
     /// Refuse a read that names `path` when the caller may read neither a
@@ -196,14 +215,11 @@ impl ReadScope {
             .is_some_and(|decl| self.sees_type(&decl.name)))
     }
 
-    /// Whether the caller sees every path of the domain: some grant of
-    /// each party reaches all of it and no boundary stops it.
-    pub fn sees_every_path(&self) -> bool {
-        self.areas(ItemKind::Media).iter().all(|party| {
-            party
-                .iter()
-                .any(|area| area.prefix.is_empty() && area.except.is_empty())
-        })
+    /// Whether the caller sees every path of the domain where items of
+    /// `kind` are: some grant of each party reaches all of it and no
+    /// boundary stops it.
+    fn sees_every_path(&self, kind: ItemKind) -> bool {
+        whole(&self.areas(kind))
     }
 
     /// Whether the caller reads a current media item whose bytes have
@@ -213,7 +229,7 @@ impl ReadScope {
     /// # Errors
     /// The view cannot be read.
     pub async fn sees_media(&self, view: &dyn StateView, digest: &str) -> Result<bool, StateError> {
-        if self.sees_every_path() {
+        if self.sees_every_path(ItemKind::Media) {
             return Ok(true);
         }
         for (_, bytes) in state::scan_all(view, keys::items()).await? {
@@ -229,9 +245,34 @@ impl ReadScope {
         Ok(false)
     }
 
+    /// Where the caller sees, as a keyword search filters by it: nothing to
+    /// filter when it sees every path.
+    pub fn seen(&self, kind: ItemKind) -> Seen {
+        let areas = self.areas(kind);
+        if whole(&areas) {
+            Seen::Everything
+        } else {
+            Seen::Parties(areas)
+        }
+    }
+
+    /// Whether a read sees everything, and so need not ask about each item.
+    pub fn sees_everything(&self) -> bool {
+        self.everything
+    }
+
     /// Whether the caller may share where `scope` reaches: whom the changes
     /// of a grant or a boundary there are shown to.
     pub fn shares(&self, scope: Scope) -> bool {
         self.decide(Verb::Share, Target::Scope(scope)) == Decision::Allowed
     }
+}
+
+/// Whether the areas of every party cover the whole domain.
+fn whole(parties: &[Vec<Area>]) -> bool {
+    parties.iter().all(|party| {
+        party
+            .iter()
+            .any(|area| area.prefix.is_empty() && area.except.is_empty())
+    })
 }
