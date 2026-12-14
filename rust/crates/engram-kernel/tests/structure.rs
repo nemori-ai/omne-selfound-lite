@@ -220,6 +220,7 @@ impl World {
                         }
                         Need::EdgeCount { item_id } => Supplied::Count(self.edges_at(item_id)),
                         Need::Steps { .. } => panic!("these tests edit no text"),
+                        Need::Adjacent { .. } => panic!("these tests declare no shapes"),
                         Need::ItemByPath { path, .. } => Supplied::Item(
                             self.paths
                                 .get(path.as_str())

@@ -9,6 +9,7 @@ use engram_contract::{
     ModelReadRequest, ModelReadResult, ModelReadResultOutcome, TypeListResult,
 };
 use engram_data::Source;
+use engram_data::bucket::Rejection;
 use engram_data::graph::list_types;
 use engram_data::model::{
     self, Apply, Changed, Changeset, Draft, Governing, LIFETIME_SECONDS, Status,
@@ -253,6 +254,8 @@ fn result_of(changed: Changed) -> ModelChangeResult {
         schema_version: None,
         covenant_version: None,
         violations: Vec::new(),
+        buckets: Vec::new(),
+        violations_total: None,
         checks: Vec::new(),
     };
     match changed {
@@ -293,14 +296,19 @@ fn result_of(changed: Changed) -> ModelChangeResult {
             changeset,
             position,
             violations,
-        } => ModelChangeResult {
-            violations,
-            ..result(
-                ModelChangeResultOutcome::Rejected,
-                changeset,
-                position,
-                ChangesetStatus::Open,
-            )
-        },
+        } => {
+            let rejection = Rejection::from(violations);
+            ModelChangeResult {
+                violations: rejection.violations,
+                buckets: rejection.buckets,
+                violations_total: Some(rejection.total),
+                ..result(
+                    ModelChangeResultOutcome::Rejected,
+                    changeset,
+                    position,
+                    ChangesetStatus::Open,
+                )
+            }
+        }
     }
 }

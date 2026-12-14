@@ -599,20 +599,7 @@ impl Governing<'_> {
         let schema = state::schema(view.as_ref(), self.domain)
             .await
             .map_err(|error| Refused::unreadable(&error))?;
-        let mut kinds = type_kinds(&schema);
-        for drafted in &draft.types {
-            let name = drafted.get("name").and_then(Value::as_str);
-            let kind = match drafted.get("kind").and_then(Value::as_str) {
-                Some("node") => Some(engram_kernel::TypeKind::Node),
-                Some("edge") => Some(engram_kernel::TypeKind::Edge),
-                _ => None,
-            };
-            if let (Some(name), Some(kind)) = (name, kind) {
-                kinds.retain(|(kept, _)| kept != name);
-                kinds.push((name.to_owned(), kind));
-            }
-        }
-        constraint::compile(&draft.constraints, &kinds)
+        constraint::compile(&draft.constraints, &drafted_types(&schema, &draft.types))
             .map(|(_, checks)| checks)
             .map_err(|problems| {
                 Refused::new(
@@ -883,15 +870,78 @@ fn written(answer: Answer) -> Result<Position, Refused> {
     }
 }
 
-/// The types of `schema` by name and kind, as a covenant is compiled
-/// against them.
-pub fn type_kinds(schema: &Schema) -> Vec<(String, engram_kernel::TypeKind)> {
+/// The types of `schema` a covenant is compiled against: the domain's
+/// own, not the system's.
+pub fn domain_types(schema: &Schema) -> Vec<TypeDecl> {
     schema
         .types
         .iter()
         .filter(|decl| !engram_kernel::reserved_name(&decl.name))
-        .map(|decl| (decl.name.clone(), decl.kind))
+        .cloned()
         .collect()
+}
+
+/// The domain's types as a draft would leave them, for compiling the
+/// draft's constraints before it is activated: a drafted type keeps the
+/// number it has, a new one takes the next, and edge ends are found by
+/// name among them and the built-in types. Fields are not carried; no
+/// constraint is registered by them.
+fn drafted_types(schema: &Schema, drafted: &[Value]) -> Vec<TypeDecl> {
+    let mut types = domain_types(schema);
+    let mut next = schema.next_type;
+    let named = |value: &Value| value.get("name").and_then(Value::as_str).map(str::to_owned);
+    for draft in drafted {
+        let Some(name) = named(draft) else { continue };
+        let kind = match draft.get("kind").and_then(Value::as_str) {
+            Some("node") => engram_kernel::TypeKind::Node,
+            Some("edge") => engram_kernel::TypeKind::Edge,
+            _ => continue,
+        };
+        let number = types.iter().find(|known| known.name == name).map_or_else(
+            || {
+                next += 1;
+                next - 1
+            },
+            |known| known.number,
+        );
+        types.retain(|known| known.name != name);
+        types.push(TypeDecl {
+            number,
+            kind,
+            name,
+            fields: Vec::new(),
+            from: Vec::new(),
+            to: Vec::new(),
+        });
+    }
+    let numbers: Vec<(String, u64)> = engram_kernel::BUILT_IN
+        .iter()
+        .map(|(name, number)| ((*name).to_owned(), *number))
+        .chain(types.iter().map(|decl| (decl.name.clone(), decl.number)))
+        .collect();
+    let ends = |draft: &Value, side: &str| -> Vec<u64> {
+        draft
+            .get(side)
+            .and_then(Value::as_array)
+            .into_iter()
+            .flatten()
+            .filter_map(Value::as_str)
+            .filter_map(|end| {
+                numbers
+                    .iter()
+                    .find(|(name, _)| name == end)
+                    .map(|(_, n)| *n)
+            })
+            .collect()
+    };
+    for draft in drafted {
+        let Some(name) = named(draft) else { continue };
+        if let Some(decl) = types.iter_mut().find(|decl| decl.name == name) {
+            decl.from = ends(draft, "from");
+            decl.to = ends(draft, "to");
+        }
+    }
+    types
 }
 
 /// Compile a covenant's constraints for a domain of `schema`.
@@ -902,7 +952,7 @@ pub fn compiled(
     constraints: &[Value],
     schema: &Schema,
 ) -> Result<(constraint::Covenant, Vec<constraint::Check>), Vec<constraint::Problem>> {
-    constraint::compile(constraints, &type_kinds(schema))
+    constraint::compile(constraints, &domain_types(schema))
 }
 
 /// The problems of a draft's constraints, said in one sentence each.
@@ -1006,8 +1056,9 @@ fn violation(code: ErrorCode, message: String) -> KernelViolation {
 
 /// Whether what stands in `domain` keeps the covenant a governing batch
 /// puts: the error violations of its guards by every current node and
-/// edge of a guarded type, judged as a write of it would be. Nothing when
-/// the batch puts no covenant.
+/// edge of a guarded type, judged as a write of it would be, and of its
+/// shapes by the edges of each shaped type as they stand. Nothing when the
+/// batch puts no covenant.
 ///
 /// # Errors
 /// The view cannot be read.
@@ -1076,6 +1127,37 @@ pub async fn conformance(
                 }
             }
         }
+    }
+    for decl in schema
+        .types
+        .iter()
+        .filter(|decl| covenant.shaped(&decl.name))
+    {
+        let mut edges = Vec::new();
+        for (_, value) in state::scan_all(view, keys::edges_of_type(domain, decl.number)).await? {
+            let item_id = structure::stored_id("current value", value)?;
+            let entry = structure::entry(view, &item_id).await?;
+            if let Some(StructEntry {
+                from: Some(from),
+                to: Some(to),
+                deleted: false,
+                ..
+            }) = entry
+            {
+                edges.push((from, to));
+            }
+        }
+        found.extend(
+            covenant
+                .standing(decl, &edges)
+                .into_iter()
+                .filter(|broken| {
+                    broken
+                        .rule
+                        .as_ref()
+                        .is_none_or(|rule| rule.severity == constraint::Severity::Error)
+                }),
+        );
     }
     Ok(found)
 }

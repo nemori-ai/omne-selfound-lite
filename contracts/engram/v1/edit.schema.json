@@ -254,6 +254,16 @@
               "items": {
                 "$ref": "common.schema.json#/$defs/Violation"
               }
+            },
+            "buckets": {
+              "type": "array",
+              "items": {
+                "$ref": "common.schema.json#/$defs/ViolationBucket"
+              }
+            },
+            "violations_total": {
+              "type": "integer",
+              "minimum": 0
             }
           },
           "required": [

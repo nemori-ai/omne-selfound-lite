@@ -327,6 +327,29 @@ pub enum Need {
         item_id: ItemId,
         after: Version,
     },
+    /// Every current edge of a type that stands at an item one way, with
+    /// the item at its other end.
+    Adjacent {
+        item_id: ItemId,
+        way: Way,
+        type_number: u64,
+    },
+}
+
+/// Which way an edge stands at an item.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub enum Way {
+    /// The edge leaves the item.
+    Out,
+    /// The edge arrives at the item.
+    In,
+}
+
+/// One edge at an item, and the item at its other end.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Adjacent {
+    pub edge: ItemId,
+    pub peer: ItemId,
 }
 
 /// What the host answers for a need.
@@ -340,6 +363,8 @@ pub enum Supplied {
     /// What the versions asked about changed; `None` when the host no
     /// longer keeps the changes that far back.
     Steps(Option<Vec<edit::Step>>),
+    /// The edges asked about, in any order.
+    Adjacent(Vec<Adjacent>),
     /// The host could not produce the answer. The session refuses rather
     /// than guessing.
     Missing,
@@ -551,12 +576,14 @@ pub struct ActiveModel {
 /// mint it; this type documents the shape the host must fill.
 pub type AcceptedReceipt = Receipt;
 
+pub mod aggregate;
 pub mod constraint;
 pub mod decide;
 pub mod edit;
 mod kinds;
 mod revise;
 mod schema;
+mod shape;
 mod structure;
 pub use decide::{Session, start};
 pub use kinds::{ContentNeed, canonical_request, content_needs, kind_names};

@@ -13,19 +13,23 @@
 //! session keeps those answers in a table of their own that the batch's
 //! effects never touch: a version this batch produced is not citable.
 
-use std::collections::BTreeMap;
+use std::cell::RefCell;
+use std::collections::{BTreeMap, BTreeSet};
 use std::num::NonZeroU64;
 
 use engram_contract::{ErrorCode, ItemId, Path, Version, Warning, WarningCode};
 
+use crate::aggregate::{BucketKey, aggregate};
 use crate::constraint::{Covenant, Severity};
 use crate::edit;
 use crate::kinds::{self, Kind, Read};
 use crate::schema::{Change, declare};
+use crate::shape::{Reach, Search};
 use crate::{
-    ActiveModel, AtomicOp, Batch, ByteSpan, Citation, CitationClaim, Derivation, DerivationClaim,
-    ItemValue, ItemView, MutationKind, Need, Node, NodeValue, Payload, RangeUnit, Resolved, Schema,
-    Settled, SourceRange, Step, Supplied, TypeDecl, TypeStanding, Verdict, Violation,
+    ActiveModel, Adjacent, AtomicOp, Batch, ByteSpan, Citation, CitationClaim, Derivation,
+    DerivationClaim, ItemValue, ItemView, MutationKind, Need, Node, NodeValue, Payload, RangeUnit,
+    Resolved, Schema, Settled, SourceRange, Step, Supplied, TypeDecl, TypeStanding, Verdict,
+    Violation, Way,
 };
 
 /// Open a decision session over a batch.
@@ -50,6 +54,10 @@ fn begin(model: &ActiveModel, envelopes: Vec<Result<Readable, Violation>>) -> Se
         by_id: BTreeMap::new(),
         edge_counts: BTreeMap::new(),
         edge_moves: BTreeMap::new(),
+        adjacency: BTreeMap::new(),
+        added: BTreeMap::new(),
+        removed: BTreeSet::new(),
+        searches: RefCell::new(BTreeMap::new()),
         steps: BTreeMap::new(),
         made: BTreeMap::new(),
         // The system domain's types are fixed; the host is not asked.
@@ -58,7 +66,7 @@ fn begin(model: &ActiveModel, envelopes: Vec<Result<Readable, Violation>>) -> Se
         settled: Vec::new(),
         declared: Vec::new(),
         violations: Vec::new(),
-        warnings: Vec::new(),
+        warned: Vec::new(),
     }
 }
 
@@ -89,6 +97,18 @@ pub struct Session {
     /// Kept apart so that it holds whether the host is asked before or
     /// after the batch writes the edge.
     edge_moves: BTreeMap<ItemId, i64>,
+    /// The current edges of a type at an item one way, as the host answered
+    /// from committed state.
+    adjacency: BTreeMap<(ItemId, Way, u64), Vec<Adjacent>>,
+    /// The edges this batch has added so far, at each of their ends.
+    added: BTreeMap<(ItemId, Way, u64), Vec<Adjacent>>,
+    /// The committed edges this batch has taken away so far.
+    removed: BTreeSet<ItemId>,
+    /// Each search for a cycle that is under way, by the envelope it is for,
+    /// the edge type, where it starts and what it looks for. It keeps its
+    /// place between the host's answers, so each answer moves it one node
+    /// on instead of starting it again.
+    searches: RefCell<BTreeMap<(usize, u64, ItemId, ItemId), Search>>,
     /// What each committed version of a text after one of its versions
     /// changed, as the host answered: `None` when it no longer keeps them.
     steps: BTreeMap<(ItemId, u64), Option<Vec<edit::Step>>>,
@@ -102,8 +122,9 @@ pub struct Session {
     settled: Vec<Settled>,
     declared: Vec<TypeStanding>,
     violations: Vec<Violation>,
-    /// What the covenant noted of the batch without refusing it.
-    warnings: Vec<Warning>,
+    /// What the covenant noted of the batch without refusing it, one by one;
+    /// the verdict tells them by rule.
+    warned: Vec<Violation>,
 }
 
 /// What one admissible envelope comes to.
@@ -140,6 +161,7 @@ pub(crate) enum Settles {
         item_id: ItemId,
         version: Version,
         value: ItemValue,
+        findings: Vec<Violation>,
     },
     /// Replace parts of a text: the edits as placed on the current body,
     /// where each edit of the request landed, and what they leave.
@@ -165,6 +187,7 @@ pub(crate) enum Wanted {
     Id(ItemId),
     Count(ItemId),
     Steps(ItemId, Version),
+    Adjacent(ItemId, Way, u64),
 }
 
 impl Wanted {
@@ -202,8 +225,57 @@ impl Wanted {
                 item_id: item_id.clone(),
                 after: after.clone(),
             },
+            Self::Adjacent(item_id, way, type_number) => Need::Adjacent {
+                item_id: item_id.clone(),
+                way: *way,
+                type_number: *type_number,
+            },
         }
     }
+}
+
+/// What the covenant noted without refusing, one warning per rule and
+/// target: how many writes it noted, and the first.
+fn told(warned: &[Violation]) -> Vec<Warning> {
+    let key_of = |violation: &Violation| match &violation.rule {
+        Some(rule) => BucketKey {
+            severity: rule.severity,
+            rule: rule.name.clone(),
+            layer: rule.layer.number(),
+            aggregation_key: rule.aggregation_key.clone(),
+        },
+        None => BucketKey {
+            severity: Severity::Error,
+            rule: violation.code.to_string(),
+            layer: 1,
+            aggregation_key: violation.code.to_string(),
+        },
+    };
+    aggregate(warned, key_of, 1, usize::MAX)
+        .buckets
+        .into_iter()
+        .map(|bucket| {
+            let key = &bucket.key;
+            let first = bucket
+                .samples
+                .first()
+                .map_or("", |sample| sample.message.as_str());
+            let said = if bucket.count == 1 {
+                first.to_owned()
+            } else {
+                format!("{} writes; the first: {first}", bucket.count)
+            };
+            Warning {
+                code: WarningCode::try_from("constraint").expect("the code is non-empty"),
+                message: format!(
+                    "{} ({}, {}): {said}",
+                    key.rule,
+                    key.severity.as_str(),
+                    key.aggregation_key
+                ),
+            }
+        })
+        .collect()
 }
 
 /// Deciding an envelope either settles, is refused, or first needs one
@@ -247,19 +319,25 @@ impl Session {
                     self.steps.insert((item_id, after.get()), steps);
                     None
                 }
+                (Supplied::Adjacent(edges), Wanted::Adjacent(item_id, way, type_number)) => {
+                    self.adjacency.insert((item_id, way, type_number), edges);
+                    None
+                }
                 (
                     Supplied::Missing
                     | Supplied::Schema(_)
                     | Supplied::Count(_)
-                    | Supplied::Steps(_),
+                    | Supplied::Steps(_)
+                    | Supplied::Adjacent(_),
                     _,
                 )
-                | (Supplied::Item(_), Wanted::Schema | Wanted::Count(_) | Wanted::Steps(..)) => {
-                    Some((
-                        ErrorCode::Internal,
-                        "the host could not supply what this write depends on".to_owned(),
-                    ))
-                }
+                | (
+                    Supplied::Item(_),
+                    Wanted::Schema | Wanted::Count(_) | Wanted::Steps(..) | Wanted::Adjacent(..),
+                ) => Some((
+                    ErrorCode::Internal,
+                    "the host could not supply what this write depends on".to_owned(),
+                )),
                 (Supplied::Unreadable(reason), _) => Some((
                     ErrorCode::Maintenance,
                     format!("the store could not read what this write depends on: {reason}"),
@@ -315,7 +393,7 @@ impl Session {
         if self.violations.is_empty() {
             Step::Done(Verdict::Accept {
                 effects: std::mem::take(&mut self.effects),
-                warnings: std::mem::take(&mut self.warnings),
+                warnings: told(&self.warned),
                 settled: std::mem::take(&mut self.settled),
                 declared: std::mem::take(&mut self.declared),
             })
@@ -462,6 +540,67 @@ impl Session {
         Ok(committed.saturating_add_signed(moved))
     }
 
+    /// The current edges of a type at an item one way, as this batch sees
+    /// them: the committed ones the host answered, less those the batch took
+    /// away, and those it added. Or the need for the committed ones.
+    pub(crate) fn adjacent(
+        &self,
+        item_id: &ItemId,
+        way: Way,
+        type_number: u64,
+    ) -> Result<Vec<Adjacent>, Wanted> {
+        let key = (item_id.clone(), way, type_number);
+        let committed = self
+            .adjacency
+            .get(&key)
+            .ok_or_else(|| Wanted::Adjacent(item_id.clone(), way, type_number))?;
+        Ok(committed
+            .iter()
+            .filter(|adjacent| !self.removed.contains(&adjacent.edge))
+            .chain(self.added.get(&key).into_iter().flatten())
+            .cloned()
+            .collect())
+    }
+
+    /// Whether `target` can be reached from `start` along edges of a type,
+    /// as this batch sees them, visiting at most the search bound of nodes;
+    /// or the need for the next node's edges. The search keeps its place
+    /// between the host's answers.
+    pub(crate) fn reach(
+        &self,
+        type_number: u64,
+        start: &ItemId,
+        target: &ItemId,
+    ) -> Result<Reach, Wanted> {
+        let key = (self.index, type_number, start.clone(), target.clone());
+        let mut searches = self.searches.borrow_mut();
+        let search = searches
+            .entry(key)
+            .or_insert_with(|| Search::from(start.clone()));
+        search.run(target, |item| self.adjacent(item, Way::Out, type_number))
+    }
+
+    /// Show this batch's added or removed edge at both of its ends.
+    fn redraw(&mut self, edge: &ItemId, type_number: u64, from: &ItemId, to: &ItemId, turn: Edges) {
+        let ends = [
+            ((from.clone(), Way::Out, type_number), to),
+            ((to.clone(), Way::In, type_number), from),
+        ];
+        for (key, peer) in ends {
+            let added = self.added.entry(key).or_default();
+            match turn {
+                Edges::Gained => added.push(Adjacent {
+                    edge: edge.clone(),
+                    peer: peer.clone(),
+                }),
+                Edges::Lost => added.retain(|adjacent| adjacent.edge != *edge),
+            }
+        }
+        if turn == Edges::Lost {
+            self.removed.insert(edge.clone());
+        }
+    }
+
     /// Count one edge more or one fewer at an end, as this batch's doing.
     fn recount(&mut self, end: &ItemId, edges: Edges) {
         let moved = self.edge_moves.entry(end.clone()).or_insert(0);
@@ -503,6 +642,7 @@ impl Session {
                     if to != from {
                         self.recount(to, turn);
                     }
+                    self.redraw(item_id, *type_number, from, to, turn);
                 }
             }
             ItemValue::Text { .. } | ItemValue::Media { .. } => {}
@@ -627,30 +767,24 @@ impl Session {
 
     /// Take what the covenant found of the current envelope: errors are
     /// the batch's violations, the rest its warnings.
-    fn found(&mut self, findings: Vec<Violation>) {
+    /// Whether the envelope stands: an envelope the covenant refuses leaves
+    /// the batch's view as it was, as any refused envelope does.
+    fn found(&mut self, findings: Vec<Violation>) -> bool {
+        let mut stands = true;
         for mut finding in findings {
+            finding.index = self.index;
             let severity = finding
                 .rule
                 .as_ref()
                 .map_or(Severity::Error, |rule| rule.severity);
             if severity == Severity::Error {
-                finding.index = self.index;
                 self.violations.push(finding);
+                stands = false;
             } else {
-                let rule = finding.rule.as_ref().map_or_else(String::new, |rule| {
-                    format!(
-                        "{} ({}, {}): ",
-                        rule.name,
-                        rule.severity.as_str(),
-                        rule.aggregation_key
-                    )
-                });
-                self.warnings.push(Warning {
-                    code: WarningCode::try_from("constraint").expect("the code is non-empty"),
-                    message: format!("{rule}{}", finding.message),
-                });
+                self.warned.push(finding);
             }
         }
+        stands
     }
 
     /// Write a whole node or edge.
@@ -749,8 +883,9 @@ impl Session {
                 value,
                 findings,
             } => {
-                self.found(findings);
-                self.put_struct(item_id, version, schema_version, value);
+                if self.found(findings) {
+                    self.put_struct(item_id, version, schema_version, value);
+                }
             }
             Settles::Edit {
                 item_id,
@@ -765,7 +900,11 @@ impl Session {
                 item_id,
                 version,
                 value,
+                findings,
             } => {
+                if !self.found(findings) {
+                    return;
+                }
                 self.place(&item_id, &value, None, Some(Edges::Lost));
                 self.settled.push(Settled {
                     item_id: item_id.clone(),
@@ -810,7 +949,7 @@ pub(crate) fn declare_type(session: &Session, read: &Read) -> Attempt {
 }
 
 /// Which way a count of edges moves.
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, PartialEq, Eq)]
 enum Edges {
     Gained,
     Lost,

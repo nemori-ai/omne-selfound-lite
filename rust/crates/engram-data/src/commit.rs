@@ -22,6 +22,7 @@ use engram_kernel::{
 };
 
 use crate::authorize::{self, Caller};
+use crate::bucket::Rejection;
 use crate::fold::fold;
 use crate::model;
 use crate::offset;
@@ -156,7 +157,14 @@ impl From<Answer> for SubmitResult {
                     position,
                 })
             }
-            Answer::Rejected { violations } => Self::Rejected { violations },
+            Answer::Rejected { violations } => {
+                let rejection = Rejection::from(violations);
+                Self::Rejected {
+                    violations: rejection.violations,
+                    buckets: rejection.buckets,
+                    violations_total: Some(rejection.total),
+                }
+            }
             Answer::Conflict {
                 code,
                 message,
@@ -461,6 +469,11 @@ impl Deciding<'_> {
                         Some(Need::Steps { item_id, after }) => {
                             committed.steps(item_id, after).await
                         }
+                        Some(Need::Adjacent {
+                            item_id,
+                            way,
+                            type_number,
+                        }) => committed.adjacent(item_id, *way, *type_number).await,
                         None => Supplied::Missing,
                     };
                     reply = session.step(supplied);
@@ -746,6 +759,32 @@ struct Committed<'a> {
 }
 
 impl Committed<'_> {
+    /// Every current edge of a type at an item one way. The state the batch
+    /// is judged on already carries the group's pending records.
+    async fn adjacent(
+        &self,
+        item_id: &ItemId,
+        way: engram_kernel::Way,
+        type_number: u64,
+    ) -> Supplied {
+        let way = match way {
+            engram_kernel::Way::Out => crate::keys::Way::Out,
+            engram_kernel::Way::In => crate::keys::Way::In,
+        };
+        match structure::edges_at(self.view, item_id, way, Some(type_number), usize::MAX).await {
+            Ok(edges) => Supplied::Adjacent(
+                edges
+                    .into_iter()
+                    .map(|adjacent| engram_kernel::Adjacent {
+                        edge: adjacent.edge,
+                        peer: adjacent.peer,
+                    })
+                    .collect(),
+            ),
+            Err(error) => unreadable(&error),
+        }
+    }
+
     /// The current item at a path.
     async fn at_path(&self, path: &Path) -> Supplied {
         let reference = match state::at_path(self.view, self.domain, path).await {

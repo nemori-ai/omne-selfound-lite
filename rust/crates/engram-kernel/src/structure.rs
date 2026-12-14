@@ -18,6 +18,7 @@ use crate::constraint;
 use crate::decide::{Attempt, Session, Settles, Wanted, bump, held_by_edges, misread};
 use crate::kinds::Read;
 use crate::schema::{BUILT_IN, reserved_name};
+use crate::shape;
 use crate::{
     Citation, Derivation, DerivationClaim, FieldType, FieldValue, ItemValue, ItemView, Ref, Schema,
     TypeDecl, TypeKind, Violation,
@@ -522,13 +523,18 @@ pub(crate) fn put_edge(session: &Session, read: &Read) -> Attempt {
     };
     let current = session.known_ends(decl.number, &from, &to)?;
     let covenant = session.covenant();
-    let findings = if covenant.guards(&decl.name) {
+    let mut findings = if covenant.guards(&decl.name) {
         let from_fields = end_fields(schema, &from_value);
         let to_fields = end_fields(schema, &to_value);
         covenant.judge(decl, &fields, Some((&from_fields, &to_fields)))
     } else {
         Vec::new()
     };
+    // Another version of an edge that stands leaves the graph's shape as
+    // it was; only a new edge is judged by it.
+    if current.is_none() {
+        findings.extend(shape::on_put(session, decl, &from, &to)?);
+    }
     let value = ItemValue::Edge {
         type_number: decl.number,
         from,
@@ -574,16 +580,35 @@ pub(crate) fn drop_item(session: &Session, read: &Read) -> Attempt {
             ),
         )));
     }
-    if matches!(view.value, ItemValue::Node { .. }) {
-        let edges = session.edge_count(&view.item_id)?;
-        if edges > 0 {
-            return Ok(Err(held_by_edges(None, edges)));
+    let findings = match &view.value {
+        ItemValue::Node {
+            type_number, key, ..
+        } => {
+            let edges = session.edge_count(&view.item_id)?;
+            if edges > 0 {
+                return Ok(Err(held_by_edges(None, edges)));
+            }
+            shape::on_drop_node(session, *type_number, key)
         }
-    }
+        ItemValue::Edge {
+            type_number,
+            from,
+            to,
+            ..
+        } => {
+            let schema = session.schema()?;
+            match schema.types.iter().find(|decl| decl.number == *type_number) {
+                Some(decl) => shape::on_drop_edge(session, decl, &view.item_id, from, to)?,
+                None => Vec::new(),
+            }
+        }
+        ItemValue::Text { .. } | ItemValue::Media { .. } => Vec::new(),
+    };
     Ok(Ok(Settles::DropStruct {
         item_id: view.item_id.clone(),
         version: bump(&view.version),
         value: view.value.clone(),
+        findings,
     }))
 }
 

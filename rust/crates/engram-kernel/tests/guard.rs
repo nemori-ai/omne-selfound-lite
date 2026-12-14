@@ -68,12 +68,8 @@ fn schema() -> Schema {
     }
 }
 
-fn kinds() -> Vec<(String, TypeKind)> {
-    schema()
-        .types
-        .iter()
-        .map(|decl| (decl.name.clone(), decl.kind))
-        .collect()
+fn kinds() -> Vec<TypeDecl> {
+    schema().types
 }
 
 fn guard(name: &str, on_type: &str, program: &str) -> Value {

@@ -4,6 +4,7 @@
 //! The kernel decides; this crate owns order and durability.
 
 pub mod authorize;
+pub mod bucket;
 pub mod changes;
 pub mod commit;
 pub mod composition;

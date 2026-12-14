@@ -15,7 +15,7 @@ use std::sync::{Arc, OnceLock};
 
 use cel::common::value::Val;
 use cel::{Context, Env, ExecutionError, Program, RuntimeOptions, Value};
-use engram_contract::ErrorCode;
+use engram_contract::{ErrorCode, ItemId};
 use serde::{Deserialize, Serialize};
 
 use crate::schema::{TypeDecl, TypeKind};
@@ -62,6 +62,17 @@ pub enum Layer {
     Shapes,
 }
 
+impl Layer {
+    /// The layer's number: 1, 2 or 3.
+    pub fn number(self) -> u64 {
+        match self {
+            Self::Fields => 1,
+            Self::Guards => 2,
+            Self::Shapes => 3,
+        }
+    }
+}
+
 /// The rule a violation is of, for those that come from a covenant.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Rule {
@@ -84,6 +95,71 @@ pub enum ConstraintDecl {
         #[serde(default)]
         severity: Severity,
     },
+    /// The shape of the graph one edge type draws: properties of its
+    /// edges at each node, its acyclicity, and the node a star hangs on.
+    Shape {
+        name: String,
+        edge_type: String,
+        #[serde(default)]
+        functional: bool,
+        #[serde(default)]
+        inverse_functional: bool,
+        #[serde(default)]
+        acyclic: bool,
+        #[serde(default)]
+        out: Bounds,
+        #[serde(default, rename = "in")]
+        into: Bounds,
+        #[serde(default)]
+        center: Option<String>,
+        #[serde(default)]
+        severity: Severity,
+    },
+}
+
+/// How many edges of a shape's type a node may have one way.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct Bounds {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub min: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max: Option<u64>,
+}
+
+/// How many nodes the search for a cycle may visit before it refuses the
+/// write it searches for.
+pub const SEARCH_BOUND: usize = 10_000;
+
+/// The rule an edge that gives its start a second edge is refused under.
+pub const FUNCTIONAL: &str = "topology.functional";
+/// The rule an edge that gives its end a second edge is refused under.
+pub const INVERSE_FUNCTIONAL: &str = "topology.inverse_functional";
+/// The rule of a bound on the edges leaving a node.
+pub const OUT_DEGREE: &str = "topology.out_degree";
+/// The rule of a bound on the edges arriving at a node.
+pub const IN_DEGREE: &str = "topology.in_degree";
+/// The rule an edge that closes a cycle is refused under.
+pub const ACYCLIC: &str = "topology.acyclic";
+/// The rule a write is refused under when the search for a cycle passes
+/// its bound.
+pub const SEARCH_BOUND_RULE: &str = "topology.search_bound";
+/// The rule deleting the center of a star is refused under.
+pub const CENTER: &str = "topology.center";
+
+/// A shape ready to judge edges by.
+#[derive(Clone, Debug)]
+pub(crate) struct Shape {
+    pub(crate) name: String,
+    pub(crate) edge_type: String,
+    pub(crate) functional: bool,
+    pub(crate) inverse_functional: bool,
+    pub(crate) acyclic: bool,
+    pub(crate) out: Bounds,
+    pub(crate) into: Bounds,
+    /// The key of the star's center, and the node types it may be of.
+    pub(crate) center: Option<(String, Vec<u64>)>,
+    pub(crate) severity: Severity,
 }
 
 /// What registration can say of a guard without seeing any value.
@@ -110,7 +186,8 @@ pub struct Problem {
     /// The constraint's name, or its place in the list when it has none.
     pub constraint: String,
     /// `constraint.shape`, `constraint.duplicate`, `constraint.type`,
-    /// `guard.compile`, `guard.variable` or `guard.function`.
+    /// `guard.compile`, `guard.variable`, `guard.function`, `shape.empty`,
+    /// `shape.bounds`, `shape.severity` or `shape.center`.
     pub rule: &'static str,
     pub message: String,
 }
@@ -127,12 +204,14 @@ struct Guard {
 #[derive(Clone, Default)]
 pub struct Covenant {
     guards: Arc<[Guard]>,
+    shapes: Arc<[Shape]>,
 }
 
 impl std::fmt::Debug for Covenant {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_list()
             .entries(self.guards.iter().map(|guard| &guard.name))
+            .entries(self.shapes.iter().map(|shape| &shape.name))
             .finish()
     }
 }
@@ -156,79 +235,203 @@ fn operator(name: &str) -> bool {
 }
 
 /// Compile the constraints a covenant declares. `types` are the types of
-/// the domain the covenant will stand beside, by name and kind. Every
-/// problem is reported, not only the first.
+/// the domain the covenant will stand beside. Every problem is reported,
+/// not only the first.
 ///
 /// # Errors
 /// What keeps each constraint that cannot be registered from it.
 pub fn compile(
     constraints: &[serde_json::Value],
-    types: &[(String, TypeKind)],
+    types: &[TypeDecl],
 ) -> Result<(Covenant, Vec<Check>), Vec<Problem>> {
-    let mut guards = Vec::new();
-    let mut checks = Vec::new();
+    let mut registry = Registry::default();
     let mut problems = Vec::new();
     for (index, declared) in constraints.iter().enumerate() {
         let named = declared
             .get("name")
             .and_then(serde_json::Value::as_str)
             .map_or_else(|| format!("#{index}"), str::to_owned);
-        let problem = |rule, message: String| Problem {
-            constraint: named.clone(),
-            rule,
-            message,
+        let refused = match serde_json::from_value::<ConstraintDecl>(declared.clone()) {
+            Ok(decl) => registry.register(decl, types).err(),
+            Err(error) => Some((
+                "constraint.shape",
+                format!("not a constraint this deployment keeps: {error}"),
+            )),
         };
-        let decl: ConstraintDecl = match serde_json::from_value(declared.clone()) {
-            Ok(decl) => decl,
-            Err(error) => {
-                problems.push(problem(
-                    "constraint.shape",
-                    format!("not a constraint this deployment keeps: {error}"),
-                ));
-                continue;
-            }
-        };
-        let ConstraintDecl::Guard {
-            name,
-            on_type,
-            program,
-            severity,
-        } = decl;
-        if guards.iter().any(|guard: &Guard| guard.name == name) {
-            problems.push(problem(
-                "constraint.duplicate",
-                format!("another constraint is named `{name}`"),
-            ));
-            continue;
-        }
-        let Some((_, kind)) = types.iter().find(|(declared, _)| *declared == on_type) else {
-            problems.push(problem(
-                "constraint.type",
-                format!("`{on_type}` is not a declared type"),
-            ));
-            continue;
-        };
-        match guard(&name, &on_type, &program, *kind, severity) {
-            Ok((compiled, liveness)) => {
-                checks.push(Check {
-                    guard: name,
-                    liveness,
-                });
-                guards.push(compiled);
-            }
-            Err((rule, message)) => problems.push(problem(rule, message)),
+        if let Some((rule, message)) = refused {
+            problems.push(Problem {
+                constraint: named,
+                rule,
+                message,
+            });
         }
     }
     if problems.is_empty() {
         Ok((
             Covenant {
-                guards: guards.into(),
+                guards: registry.guards.into(),
+                shapes: registry.shapes.into(),
             },
-            checks,
+            registry.checks,
         ))
     } else {
         Err(problems)
     }
+}
+
+/// What has registered so far, and every name taken, registered or not.
+#[derive(Default)]
+struct Registry {
+    guards: Vec<Guard>,
+    shapes: Vec<Shape>,
+    checks: Vec<Check>,
+    taken: Vec<String>,
+}
+
+impl Registry {
+    /// Register one constraint, or say the one thing that keeps it out: a
+    /// name already taken, a type not declared, or what its kind finds.
+    fn register(
+        &mut self,
+        decl: ConstraintDecl,
+        types: &[TypeDecl],
+    ) -> Result<(), (&'static str, String)> {
+        let (name, target) = match &decl {
+            ConstraintDecl::Guard { name, on_type, .. } => (name, on_type),
+            ConstraintDecl::Shape {
+                name, edge_type, ..
+            } => (name, edge_type),
+        };
+        if self.taken.contains(name) {
+            return Err((
+                "constraint.duplicate",
+                format!("another constraint is named `{name}`"),
+            ));
+        }
+        self.taken.push(name.clone());
+        let Some(on) = types.iter().find(|declared| declared.name == *target) else {
+            return Err((
+                "constraint.type",
+                format!("`{target}` is not a declared type"),
+            ));
+        };
+        match decl {
+            ConstraintDecl::Guard {
+                name,
+                on_type,
+                program,
+                severity,
+            } => {
+                let (compiled, liveness) = guard(&name, &on_type, &program, on.kind, severity)?;
+                self.checks.push(Check {
+                    guard: name,
+                    liveness,
+                });
+                self.guards.push(compiled);
+            }
+            ConstraintDecl::Shape {
+                name,
+                edge_type,
+                functional,
+                inverse_functional,
+                acyclic,
+                out,
+                into,
+                center,
+                severity,
+            } => {
+                let asked = Shape {
+                    name,
+                    edge_type,
+                    functional,
+                    inverse_functional,
+                    acyclic,
+                    out,
+                    into,
+                    center: center.map(|key| (key, Vec::new())),
+                    severity,
+                };
+                self.shapes.push(registered(asked, on, types)?);
+            }
+        }
+        Ok(())
+    }
+}
+
+/// A shape as it can stand on the edge type `decl`, or what keeps it from
+/// it: a shape says something, its bounds can hold, a property that keeps
+/// the structure whole is never a mere warning, and a center is a key of
+/// a node type at one end of the edge.
+fn registered(
+    mut shape: Shape,
+    decl: &TypeDecl,
+    types: &[TypeDecl],
+) -> Result<Shape, (&'static str, String)> {
+    if decl.kind != TypeKind::Edge {
+        return Err((
+            "constraint.type",
+            format!(
+                "`{}` is not an edge type; a shape is drawn by edges",
+                decl.name
+            ),
+        ));
+    }
+    let structural =
+        shape.functional || shape.inverse_functional || shape.acyclic || shape.center.is_some();
+    let bounded = [shape.out, shape.into]
+        .iter()
+        .any(|bounds| bounds.min.is_some() || bounds.max.is_some());
+    if !(structural || bounded) {
+        return Err((
+            "shape.empty",
+            "a shape names at least one property".to_owned(),
+        ));
+    }
+    for (way, bounds) in [("out", shape.out), ("in", shape.into)] {
+        if let (Some(min), Some(max)) = (bounds.min, bounds.max)
+            && min > max
+        {
+            return Err((
+                "shape.bounds",
+                format!("the `{way}` bounds cannot both hold: min {min} is above max {max}"),
+            ));
+        }
+    }
+    if structural && shape.severity != Severity::Error {
+        return Err((
+            "shape.severity",
+            format!(
+                "functional, inverse_functional, acyclic and center keep the structure whole \
+                 and are errors; only degree bounds may be a {}",
+                shape.severity.as_str()
+            ),
+        ));
+    }
+    if let Some((key, ends)) = &mut shape.center {
+        *ends = decl
+            .from
+            .iter()
+            .chain(&decl.to)
+            .copied()
+            .filter(|number| {
+                types
+                    .iter()
+                    .any(|known| known.number == *number && known.kind == TypeKind::Node)
+            })
+            .collect();
+        ends.sort_unstable();
+        ends.dedup();
+        if ends.is_empty() {
+            return Err((
+                "shape.center",
+                format!(
+                    "the center `{key}` is a node, and no end of `{}` is a node type",
+                    decl.name
+                ),
+            ));
+        }
+    }
+    Ok(shape)
 }
 
 /// Compile one guard and say what registration can tell of it.
@@ -361,6 +564,31 @@ impl Covenant {
     /// Whether the covenant has a guard on the type `name`.
     pub fn guards(&self, name: &str) -> bool {
         self.guards.iter().any(|guard| guard.on_type == name)
+    }
+
+    /// The shapes drawn by the edge type `name`, in the order declared.
+    pub(crate) fn shapes_on<'a>(&'a self, name: &'a str) -> impl Iterator<Item = &'a Shape> {
+        self.shapes
+            .iter()
+            .filter(move |shape| shape.edge_type == name)
+    }
+
+    /// Every shape, in the order declared.
+    pub(crate) fn shapes(&self) -> &[Shape] {
+        &self.shapes
+    }
+
+    /// Whether the covenant draws a shape with the edge type `name`.
+    pub fn shaped(&self, name: &str) -> bool {
+        self.shapes_on(name).next().is_some()
+    }
+
+    /// What the shapes drawn by `decl` say of the edges of it that stand,
+    /// each by its two ends: the nodes that have more of them one way than
+    /// a shape allows, and a cycle where a shape is acyclic.
+    pub fn standing(&self, decl: &TypeDecl, edges: &[(ItemId, ItemId)]) -> Vec<Violation> {
+        let shapes: Vec<&Shape> = self.shapes_on(&decl.name).collect();
+        crate::shape::standing(&shapes, decl, edges)
     }
 
     /// The violations of the guards on `decl` by a value with these

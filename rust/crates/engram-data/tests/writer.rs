@@ -69,7 +69,7 @@ fn refusal(result: &SubmitResult) -> ErrorCode {
 /// The code a batch was rejected with.
 fn rejection(result: &SubmitResult) -> ErrorCode {
     match result {
-        SubmitResult::Rejected { violations } => violations[0].code,
+        SubmitResult::Rejected { violations, .. } => violations[0].code,
         other => panic!("expected rejected, got {other:?}"),
     }
 }

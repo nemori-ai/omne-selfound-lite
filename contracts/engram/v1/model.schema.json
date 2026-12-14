@@ -30,8 +30,35 @@
       "additionalProperties": false
     },
     "Constraint": {
-      "description": "One rule of a domain's covenant.",
-      "$ref": "#/$defs/Guard"
+      "description": "One rule of a domain's covenant: a guard or a shape.",
+      "oneOf": [{ "$ref": "#/$defs/Guard" }, { "$ref": "#/$defs/Shape" }]
+    },
+    "Bounds": {
+      "description": "How many edges of a shape's type a node may have one way: at least min, at most max.",
+      "type": "object",
+      "properties": {
+        "min": { "type": "integer", "minimum": 0 },
+        "max": { "type": "integer", "minimum": 0 }
+      },
+      "additionalProperties": false
+    },
+    "Shape": {
+      "description": "A layer-3 rule: the shape of the graph the edges of edge_type draw. functional: a node starts at most one; inverse_functional: a node ends at most one; acyclic: they make no cycle; out and in: how many a node may start and end. A lower bound is judged when an edge goes, never when a node comes; center names the key of a node at one end that cannot be deleted. functional, inverse_functional, acyclic and center are errors; only degree bounds may be a warning or info. Each property is judged on the edges a write touches; the search for a cycle visits at most 10,000 nodes and past that refuses the write under topology.search_bound.",
+      "type": "object",
+      "properties": {
+        "kind": { "type": "string", "enum": ["shape"] },
+        "name": { "type": "string", "minLength": 1, "maxLength": 64 },
+        "edge_type": { "$ref": "graph.schema.json#/$defs/TypeName" },
+        "functional": { "type": "boolean" },
+        "inverse_functional": { "type": "boolean" },
+        "acyclic": { "type": "boolean" },
+        "out": { "$ref": "#/$defs/Bounds" },
+        "in": { "$ref": "#/$defs/Bounds" },
+        "center": { "$ref": "graph.schema.json#/$defs/NodeKey" },
+        "severity": { "$ref": "#/$defs/Severity" }
+      },
+      "required": ["kind", "name", "edge_type"],
+      "additionalProperties": false
     },
     "GuardCheck": {
       "description": "What registration can tell of a guard: always_accepts or always_rejects when it reads no field and so holds for every value or for none; undecided otherwise.",
@@ -103,6 +130,8 @@
         "covenant_version": { "type": "integer", "minimum": 0 },
         "schema_version": { "type": "integer", "minimum": 0 },
         "violations": { "type": "array", "items": { "$ref": "common.schema.json#/$defs/Violation" } },
+        "buckets": { "type": "array", "items": { "$ref": "common.schema.json#/$defs/ViolationBucket" } },
+        "violations_total": { "type": "integer", "minimum": 0 },
         "checks": { "type": "array", "items": { "$ref": "#/$defs/GuardCheck" } }
       },
       "required": ["outcome", "changeset", "status", "position"],

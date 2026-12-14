@@ -312,7 +312,7 @@ fn a_stale_base_is_refused_and_the_item_is_unchanged() {
     put(&harness, "notes/a.md", "two", Some(1));
     let stale = put(&harness, "notes/a.md", "three", Some(1));
     match stale {
-        SubmitResult::Rejected { violations } => {
+        SubmitResult::Rejected { violations, .. } => {
             assert_eq!(violations[0].code, ErrorCode::VersionConflict);
         }
         other => panic!("expected rejected, got {other:?}"),
@@ -336,7 +336,7 @@ fn append_keeps_the_previous_body() {
 fn append_to_a_missing_path_is_refused() {
     let harness = harness();
     match append(&harness, "notes/none.md", "x") {
-        SubmitResult::Rejected { violations } => {
+        SubmitResult::Rejected { violations, .. } => {
             assert_eq!(violations[0].code, ErrorCode::NotFound);
         }
         other => panic!("expected rejected, got {other:?}"),
@@ -695,7 +695,7 @@ fn two_tenants_cannot_see_or_overwrite_each_other() {
 fn a_body_over_the_limit_is_named_and_nothing_lands() {
     let harness = harness_with(4);
     match put(&harness, "notes/a.md", "12345", None) {
-        SubmitResult::Rejected { violations } => {
+        SubmitResult::Rejected { violations, .. } => {
             assert_eq!(violations[0].code, ErrorCode::BodyTooLarge);
         }
         other => panic!("expected rejected, got {other:?}"),
@@ -990,7 +990,7 @@ fn a_claim_citing_a_past_version_is_grounded_in_the_log() {
         None,
     );
     match current {
-        SubmitResult::Rejected { violations } => {
+        SubmitResult::Rejected { violations, .. } => {
             assert_eq!(violations[0].code, ErrorCode::RangeInvalid);
         }
         other => panic!("expected a refusal, got {other:?}"),
@@ -1093,7 +1093,7 @@ fn a_damaged_log_refuses_a_claimed_write_as_maintenance() {
         None,
     );
     let code = match refused {
-        SubmitResult::Rejected { violations } => violations[0].code,
+        SubmitResult::Rejected { violations, .. } => violations[0].code,
         SubmitResult::NotServable { code, .. } => code,
         other => panic!("expected a maintenance refusal, got {other:?}"),
     };

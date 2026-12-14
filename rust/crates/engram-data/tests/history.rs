@@ -149,7 +149,7 @@ fn any_sequence_leaves_contiguous_rows_that_match_the_model() {
                     assert_eq!(item_id.to_string(), ids[*item], "{context}");
                     assert_eq!(version.get(), *at, "{context}");
                 }
-                (SubmitResult::Rejected { violations }, Outcome::Rejected(code)) => {
+                (SubmitResult::Rejected { violations, .. }, Outcome::Rejected(code)) => {
                     assert_eq!(violations.len(), 1, "{context}");
                     assert_eq!(violations[0].code.to_string(), *code, "{context}");
                 }

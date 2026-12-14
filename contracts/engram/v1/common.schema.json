@@ -122,6 +122,24 @@
       "required": ["list", "index"],
       "additionalProperties": false
     },
+    "ViolationBucket": {
+      "description": "The violations of one rule on one target: the rule, its layer and severity, the aggregation key they share, how many there are, and the first three. A rejection's buckets come errors first, then the larger first; their counts add up to violations_total.",
+      "type": "object",
+      "properties": {
+        "rule": { "type": "string", "minLength": 1 },
+        "layer": { "type": "integer", "minimum": 1, "maximum": 3 },
+        "severity": { "type": "string", "enum": ["error", "warning", "info"] },
+        "aggregation_key": { "type": "string", "minLength": 1 },
+        "count": { "type": "integer", "minimum": 1 },
+        "samples": {
+          "type": "array",
+          "items": { "$ref": "#/$defs/Violation" },
+          "maxItems": 3
+        }
+      },
+      "required": ["rule", "layer", "severity", "aggregation_key", "count", "samples"],
+      "additionalProperties": false
+    },
     "Violation": {
       "description": "A named reason a mutation was rejected. element says which element of a graph write the reason is about. details carries what a caller needs to put it right, such as the names that would have been accepted. A violation of a domain's covenant also names its rule: the layer (2 for a guard, 3 for a shape), the rule's name, its severity, and the aggregation key that violations of one rule on one type share.",
       "type": "object",
@@ -208,7 +226,12 @@
             "violations": {
               "type": "array",
               "items": { "$ref": "#/$defs/Violation" }
-            }
+            },
+            "buckets": {
+              "type": "array",
+              "items": { "$ref": "#/$defs/ViolationBucket" }
+            },
+            "violations_total": { "type": "integer", "minimum": 0 }
           },
           "required": ["outcome", "violations"],
           "additionalProperties": false

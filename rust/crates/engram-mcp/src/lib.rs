@@ -21,6 +21,7 @@ use engram_contract::{
     TypeListRequest, TypeReceipt, Written,
 };
 use engram_contract::{ChangesRequest, ChangesResult, ItemLocateRequest, ReadSummary};
+use engram_data::bucket::Rejection;
 use engram_data::changes::{Asked, CHANGES_LIMIT, CHANGES_WAIT_MS, changes};
 use engram_data::composition::Plan;
 use engram_data::describe::{Wiring, describe};
@@ -1134,7 +1135,14 @@ fn edit_result(answer: Answer) -> TextEditResult {
                 position,
             })
         }
-        Answer::Rejected { violations } => TextEditResult::Rejected { violations },
+        Answer::Rejected { violations } => {
+            let rejection = Rejection::from(violations);
+            TextEditResult::Rejected {
+                violations: rejection.violations,
+                buckets: rejection.buckets,
+                violations_total: Some(rejection.total),
+            }
+        }
         Answer::Conflict {
             code,
             message,
@@ -1283,7 +1291,14 @@ fn graph_result(answer: Answer, nodes: usize) -> GraphWriteResult {
                 position,
             }
         }
-        Answer::Rejected { violations } => GraphWriteResult::Rejected { violations },
+        Answer::Rejected { violations } => {
+            let rejection = Rejection::from(violations);
+            GraphWriteResult::Rejected {
+                violations: rejection.violations,
+                buckets: rejection.buckets,
+                violations_total: Some(rejection.total),
+            }
+        }
         Answer::Conflict {
             code,
             message,
@@ -1396,7 +1411,14 @@ async fn type_result(
                 position,
             }
         }
-        Answer::Rejected { violations } => TypeDefineResult::Rejected { violations },
+        Answer::Rejected { violations } => {
+            let rejection = Rejection::from(violations);
+            TypeDefineResult::Rejected {
+                violations: rejection.violations,
+                buckets: rejection.buckets,
+                violations_total: Some(rejection.total),
+            }
+        }
         Answer::Conflict {
             code,
             message,

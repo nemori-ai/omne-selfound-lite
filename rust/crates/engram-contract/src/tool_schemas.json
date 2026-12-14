@@ -2252,48 +2252,136 @@
           },
           "constraints": {
             "items": {
-              "additionalProperties": false,
-              "description": "One rule of a domain's covenant.",
-              "properties": {
-                "kind": {
-                  "enum": [
-                    "guard"
+              "description": "One rule of a domain's covenant: a guard or a shape.",
+              "oneOf": [
+                {
+                  "additionalProperties": false,
+                  "description": "A layer-2 rule: a CEL program that must be true of every value of on_type that is written. It reads the value's fields by name as self; a guard on an edge type also reads its ends' fields as from and to. No clock, no randomness, at most 1,000 iterations per evaluation. A program that fails, runs out of iterations or is not a boolean rejects the write under guard.error or guard.budget.",
+                  "properties": {
+                    "kind": {
+                      "enum": [
+                        "guard"
+                      ],
+                      "type": "string"
+                    },
+                    "name": {
+                      "maxLength": 64,
+                      "minLength": 1,
+                      "type": "string"
+                    },
+                    "on_type": {
+                      "description": "The name of a node type or an edge type in this space. `text` and `media` are the two built-in node types and cannot be declared.",
+                      "maxLength": 128,
+                      "minLength": 1,
+                      "type": "string"
+                    },
+                    "program": {
+                      "maxLength": 4096,
+                      "minLength": 1,
+                      "type": "string"
+                    },
+                    "severity": {
+                      "description": "How a violated rule weighs: error rejects the write; warning and info let it through and are told on the receipt.",
+                      "enum": [
+                        "error",
+                        "warning",
+                        "info"
+                      ],
+                      "type": "string"
+                    }
+                  },
+                  "required": [
+                    "kind",
+                    "name",
+                    "on_type",
+                    "program"
                   ],
-                  "type": "string"
+                  "type": "object"
                 },
-                "name": {
-                  "maxLength": 64,
-                  "minLength": 1,
-                  "type": "string"
-                },
-                "on_type": {
-                  "description": "The name of a node type or an edge type in this space. `text` and `media` are the two built-in node types and cannot be declared.",
-                  "maxLength": 128,
-                  "minLength": 1,
-                  "type": "string"
-                },
-                "program": {
-                  "maxLength": 4096,
-                  "minLength": 1,
-                  "type": "string"
-                },
-                "severity": {
-                  "description": "How a violated rule weighs: error rejects the write; warning and info let it through and are told on the receipt.",
-                  "enum": [
-                    "error",
-                    "warning",
-                    "info"
+                {
+                  "additionalProperties": false,
+                  "description": "A layer-3 rule: the shape of the graph the edges of edge_type draw. functional: a node starts at most one; inverse_functional: a node ends at most one; acyclic: they make no cycle; out and in: how many a node may start and end. A lower bound is judged when an edge goes, never when a node comes; center names the key of a node at one end that cannot be deleted. functional, inverse_functional, acyclic and center are errors; only degree bounds may be a warning or info. Each property is judged on the edges a write touches; the search for a cycle visits at most 10,000 nodes and past that refuses the write under topology.search_bound.",
+                  "properties": {
+                    "acyclic": {
+                      "type": "boolean"
+                    },
+                    "center": {
+                      "description": "The caller's own name for a node of a declared type. A type and a key together address at most one current node, the way a path addresses at most one current text or media item. At most 256 bytes of UTF-8.",
+                      "maxLength": 256,
+                      "minLength": 1,
+                      "type": "string"
+                    },
+                    "edge_type": {
+                      "description": "The name of a node type or an edge type in this space. `text` and `media` are the two built-in node types and cannot be declared.",
+                      "maxLength": 128,
+                      "minLength": 1,
+                      "type": "string"
+                    },
+                    "functional": {
+                      "type": "boolean"
+                    },
+                    "in": {
+                      "additionalProperties": false,
+                      "description": "How many edges of a shape's type a node may have one way: at least min, at most max.",
+                      "properties": {
+                        "max": {
+                          "minimum": 0,
+                          "type": "integer"
+                        },
+                        "min": {
+                          "minimum": 0,
+                          "type": "integer"
+                        }
+                      },
+                      "type": "object"
+                    },
+                    "inverse_functional": {
+                      "type": "boolean"
+                    },
+                    "kind": {
+                      "enum": [
+                        "shape"
+                      ],
+                      "type": "string"
+                    },
+                    "name": {
+                      "maxLength": 64,
+                      "minLength": 1,
+                      "type": "string"
+                    },
+                    "out": {
+                      "additionalProperties": false,
+                      "description": "How many edges of a shape's type a node may have one way: at least min, at most max.",
+                      "properties": {
+                        "max": {
+                          "minimum": 0,
+                          "type": "integer"
+                        },
+                        "min": {
+                          "minimum": 0,
+                          "type": "integer"
+                        }
+                      },
+                      "type": "object"
+                    },
+                    "severity": {
+                      "description": "How a violated rule weighs: error rejects the write; warning and info let it through and are told on the receipt.",
+                      "enum": [
+                        "error",
+                        "warning",
+                        "info"
+                      ],
+                      "type": "string"
+                    }
+                  },
+                  "required": [
+                    "kind",
+                    "name",
+                    "edge_type"
                   ],
-                  "type": "string"
+                  "type": "object"
                 }
-              },
-              "required": [
-                "kind",
-                "name",
-                "on_type",
-                "program"
-              ],
-              "type": "object"
+              ]
             },
             "maxItems": 256,
             "type": "array"
