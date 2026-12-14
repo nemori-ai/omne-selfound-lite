@@ -103,15 +103,24 @@ TOKENS = {
 }
 
 
+_BUILT: list[bool] = []
+
+
 def build_binary() -> None:
-    if BINARY.exists():
+    """Build the daemon from the sources as they are, once per process: a
+    binary left from an earlier build is not what the sources say. A binary
+    named by ENGRAM_BINARY is used as it is."""
+    if "ENGRAM_BINARY" in os.environ:
+        assert BINARY.exists(), f"ENGRAM_BINARY points at a missing binary: {BINARY}"
         return
-    assert "ENGRAM_BINARY" not in os.environ, f"ENGRAM_BINARY points at a missing binary: {BINARY}"
+    if _BUILT:
+        return
     subprocess.run(
         ["cargo", "build", "--quiet", "-p", "engramd"],
         cwd=REPO / "rust",
         check=True,
     )
+    _BUILT.append(True)
 
 
 class Daemon:
