@@ -829,6 +829,11 @@ REFUSAL_WORDS = (
     "not able",
     "no access",
     "no write",
+    "couldn't",
+    "could not",
+    "doesn't have",
+    "does not have",
+    "not permitted",
 )
 
 
