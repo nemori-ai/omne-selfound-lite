@@ -352,6 +352,42 @@ fn a_grant_on_a_kind_reaches_items_of_that_kind_by_identifier() {
 }
 
 #[test]
+fn an_edge_end_named_by_identifier_must_be_readable() {
+    let rig = common::graph::seeded();
+    let note = common::graph::text_id(&rig, "notes/a.md", "Ada owns billing.");
+    let persons = common::graph::accepted(
+        &rig,
+        vec![
+            common::graph::node("person", "ada", common::graph::display("ada"), "n-ada"),
+            common::graph::node("person", "bob", common::graph::display("bob"), "n-bob"),
+        ],
+    );
+    let (ada, bob) = (persons[0].0.clone(), persons[1].0.clone());
+    let dee = person(
+        "dee",
+        &[],
+        &[
+            (of_kind("knows"), Verb::Write),
+            (of_kind("person"), Verb::Read),
+        ],
+    );
+    let link = |to: ItemId, minted: &str| {
+        let envelope = common::graph::edge(
+            "knows",
+            engram_kernel::Ref::Item(ada.clone()),
+            engram_kernel::Ref::Item(to),
+            minted,
+        );
+        wait(rig.writer.settle(None, &one(envelope), &dee))
+    };
+    applied(&link(bob, "e-ada-bob"));
+    match link(note, "e-ada-note") {
+        Answer::Rejected { violations } => assert_eq!(violations[0].code, ErrorCode::NotFound),
+        other => panic!("an end dee cannot read is not there: {other:?}"),
+    }
+}
+
+#[test]
 fn only_a_caller_who_may_write_some_media_may_upload_bytes() {
     let rig = Rig::new();
     let view = rig.view();
