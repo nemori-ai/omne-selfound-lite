@@ -19,6 +19,8 @@
 
 mod common;
 
+use common::mem::everything;
+
 use std::collections::BTreeSet;
 use std::future::Future;
 use std::pin::Pin;
@@ -253,6 +255,7 @@ fn an_agent_writes_only_where_it_and_the_party_it_acts_for_both_may() {
     assert_eq!(by.on_behalf_of.as_deref(), Some("bob"));
     let history = wait(list_versions(
         rig.view().as_ref(),
+        everything(),
         &Address::Path(path("notes/x.md")),
         None,
         None,
@@ -335,6 +338,10 @@ fn sharing_gives_no_more_than_the_giver_holds() {
     }
     let carol = person("carol", &[], &[]);
     assert!(no_grant(&take_back(&rig, &carol, settled_item(&granted))).contains("`carol`"));
+    // Someone who reads nothing there is refused all the same, not told the
+    // grant is not there.
+    let dave = person("dave", &[], &[]);
+    assert!(no_grant(&take_back(&rig, &dave, settled_item(&granted))).contains("`dave`"));
     applied(&take_back(&rig, &bob, settled_item(&granted)));
 }
 
@@ -368,4 +375,138 @@ fn a_grant_to_a_group_reaches_its_members() {
         BTreeSet::from(["team".to_owned()]),
         party("dave", &["team"]).groups
     );
+}
+
+#[test]
+fn every_grant_and_every_boundary_is_kept_apart() {
+    let rig = Rig::new();
+    let owner = owner();
+    let notes = to("bob", prefix("notes/"), Verb::Write);
+    let plans = to("bob", prefix("plans/"), Verb::Write);
+    let first = give(&rig, &owner, &notes);
+    applied(&first);
+    applied(&give(&rig, &owner, &plans));
+    let bob = person("bob", &[], &[]);
+    applied(&write(&rig, &bob, "notes/a.md"));
+    applied(&write(&rig, &bob, "plans/b.md"));
+    applied(&take_back(&rig, &owner, settled_item(&first)));
+    assert!(no_grant(&write(&rig, &bob, "notes/c.md")).contains("notes/c.md"));
+    applied(&write(&rig, &bob, "plans/d.md"));
+
+    let carol = person("carol", &[], &[(Scope::Tenant, Verb::Write)]);
+    applied(&bound(&rig, &owner, "secret/"));
+    applied(&bound(&rig, &owner, "private/"));
+    assert!(no_grant(&write(&rig, &carol, "secret/x.md")).contains("secret/x.md"));
+    assert!(no_grant(&write(&rig, &carol, "private/x.md")).contains("private/x.md"));
+}
+
+#[test]
+fn a_kept_grant_on_a_domain_or_a_type_reaches_what_it_names() {
+    let rig = Rig::new();
+    let owner = owner();
+    let declare = Envelope {
+        kind: "type_declare".to_owned(),
+        target: Target::Type {
+            name: "task".to_owned(),
+        },
+        payload: json!({"form": "type", "kind": "node", "fields": []}),
+        based_on: None,
+        attribution: attribution("owner", "tool:type_define"),
+    };
+    assert!(matches!(
+        wait(rig.writer.settle(None, &one(declare), &owner)),
+        Answer::Applied { .. }
+    ));
+    let task = |key: &str| Envelope {
+        kind: "node_put".to_owned(),
+        target: Target::Key {
+            node_type: "task".to_owned(),
+            key: key.to_owned(),
+            item_id: ItemId::try_from(rig.writer.mint_item_id()).unwrap(),
+        },
+        payload: json!({"form": "node", "fields": []}),
+        based_on: None,
+        attribution: attribution("bob", "tool:graph_write"),
+    };
+    let bob = person("bob", &[], &[]);
+    assert!(no_grant(&wait(rig.writer.settle(None, &one(task("t1")), &bob))).contains("task"));
+    let on_tasks = Scope::Type {
+        domain: "default".to_owned(),
+        name: "task".to_owned(),
+    };
+    applied(&give(&rig, &owner, &to("bob", on_tasks, Verb::Write)));
+    applied(&wait(rig.writer.settle(None, &one(task("t1")), &bob)));
+    assert!(no_grant(&write(&rig, &bob, "notes/a.md")).contains("notes/a.md"));
+
+    let on_domain = Scope::Domain("default".to_owned());
+    applied(&give(&rig, &owner, &to("bob", on_domain, Verb::Write)));
+    applied(&write(&rig, &bob, "notes/a.md"));
+}
+
+#[test]
+fn a_refused_batch_says_no_more_than_the_caller_may_read() {
+    let rig = Rig::new();
+    let owner = owner();
+    let text = settled_item(&write(&rig, &owner, "plans/a.md"));
+    let stranger = person("carol", &[], &[]);
+
+    // By identifier: the kernel would say what kind of item it is; the
+    // stranger hears only that nothing is there.
+    let deleting = Envelope {
+        kind: "item_delete".to_owned(),
+        target: Target::Item { item_id: text },
+        payload: json!({"form": "delete"}),
+        based_on: None,
+        attribution: attribution("carol", "tool:item_delete"),
+    };
+    match wait(rig.writer.settle(None, &one(deleting), &stranger)) {
+        Answer::Rejected { violations } => assert_eq!(violations[0].code, ErrorCode::NotFound),
+        other => panic!("expected not_found, got {other:?}"),
+    }
+
+    // By path, against a version that is not the current one: the kernel
+    // would say which version is; the stranger is refused first.
+    let stale = rig.text("plans/a.md", "again", Some(7));
+    assert!(
+        no_grant(&wait(rig.writer.settle(None, &one(stale), &stranger))).contains("plans/a.md")
+    );
+
+    // A grant's node is no general write's, not even the owner's.
+    let grant = settled_item(&give(
+        &rig,
+        &owner,
+        &to("bob", prefix("notes/"), Verb::Read),
+    ));
+    let erasing = Envelope {
+        kind: "item_delete".to_owned(),
+        target: Target::Item { item_id: grant },
+        payload: json!({"form": "delete"}),
+        based_on: None,
+        attribution: attribution("owner", "tool:item_delete"),
+    };
+    match wait(rig.writer.settle(None, &one(erasing), &owner)) {
+        Answer::Rejected { violations } => assert_eq!(violations[0].code, ErrorCode::NotFound),
+        other => panic!("expected not_found, got {other:?}"),
+    }
+}
+
+#[test]
+fn whether_bytes_are_stored_is_not_said_before_the_target_is_judged() {
+    let rig = Rig::new();
+    let stranger = person("carol", &[], &[]);
+    let registering = rig.envelope(
+        engram_conformance::writes::MutationKind::MediaPut,
+        "plans/scan.png",
+        engram_conformance::writes::Payload::Media {
+            media_type: "image/png".to_owned(),
+            size: 3,
+            digest: engram_contract::Digest::try_from(format!("sha256:{}", "0".repeat(64)))
+                .unwrap(),
+            title: None,
+        },
+        None,
+        "tool:media_write",
+    );
+    let answer = wait(rig.writer.settle(None, &one(registering), &stranger));
+    assert!(no_grant(&answer).contains("plans/scan.png"));
 }

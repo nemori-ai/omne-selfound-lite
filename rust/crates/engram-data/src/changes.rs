@@ -10,18 +10,20 @@
 //! is a position to go on from: pages taken one after another hold every
 //! change once, in order, whatever their size.
 
+use engram_access::Scope as AccessScope;
 use engram_contract::{
     Change, ChangeVerb, ChangedBy, ChangedByKind, ChangedKind, ChangesResult, ErrorCode, ItemId,
     NodeKey, Path, Place, PlacedPoint, PlacedRange, Position, TypeName, Version,
 };
 use engram_kernel::{SYSTEM_DOMAIN, Schema};
 
+use crate::authorize::{boundary_kept, grant_kept};
 use crate::graph::type_name_of;
 use crate::offset;
-use crate::read::{ReadError, Source};
+use crate::read::{ReadError, Source, past_structure};
 use crate::record::{
-    AttributionRecordActorKind, LogRecord, RecordedEffect, RecordedSettled, RecordedTarget,
-    RecordedValue,
+    AttributionRecord, AttributionRecordActorKind, LogRecord, RecordedEffect, RecordedSettled,
+    RecordedTarget, RecordedValue,
 };
 use crate::seal::read_opened;
 use crate::state::{self, Changed, ItemKind};
@@ -102,11 +104,11 @@ pub async fn changes(source: &Source<'_>, asked: Asked<'_>) -> Result<ChangesRes
             if record.position > head.0 {
                 break 'records;
             }
-            // The system domain keeps grants and boundaries, which are not
-            // items of the domain this feed serves: passed over, and the
-            // feed moves on past them.
+            // A grant or a boundary is told only to a caller who may share
+            // where it reaches; a record with nothing the caller sees moves
+            // the feed on all the same.
             let found = if record.domain == SYSTEM_DOMAIN {
-                Vec::new()
+                governance_changes(source, record, asked.prefix).await?
             } else {
                 changes_of(source, record, asked.prefix, &mut schema).await?
             };
@@ -364,6 +366,15 @@ async fn changes_of(
                 continue;
             }
         }
+        // Only what the caller sees, where it is now.
+        let seen = match (&found.kind, &about.type_, &about.item_id) {
+            (ChangedKind::Type, Some(name), _) => source.scope.sees_type(name),
+            (_, _, Some(item_id)) => source.scope.sees(source.view, item_id).await?,
+            _ => false,
+        };
+        if !seen {
+            continue;
+        }
         let asked = record.batch.get(found.envelope);
         let by = record
             .attribution
@@ -386,21 +397,105 @@ async fn changes_of(
             key: about.key,
             from: about.from,
             to: about.to,
-            by: ChangedBy {
-                subject: by.map_or_else(String::new, |by| by.initiated_by.clone()),
-                // A change recorded before kinds were kept answers as it did.
-                kind: by.and_then(|by| by.actor_kind).map(|kind| match kind {
-                    AttributionRecordActorKind::Human => ChangedByKind::Human,
-                    AttributionRecordActorKind::Agent => ChangedByKind::Agent,
-                    AttributionRecordActorKind::Service => ChangedByKind::Service,
-                    AttributionRecordActorKind::Operator => ChangedByKind::Operator,
-                }),
-                on_behalf_of: by.and_then(|by| by.on_behalf_of.clone()),
-            },
+            by: changed_by(by),
             intent: by.map_or_else(String::new, |by| by.intent.clone()),
             occurred_at: by.map_or_else(String::new, |by| by.occurred_at.clone()),
             ranges: found.ranges.0,
             ranges_total: found.ranges.1,
+        });
+    }
+    Ok(all)
+}
+
+/// Who made a change, as its record says.
+fn changed_by(by: Option<&AttributionRecord>) -> ChangedBy {
+    ChangedBy {
+        subject: by.map_or_else(String::new, |by| by.initiated_by.clone()),
+        // A change recorded before kinds were kept answers as it did.
+        kind: by.and_then(|by| by.actor_kind).map(|kind| match kind {
+            AttributionRecordActorKind::Human => ChangedByKind::Human,
+            AttributionRecordActorKind::Agent => ChangedByKind::Agent,
+            AttributionRecordActorKind::Service => ChangedByKind::Service,
+            AttributionRecordActorKind::Operator => ChangedByKind::Operator,
+        }),
+        on_behalf_of: by.and_then(|by| by.on_behalf_of.clone()),
+    }
+}
+
+/// The grants given and taken back, and the boundaries set and removed, by
+/// one record of the system domain that the caller may share where they
+/// reach. A prefix keeps text and media items only, so it keeps none.
+async fn governance_changes(
+    source: &Source<'_>,
+    record: &LogRecord,
+    prefix: Option<&str>,
+) -> Result<Vec<Change>, ReadError> {
+    if prefix.is_some() {
+        return Ok(Vec::new());
+    }
+    let mut all = Vec::new();
+    for (index, effect) in record.effects.iter().enumerate() {
+        let (item_id, version, fields, deleted) = match effect {
+            RecordedEffect::PutKeyedNode {
+                item_id,
+                version,
+                fields,
+                ..
+            } => (item_id, version, fields.clone(), false),
+            RecordedEffect::DeleteStructure { item_id, version } => {
+                // A tombstone keeps no fields: the grant is the one the
+                // version before it held.
+                let before = std::num::NonZeroU64::new(version.get().saturating_sub(1))
+                    .map(Version::from)
+                    .ok_or_else(|| kept_wrong("a system node deleted at its first version"))?;
+                let row = structure::row(source.view, item_id, &before)
+                    .await?
+                    .ok_or_else(|| kept_wrong("a system node without its version before"))?;
+                let kept = past_structure(source.log, source.tenant, item_id, &row).await?;
+                (item_id, version, kept.fields, true)
+            }
+            _ => continue,
+        };
+        let (kind, reaches) = if let Some(grant) = grant_kept(&fields) {
+            (ChangedKind::Grant, grant.scope)
+        } else if let Some(boundary) = boundary_kept(&fields) {
+            let at = AccessScope::Prefix {
+                domain: boundary.domain,
+                prefix: boundary.prefix,
+            };
+            (ChangedKind::Boundary, at)
+        } else {
+            return Err(kept_wrong(
+                "a system node that keeps no grant and no boundary",
+            ));
+        };
+        if !source.scope.shares(reaches) {
+            continue;
+        }
+        let by = record
+            .attribution
+            .get(index)
+            .or_else(|| record.attribution.last());
+        all.push(Change {
+            position: Position::from(record.position),
+            kind,
+            change: if deleted {
+                ChangeVerb::Deleted
+            } else {
+                ChangeVerb::Created
+            },
+            item_id: Some(item_id.clone()),
+            version: Some(version.clone()),
+            path: None,
+            type_: None,
+            key: None,
+            from: None,
+            to: None,
+            by: changed_by(by),
+            intent: by.map_or_else(String::new, |by| by.intent.clone()),
+            occurred_at: by.map_or_else(String::new, |by| by.occurred_at.clone()),
+            ranges: Vec::new(),
+            ranges_total: 0,
         });
     }
     Ok(all)

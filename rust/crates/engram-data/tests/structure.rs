@@ -15,6 +15,8 @@
 
 mod common;
 
+use common::mem::everything;
+
 use std::collections::{BTreeMap, BTreeSet};
 
 use common::graph::{
@@ -724,6 +726,7 @@ fn versions(
     let cursor = cursor.map(version);
     wait(list_versions(
         rig.view().as_ref(),
+        everything(),
         address,
         cursor.as_ref(),
         limit,
@@ -1014,6 +1017,7 @@ fn a_page_of_versions_resumes_from_its_cursor() {
     for (limit, admitted) in [(0, false), (1, true), (200, true), (201, false)] {
         let page = wait(list_versions(
             rig.view().as_ref(),
+            everything(),
             &by_id("n-1"),
             None,
             Some(limit),

@@ -16,11 +16,11 @@ use engram_contract::{
     AccessListResult, AccessScope, AccessScopeKind, AccessVerb, ErrorCode, ItemId, Position,
 };
 use engram_data::authorize::{
-    Caller, all_kept_grants, boundary_key, boundary_payload, grant_key, grant_payload, in_force,
+    Caller, all_kept_grants, boundary_key, boundary_payload, grant_key, grant_payload,
     in_force_parts, kept_boundaries, kept_grants, no_grant,
 };
 use engram_data::keys::DEFAULT_DOMAIN;
-use engram_data::{Address, Answer, StateView, state, structure};
+use engram_data::{Answer, StateView, state, structure};
 use engram_kernel::{BOUNDARY_TYPE, BUILT_IN, Batch, Envelope, GRANT_TYPE, SYSTEM_DOMAIN, Schema};
 use serde_json::{Value, json};
 
@@ -485,11 +485,16 @@ pub(crate) async fn list(
             let scope = scope_of(scope, &schema(view).await?)?;
             let judged = judged_by(view, &caller, Boundaries::Apply).await?;
             may(&caller, &[act(Verb::Share, &scope)], &judged)?;
+            // Listed as the change feed tells them: under the scope asked
+            // for, and where the caller may share, boundaries included.
+            let shares = |at: &Scope| {
+                decide(&caller.identity, &act(Verb::Share, at), &judged) == Decision::Allowed
+            };
             for (item_id, grant) in all_kept_grants(view)
                 .await
                 .map_err(|error| unreadable(&error))?
             {
-                if within(&grant.scope, &scope) {
+                if within(&grant.scope, &scope) && shares(&grant.scope) {
                     grants.push(entry(&grant, false, Some(item_id))?);
                 }
             }
@@ -501,7 +506,7 @@ pub(crate) async fn list(
                     domain: boundary.domain.clone(),
                     prefix: boundary.prefix.clone(),
                 };
-                if within(&at, &scope) {
+                if within(&at, &scope) && shares(&at) {
                     boundaries.push(AccessBoundaryEntry {
                         domain: boundary.domain,
                         prefix: boundary.prefix,
@@ -516,105 +521,4 @@ pub(crate) async fn list(
         boundaries,
         position,
     }))
-}
-
-/// How a read is checked before it is served, until reads are narrowed to
-/// what the caller may see: one item by its address, or the whole domain.
-pub(crate) enum ReadAt {
-    Item(Address),
-    Node { type_name: String },
-    Domain,
-}
-
-fn not_found() -> BoundaryError {
-    BoundaryError::Named(
-        ErrorCode::NotFound,
-        "the identifier names no current item".to_owned(),
-    )
-}
-
-/// Refuse a read the caller's grants do not reach. An item named by
-/// identifier that the caller may not read is not found, as one that does
-/// not exist.
-pub(crate) async fn gate_read(
-    view: &dyn StateView,
-    principal: &Principal,
-    at: &ReadAt,
-) -> Result<(), BoundaryError> {
-    let caller = caller(principal);
-    let grants = in_force(view, &caller)
-        .await
-        .map_err(|error| unreadable(&error))?;
-    let address = |type_name: &str, path: Option<String>| {
-        Target::Address(engram_access::Address {
-            domain: DEFAULT_DOMAIN.to_owned(),
-            type_name: type_name.to_owned(),
-            path,
-        })
-    };
-    let kind = |kind: state::ItemKind| match kind {
-        state::ItemKind::Text => "text",
-        state::ItemKind::Media => "media",
-    };
-    let (target, by_identifier) = match at {
-        ReadAt::Domain => (
-            Target::Scope(Scope::Domain(DEFAULT_DOMAIN.to_owned())),
-            false,
-        ),
-        ReadAt::Node { type_name } => (address(type_name, None), false),
-        ReadAt::Item(Address::Path(path)) => {
-            let found = state::at_path(view, path)
-                .await
-                .map_err(|error| unreadable(&error))?;
-            let type_name = match found {
-                Some(entry) => state::item(view, &entry.item_id)
-                    .await
-                    .map_err(|error| unreadable(&error))?
-                    .map_or("text", |item| kind(item.kind)),
-                None => "text",
-            };
-            (address(type_name, Some(path.as_str().to_owned())), false)
-        }
-        ReadAt::Item(Address::Item { item_id, .. }) => {
-            if let Some(entry) = structure::entry(view, item_id)
-                .await
-                .map_err(|error| unreadable(&error))?
-            {
-                // A node of a type this domain does not declare is a grant
-                // or a boundary: no general read finds it.
-                let Some(name) = schema(view)
-                    .await?
-                    .types
-                    .iter()
-                    .find(|decl| decl.number == entry.type_number)
-                    .map(|decl| decl.name.clone())
-                else {
-                    return Err(not_found());
-                };
-                (address(&name, None), true)
-            } else if let Some(item) = state::item(view, item_id)
-                .await
-                .map_err(|error| unreadable(&error))?
-            {
-                (
-                    address(kind(item.kind), Some(item.path.as_str().to_owned())),
-                    true,
-                )
-            } else {
-                return Ok(());
-            }
-        }
-    };
-    let wanted = Wanted::Act {
-        verb: Verb::Read,
-        at: target,
-    };
-    match decide(&caller.identity, &wanted, &grants) {
-        Decision::Allowed => Ok(()),
-        Decision::Refused(_) if by_identifier => Err(not_found()),
-        Decision::Refused(missing) => Err(BoundaryError::Named(
-            ErrorCode::NoGrant,
-            no_grant(&caller.identity, &missing),
-        )),
-    }
 }

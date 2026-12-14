@@ -250,6 +250,7 @@ fn read_in(
         tenant: &tenant,
         view: view.as_ref(),
         log: &log,
+        scope: everything(),
     };
     wait(read_text(
         &source,
@@ -392,6 +393,7 @@ fn listing_pages_with_total_partial_and_next() {
     let state = view.as_ref();
     let first = wait(engram_data::list_items(
         state,
+        everything(),
         "notes/",
         None,
         None,
@@ -419,6 +421,7 @@ fn listing_pages_with_total_partial_and_next() {
 
     let second = wait(engram_data::list_items(
         state,
+        everything(),
         "notes/",
         None,
         Some(&cursor),
@@ -453,6 +456,7 @@ fn a_limit_over_the_ceiling_is_refused_not_truncated() {
     let state = view.as_ref();
     let error = wait(engram_data::list_items(
         state,
+        everything(),
         "notes/",
         None,
         None,
@@ -471,6 +475,7 @@ fn listing_filters_by_kind() {
     let state = view.as_ref();
     match wait(engram_data::list_items(
         state,
+        everything(),
         "notes/",
         Some(ItemKind::Media),
         None,
@@ -1104,4 +1109,16 @@ fn owner() -> engram_data::authorize::Caller {
     engram_data::authorize::Caller::owner(
         engram_contract::TenantId::try_from("owner").expect("a tenant id"),
     )
+}
+
+/// What the tenant's owner reads: every item, through the deployment's
+/// grants alone.
+fn everything() -> &'static engram_data::scope::ReadScope {
+    static EVERYTHING: std::sync::LazyLock<engram_data::scope::ReadScope> =
+        std::sync::LazyLock::new(|| {
+            engram_data::scope::ReadScope::initial(&engram_data::authorize::Caller::owner(
+                engram_contract::TenantId::try_from("owner").expect("a tenant id"),
+            ))
+        });
+    &EVERYTHING
 }

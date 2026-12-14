@@ -17,7 +17,7 @@ use std::collections::BTreeSet;
 
 use engram_access::{
     Address, Boundary, Decision, Grant, GrantSet, Holder, Identity, Kind, Missing, Party, Reach,
-    Scope, Target, Verb, Wanted, Whose, decide, reach,
+    Scope, Target, Verb, Wanted, Whose, areas, decide, reach, within_areas,
 };
 use engram_contract::TenantId;
 
@@ -319,7 +319,7 @@ fn a_read_that_is_allowed_lies_within_the_reach() {
         let who = identity(&mut rng);
         let set = GrantSet::new(grants, boundaries);
         let domain = *rng.pick(&DOMAINS);
-        let reached = reach(&who, Verb::Read, domain, &set);
+        let reached = reach(&who, Verb::Read, domain, &["text", "media"], &set);
         for path in PATHS {
             for type_name in ["text", "media"] {
                 let at = Target::Address(Address {
@@ -538,7 +538,7 @@ fn a_reach_is_no_wider_than_the_grants_in_its_domain() {
         [],
     );
     assert_eq!(
-        reach(&reader, Verb::Read, "default", &elsewhere),
+        reach(&reader, Verb::Read, "default", &["text"], &elsewhere),
         Reach::Prefixes(Vec::new())
     );
     let here = GrantSet::new(
@@ -550,8 +550,24 @@ fn a_reach_is_no_wider_than_the_grants_in_its_domain() {
         [],
     );
     assert_eq!(
-        reach(&reader, Verb::Read, "default", &here),
+        reach(&reader, Verb::Read, "default", &["text"], &here),
         Reach::Prefixes(vec!["notes/".into()])
+    );
+    // A node type's items have no paths: its grant reaches none.
+    let nodes = GrantSet::new(
+        [grant(
+            Holder::Principal("ann".into()),
+            Scope::Type {
+                domain: "default".into(),
+                name: "task".into(),
+            },
+            Verb::Read,
+        )],
+        [],
+    );
+    assert_eq!(
+        reach(&reader, Verb::Read, "default", &["text", "media"], &nodes),
+        Reach::Prefixes(Vec::new())
     );
 }
 
@@ -563,4 +579,48 @@ fn kinds_and_verbs_carry_the_names_the_wire_uses() {
     assert_eq!(kinds, ["human", "agent", "service", "operator"]);
     let verbs: Vec<&str> = Verb::ALL.map(Verb::as_str).to_vec();
     assert_eq!(verbs, ["read", "write", "define", "erase", "share"]);
+}
+
+#[test]
+fn the_areas_of_a_read_are_exactly_what_the_decision_allows() {
+    let mut rng = Lcg(29);
+    let (mut allowed, mut refused) = (0, 0);
+    for _ in 0..CASES {
+        let (grants, boundaries) = grant_set(&mut rng);
+        let who = identity(&mut rng);
+        let set = GrantSet::new(grants, boundaries);
+        let domain = *rng.pick(&DOMAINS);
+        for type_name in ["text", "media"] {
+            let reached = areas(&who, Verb::Read, domain, type_name, &set);
+            for path in PATHS {
+                let at = Target::Address(Address {
+                    domain: domain.to_owned(),
+                    type_name: type_name.to_owned(),
+                    path: Some(path.to_owned()),
+                });
+                let decided = decide(
+                    &who,
+                    &Wanted::Act {
+                        verb: Verb::Read,
+                        at,
+                    },
+                    &set,
+                ) == Decision::Allowed;
+                assert_eq!(
+                    within_areas(&reached, path),
+                    decided,
+                    "{path} ({type_name}) in {domain}: areas {reached:?}"
+                );
+                if decided {
+                    allowed += 1;
+                } else {
+                    refused += 1;
+                }
+            }
+        }
+    }
+    assert!(
+        allowed > 1_000 && refused > 1_000,
+        "{allowed} allowed, {refused} refused"
+    );
 }

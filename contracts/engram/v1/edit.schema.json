@@ -333,14 +333,16 @@
       "additionalProperties": false
     },
     "ChangedKind": {
-      "description": "What kind of thing a change is about.",
+      "description": "What kind of thing a change is about. grant and boundary are a grant given or taken back and an inheritance boundary set or removed; only a caller who may share where it reaches is told of one.",
       "type": "string",
       "enum": [
         "text",
         "media",
         "node",
         "edge",
-        "type"
+        "type",
+        "grant",
+        "boundary"
       ]
     },
     "ChangeVerb": {

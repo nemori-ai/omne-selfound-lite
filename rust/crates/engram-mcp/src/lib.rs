@@ -8,10 +8,11 @@
 use std::collections::BTreeMap;
 use std::sync::Arc;
 
+use engram_access::Kind;
 use engram_boundary::{BoundaryError, Principal, Tokens, Verb};
 use engram_contract::{
-    CallerInfo, CallerVerb, DerivedFrom, DescribeRequest, EditReceipt, ErrorCode, Field,
-    GraphReceipt, GraphWalkRequest, GraphWriteRequest, GraphWriteResult, ItemDeleteRequest,
+    CallerInfo, CallerInfoKind, CallerVerb, DerivedFrom, DescribeRequest, EditReceipt, ErrorCode,
+    Field, GraphReceipt, GraphWalkRequest, GraphWriteRequest, GraphWriteResult, ItemDeleteRequest,
     ItemHistoryRequest, ItemId, ItemLineageRequest, ItemListRequest, ItemMoveRequest,
     MediaPutRequest, MediaRangeRequest, MediaStatRequest, NodeListRequest, NodeReadRequest,
     NodeRef, Place, PlacedPoint, PlacedRange, SearchRequest, SearchRequestMatch, SearchRequestMode,
@@ -19,7 +20,7 @@ use engram_contract::{
     TextPutRequest, TextReadRequest, ToolSummary, TypeDefineRequest, TypeDefineResult,
     TypeListRequest, TypeReceipt, Written,
 };
-use engram_contract::{ChangesRequest, ChangesResult, ItemLocateRequest};
+use engram_contract::{ChangesRequest, ChangesResult, ItemLocateRequest, ReadSummary};
 use engram_data::changes::{Asked, CHANGES_LIMIT, CHANGES_WAIT_MS, changes};
 use engram_data::composition::Plan;
 use engram_data::describe::{Wiring, describe};
@@ -28,6 +29,7 @@ use engram_data::lineage::item_lineage;
 use engram_data::place::{LOCATE_VERSIONS, item_locate};
 use engram_data::ports::UploadLimits;
 use engram_data::record::{RecordedSettled, RecordedType};
+use engram_data::scope::ReadScope;
 use engram_data::walk::{Walk, walk};
 use engram_data::{
     Address, Answer, KeywordRequest, Landed, LiteralQuery, LogStore, Projector, ReadError, Source,
@@ -45,7 +47,6 @@ use serde_json::{Value, json};
 use tokio::time::{Duration, Instant, sleep, timeout};
 
 mod access;
-use access::ReadAt;
 
 /// One tenant's services. A writer is tenant-scoped by construction.
 pub struct TenantRuntime {
@@ -150,6 +151,37 @@ pub struct EngramMcp {
     tokens: Tokens,
 }
 
+/// Where the caller reads in the domain this program serves: the path
+/// prefixes its grants reach and the declared types it reads.
+async fn reads_in(source: &Source<'_>) -> Result<ReadSummary, ReadError> {
+    let schema = engram_data::state::schema(source.view).await?;
+    Ok(ReadSummary {
+        domain: engram_data::keys::DEFAULT_DOMAIN.to_owned(),
+        prefixes: source.scope.scan(""),
+        types: schema
+            .types
+            .iter()
+            .filter(|decl| source.scope.sees_type(&decl.name))
+            .map(|decl| decl.name.clone())
+            .collect(),
+    })
+}
+
+/// What one read by `principal` may see in `view`.
+async fn read_scope(
+    view: &dyn StateView,
+    principal: &Principal,
+) -> Result<ReadScope, BoundaryError> {
+    ReadScope::of(view, &access::caller(principal))
+        .await
+        .map_err(|error| {
+            BoundaryError::Named(
+                ErrorCode::Maintenance,
+                format!("the grants cannot be read: {error:?}"),
+            )
+        })
+}
+
 /// One view of the tenant's current state, for one read.
 async fn open_view(
     runtime: &TenantRuntime,
@@ -164,7 +196,7 @@ async fn open_view(
 }
 
 async fn listing(
-    view: &dyn StateView,
+    source: &Source<'_>,
     request: &ItemListRequest,
 ) -> Result<engram_contract::ItemListResult, ReadError> {
     let prefix = request
@@ -172,7 +204,8 @@ async fn listing(
         .as_ref()
         .map_or_default(|prefix| String::from(prefix.clone()));
     list_items(
-        view,
+        source.view,
+        source.scope,
         &prefix,
         request.kind.map(kind_filter),
         request.cursor.as_ref(),
@@ -246,13 +279,7 @@ impl EngramMcp {
             "text_edit" => edit_text(&runtime, principal, arguments).await,
             "access_grant" => access::grant(&runtime, &self.tokens, principal, arguments).await,
             "access_list" => access::list(&runtime, principal, arguments).await,
-            "changes" => {
-                // Checked on a view of its own, let go before the feed waits.
-                let view = open_view(&runtime, &tenant).await?;
-                access::gate_read(view.as_ref(), principal, &ReadAt::Domain).await?;
-                drop(view);
-                feed(&runtime, principal, arguments).await
-            }
+            "changes" => feed(&runtime, principal, arguments).await,
             "text_write" | "text_append" | "media_write" | "item_move" | "item_delete" => {
                 let write = write_of(tool, arguments)?;
                 commit_one(&runtime, principal, tool, write).await
@@ -274,11 +301,13 @@ impl EngramMcp {
         // state is the state at this view's watermark.
         let view = open_view(runtime, tenant).await?;
         let view = view.as_ref();
-        access::gate_read(view, principal, &read_at(tool, &arguments)?).await?;
+        // What the read may see, from the grants in force in this view.
+        let scope = read_scope(view, principal).await?;
         let source = Source {
             tenant,
             view,
             log: runtime.log.as_ref(),
+            scope: &scope,
         };
         match tool {
             "text_read" => {
@@ -294,7 +323,7 @@ impl EngramMcp {
                     .await,
                 )
             }
-            "search" => search(runtime, view, tenant, &parse(arguments)?).await,
+            "search" => search(runtime, &source, &parse(arguments)?).await,
             "media_stat" => {
                 let request: MediaStatRequest = parse(arguments)?;
                 answered(
@@ -322,12 +351,13 @@ impl EngramMcp {
                     .await,
                 )
             }
-            "item_list" => answered(listing(view, &parse(arguments)?).await),
+            "item_list" => answered(listing(&source, &parse(arguments)?).await),
             "item_history" => {
                 let request: ItemHistoryRequest = parse(arguments)?;
                 answered(
                     list_versions(
                         view,
+                        &scope,
                         &address(request.path, request.item_id, None)?,
                         request.cursor.as_ref(),
                         request.limit.map(std::num::NonZero::get),
@@ -442,6 +472,19 @@ impl EngramMcp {
                     Verb::Define | Verb::Erase | Verb::Share => None,
                 })
                 .collect(),
+            kind: Some(match principal.identity.kind {
+                Kind::Human => CallerInfoKind::Human,
+                Kind::Agent => CallerInfoKind::Agent,
+                Kind::Service => CallerInfoKind::Service,
+                Kind::Operator => CallerInfoKind::Operator,
+            }),
+            groups: principal.identity.actor.groups.iter().cloned().collect(),
+            on_behalf_of: principal
+                .identity
+                .on_behalf_of
+                .as_ref()
+                .map(|party| party.name.clone()),
+            reads: vec![reads_in(source).await?],
         };
         let tools: Vec<ToolSummary> = Self::tool_schemas()
             .iter()
@@ -482,50 +525,6 @@ fn kind_filter(kind: engram_contract::ItemListRequestKind) -> engram_data::ItemK
 
 /// The first sentence of a tool description: up to the first full stop that
 /// ends a sentence, or the whole text when there is none.
-/// What a read tool reads, for the check before it is served: the item an
-/// address names, the nodes of a type, or else the whole domain.
-fn read_at(tool: &str, arguments: &Value) -> Result<ReadAt, BoundaryError> {
-    #[derive(serde::Deserialize)]
-    struct Named {
-        path: Option<engram_contract::Path>,
-        item_id: Option<ItemId>,
-        version: Option<engram_contract::Version>,
-    }
-    match tool {
-        "text_read" | "media_stat" | "media_read" | "item_history" | "item_lineage"
-        | "item_locate" => {
-            let named: Named = serde_json::from_value(arguments.clone())
-                .map_err(|error| BoundaryError::InvalidRequest(error.to_string()))?;
-            let version = if tool == "item_history" {
-                None
-            } else {
-                named.version
-            };
-            Ok(ReadAt::Item(address(named.path, named.item_id, version)?))
-        }
-        "node_read" => {
-            if let Some(item_id) = arguments.get("item_id").and_then(Value::as_str) {
-                let item_id = ItemId::try_from(item_id.to_owned()).map_err(|_| {
-                    BoundaryError::InvalidRequest("`item_id` is not an item id".to_owned())
-                })?;
-                return Ok(ReadAt::Item(Address::Item {
-                    item_id,
-                    version: None,
-                }));
-            }
-            let type_name = arguments
-                .get("node")
-                .and_then(|node| node.get("type"))
-                .and_then(Value::as_str)
-                .unwrap_or_default();
-            Ok(ReadAt::Node {
-                type_name: type_name.to_owned(),
-            })
-        }
-        _ => Ok(ReadAt::Domain),
-    }
-}
-
 fn first_sentence(text: &str) -> &str {
     text.find(". ").map_or(text, |end| &text[..=end])
 }
@@ -548,7 +547,7 @@ async fn read_structure(
     match tool {
         "type_list" => {
             let request: TypeListRequest = parse(arguments)?;
-            answered(list_types(source.view, request.at_least.as_ref()).await)
+            answered(list_types(source.view, source.scope, request.at_least.as_ref()).await)
         }
         "node_read" => {
             let request: NodeReadRequest = parse(arguments)?;
@@ -567,6 +566,7 @@ async fn read_structure(
             answered(
                 list_nodes(
                     source.view,
+                    source.scope,
                     &request.type_,
                     request.key_prefix.as_ref().map(|prefix| prefix.as_str()),
                     request.cursor.as_ref().map(|cursor| cursor.as_str()),
@@ -585,7 +585,7 @@ async fn read_structure(
                 depth: request.depth.map(std::num::NonZero::get),
                 limit: request.limit.map(std::num::NonZero::get),
             };
-            answered(walk(source.view, asked, request.at_least.as_ref()).await)
+            answered(walk(source.view, source.scope, asked, request.at_least.as_ref()).await)
         }
         _ => Err(unknown_tool(tool)),
     }
@@ -739,10 +739,10 @@ fn write_of(tool: &str, arguments: Value) -> Result<Write, BoundaryError> {
 /// Run one search in the mode the request names; keyword is the default.
 async fn search(
     runtime: &TenantRuntime,
-    view: &dyn StateView,
-    tenant: &engram_contract::TenantId,
+    source: &Source<'_>,
     request: &SearchRequest,
 ) -> Result<Value, BoundaryError> {
+    let (view, scope, tenant) = (source.view, source.scope, source.tenant);
     let mode = request.mode.unwrap_or(SearchRequestMode::Keyword);
     if mode == SearchRequestMode::Literal && request.match_.is_some() {
         return Err(BoundaryError::InvalidRequest(
@@ -754,6 +754,7 @@ async fn search(
         SearchRequestMode::Literal => {
             search_literal(
                 view,
+                scope,
                 &LiteralQuery {
                     text: request.query.to_string(),
                     prefix: request.prefix.clone(),
@@ -774,6 +775,7 @@ async fn search(
             };
             search_keyword(
                 view,
+                scope,
                 projector,
                 tenant,
                 &KeywordRequest {
@@ -919,10 +921,12 @@ async fn feed(
     loop {
         let page = {
             let view = open_view(runtime, tenant).await?;
+            let scope = read_scope(view.as_ref(), principal).await?;
             let source = Source {
                 tenant,
                 view: view.as_ref(),
                 log: runtime.log.as_ref(),
+                scope: &scope,
             };
             changes(&source, asked).await
         };

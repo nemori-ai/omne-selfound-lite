@@ -12,6 +12,8 @@
 
 mod common;
 
+use common::mem::everything;
+
 use common::mem::{Rig, applied, path, wait};
 use engram_contract::{ErrorCode, Position, SearchResult};
 use engram_data::read::ReadError;
@@ -25,6 +27,7 @@ fn search_literal(
 ) -> Result<SearchResult, ReadError> {
     wait(engram_data::search::search_literal(
         state.view().as_ref(),
+        everything(),
         query,
         at_least,
     ))

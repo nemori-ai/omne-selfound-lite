@@ -22,13 +22,14 @@ use engram_access::{
 };
 use engram_contract::{ErrorCode, ItemId, Path, TenantId};
 use engram_kernel::{
-    AtomicOp, BOUNDARY_TYPE, BUILT_IN, Batch, FieldValue, GRANT_TYPE, ItemValue, SYSTEM_DOMAIN,
-    Schema, Target as EnvelopeTarget,
+    AtomicOp, BOUNDARY_TYPE, BUILT_IN, Batch, FieldValue, GRANT_TYPE, ItemValue, Ref,
+    SYSTEM_DOMAIN, Schema, Target as EnvelopeTarget,
 };
 use serde_json::{Value, json};
 use sha2::{Digest as _, Sha256};
 
 use crate::commit::{Answer, on_the_wire};
+use crate::keys::DEFAULT_DOMAIN;
 use crate::ports::{StateError, StateView};
 use crate::record::RecordedFieldValue;
 use crate::state;
@@ -251,6 +252,17 @@ fn value_texts(value: &ItemValue) -> Vec<(u64, String)> {
     }
 }
 
+/// The grant a system node's stored fields keep, when they keep one.
+pub fn grant_kept(fields: &[RecordedFieldValue]) -> Option<Grant> {
+    grant_of(&stored_texts(fields))
+}
+
+/// The inheritance boundary a system node's stored fields keep, when they
+/// keep one.
+pub fn boundary_kept(fields: &[RecordedFieldValue]) -> Option<Boundary> {
+    boundary_of(&stored_texts(fields))
+}
+
 /// Every current node of a system type whose key starts with `prefix`, as
 /// its stored text fields.
 async fn system_nodes(
@@ -352,6 +364,24 @@ pub async fn in_force_parts(
         .map(|(_, boundary)| boundary)
         .collect();
     Ok((grants, boundaries))
+}
+
+/// Whether `caller` may write a media item somewhere in `view`: every party
+/// it acts as has a grant of `write` that reaches some media path.
+///
+/// # Errors
+/// The view's grants cannot be read.
+pub async fn may_write_media(view: &dyn StateView, caller: &Caller) -> Result<bool, StateError> {
+    let grants = in_force(view, caller).await?;
+    Ok(engram_access::areas(
+        &caller.identity,
+        Verb::Write,
+        DEFAULT_DOMAIN,
+        "media",
+        &grants,
+    )
+    .iter()
+    .all(|party| !party.is_empty()))
 }
 
 /// One thing a batch needs, and whether the batch named it by identifier.
@@ -486,7 +516,9 @@ async fn wanted(
                 .map(|(wanted, above_boundaries)| Need {
                     wanted,
                     above_boundaries,
-                    by_identifier: named.contains(item_id).then(|| item_id.clone()),
+                    // Taking a grant or a boundary back names it; whoever may
+                    // not is refused as such, never told it is not there.
+                    by_identifier: None,
                 })
                 .collect());
         }
@@ -661,6 +693,164 @@ fn not_found(batch: &Batch, index: usize) -> Answer {
     }
 }
 
+/// Whether the caller may make a batch of these targets, judged before
+/// anything about what they hold is said: an item named by identifier that
+/// it may not read is not there; a target it may not write is refused as
+/// `no_grant`. The effects the kernel decides are judged again afterwards,
+/// by [`allowed`].
+pub(crate) async fn targets(
+    view: &dyn StateView,
+    domain: &str,
+    caller: &Caller,
+    batch: &Batch,
+) -> Result<(), Answer> {
+    if domain == SYSTEM_DOMAIN {
+        return Ok(());
+    }
+    let grants = in_force(view, caller)
+        .await
+        .map_err(|error| unreadable(&error))?;
+    let judge = |verb: Verb, at: Target| decide(&caller.identity, &act(verb, at), &grants);
+    let refuse = |missing: &Missing| Answer::NoGrant {
+        message: no_grant(&caller.identity, missing),
+    };
+    let schema = state::schema(view)
+        .await
+        .map_err(|error| unreadable(&error))?;
+    for (index, envelope) in batch.envelopes.iter().enumerate() {
+        let wanted = match &envelope.target {
+            EnvelopeTarget::Item { item_id } => {
+                match current_address(view, &schema, domain, item_id).await? {
+                    Found::Nothing => continue,
+                    Found::Hidden => return Err(not_found(batch, index)),
+                    Found::At(at) => {
+                        if judge(Verb::Read, at.clone()) != Decision::Allowed {
+                            return Err(not_found(batch, index));
+                        }
+                        vec![(Verb::Write, at)]
+                    }
+                }
+            }
+            EnvelopeTarget::Path { path, .. } => {
+                let text = judge(Verb::Write, address(domain, "text", Some(path)));
+                let media = judge(Verb::Write, address(domain, "media", Some(path)));
+                match (text, media) {
+                    (Decision::Refused(missing), Decision::Refused(_)) => {
+                        return Err(refuse(&missing));
+                    }
+                    _ => Vec::new(),
+                }
+            }
+            EnvelopeTarget::Type { .. } => vec![(
+                Verb::Define,
+                Target::Scope(Scope::Domain(domain.to_owned())),
+            )],
+            EnvelopeTarget::Key { node_type, .. } => {
+                vec![(Verb::Write, address(domain, node_type, None))]
+            }
+            EnvelopeTarget::Ends {
+                edge_type,
+                from,
+                to,
+                ..
+            } => {
+                // An end the caller may not read is not there; one named by
+                // type and key is refused unless that type is read.
+                for end in [from, to] {
+                    match end {
+                        Ref::Item(item_id) => {
+                            match current_address(view, &schema, domain, item_id).await? {
+                                Found::Nothing => {}
+                                Found::Hidden => return Err(not_found(batch, index)),
+                                Found::At(at) => {
+                                    if judge(Verb::Read, at) != Decision::Allowed {
+                                        return Err(not_found(batch, index));
+                                    }
+                                }
+                            }
+                        }
+                        Ref::Key { node_type, .. } => {
+                            if let Decision::Refused(missing) =
+                                judge(Verb::Read, address(domain, node_type, None))
+                            {
+                                return Err(refuse(&missing));
+                            }
+                        }
+                    }
+                }
+                vec![(Verb::Write, address(domain, edge_type, None))]
+            }
+        };
+        for (verb, at) in wanted {
+            if let Decision::Refused(missing) = judge(verb, at) {
+                return Err(refuse(&missing));
+            }
+        }
+    }
+    Ok(())
+}
+
+/// What an identifier names, for a write by identifier.
+enum Found {
+    Nothing,
+    /// A node of a type the domain does not declare: a grant or a
+    /// boundary, which no general write reaches and none is told of.
+    Hidden,
+    /// An item at the address the decision reads: a text or media item at
+    /// its path, a node or an edge by its type.
+    At(Target),
+}
+
+async fn current_address(
+    view: &dyn StateView,
+    schema: &Schema,
+    domain: &str,
+    item_id: &ItemId,
+) -> Result<Found, Answer> {
+    if let Some(entry) = state::item(view, item_id)
+        .await
+        .map_err(|error| unreadable(&error))?
+    {
+        return Ok(Found::At(address(
+            domain,
+            kind_name(entry.kind),
+            Some(&entry.path),
+        )));
+    }
+    let Some(entry) = structure::entry(view, item_id)
+        .await
+        .map_err(|error| unreadable(&error))?
+    else {
+        return Ok(Found::Nothing);
+    };
+    Ok(
+        type_name(schema, entry.type_number).map_or(Found::Hidden, |name| {
+            Found::At(address(domain, &name, None))
+        }),
+    )
+}
+
+/// The first envelope of a general batch that names a grant or a boundary
+/// by identifier.
+async fn names_a_hidden_node(
+    view: &dyn StateView,
+    schema: &Schema,
+    domain: &str,
+    batch: &Batch,
+) -> Result<Option<usize>, Answer> {
+    for (index, envelope) in batch.envelopes.iter().enumerate() {
+        if let EnvelopeTarget::Item { item_id } = &envelope.target
+            && matches!(
+                current_address(view, schema, domain, item_id).await?,
+                Found::Hidden
+            )
+        {
+            return Ok(Some(index));
+        }
+    }
+    Ok(None)
+}
+
 /// Whether a batch that came to `effects`, and settled `settled` without an
 /// effect, is `caller`'s to make in `domain`, judged in `view`.
 pub(crate) async fn allowed(
@@ -678,6 +868,11 @@ pub(crate) async fn allowed(
             .await
             .map_err(|error| unreadable(&error))?
     };
+    if domain != SYSTEM_DOMAIN
+        && let Some(index) = names_a_hidden_node(view, &schema, domain, batch).await?
+    {
+        return Err(not_found(batch, index));
+    }
     let named = by_identifier(batch);
     let mut needs = Vec::new();
     for effect in effects {

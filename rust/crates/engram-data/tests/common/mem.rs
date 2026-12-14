@@ -816,6 +816,7 @@ impl Reader {
             tenant: &self.tenant,
             view: self.view.as_ref(),
             log: self.log.as_ref(),
+            scope: everything(),
         }
     }
 }
@@ -1245,4 +1246,12 @@ fn owner() -> engram_data::authorize::Caller {
     engram_data::authorize::Caller::owner(
         engram_contract::TenantId::try_from("owner").expect("a tenant id"),
     )
+}
+
+/// What the tenant's owner reads: every item, through the deployment's
+/// grants alone.
+pub(crate) fn everything() -> &'static engram_data::scope::ReadScope {
+    static EVERYTHING: std::sync::LazyLock<engram_data::scope::ReadScope> =
+        std::sync::LazyLock::new(|| engram_data::scope::ReadScope::initial(&owner()));
+    &EVERYTHING
 }

@@ -318,6 +318,7 @@ async fn serve(startup: &Startup, tokens: &Tokens, settings: &Settings) -> Resul
         content_router(ContentState {
             tokens: tokens.clone(),
             content: Arc::clone(content),
+            states: Arc::clone(&assembled.states),
             max_bytes: settings.media_put_bytes,
         })
     });

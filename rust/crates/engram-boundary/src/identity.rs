@@ -28,7 +28,7 @@ use engram_contract::TenantId;
 use serde::{Deserialize, Serialize};
 
 /// One identity as the file names it.
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct IdentityEntry {
     pub name: String,
@@ -42,6 +42,19 @@ pub struct IdentityEntry {
     pub on_behalf_of: Option<Represented>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub grants: Vec<GrantEntry>,
+}
+
+// An entry holds a secret, so neither of its renderings shows it.
+impl std::fmt::Debug for IdentityEntry {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("IdentityEntry")
+            .field("name", &self.name)
+            .field("tenant", &self.tenant)
+            .field("principal", &self.principal)
+            .field("kind", &self.kind)
+            .field("secret", &"<withheld>")
+            .finish_non_exhaustive()
+    }
 }
 
 // An entry holds a secret, so its rendering leaves it out.
@@ -262,6 +275,7 @@ impl IdentityTable {
             TenantId::try_from(entry.tenant.as_str()).map_err(|error| {
                 format!("identities: {:?} has a bad tenant: {error}", entry.name)
             })?;
+            well_formed(entry)?;
             if !secrets.insert(entry.secret.as_str()) {
                 return Err(format!(
                     "identities: {:?} reuses another identity's secret",
@@ -366,6 +380,7 @@ impl IdentityTable {
     /// # Errors
     /// Another identity has the name.
     pub fn with(&self, entry: IdentityEntry) -> Result<Self, String> {
+        well_formed(&entry)?;
         if self
             .entries
             .iter()
@@ -402,6 +417,35 @@ impl IdentityTable {
         }
         Ok(Self { entries })
     }
+}
+
+/// Refuse an entry whose principal, groups or grants name nothing: an
+/// empty name is no party, and an empty domain, prefix or type is no scope.
+fn well_formed(entry: &IdentityEntry) -> Result<(), String> {
+    let empty = |what: &str| Err(format!("identities: {:?} has an empty {what}", entry.name));
+    if entry.principal.is_empty() {
+        return empty("principal");
+    }
+    if entry.groups.iter().any(String::is_empty) {
+        return empty("group name");
+    }
+    if let Some(represented) = &entry.on_behalf_of
+        && (represented.principal.is_empty() || represented.groups.iter().any(String::is_empty))
+    {
+        return empty("name in on_behalf_of");
+    }
+    for grant in &entry.grants {
+        let parts: &[&str] = match &grant.scope {
+            ScopeEntry::Tenant(_) => &[],
+            ScopeEntry::Domain(scope) => &[&scope.domain],
+            ScopeEntry::Prefix(scope) => &[&scope.domain, &scope.prefix],
+            ScopeEntry::Type(scope) => &[&scope.domain, &scope.r#type],
+        };
+        if parts.iter().any(|part| part.is_empty()) {
+            return empty("domain, prefix or type in a grant");
+        }
+    }
+    Ok(())
 }
 
 /// An earlier entry as a current one: a human with no groups, its verbs on

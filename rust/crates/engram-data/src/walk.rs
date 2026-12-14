@@ -24,6 +24,7 @@ use crate::keys::Way;
 use crate::offset;
 use crate::ports::StateView;
 use crate::read::{DEFAULT_LIMIT, MAX_LIMIT, ReadError, not_reached};
+use crate::scope::ReadScope;
 use crate::state::{self, ItemKind};
 use crate::structure::{self, StructKind};
 
@@ -153,6 +154,7 @@ async fn reached(
 /// gathered so far.
 struct Walker<'a> {
     view: &'a dyn StateView,
+    scope: &'a ReadScope,
     schema: &'a Schema,
     /// The most edges the walk returns.
     limit: usize,
@@ -196,20 +198,27 @@ impl Walker<'_> {
         )
         .await?;
         for adjacent in page {
-            if self.followed.contains(&adjacent.edge) {
+            if !self.followed.insert(adjacent.edge.clone()) {
+                continue;
+            }
+            // An edge or an item the caller does not see is not shown, and
+            // the walk does not go on through it.
+            let edge_type = type_name_of(self.schema, adjacent.type_number)?;
+            if !self.scope.sees_type(&edge_type)
+                || !self.scope.sees(self.view, &adjacent.peer).await?
+            {
                 continue;
             }
             if self.edges.len() >= self.limit {
                 return Ok(false);
             }
-            self.followed.insert(adjacent.edge.clone());
             let (from, to) = match side.way {
                 Way::Out => (item.clone(), adjacent.peer.clone()),
                 Way::In => (adjacent.peer.clone(), item.clone()),
             };
             self.edges.push(WalkedEdge {
                 item_id: adjacent.edge,
-                type_: type_name_of(self.schema, adjacent.type_number)?,
+                type_: edge_type,
                 from,
                 to,
                 depth,
@@ -232,6 +241,7 @@ impl Walker<'_> {
 /// that one is complete.
 pub async fn walk(
     view: &dyn StateView,
+    scope: &ReadScope,
     asked: Walk<'_>,
     at_least: Option<&Position>,
 ) -> Result<GraphWalkResult, ReadError> {
@@ -263,14 +273,22 @@ pub async fn walk(
             })
         })
         .collect();
-    let Some(start) = start_of(view, &schema, asked.from).await? else {
-        return Ok(GraphWalkResult::NotFound {
-            from: asked.from.clone(),
-        });
+    if let NodeRef::KeyRef(by_key) = asked.from {
+        scope.admit_type(&by_key.type_)?;
+    }
+    let start = match start_of(view, &schema, asked.from).await? {
+        // A start the caller does not see is not there.
+        Some(start) if scope.sees(view, &start).await? => start,
+        Some(_) | None => {
+            return Ok(GraphWalkResult::NotFound {
+                from: asked.from.clone(),
+            });
+        }
     };
 
     let mut walker = Walker {
         view,
+        scope,
         schema: &schema,
         limit,
         edges: Vec::new(),

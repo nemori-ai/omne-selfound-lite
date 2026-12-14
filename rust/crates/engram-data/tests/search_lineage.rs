@@ -15,6 +15,8 @@
 
 mod common;
 
+use common::mem::everything;
+
 use common::mem::{Rig, applied, version, wait};
 use engram_conformance::writes::{CitationClaim, DerivationClaim};
 use engram_contract::{CitationState, Origin, SearchHit, SearchResult};
@@ -24,6 +26,7 @@ use engram_kernel::{ByteSpan, RangeUnit, SourceRange};
 fn literal(rig: &Rig, text: &str, origin: Option<Origin>) -> (Vec<SearchHit>, u64) {
     let result = wait(search_literal(
         rig.view().as_ref(),
+        everything(),
         &LiteralQuery {
             text: text.to_owned(),
             prefix: None,

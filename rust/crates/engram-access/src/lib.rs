@@ -326,12 +326,17 @@ pub enum Reach {
 }
 
 impl Reach {
-    fn of(grants: &GrantSet, party: &Party, verb: Verb, domain: &str) -> Self {
+    fn of(grants: &GrantSet, party: &Party, verb: Verb, domain: &str, path_types: &[&str]) -> Self {
         let mut prefixes = BTreeSet::new();
         for scope in grants.held(party, verb) {
             match scope {
                 Scope::Tenant => return Self::All,
-                Scope::Domain(other) | Scope::Type { domain: other, .. } if other == domain => {
+                Scope::Domain(other) if other == domain => return Self::All,
+                // A type reaches paths only when its items have them.
+                Scope::Type {
+                    domain: other,
+                    name,
+                } if other == domain && path_types.contains(&name.as_str()) => {
                     return Self::All;
                 }
                 Scope::Prefix {
@@ -387,12 +392,103 @@ fn outermost(prefixes: BTreeSet<String>) -> Vec<String> {
     kept
 }
 
+/// A part of one domain's paths: those that start with `prefix` and with
+/// none of `except`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Area {
+    pub prefix: String,
+    pub except: Vec<String>,
+}
+
+impl Area {
+    fn holds(&self, path: &str) -> bool {
+        path.starts_with(self.prefix.as_str())
+            && !self.except.iter().any(|cut| path.starts_with(cut.as_str()))
+    }
+}
+
+/// The areas one party's grants of `verb` reach among the paths of
+/// `domain` that hold items of type `type_name`: each grant's reach, less
+/// the boundaries that stop it.
+fn party_areas(
+    grants: &GrantSet,
+    party: &Party,
+    verb: Verb,
+    domain: &str,
+    type_name: &str,
+) -> Vec<Area> {
+    let boundaries: Vec<&str> = grants
+        .boundaries
+        .iter()
+        .filter(|boundary| boundary.domain == domain)
+        .map(|boundary| boundary.prefix.as_str())
+        .collect();
+    grants
+        .held(party, verb)
+        .filter_map(|scope| match scope {
+            Scope::Tenant => Some(String::new()),
+            Scope::Domain(other) if other == domain => Some(String::new()),
+            Scope::Type {
+                domain: other,
+                name,
+            } if other == domain && name == type_name => Some(String::new()),
+            Scope::Prefix {
+                domain: other,
+                prefix,
+            } if other == domain => Some(prefix.clone()),
+            Scope::Domain(_) | Scope::Type { .. } | Scope::Prefix { .. } => None,
+        })
+        .map(|prefix| Area {
+            // A boundary stops a grant made above it: one that lies under
+            // the grant's prefix without the prefix lying under it.
+            except: boundaries
+                .iter()
+                .filter(|cut| cut.starts_with(prefix.as_str()) && !prefix.starts_with(**cut))
+                .map(|cut| (*cut).to_owned())
+                .collect(),
+            prefix,
+        })
+        .collect()
+}
+
+/// Where `identity` may have `verb` on the items of type `type_name` that
+/// have paths in `domain`: for each party that must be allowed (the actor,
+/// and the party it acts for), the areas its grants reach. A path is
+/// reached when every party reaches it through one of its areas; that is
+/// what [`decide`] answers for the item at that path.
+pub fn areas(
+    identity: &Identity,
+    verb: Verb,
+    domain: &str,
+    type_name: &str,
+    grants: &GrantSet,
+) -> Vec<Vec<Area>> {
+    std::iter::once(&identity.actor)
+        .chain(identity.on_behalf_of.as_ref())
+        .map(|party| party_areas(grants, party, verb, domain, type_name))
+        .collect()
+}
+
+/// Whether `path` lies in what [`areas`] gave: in an area of every party.
+pub fn within_areas(areas: &[Vec<Area>], path: &str) -> bool {
+    areas
+        .iter()
+        .all(|party| party.iter().any(|area| area.holds(path)))
+}
+
 /// Where `identity` can reach with `verb` among the paths of `domain`,
-/// for the actor and the represented party together.
-pub fn reach(identity: &Identity, verb: Verb, domain: &str, grants: &GrantSet) -> Reach {
-    let actor = Reach::of(grants, &identity.actor, verb, domain);
+/// for the actor and the represented party together. `path_types` are the
+/// types whose items have paths: a grant of another type reaches no path.
+pub fn reach(
+    identity: &Identity,
+    verb: Verb,
+    domain: &str,
+    path_types: &[&str],
+    grants: &GrantSet,
+) -> Reach {
+    let actor = Reach::of(grants, &identity.actor, verb, domain, path_types);
     match &identity.on_behalf_of {
-        Some(represented) => actor.and(&Reach::of(grants, represented, verb, domain)),
+        Some(represented) => actor.and(&Reach::of(grants, represented, verb, domain, path_types)),
         None => actor,
     }
 }

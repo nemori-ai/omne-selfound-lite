@@ -30,8 +30,7 @@ use engram_contract::{
 };
 use engram_data::ports::{Begun, ContentError, Upload, UploadId};
 
-use crate::Verb;
-use crate::content::{ContentState, declared_length, error_response, grant};
+use crate::content::{ContentState, authenticated, declared_length, error_response, may_upload};
 
 /// The largest body a request to begin an upload may carry: a digest and a
 /// size.
@@ -112,10 +111,13 @@ fn unauthorized(error: &crate::BoundaryError) -> Response {
 }
 
 async fn begin(State(state): State<ContentState>, headers: HeaderMap, body: Body) -> Response {
-    let principal = match grant(&state.tokens, &headers, Verb::Write) {
+    let principal = match authenticated(&state.tokens, &headers) {
         Ok(principal) => principal,
         Err(error) => return unauthorized(&error),
     };
+    if let Err(refused) = may_upload(&state, &principal).await {
+        return refused;
+    }
     let invalid =
         |detail: String| error_response(StatusCode::BAD_REQUEST, ErrorCode::InvalidRequest, detail);
     let Ok(body) = axum::body::to_bytes(body, BEGIN_BODY_BYTES).await else {
@@ -169,10 +171,13 @@ async fn put_part(
     headers: HeaderMap,
     body: Body,
 ) -> Response {
-    let principal = match grant(&state.tokens, &headers, Verb::Write) {
+    let principal = match authenticated(&state.tokens, &headers) {
         Ok(principal) => principal,
         Err(error) => return unauthorized(&error),
     };
+    if let Err(refused) = may_upload(&state, &principal).await {
+        return refused;
+    }
     let Ok(part) = part.parse::<u64>() else {
         return error_response(
             StatusCode::BAD_REQUEST,
@@ -215,10 +220,13 @@ async fn complete(
     Path(upload): Path<String>,
     headers: HeaderMap,
 ) -> Response {
-    let principal = match grant(&state.tokens, &headers, Verb::Write) {
+    let principal = match authenticated(&state.tokens, &headers) {
         Ok(principal) => principal,
         Err(error) => return unauthorized(&error),
     };
+    if let Err(refused) = may_upload(&state, &principal).await {
+        return refused;
+    }
     let id = UploadId::new(upload);
     match state.content.complete_upload(&principal.tenant, &id).await {
         Ok(()) => StatusCode::NO_CONTENT.into_response(),
@@ -231,10 +239,13 @@ async fn abort(
     Path(upload): Path<String>,
     headers: HeaderMap,
 ) -> Response {
-    let principal = match grant(&state.tokens, &headers, Verb::Write) {
+    let principal = match authenticated(&state.tokens, &headers) {
         Ok(principal) => principal,
         Err(error) => return unauthorized(&error),
     };
+    if let Err(refused) = may_upload(&state, &principal).await {
+        return refused;
+    }
     let id = UploadId::new(upload);
     match state.content.abort_upload(&principal.tenant, &id).await {
         Ok(()) => StatusCode::NO_CONTENT.into_response(),

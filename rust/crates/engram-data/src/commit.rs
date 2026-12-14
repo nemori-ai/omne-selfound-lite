@@ -207,6 +207,12 @@ impl Deciding<'_> {
             caller,
         } = asked;
         let (operation, batch) = (operation.clone(), *batch);
+        // What the batch names is judged before anything is said about it:
+        // an earlier answer under its operation id, the bytes it registers,
+        // the kernel's refusal. The effects are judged again once known.
+        if let Err(refusal) = authorize::targets(state, &self.model.domain, caller, batch).await {
+            return Settled::Decided(refusal);
+        }
         let request = match self
             .before_the_kernel(operation.as_ref(), batch, pending)
             .await

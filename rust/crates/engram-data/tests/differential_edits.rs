@@ -22,6 +22,8 @@
 
 mod common;
 
+use common::mem::everything;
+
 use common::compositions::{Composition, log_of, said};
 use common::mem::{Driver, MemStates, StateFault, item_id, tenant, version, wait};
 use common::{Lcg, STEPS};
@@ -58,6 +60,7 @@ fn body_at(composition: &Composition, item: &ItemId, at: u64) -> Option<String> 
         tenant: &tenant,
         view: view.as_ref(),
         log: composition.log.as_ref(),
+        scope: everything(),
     };
     let address = Address::Item {
         item_id: item.clone(),
@@ -175,6 +178,7 @@ fn edit_answers(
         tenant: &tenant,
         view,
         log: composition.log.as_ref(),
+        scope: everything(),
     };
     let mut answers = vec![("watermark".to_owned(), json!(view.watermark().0))];
     let mut answer = |label: String, value: Value| answers.push((label, value));
@@ -192,6 +196,7 @@ fn edit_answers(
         "versions".to_owned(),
         said(wait(list_versions(
             view,
+            everything(),
             &by_id(item, None),
             None,
             Some(200),

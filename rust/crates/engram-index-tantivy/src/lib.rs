@@ -20,11 +20,12 @@ use async_trait::async_trait;
 use engram_contract::{ItemId, Origin, Position, TenantId, Version};
 use engram_data::composition::{BackendDeclaration, Capability, Cost, Role};
 use engram_data::offset;
+use engram_data::ports::Seen;
 use engram_data::{
     Candidate, CandidatePage, IndexError, IndexMark, IndexOp, KeywordIndex, KeywordQuery,
 };
 use tantivy::collector::{Count, TopDocs};
-use tantivy::query::{BooleanQuery, Occur, Query, RegexQuery, TermQuery};
+use tantivy::query::{BooleanQuery, ConstScoreQuery, Occur, Query, RegexQuery, TermQuery};
 use tantivy::schema::{
     FAST, IndexRecordOption, STORED, STRING, Schema, TextFieldIndexing, TextOptions, Value,
 };
@@ -471,15 +472,17 @@ impl Indexes {
                 })
                 .collect();
             if let Some(prefix) = &query.prefix {
-                let pattern = format!("{}.*", regex_escape(prefix));
-                clauses.push((
-                    Occur::Must,
-                    Box::new(
-                        RegexQuery::from_pattern(&pattern, path)
-                            .map_err(|error| IndexError::Io(error.to_string()))?,
-                    ),
-                ));
+                clauses.push((Occur::Must, under(prefix, path)?));
             }
+            // Where the reader sees is part of the same query, so the count
+            // is of what it sees.
+            let Some(filters) = seen_by(&query.seen, path)? else {
+                return Ok(CandidatePage {
+                    candidates: Vec::new(),
+                    total: 0,
+                });
+            };
+            clauses.extend(filters);
             // The origin is a clause of the same query, so the count is of
             // the filtered matches.
             if let Some(wanted) = query.origin {
@@ -549,6 +552,45 @@ fn origin_term(origin: Origin) -> &'static str {
         Origin::Original => "original",
         Origin::Derived => "derived",
     }
+}
+
+/// One clause of a boolean query.
+type Clause = (Occur, Box<dyn Query>);
+
+/// The clauses that keep a search to where its reader sees: for each party,
+/// a path in one of its areas, each a prefix less the prefixes cut out of
+/// it. They filter and add nothing to a passage's score. `None` when a party
+/// sees nothing at all.
+fn seen_by(seen: &Seen, path: tantivy::schema::Field) -> Result<Option<Vec<Clause>>, IndexError> {
+    let Seen::Parties(parties) = seen else {
+        return Ok(Some(Vec::new()));
+    };
+    let mut clauses: Vec<Clause> = Vec::with_capacity(parties.len());
+    for party in parties {
+        if party.is_empty() {
+            return Ok(None);
+        }
+        let mut areas: Vec<Clause> = Vec::with_capacity(party.len());
+        for area in party {
+            let mut parts = vec![(Occur::Must, under(&area.prefix, path)?)];
+            for cut in &area.except {
+                parts.push((Occur::MustNot, under(cut, path)?));
+            }
+            areas.push((Occur::Should, Box::new(BooleanQuery::new(parts))));
+        }
+        let filter = ConstScoreQuery::new(Box::new(BooleanQuery::new(areas)), 0.0);
+        clauses.push((Occur::Must, Box::new(filter)));
+    }
+    Ok(Some(clauses))
+}
+
+/// The paths that start with `prefix`.
+fn under(prefix: &str, path: tantivy::schema::Field) -> Result<Box<dyn Query>, IndexError> {
+    let pattern = format!("{}.*", regex_escape(prefix));
+    Ok(Box::new(
+        RegexQuery::from_pattern(&pattern, path)
+            .map_err(|error| IndexError::Io(error.to_string()))?,
+    ))
 }
 
 fn regex_escape(literal: &str) -> String {

@@ -23,8 +23,8 @@ pub const TOOLS_NOTE: &str = "Every tool listed here is served now. If your host
 demand and one of them is not loaded in your session, look it up by its bare name with your tool \
 search; that search reaches every tool listed here.";
 
-/// The thirteen access paths, in the contract's order.
-const ACCESS_PATHS: [AccessPathName; 15] = [
+/// The access paths, in the contract's order.
+const ACCESS_PATHS: [AccessPathName; 16] = [
     AccessPathName::ByPath,
     AccessPathName::ByVersion,
     AccessPathName::History,
@@ -40,6 +40,7 @@ const ACCESS_PATHS: [AccessPathName; 15] = [
     AccessPathName::Types,
     AccessPathName::Changes,
     AccessPathName::RangeLocation,
+    AccessPathName::Grants,
 ];
 
 /// What the running service assembled, as the face knows it.
@@ -126,9 +127,8 @@ async fn access_path(
         | AccessPathName::ByType
         | AccessPathName::Adjacency
         | AccessPathName::Types
-        | AccessPathName::RangeLocation => {
-            served_by(&plan.state, answered(name, AccessPathStatus::Ready))
-        }
+        | AccessPathName::RangeLocation
+        | AccessPathName::Grants => served_by(&plan.state, answered(name, AccessPathStatus::Ready)),
         // The value of a past version is in the log, and so is the order
         // things changed in.
         AccessPathName::ByVersion | AccessPathName::Changes => {

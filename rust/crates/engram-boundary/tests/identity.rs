@@ -118,6 +118,15 @@ fn a_bad_entry_refuses_the_whole_file_by_name() {
                             "grants": [{"scope": {"domain": "d", "prefx": "a/"}, "verb": "read"}]}]}"#
     )
     .contains("identities"));
+    assert!(refused(
+        r#"{"identities": [{"name": "a", "secret": "x", "tenant": "t", "principal": "", "kind": "human"}]}"#
+    )
+    .contains("empty principal"));
+    assert!(refused(
+        r#"{"identities": [{"name": "a", "secret": "x", "tenant": "t", "principal": "p", "kind": "human",
+                            "grants": [{"scope": {"domain": "d", "prefix": ""}, "verb": "read"}]}]}"#
+    )
+    .contains("empty domain, prefix or type"));
     assert!(refused(r#"{"identities": [{"name": "a", "secret": "x", "tenant": "t", "principal": "p", "kind": "human", "role": "x"}]}"#)
         .contains("unknown field"));
 }
@@ -186,6 +195,10 @@ fn the_renderings_leave_every_secret_out() {
         ]
     );
     assert_eq!(format!("{table:?}"), "IdentityTable { identities: 2 }");
+    for entry in table.entries() {
+        let shown = format!("{entry:?}");
+        assert!(!shown.contains(&entry.secret), "{shown}");
+    }
     let tokens = Tokens::from_json(CURRENT).unwrap();
     assert_eq!(tokens.table().entries().len(), 2);
 }

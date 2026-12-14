@@ -3,13 +3,14 @@
 //! A credential maps to an identity and the grants the deployment gives it
 //! (see [`identity`]). The tenant and the party an identity acts for never
 //! come from a request; the principal the rest of the system sees is derived
-//! from the credential alone. The file is read again when it changes, at
-//! most once a second, so issuing and revoking an identity needs no restart;
-//! a file that no longer parses leaves the last good one in force.
+//! from the credential alone. The file is read again at most once a second
+//! and taken when its text changed, so issuing and revoking an identity
+//! needs no restart; a file that no longer parses leaves the last good one in
+//! force, and is taken as soon as it parses again.
 
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex, PoisonError, RwLock};
-use std::time::{Duration, Instant, SystemTime};
+use std::time::{Duration, Instant};
 
 pub use engram_access::Verb;
 use engram_access::{Decision, GrantSet, Identity, Scope, Target, Wanted, decide};
@@ -76,13 +77,15 @@ impl BoundaryError {
     }
 }
 
-/// How often a changed file is looked at again.
+/// How often the file is looked at again.
 const RECHECK: Duration = Duration::from_secs(1);
 
-/// Where the table came from, so it can be read again.
+/// Where the table came from, so it can be read again: the file and the
+/// text last read from it. Its text is compared rather than its time, which
+/// a coarse clock or two writes in one tick would leave unchanged.
 struct FileSource {
     path: PathBuf,
-    modified: Option<SystemTime>,
+    text: String,
     checked: Instant,
 }
 
@@ -122,12 +125,9 @@ impl Tokens {
     /// The file's text does not parse.
     pub fn from_file(path: PathBuf, text: &str) -> Result<Self, String> {
         let mut tokens = Self::from_json(text)?;
-        let modified = std::fs::metadata(&path)
-            .and_then(|meta| meta.modified())
-            .ok();
         tokens.file = Some(Arc::new(Mutex::new(FileSource {
             path,
-            modified,
+            text: text.to_owned(),
             checked: Instant::now(),
         })));
         Ok(tokens)
@@ -137,9 +137,10 @@ impl Tokens {
         Arc::clone(&self.table.read().unwrap_or_else(PoisonError::into_inner))
     }
 
-    /// Read the file again if it changed since it was last read, at most
-    /// once per [`RECHECK`]. A file that does not parse is reported on
-    /// standard error, by path and reason, and the table in force stays.
+    /// Read the file again, at most once per [`RECHECK`], and take it when
+    /// its text changed. A text that does not parse is reported on standard
+    /// error once, by path and reason, and the table in force stays; the
+    /// file is taken as soon as its text parses again.
     fn refresh(&self) {
         let Some(file) = &self.file else { return };
         let mut source = file.lock().unwrap_or_else(PoisonError::into_inner);
@@ -147,17 +148,20 @@ impl Tokens {
             return;
         }
         source.checked = Instant::now();
-        let modified = std::fs::metadata(&source.path)
-            .and_then(|meta| meta.modified())
-            .ok();
-        if modified == source.modified {
+        let text = match std::fs::read_to_string(&source.path) {
+            Ok(text) => text,
+            Err(error) => {
+                eprintln!(
+                    "engramd: {} could not be read, the identities in force stay: {error}",
+                    source.path.display()
+                );
+                return;
+            }
+        };
+        if text == source.text {
             return;
         }
-        source.modified = modified;
-        let read = std::fs::read_to_string(&source.path)
-            .map_err(|error| error.to_string())
-            .and_then(|text| IdentityTable::from_json(&text));
-        match read {
+        match IdentityTable::from_json(&text) {
             Ok(table) => {
                 *self.table.write().unwrap_or_else(PoisonError::into_inner) = Arc::new(table);
             }
@@ -166,6 +170,7 @@ impl Tokens {
                 source.path.display()
             ),
         }
+        source.text = text;
     }
 
     /// Every tenant some identity belongs to.

@@ -15,14 +15,19 @@ use axum::http::{HeaderMap, StatusCode, header};
 use axum::response::{IntoResponse, Response};
 use axum::routing::put;
 use engram_contract::{Digest, Error, ErrorCode};
-use engram_data::ports::{ContentError, ContentStore};
+use engram_data::authorize::{Caller, may_write_media};
+use engram_data::ports::{ContentError, ContentStore, StateStore};
+use engram_data::scope::ReadScope;
 
-use crate::{BoundaryError, Tokens, Verb, authorize};
+use crate::{BoundaryError, Principal, Tokens};
 
 #[derive(Clone)]
 pub struct ContentState {
     pub tokens: Tokens,
     pub content: Arc<dyn ContentStore>,
+    /// The tenants' current state, where the grants and the media items are
+    /// that decide who may fetch and upload bytes.
+    pub states: Arc<dyn StateStore>,
     /// The largest body one whole `PUT` may carry, and the largest range
     /// one `GET` answers with.
     pub max_bytes: u64,
@@ -59,14 +64,72 @@ pub(crate) fn error_response(
     (status, axum::Json(payload)).into_response()
 }
 
-pub(crate) fn grant(
+/// Who a request comes from, when it carries a credential in force.
+pub(crate) fn authenticated(
     tokens: &Tokens,
     headers: &HeaderMap,
-    verb: Verb,
-) -> Result<crate::Principal, BoundaryError> {
-    let principal = tokens.authenticate(headers)?;
-    authorize(&principal, verb)?;
-    Ok(principal)
+) -> Result<Principal, BoundaryError> {
+    tokens.authenticate(headers)
+}
+
+fn caller(principal: &Principal) -> Caller {
+    Caller {
+        identity: principal.identity.clone(),
+        initial: principal.initial.clone(),
+    }
+}
+
+fn unreadable(error: &impl std::fmt::Debug) -> Response {
+    error_response(
+        StatusCode::SERVICE_UNAVAILABLE,
+        ErrorCode::Maintenance,
+        format!("the current state cannot be read: {error:?}"),
+    )
+}
+
+/// Refuse an upload by someone who may write no media item anywhere: the
+/// bytes are of use only to a `media_write`, which the writer judges at
+/// its path.
+pub(crate) async fn may_upload(
+    state: &ContentState,
+    principal: &Principal,
+) -> Result<(), Response> {
+    let view = state
+        .states
+        .view(&principal.tenant)
+        .await
+        .map_err(|error| unreadable(&error))?;
+    match may_write_media(view.as_ref(), &caller(principal)).await {
+        Ok(true) => Ok(()),
+        Ok(false) => Err(error_response(
+            StatusCode::UNAUTHORIZED,
+            ErrorCode::NoGrant,
+            "the caller may write no media item, so it uploads no bytes",
+        )),
+        Err(error) => Err(unreadable(&error)),
+    }
+}
+
+/// Whether the caller may fetch the bytes of `digest`: it reads a current
+/// media item that has them, or it reads every path of the domain. Bytes
+/// it may not fetch are answered as bytes that are not stored.
+async fn may_fetch(
+    state: &ContentState,
+    principal: &Principal,
+    digest: &Digest,
+) -> Result<bool, Response> {
+    let view = state
+        .states
+        .view(&principal.tenant)
+        .await
+        .map_err(|error| unreadable(&error))?;
+    let scope = ReadScope::of(view.as_ref(), &caller(principal))
+        .await
+        .map_err(|error| unreadable(&error))?;
+    scope
+        .sees_media(view.as_ref(), digest.as_str())
+        .await
+        .map_err(|error| unreadable(&error))
 }
 
 async fn put_content(
@@ -75,7 +138,7 @@ async fn put_content(
     headers: HeaderMap,
     body: Body,
 ) -> Response {
-    let principal = match grant(&state.tokens, &headers, Verb::Write) {
+    let principal = match authenticated(&state.tokens, &headers) {
         Ok(principal) => principal,
         Err(error) => {
             return error_response(
@@ -85,6 +148,9 @@ async fn put_content(
             );
         }
     };
+    if let Err(refused) = may_upload(&state, &principal).await {
+        return refused;
+    }
     let digest = match Digest::try_from(digest) {
         Ok(digest) => digest,
         Err(error) => {
@@ -158,53 +224,71 @@ pub(crate) fn declared_length(headers: &HeaderMap) -> Option<u64> {
         .ok()
 }
 
-async fn get_content(
-    State(state): State<ContentState>,
-    Path(digest): Path<String>,
-    headers: HeaderMap,
-) -> Response {
-    let principal = match grant(&state.tokens, &headers, Verb::Read) {
-        Ok(principal) => principal,
-        Err(error) => {
-            return error_response(
-                StatusCode::UNAUTHORIZED,
-                error.to_error().code,
-                error.to_error().message,
-            );
-        }
+/// A fetch admitted: who asks, the digest, and the size of its stored,
+/// intact bytes. Bytes the caller may not fetch are answered as bytes that
+/// are not stored.
+async fn admit_fetch(
+    state: &ContentState,
+    headers: &HeaderMap,
+    digest: String,
+) -> Result<(Principal, Digest, u64), Response> {
+    let principal = authenticated(&state.tokens, headers).map_err(|error| {
+        error_response(
+            StatusCode::UNAUTHORIZED,
+            error.to_error().code,
+            error.to_error().message,
+        )
+    })?;
+    let digest = Digest::try_from(digest).map_err(|error| {
+        error_response(
+            StatusCode::BAD_REQUEST,
+            ErrorCode::InvalidRequest,
+            error.to_string(),
+        )
+    })?;
+    let fetched = if may_fetch(state, &principal, &digest).await? {
+        state.content.size(&principal.tenant, &digest).await
+    } else {
+        Ok(None)
     };
-    let digest = match Digest::try_from(digest) {
-        Ok(digest) => digest,
-        Err(error) => {
-            return error_response(
-                StatusCode::BAD_REQUEST,
-                ErrorCode::InvalidRequest,
-                error.to_string(),
-            );
-        }
-    };
-    let size = match state.content.size(&principal.tenant, &digest).await {
+    let size = match fetched {
         Ok(Some(size)) => size,
         Ok(None) => {
-            return error_response(
+            return Err(error_response(
                 StatusCode::NOT_FOUND,
                 ErrorCode::ContentMissing,
                 "the digest has no bytes",
-            );
+            ));
         }
         Err(error) => {
-            return error_response(
+            return Err(error_response(
                 StatusCode::INTERNAL_SERVER_ERROR,
                 ErrorCode::Internal,
                 format!("{error:?}"),
-            );
+            ));
         }
     };
     if let Err(ContentError::Corrupt(detail)) =
         state.content.verify(&principal.tenant, &digest).await
     {
-        return error_response(StatusCode::CONFLICT, ErrorCode::ContentCorrupt, detail);
+        return Err(error_response(
+            StatusCode::CONFLICT,
+            ErrorCode::ContentCorrupt,
+            detail,
+        ));
     }
+    Ok((principal, digest, size))
+}
+
+async fn get_content(
+    State(state): State<ContentState>,
+    Path(digest): Path<String>,
+    headers: HeaderMap,
+) -> Response {
+    let (principal, digest, size) = match admit_fetch(&state, &headers, digest).await {
+        Ok(admitted) => admitted,
+        Err(refusal) => return refusal,
+    };
 
     let Selection {
         start,
