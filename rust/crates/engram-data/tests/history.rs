@@ -103,6 +103,7 @@ fn two_envelopes_in_one_record_keep_their_own_attribution() {
         &Batch {
             envelopes: vec![envelope("a.md", "alice"), envelope("b.md", "bob")],
         },
+        &owner(),
     ));
     applied(result);
 
@@ -380,6 +381,7 @@ fn one_record_can_carry_two_versions_of_one_item() {
         &Batch {
             envelopes: vec![write, append],
         },
+        &owner(),
     )));
 
     let refolded = rig.refold();
@@ -429,6 +431,8 @@ fn push(rig: &Rig, effect: engram_data::RecordedEffect, intent: &str) {
             intent: intent.to_owned(),
             occurred_at: "unix:1".to_owned(),
             parent_tx: None,
+            actor_kind: None,
+            on_behalf_of: None,
         }],
         effects: vec![effect],
         receipt: engram_data::record::RecordedReceipt::item(
@@ -601,4 +605,11 @@ fn a_record_keeps_each_envelope_as_it_was_asked() {
     );
     assert_eq!(asked[1]["based_on"], 1);
     assert!(records.iter().all(|record| record.domain == "default"));
+}
+
+/// The tenant's owner: every verb on the whole tenant.
+fn owner() -> engram_data::authorize::Caller {
+    engram_data::authorize::Caller::owner(
+        engram_contract::TenantId::try_from("owner").expect("a tenant id"),
+    )
 }

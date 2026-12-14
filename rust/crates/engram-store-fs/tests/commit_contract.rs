@@ -207,6 +207,7 @@ fn put_with(
         &Batch {
             envelopes: vec![envelope(path_value, body, based_on)],
         },
+        &owner(),
     ))
 }
 
@@ -222,6 +223,7 @@ fn append(harness: &Harness, path_value: &str, addition: &str) -> SubmitResult {
         &Batch {
             envelopes: vec![base],
         },
+        &owner(),
     ))
 }
 
@@ -502,6 +504,7 @@ fn restart_reads_the_same_text_back() {
         &Batch {
             envelopes: vec![envelope("notes/c.md", "third", None)],
         },
+        &owner(),
     ));
     assert_eq!(receipt(&result).position.0, 3);
 }
@@ -632,6 +635,7 @@ fn replay_survives_a_restart() {
         &Batch {
             envelopes: vec![envelope("notes/a.md", "hello", None)],
         },
+        &owner(),
     ));
     match replay {
         SubmitResult::Replayed { receipt } => assert_eq!(receipt.position.0, 1),
@@ -657,6 +661,7 @@ fn two_tenants_cannot_see_or_overwrite_each_other() {
         &Batch {
             envelopes: vec![envelope("notes/a.md", "tenant-b text", None)],
         },
+        &owner(),
     ));
     assert_eq!(receipt(&result).position.0, 1, "positions are per tenant");
 
@@ -713,7 +718,11 @@ fn the_log_is_the_commit_point_so_the_checkpoint_is_only_a_cache() {
 #[test]
 fn an_empty_batch_is_refused_rather_than_succeeding_emptily() {
     let harness = harness();
-    match wait(harness.writer.submit(None, &Batch { envelopes: vec![] })) {
+    match wait(
+        harness
+            .writer
+            .submit(None, &Batch { envelopes: vec![] }, &owner()),
+    ) {
         SubmitResult::NotServable { code, .. } => assert_eq!(code, ErrorCode::InvalidRequest),
         other => panic!("expected not_servable, got {other:?}"),
     }
@@ -755,6 +764,7 @@ fn submit_one(harness: &Harness, envelope: Envelope, operation: Option<&str>) ->
         &Batch {
             envelopes: vec![envelope],
         },
+        &owner(),
     ))
 }
 
@@ -937,6 +947,7 @@ fn put_claimed(
         &Batch {
             envelopes: vec![claimed],
         },
+        &owner(),
     ))
 }
 
@@ -1086,4 +1097,11 @@ fn a_damaged_log_refuses_a_claimed_write_as_maintenance() {
         log_before,
         "nothing lands"
     );
+}
+
+/// The tenant's owner: every verb on the whole tenant.
+fn owner() -> engram_data::authorize::Caller {
+    engram_data::authorize::Caller::owner(
+        engram_contract::TenantId::try_from("owner").expect("a tenant id"),
+    )
 }

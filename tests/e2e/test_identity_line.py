@@ -124,7 +124,7 @@ def test_every_request_needs_a_credential(home_daemon):
         )
         assert status == 401
     client = Mcp(home_daemon.address, owner)
-    assert len(client.tools()) == 22
+    assert len(client.tools()) == 24
     assert client.call("text_read", {"path": "none.md"})["outcome"] == "not_found"
 
 

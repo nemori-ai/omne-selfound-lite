@@ -37,6 +37,7 @@ fn declare(rig: &Rig, name: &str, payload: Value) -> Answer {
         &Batch {
             envelopes: vec![declaration(name, payload)],
         },
+        &owner(),
     ))
 }
 
@@ -221,6 +222,7 @@ fn a_later_declaration_of_a_batch_sees_an_earlier_one() {
                 ),
             ],
         },
+        &owner(),
     ));
     match answer {
         Answer::Applied { receipt, .. } => {
@@ -342,4 +344,11 @@ fn the_built_in_counts_cover_more_paths_than_one_page_of_keys() {
     };
     assert_eq!(types[0].count, texts);
     assert_eq!(types[1].count, 0);
+}
+
+/// The tenant's owner: every verb on the whole tenant.
+fn owner() -> engram_data::authorize::Caller {
+    engram_data::authorize::Caller::owner(
+        engram_contract::TenantId::try_from("owner").expect("a tenant id"),
+    )
 }

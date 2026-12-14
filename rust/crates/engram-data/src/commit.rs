@@ -9,22 +9,25 @@
 
 use std::collections::HashMap;
 
+use engram_access::Kind;
 use engram_contract::{
     ElementRef, ElementRefList, ErrorCode, ItemId, OperationId, Path, Position, Receipt,
     SubmitResult, TenantId, Version, Violation as WireViolation,
 };
 use engram_kernel::{
-    ActiveModel, AtomicOp, Batch, ContentNeed, ItemValue, ItemView, Need, NodeValue, Step,
-    Supplied, TypeStanding, Verdict, content_needs, start,
+    ActiveModel, AtomicOp, Batch, ContentNeed, ItemValue, ItemView, Need, NodeValue, SYSTEM_DOMAIN,
+    Schema, Step, Supplied, TypeStanding, Verdict, content_needs, start,
 };
 
+use crate::authorize::{self, Caller};
 use crate::fold::fold;
 use crate::offset;
 use crate::ports::{ContentError, ContentStore, LogError, LogStore, StateError, StateView, Write};
 use crate::read::{ReadError, current_value, past_structure, past_value_among};
 use crate::record::{
-    AttributionRecord, LogRecord, RecordedDerivation, RecordedEdit, RecordedEffect,
-    RecordedReceipt, RecordedSettled, RecordedValue, canonical_batch, fingerprint, recorded_type,
+    AttributionRecord, AttributionRecordActorKind, LogRecord, RecordedDerivation, RecordedEdit,
+    RecordedEffect, RecordedReceipt, RecordedSettled, RecordedValue, canonical_batch, fingerprint,
+    recorded_type,
 };
 use crate::revision::{EDIT_WINDOW, Gathered, added_by, hunks_of};
 use crate::seal::read_opened;
@@ -53,6 +56,13 @@ pub(crate) struct Deciding<'a> {
     /// The content role, when the composition has one.
     pub content: Option<&'a dyn ContentStore>,
     pub model: &'a ActiveModel,
+}
+
+/// One batch to settle: who asks for it, under which operation id.
+pub(crate) struct Asked<'a> {
+    pub operation: Option<OperationId>,
+    pub batch: &'a Batch,
+    pub caller: &'a Caller,
 }
 
 /// What a write request comes to, whatever it writes. Each tool reads its
@@ -86,6 +96,11 @@ pub enum Answer {
     },
     NotServable {
         code: ErrorCode,
+        message: String,
+    },
+    /// The caller's grants do not reach what the batch would change; the
+    /// message says whose grant fell short and which verb where.
+    NoGrant {
         message: String,
     },
 }
@@ -146,6 +161,10 @@ impl From<Answer> for SubmitResult {
                 details,
             },
             Answer::NotServable { code, message } => Self::NotServable { code, message },
+            Answer::NoGrant { message } => Self::NotServable {
+                code: ErrorCode::NoGrant,
+                message,
+            },
         }
     }
 }
@@ -178,35 +197,23 @@ impl Deciding<'_> {
     /// takes the position after them.
     pub(crate) async fn settle(
         &self,
-        operation: Option<OperationId>,
-        batch: &Batch,
+        asked: &Asked<'_>,
         state: &dyn StateView,
         pending: &[LogRecord],
     ) -> Settled {
-        let request = match fingerprint(&batch.envelopes) {
+        let Asked {
+            operation,
+            batch,
+            caller,
+        } = asked;
+        let (operation, batch) = (operation.clone(), *batch);
+        let request = match self
+            .before_the_kernel(operation.as_ref(), batch, pending)
+            .await
+        {
             Ok(request) => request,
-            Err(unreadable) => {
-                return Settled::Answered(Answer::Rejected {
-                    violations: vec![on_the_wire(unreadable, batch)],
-                });
-            }
+            Err(answered) => return *answered,
         };
-        if let Some(operation) = &operation {
-            if let Some(answered) = self.answered_before(operation, &request).await {
-                return Settled::Answered(answered);
-            }
-            if let Some(earlier) = pending
-                .iter()
-                .find(|record| record.operation_id.as_ref() == Some(operation))
-            {
-                return Settled::Decided(same_or_conflict(operation, &request, earlier));
-            }
-        }
-        if let Some(violation) = self.verify_content(batch).await {
-            return Settled::Answered(Answer::Rejected {
-                violations: vec![violation],
-            });
-        }
 
         let (effects, settled) = match self.decide(batch, state, pending).await {
             Verdict::Accept {
@@ -230,6 +237,11 @@ impl Deciding<'_> {
                 message: "an accepted batch settled no envelope".to_owned(),
             });
         }
+        // Judged after the kernel, on the same view: a grant or a
+        // revocation earlier in the commit order decides this batch.
+        if let Err(refusal) = self.allowed(asked, state, &effects, &settled).await {
+            return Settled::Decided(refusal);
+        }
         // Where the state this batch was decided against stands.
         let stands_at = state.watermark().0 + offset::wire(pending.len());
         if effects.is_empty() {
@@ -246,7 +258,7 @@ impl Deciding<'_> {
             settled,
             warnings: Vec::new(),
         };
-        let schema_version = match state::schema_version(state).await {
+        let schema_version = match self.schema_version(state).await {
             Ok(version) => version,
             Err(error) => {
                 return Settled::Answered(Answer::NotServable {
@@ -270,7 +282,7 @@ impl Deciding<'_> {
             self.model,
             schema_version,
             request,
-            batch,
+            (batch, caller),
             effects,
             &receipt,
         );
@@ -285,6 +297,73 @@ impl Deciding<'_> {
                 message: format!("an accepted batch does not fold: {error:?}"),
             }),
         }
+    }
+
+    /// Whether the caller may have what the kernel accepted: the effects,
+    /// and the items it found already as asked.
+    async fn allowed(
+        &self,
+        asked: &Asked<'_>,
+        state: &dyn StateView,
+        effects: &[AtomicOp],
+        settled: &[RecordedSettled],
+    ) -> Result<(), Answer> {
+        let unchanged = unchanged_items(settled, effects);
+        let domain = &self.model.domain;
+        authorize::allowed(
+            state,
+            domain,
+            asked.caller,
+            asked.batch,
+            effects,
+            &unchanged,
+        )
+        .await
+    }
+
+    /// What a batch is answered with before the kernel sees it: a request
+    /// that does not read, an operation id already on the books or earlier
+    /// in the group, media whose bytes are not stored as declared. `Ok` is
+    /// the request's fingerprint, for the kernel's turn.
+    async fn before_the_kernel(
+        &self,
+        operation: Option<&OperationId>,
+        batch: &Batch,
+        pending: &[LogRecord],
+    ) -> Result<String, Box<Settled>> {
+        let request = fingerprint(&batch.envelopes).map_err(|unreadable| {
+            Box::new(Settled::Answered(Answer::Rejected {
+                violations: vec![on_the_wire(unreadable, batch)],
+            }))
+        })?;
+        if let Some(operation) = operation {
+            if let Some(answered) = self.answered_before(operation, &request).await {
+                return Err(Box::new(Settled::Answered(answered)));
+            }
+            if let Some(earlier) = pending
+                .iter()
+                .find(|record| record.operation_id.as_ref() == Some(operation))
+            {
+                return Err(Box::new(Settled::Decided(same_or_conflict(
+                    operation, &request, earlier,
+                ))));
+            }
+        }
+        if let Some(violation) = self.verify_content(batch).await {
+            return Err(Box::new(Settled::Answered(Answer::Rejected {
+                violations: vec![violation],
+            })));
+        }
+        Ok(request)
+    }
+
+    /// The schema version a batch is judged against: the system domain's
+    /// types are fixed and never versioned.
+    async fn schema_version(&self, state: &dyn StateView) -> Result<u64, StateError> {
+        if self.model.domain == SYSTEM_DOMAIN {
+            return Ok(Schema::system().version);
+        }
+        state::schema_version(state).await
     }
 
     /// The kernel's verdict on a batch, every need answered from committed
@@ -311,8 +390,10 @@ impl Deciding<'_> {
                             Err(error) => Supplied::Unreadable(format!("{error:?}")),
                         },
                         Some(Need::NodeByKey {
-                            type_number, key, ..
-                        }) => committed.node(*type_number, key).await,
+                            domain,
+                            type_number,
+                            key,
+                        }) => committed.node(domain, *type_number, key).await,
                         Some(Need::EdgeByEnds {
                             type_number,
                             from,
@@ -425,10 +506,21 @@ fn record_of(
     model: &ActiveModel,
     schema_version: u64,
     request: String,
-    batch: &Batch,
+    (batch, caller): (&Batch, &Caller),
     effects: Vec<RecordedEffect>,
     receipt: &RecordedReceipt,
 ) -> LogRecord {
+    let identity = &caller.identity;
+    let actor_kind = match identity.kind {
+        Kind::Human => AttributionRecordActorKind::Human,
+        Kind::Agent => AttributionRecordActorKind::Agent,
+        Kind::Service => AttributionRecordActorKind::Service,
+        Kind::Operator => AttributionRecordActorKind::Operator,
+    };
+    let on_behalf_of = identity
+        .on_behalf_of
+        .as_ref()
+        .map(|party| party.name.clone());
     LogRecord {
         position: receipt.position.0,
         operation_id: receipt.operation_id.clone(),
@@ -444,11 +536,38 @@ fn record_of(
                 intent: envelope.attribution.intent.clone(),
                 occurred_at: envelope.attribution.occurred_at.clone(),
                 parent_tx: envelope.attribution.parent_tx.clone(),
+                actor_kind: Some(actor_kind),
+                on_behalf_of: on_behalf_of.clone(),
             })
             .collect(),
         effects,
         receipt: receipt.clone(),
     }
+}
+
+/// The items a batch settled on that none of its effects touches: those
+/// it found already as it asked.
+fn unchanged_items(settled: &[RecordedSettled], effects: &[AtomicOp]) -> Vec<ItemId> {
+    let touched: std::collections::BTreeSet<&ItemId> = effects
+        .iter()
+        .filter_map(|effect| match effect {
+            AtomicOp::PutNode(node) => Some(&node.item_id),
+            AtomicOp::EditText { item_id, .. }
+            | AtomicOp::DeleteNode { item_id, .. }
+            | AtomicOp::PutStruct { item_id, .. }
+            | AtomicOp::DeleteStruct { item_id, .. } => Some(item_id),
+            AtomicOp::PutType { .. } => None,
+        })
+        .collect();
+    settled
+        .iter()
+        .filter_map(|settled| match settled {
+            RecordedSettled::Item { item_id, .. } if !touched.contains(item_id) => {
+                Some(item_id.clone())
+            }
+            RecordedSettled::Item { .. } | RecordedSettled::Type { .. } => None,
+        })
+        .collect()
 }
 
 /// What each envelope of an accepted batch came to, items first.
@@ -490,7 +609,7 @@ fn element_of(batch: &Batch, index: usize) -> Option<ElementRef> {
 }
 
 /// A kernel violation in the shape a caller receives.
-fn on_the_wire(violation: engram_kernel::Violation, batch: &Batch) -> WireViolation {
+pub(crate) fn on_the_wire(violation: engram_kernel::Violation, batch: &Batch) -> WireViolation {
     WireViolation {
         code: violation.code,
         message: violation.message,
@@ -635,8 +754,8 @@ impl Committed<'_> {
     }
 
     /// The current node a type and a key name.
-    async fn node(&self, type_number: u64, key: &str) -> Supplied {
-        match structure::node_at(self.view, type_number, key).await {
+    async fn node(&self, domain: &str, type_number: u64, key: &str) -> Supplied {
+        match structure::node_in(self.view, domain, type_number, key).await {
             Ok(Some(item_id)) => match self.structure(&item_id).await {
                 Ok(view) => Supplied::Item(view),
                 Err(reason) => Supplied::Unreadable(reason),

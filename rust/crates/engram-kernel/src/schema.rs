@@ -19,6 +19,77 @@ pub const BUILT_IN: [(&str, u64); 2] = [("text", 1), ("media", 2)];
 /// The most fields one type may have.
 pub const FIELDS_PER_TYPE: usize = 64;
 
+/// The domain the governance records of a tenant live in: grants,
+/// inheritance boundaries and the tenant's domains. No request names it.
+pub const SYSTEM_DOMAIN: &str = "_system";
+
+/// The first number of the system types and their fields: a counter that
+/// starts at 3 never reaches it.
+const SYSTEM_BASE: u64 = 1 << 62;
+
+/// The node type of a grant: who holds it, where it reaches, which verb.
+pub const GRANT_TYPE: &str = "_grant";
+/// The node type of an inheritance boundary: a prefix of a domain.
+pub const BOUNDARY_TYPE: &str = "_boundary";
+
+/// Fields of a system type, numbered from `first`: each by its name and
+/// whether it is required. Every field holds text.
+fn system_fields(first: u64, fields: &[(&str, bool)]) -> Vec<FieldDecl> {
+    (first..)
+        .zip(fields)
+        .map(|(number, (name, required))| FieldDecl {
+            number: SYSTEM_BASE + number,
+            name: (*name).to_owned(),
+            value: FieldType::Text,
+            required: *required,
+        })
+        .collect()
+}
+
+impl Schema {
+    /// The fixed types of the system domain. They are not declared and
+    /// cannot be: a declaration of a name that starts with `_` is refused.
+    pub fn system() -> Self {
+        let grant = TypeDecl {
+            number: SYSTEM_BASE,
+            kind: TypeKind::Node,
+            name: GRANT_TYPE.to_owned(),
+            fields: system_fields(
+                0,
+                &[
+                    ("holder_kind", true),
+                    ("holder", true),
+                    ("scope_kind", true),
+                    ("scope_domain", false),
+                    ("scope_value", false),
+                    ("verb", true),
+                ],
+            ),
+            from: Vec::new(),
+            to: Vec::new(),
+        };
+        let boundary = TypeDecl {
+            number: SYSTEM_BASE + 1,
+            kind: TypeKind::Node,
+            name: BOUNDARY_TYPE.to_owned(),
+            fields: system_fields(6, &[("domain", true), ("prefix", true)]),
+            from: Vec::new(),
+            to: Vec::new(),
+        };
+        Self {
+            version: 0,
+            next_type: SYSTEM_BASE + 2,
+            next_field: SYSTEM_BASE + 8,
+            types: vec![grant, boundary],
+        }
+    }
+}
+
+/// Whether a type name is reserved for the system types.
+pub fn reserved_name(name: &str) -> bool {
+    name.starts_with('_')
+}
+
 /// The types of a domain as they stand.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Schema {
@@ -159,6 +230,15 @@ fn refuse(code: ErrorCode, message: String) -> Refused {
 /// refusal, in the order of the rows of the totalization table.
 pub(crate) fn declare(schema: &Schema, asked: &Declaration) -> Result<Change, Refused> {
     well_formed(asked)?;
+    if reserved_name(&asked.name) {
+        return Err(refuse(
+            ErrorCode::InvalidRequest,
+            format!(
+                "`{}`: names that start with `_` are kept for the system types",
+                asked.name
+            ),
+        ));
+    }
     if BUILT_IN.iter().any(|(name, _)| *name == asked.name) {
         return Err(refuse(
             ErrorCode::TypeConflict,

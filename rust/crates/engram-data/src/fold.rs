@@ -17,6 +17,7 @@
 use std::collections::BTreeSet;
 
 use engram_contract::{ItemId, Path, Position, TenantId, Version};
+use engram_kernel::SYSTEM_DOMAIN;
 
 use crate::keys::{self, DEFAULT_DOMAIN, Way};
 use crate::overlay::Overlay;
@@ -54,9 +55,11 @@ impl From<StateError> for FoldError {
 /// The writes one committed record makes, read against `view`: the state
 /// just before the record. A record's later effects see its earlier ones.
 pub async fn fold(view: &dyn StateView, record: &LogRecord) -> Result<Vec<Write>, FoldError> {
-    // The keys of current state are those of the one domain this program
-    // serves; a record judged in another does not belong in them.
-    if record.domain != DEFAULT_DOMAIN {
+    // The keys of current state are those of the domain this program
+    // serves and of the system domain, which holds only its own nodes; a
+    // record judged in another does not belong in them.
+    let system = record.domain == SYSTEM_DOMAIN;
+    if !system && record.domain != DEFAULT_DOMAIN {
         return Err(FoldError::Refused(format!(
             "record {} was judged in domain `{}`; this program serves `{DEFAULT_DOMAIN}`",
             record.position, record.domain
@@ -65,8 +68,20 @@ pub async fn fold(view: &dyn StateView, record: &LogRecord) -> Result<Vec<Write>
     let mut overlay = Overlay::new(view);
     let mut writes = Vec::new();
     for (index, effect) in record.effects.iter().enumerate() {
+        if system
+            && !matches!(
+                effect,
+                RecordedEffect::PutKeyedNode { .. } | RecordedEffect::DeleteStructure { .. }
+            )
+        {
+            return Err(FoldError::Refused(format!(
+                "record {} writes something other than a node in `{SYSTEM_DOMAIN}`",
+                record.position
+            )));
+        }
         // The row of an effect names the envelope that caused it.
         let row = RowSource {
+            domain: &record.domain,
             position: record.position,
             attribution: record
                 .attribution
@@ -125,6 +140,8 @@ pub async fn fold(view: &dyn StateView, record: &LogRecord) -> Result<Vec<Write>
 
 /// What a version row takes from its record.
 struct RowSource<'a> {
+    /// The domain the record was judged in: the one its structure is keyed by.
+    domain: &'a str,
     position: u64,
     attribution: Option<&'a AttributionRecord>,
 }
@@ -139,6 +156,8 @@ impl RowSource<'_> {
             initiated_by: by.map_or_else(String::new, |by| by.initiated_by.clone()),
             intent: by.map_or_else(String::new, |by| by.intent.clone()),
             occurred_at: by.map_or_else(String::new, |by| by.occurred_at.clone()),
+            actor_kind: by.and_then(|by| by.actor_kind),
+            on_behalf_of: by.and_then(|by| by.on_behalf_of.clone()),
         }
     }
 
@@ -158,6 +177,8 @@ impl RowSource<'_> {
             initiated_by: by.map_or_else(String::new, |by| by.initiated_by.clone()),
             intent: by.map_or_else(String::new, |by| by.intent.clone()),
             occurred_at: by.map_or_else(String::new, |by| by.occurred_at.clone()),
+            actor_kind: by.and_then(|by| by.actor_kind),
+            on_behalf_of: by.and_then(|by| by.on_behalf_of.clone()),
             changed,
         }
     }
@@ -424,18 +445,22 @@ async fn delete(
 
 /// The keys that make a node or an edge findable by its address: a node by
 /// its type and key; an edge by its type and ends, and at each of its ends.
-fn address_keys(item_id: &ItemId, entry: &StructEntry) -> Result<Vec<Vec<u8>>, FoldError> {
+fn address_keys(
+    domain: &str,
+    item_id: &ItemId,
+    entry: &StructEntry,
+) -> Result<Vec<Vec<u8>>, FoldError> {
     let broken = || FoldError::Refused("a node or an edge is kept without its address".to_owned());
     Ok(match entry.kind {
         StructKind::Node => {
             let key = entry.key.as_deref().ok_or_else(broken)?;
-            vec![keys::node_key(DEFAULT_DOMAIN, entry.type_number, key)]
+            vec![keys::node_key(domain, entry.type_number, key)]
         }
         StructKind::Edge => {
             let from = entry.from.as_ref().ok_or_else(broken)?;
             let to = entry.to.as_ref().ok_or_else(broken)?;
             vec![
-                keys::ends(DEFAULT_DOMAIN, entry.type_number, from, to),
+                keys::ends(domain, entry.type_number, from, to),
                 keys::adjacent(from, Way::Out, entry.type_number, to, item_id),
                 keys::adjacent(to, Way::In, entry.type_number, from, item_id),
             ]
@@ -453,17 +478,18 @@ enum Tally {
 /// Move the count of current items of a declared type by one.
 async fn recount(
     view: &dyn StateView,
+    domain: &str,
     type_number: u64,
     tally: Tally,
     writes: &mut Vec<Write>,
 ) -> Result<(), StateError> {
-    let count = state::type_count(view, type_number).await?;
+    let count = state::type_count_in(view, domain, type_number).await?;
     let count = match tally {
         Tally::More => count.saturating_add(1),
         Tally::Fewer => count.saturating_sub(1),
     };
     writes.push(Write::Put(
-        keys::type_count(DEFAULT_DOMAIN, type_number),
+        keys::type_count(domain, type_number),
         state::encode(&count),
     ));
     Ok(())
@@ -487,7 +513,10 @@ async fn put_structure(
     } else {
         // The address leads to the item: the first key holds the id, the
         // adjacency keys hold nothing.
-        for (index, key) in address_keys(item_id, &entry)?.into_iter().enumerate() {
+        for (index, key) in address_keys(row.domain, item_id, &entry)?
+            .into_iter()
+            .enumerate()
+        {
             let value = if index == 0 {
                 item_id.as_bytes().to_vec()
             } else {
@@ -495,7 +524,14 @@ async fn put_structure(
             };
             writes.push(Write::Put(key, value));
         }
-        recount(view, entry.type_number, Tally::More, &mut writes).await?;
+        recount(
+            view,
+            row.domain,
+            entry.type_number,
+            Tally::More,
+            &mut writes,
+        )
+        .await?;
         Change::Created
     };
     let before = old.as_ref().map_or(&[][..], |old| &old.derivations);
@@ -525,11 +561,11 @@ async fn delete_structure(
             row.position
         )));
     };
-    let mut writes: Vec<Write> = address_keys(item_id, &old)?
+    let mut writes: Vec<Write> = address_keys(row.domain, item_id, &old)?
         .into_iter()
         .map(Write::Delete)
         .collect();
-    recount(view, old.type_number, Tally::Fewer, &mut writes).await?;
+    recount(view, row.domain, old.type_number, Tally::Fewer, &mut writes).await?;
     recite(item_id, &old.derivations, &[], &mut writes);
     writes.push(Write::Put(
         keys::version(item_id, version.get()),

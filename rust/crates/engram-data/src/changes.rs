@@ -11,15 +11,18 @@
 //! change once, in order, whatever their size.
 
 use engram_contract::{
-    Change, ChangeVerb, ChangedBy, ChangedKind, ChangesResult, ErrorCode, ItemId, NodeKey, Path,
-    Place, PlacedPoint, PlacedRange, Position, TypeName, Version,
+    Change, ChangeVerb, ChangedBy, ChangedByKind, ChangedKind, ChangesResult, ErrorCode, ItemId,
+    NodeKey, Path, Place, PlacedPoint, PlacedRange, Position, TypeName, Version,
 };
-use engram_kernel::Schema;
+use engram_kernel::{SYSTEM_DOMAIN, Schema};
 
 use crate::graph::type_name_of;
 use crate::offset;
 use crate::read::{ReadError, Source};
-use crate::record::{LogRecord, RecordedEffect, RecordedSettled, RecordedTarget, RecordedValue};
+use crate::record::{
+    AttributionRecordActorKind, LogRecord, RecordedEffect, RecordedSettled, RecordedTarget,
+    RecordedValue,
+};
 use crate::seal::read_opened;
 use crate::state::{self, Changed, ItemKind};
 use crate::structure::{self, StructKind};
@@ -99,7 +102,14 @@ pub async fn changes(source: &Source<'_>, asked: Asked<'_>) -> Result<ChangesRes
             if record.position > head.0 {
                 break 'records;
             }
-            let found = changes_of(source, record, asked.prefix, &mut schema).await?;
+            // The system domain keeps grants and boundaries, which are not
+            // items of the domain this feed serves: passed over, and the
+            // feed moves on past them.
+            let found = if record.domain == SYSTEM_DOMAIN {
+                Vec::new()
+            } else {
+                changes_of(source, record, asked.prefix, &mut schema).await?
+            };
             if !page.is_empty() && page.len() + found.len() > limit {
                 break 'records;
             }
@@ -378,6 +388,14 @@ async fn changes_of(
             to: about.to,
             by: ChangedBy {
                 subject: by.map_or_else(String::new, |by| by.initiated_by.clone()),
+                // A change recorded before kinds were kept answers as it did.
+                kind: by.and_then(|by| by.actor_kind).map(|kind| match kind {
+                    AttributionRecordActorKind::Human => ChangedByKind::Human,
+                    AttributionRecordActorKind::Agent => ChangedByKind::Agent,
+                    AttributionRecordActorKind::Service => ChangedByKind::Service,
+                    AttributionRecordActorKind::Operator => ChangedByKind::Operator,
+                }),
+                on_behalf_of: by.and_then(|by| by.on_behalf_of.clone()),
             },
             intent: by.map_or_else(String::new, |by| by.intent.clone()),
             occurred_at: by.map_or_else(String::new, |by| by.occurred_at.clone()),

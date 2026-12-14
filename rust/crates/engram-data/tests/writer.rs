@@ -420,7 +420,7 @@ fn nobody_is_answered_before_the_append_lands() {
     };
     wait(async {
         let appending = rig.log.gate.lock().await;
-        let mut answer = Box::pin(rig.writer.submit(None, &batch));
+        let mut answer = Box::pin(rig.writer.submit(None, &batch, &OWNER));
         for _ in 0..8 {
             assert!(
                 poll_once(&mut answer).await.is_none(),
@@ -558,16 +558,16 @@ fn a_full_queue_is_waited_on_then_refused_as_busy() {
     wait(async {
         // The writer takes the first batch and stays in its append.
         let appending = rig.log.gate.lock().await;
-        let mut first = Box::pin(rig.writer.submit(None, &first));
+        let mut first = Box::pin(rig.writer.submit(None, &first, &OWNER));
         assert!(poll_once(&mut first).await.is_none());
         for _ in 0..8 {
             tokio::task::yield_now().await;
         }
         // The second fills the queue; the third finds no room.
-        let mut second = Box::pin(rig.writer.submit(None, &second));
+        let mut second = Box::pin(rig.writer.submit(None, &second, &OWNER));
         assert!(poll_once(&mut second).await.is_none());
         let asked = std::time::Instant::now();
-        let busy = rig.writer.submit(None, &third).await;
+        let busy = rig.writer.submit(None, &third, &OWNER).await;
         assert_eq!(refusal(&busy), ErrorCode::WriterBusy);
         assert!(asked.elapsed() >= wait_for_room, "it waited for room first");
 
@@ -596,13 +596,16 @@ fn a_caller_that_stops_waiting_does_not_take_its_batch_back() {
     };
     wait(async {
         // Left before the writer has run at all.
-        let mut asked = Box::pin(rig.writer.submit(operation("op-queued"), &queued));
+        let mut asked = Box::pin(rig.writer.submit(operation("op-queued"), &queued, &OWNER));
         assert!(poll_once(&mut asked).await.is_none());
         drop(asked);
 
         // Left while the writer is in the append.
         let gate = rig.log.gate.lock().await;
-        let mut asked = Box::pin(rig.writer.submit(operation("op-appending"), &appending));
+        let mut asked = Box::pin(
+            rig.writer
+                .submit(operation("op-appending"), &appending, &OWNER),
+        );
         assert!(poll_once(&mut asked).await.is_none());
         for _ in 0..8 {
             tokio::task::yield_now().await;
@@ -615,7 +618,7 @@ fn a_caller_that_stops_waiting_does_not_take_its_batch_back() {
         ("op-queued", &queued, "queued.md"),
         ("op-appending", &appending, "appending.md"),
     ] {
-        match wait(rig.writer.submit(operation(name), batch)) {
+        match wait(rig.writer.submit(operation(name), batch, &OWNER)) {
             SubmitResult::Replayed { receipt } => assert_eq!(receipt.version.get(), 1, "{name}"),
             other => panic!("{name}: expected replayed, got {other:?}"),
         }
@@ -762,7 +765,7 @@ fn a_writer_that_shuts_down_gives_the_lease_up() {
         envelopes: vec![first.text("a.md", "one", None)],
     };
     let queued = wait(async {
-        let mut queued = Box::pin(first.writer.submit(None, &batch));
+        let mut queued = Box::pin(first.writer.submit(None, &batch, &OWNER));
         assert!(poll_once(&mut queued).await.is_none());
         // The stop is queued behind the batch.
         let mut stopping = Box::pin(first.writer.shutdown());
@@ -965,3 +968,12 @@ fn a_watch_taken_before_a_commit_hears_it_and_nothing_before_it() {
     assert!(matches!(same, SubmitResult::Unchanged { .. }), "{same:?}");
     assert!(!watch.has_changed().unwrap());
 }
+
+/// The tenant's owner: every verb on the whole tenant.
+fn owner() -> engram_data::authorize::Caller {
+    engram_data::authorize::Caller::owner(
+        engram_contract::TenantId::try_from("owner").expect("a tenant id"),
+    )
+}
+
+static OWNER: std::sync::LazyLock<engram_data::authorize::Caller> = std::sync::LazyLock::new(owner);

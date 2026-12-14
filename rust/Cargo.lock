@@ -732,6 +732,7 @@ name = "engram-data"
 version = "0.1.0"
 dependencies = [
  "async-trait",
+ "engram-access",
  "engram-conformance",
  "engram-contract",
  "engram-index-tantivy",
@@ -777,6 +778,7 @@ dependencies = [
 name = "engram-mcp"
 version = "0.1.0"
 dependencies = [
+ "engram-access",
  "engram-boundary",
  "engram-contract",
  "engram-data",

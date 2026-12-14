@@ -352,6 +352,15 @@ impl IdentityTable {
             .collect()
     }
 
+    /// Whether some identity of `tenant` is given `grant` by this file: a
+    /// grant the deployment gives, which is not taken back in the store.
+    pub fn gives(&self, tenant: &str, grant: &Grant) -> bool {
+        let Holder::Principal(principal) = &grant.holder else {
+            return false;
+        };
+        self.initial_of(tenant, principal).contains(grant)
+    }
+
     /// The table with `entry` added.
     ///
     /// # Errors

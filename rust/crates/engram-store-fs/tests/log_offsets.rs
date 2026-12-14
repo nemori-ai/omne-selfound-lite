@@ -473,14 +473,14 @@ fn old_lines_followed_by_new_ones_read_back_each_by_its_own_check() {
     assert!(written.starts_with(OLD), "the old lines were rewritten");
     let added = &written[OLD.len()..];
     assert!(
-        added.starts_with("{\"format\":3,\"position\":9,"),
+        added.starts_with("{\"format\":4,\"position\":9,"),
         "{added}"
     );
     assert_eq!(added.matches('\n').count(), 1, "one record, one line");
 
     let back = wait(FileLog::new(dir.path()).read(&tenant(), Position::from(1), 20)).unwrap();
     let formats: Vec<u32> = back.iter().map(engram_data::SealedRecord::format).collect();
-    assert_eq!(formats, [1, 1, 1, 1, 1, 1, 1, 1, 3]);
+    assert_eq!(formats, [1, 1, 1, 1, 1, 1, 1, 1, 4]);
     for (stored, position) in back.iter().zip(1u64..) {
         let record = stored.open().unwrap();
         assert_eq!(record.position, position);

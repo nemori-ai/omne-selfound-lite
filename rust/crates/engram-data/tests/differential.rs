@@ -485,7 +485,10 @@ fn settle_on_all(compositions: &[Composition], envelopes: &[Envelope]) -> Vec<St
             let batch = Batch {
                 envelopes: envelopes.to_vec(),
             };
-            format!("{:?}", wait(composition.driver.writer.settle(None, &batch)))
+            format!(
+                "{:?}",
+                wait(composition.driver.writer.settle(None, &batch, &owner()))
+            )
         })
         .collect()
 }
@@ -661,4 +664,11 @@ fn a_backend_that_breaks_the_port_answers_structure_differently() {
         });
         assert!(noticed, "{fault:?} went unnoticed");
     }
+}
+
+/// The tenant's owner: every verb on the whole tenant.
+fn owner() -> engram_data::authorize::Caller {
+    engram_data::authorize::Caller::owner(
+        engram_contract::TenantId::try_from("owner").expect("a tenant id"),
+    )
 }

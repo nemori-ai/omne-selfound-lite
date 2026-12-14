@@ -453,7 +453,7 @@ def write_criteria(daemon: Daemon, root: pathlib.Path) -> None:
         lineage_text = tools["item_lineage"]["description"]
         ok = (
             list(tools) == TOOLS
-            and len(tools) == 22
+            and len(tools) == 24
             and generated.returncode == 0
             and "does not verify it" in write_text
             and "clears its provenance" in write_text

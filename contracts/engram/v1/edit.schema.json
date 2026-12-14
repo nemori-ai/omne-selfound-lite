@@ -357,10 +357,24 @@
       ]
     },
     "ChangedBy": {
-      "description": "Who made a change.",
+      "description": "Who made a change: the actor, what kind of party it is, and the party it acted for.",
       "type": "object",
       "properties": {
         "subject": {
+          "type": "string"
+        },
+        "kind": {
+          "description": "What kind of party acted: human, agent, service or operator. Absent on a change recorded before kinds were kept.",
+          "type": "string",
+          "enum": [
+            "human",
+            "agent",
+            "service",
+            "operator"
+          ]
+        },
+        "on_behalf_of": {
+          "description": "The party the actor acted for, when it acted for one.",
           "type": "string"
         }
       },

@@ -3,6 +3,7 @@
 //! Every port takes the tenant first: there is no tenant-less read or write.
 //! The kernel decides; this crate owns order and durability.
 
+pub mod authorize;
 pub mod changes;
 pub mod commit;
 pub mod composition;

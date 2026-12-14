@@ -165,7 +165,7 @@ fn a_patch_laid_on_a_record_of_an_earlier_format_folds_and_reads_back() {
         let sealed = rig.log.sealed.lock().unwrap();
         sealed.iter().map(SealedRecord::format).collect()
     };
-    assert_eq!(formats, [1, 1, 1, 1, 1, 1, 1, 1, 2, 3, 3]);
+    assert_eq!(formats, [1, 1, 1, 1, 1, 1, 1, 1, 2, 4, 4]);
     let bases: Vec<u64> = rig.log.records()[9..]
         .iter()
         .map(|record| match &record.effects[0] {
@@ -307,6 +307,7 @@ fn history(rig: &Rig, rng: &mut Lcg, steps: usize) -> (ItemId, Vec<String>) {
                     &Batch {
                         envelopes: envelopes.to_vec(),
                     },
+                    &owner(),
                 ));
                 assert!(matches!(answer, SubmitResult::Applied { .. }), "{answer:?}");
                 bodies.push(format!("{current}{one}"));
@@ -448,7 +449,7 @@ fn a_small_change_to_a_large_text_adds_a_small_record() {
     // What the three small records come to, so a change in them is seen.
     assert_eq!(
         &sizes[1..],
-        [721, 753, 771],
+        [742, 774, 792],
         "the sizes of the three records"
     );
 }
@@ -534,6 +535,7 @@ fn an_applied_edit_says_where_each_replacement_landed() {
         &Batch {
             envelopes: vec![Driver::edit_envelope(&item, 1, edits)],
         },
+        &owner(),
     ));
     let Answer::Applied { landed, .. } = answer else {
         panic!("expected applied, got {answer:?}");
@@ -660,4 +662,11 @@ fn a_replay_walks_back_to_the_keyframe_and_says_when_it_cannot() {
         text: "!".to_owned(),
     };
     assert_eq!(patched("héllo", &[inside_a_character]), None);
+}
+
+/// The tenant's owner: every verb on the whole tenant.
+fn owner() -> engram_data::authorize::Caller {
+    engram_data::authorize::Caller::owner(
+        engram_contract::TenantId::try_from("owner").expect("a tenant id"),
+    )
 }

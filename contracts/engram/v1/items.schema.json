@@ -198,6 +198,20 @@
         },
         "occurred_at": {
           "type": "string"
+        },
+        "actor_kind": {
+          "description": "What kind of party acted: human, agent, service or operator. Absent on a change recorded before kinds were kept.",
+          "type": "string",
+          "enum": [
+            "human",
+            "agent",
+            "service",
+            "operator"
+          ]
+        },
+        "on_behalf_of": {
+          "description": "The party the actor acted for, when it acted for one.",
+          "type": "string"
         }
       },
       "required": [

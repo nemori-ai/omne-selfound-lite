@@ -182,7 +182,7 @@ fn the_renderings_leave_every_secret_out() {
         listed,
         [
             "lin-laptop\tacme\tlin\thuman",
-            "lin-agent\tacme\thelper\tagent\tfor lin"
+            "lin-agent\tacme\thelper\tagent\tfor lin",
         ]
     );
     assert_eq!(format!("{table:?}"), "IdentityTable { identities: 2 }");

@@ -45,6 +45,8 @@ TOOLS = [
     "changes",
     "item_locate",
     "describe",
+    "access_grant",
+    "access_list",
 ]
 
 # The storage compositions the suites can run on. `file` is the minimal one:

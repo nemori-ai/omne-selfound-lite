@@ -155,6 +155,20 @@
       "input_schema": {
         "$ref": "describe.schema.json#/$defs/DescribeRequest"
       }
+    },
+    {
+      "name": "access_grant",
+      "description": "Give another principal or a group a verb on a scope, take a grant back, or set or remove an inheritance boundary on a prefix. You can give only what you hold: share and the verb itself where the scope reaches, else no_grant naming what is missing. Taking a grant back takes effect at the returned position: a read or write that waits for that position, or comes after it, is judged without the grant. Giving a grant that stands, or taking back one that does not, returns unchanged. Grants from the deployment's identity file are not taken back here.",
+      "input_schema": {
+        "$ref": "access.schema.json#/$defs/AccessGrantRequest"
+      }
+    },
+    {
+      "name": "access_list",
+      "description": "List grants. Without scope: the grants you hold, those the deployment gives you marked initial. With scope: every grant and inheritance boundary given at or below it, which needs share there.",
+      "input_schema": {
+        "$ref": "access.schema.json#/$defs/AccessListRequest"
+      }
     }
   ]
 }

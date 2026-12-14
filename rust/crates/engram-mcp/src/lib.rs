@@ -8,7 +8,7 @@
 use std::collections::BTreeMap;
 use std::sync::Arc;
 
-use engram_boundary::{BoundaryError, Principal, Tokens, Verb, authorize};
+use engram_boundary::{BoundaryError, Principal, Tokens, Verb};
 use engram_contract::{
     CallerInfo, CallerVerb, DerivedFrom, DescribeRequest, EditReceipt, ErrorCode, Field,
     GraphReceipt, GraphWalkRequest, GraphWriteRequest, GraphWriteResult, ItemDeleteRequest,
@@ -43,6 +43,9 @@ use rmcp::model::{
 use rmcp::{RoleServer, ServerHandler};
 use serde_json::{Value, json};
 use tokio::time::{Duration, Instant, sleep, timeout};
+
+mod access;
+use access::ReadAt;
 
 /// One tenant's services. A writer is tenant-scoped by construction.
 pub struct TenantRuntime {
@@ -114,7 +117,7 @@ impl Runtime {
 pub const INSTRUCTIONS: &str = include_str!("../../../../contracts/engram/v1/instructions.md");
 
 /// The agent tools the contract declares, in its order.
-const EXPOSED_TOOLS: [&str; 22] = [
+const EXPOSED_TOOLS: [&str; 24] = [
     "text_write",
     "text_append",
     "text_read",
@@ -137,6 +140,8 @@ const EXPOSED_TOOLS: [&str; 22] = [
     "changes",
     "item_locate",
     "describe",
+    "access_grant",
+    "access_list",
 ];
 
 #[derive(Debug)]
@@ -220,39 +225,39 @@ impl EngramMcp {
             .collect()
     }
 
+    /// Hand a call to its tool. Whether a write is the caller's to make is
+    /// judged by the writer, against the grants as they stand at the
+    /// write's place in the commit order; a read is checked before it is
+    /// served.
     async fn dispatch(
         &self,
         principal: &Principal,
         tool: &str,
         arguments: Value,
     ) -> Result<Value, BoundaryError> {
-        let verb = match tool {
-            "text_write" | "text_append" | "media_write" | "item_move" | "item_delete"
-            | "type_define" | "graph_write" | "text_edit" => Verb::Write,
-            "text_read" | "item_list" | "media_stat" | "media_read" | "search" | "item_history"
-            | "item_lineage" | "type_list" | "node_read" | "node_list" | "graph_walk"
-            | "changes" | "item_locate" | "describe" => Verb::Read,
-            other => return Err(unknown_tool(other)),
-        };
-        authorize(principal, verb)?;
+        if !EXPOSED_TOOLS.contains(&tool) {
+            return Err(unknown_tool(tool));
+        }
         let tenant = principal.tenant.clone();
         let runtime = self.runtime.tenant(&tenant).ok_or(BoundaryError::NoGrant)?;
-        match verb {
-            Verb::Write if tool == "type_define" => {
-                declare_type(&runtime, principal, arguments).await
+        match tool {
+            "type_define" => declare_type(&runtime, principal, arguments).await,
+            "graph_write" => write_graph(&runtime, principal, arguments).await,
+            "text_edit" => edit_text(&runtime, principal, arguments).await,
+            "access_grant" => access::grant(&runtime, &self.tokens, principal, arguments).await,
+            "access_list" => access::list(&runtime, principal, arguments).await,
+            "changes" => {
+                // Checked on a view of its own, let go before the feed waits.
+                let view = open_view(&runtime, &tenant).await?;
+                access::gate_read(view.as_ref(), principal, &ReadAt::Domain).await?;
+                drop(view);
+                feed(&runtime, principal, arguments).await
             }
-            Verb::Write if tool == "graph_write" => {
-                write_graph(&runtime, principal, arguments).await
-            }
-            Verb::Write if tool == "text_edit" => edit_text(&runtime, principal, arguments).await,
-            Verb::Read if tool == "changes" => feed(&runtime, principal, arguments).await,
-            Verb::Write => {
+            "text_write" | "text_append" | "media_write" | "item_move" | "item_delete" => {
                 let write = write_of(tool, arguments)?;
-                commit_one(&runtime, &principal.subject, tool, write).await
+                commit_one(&runtime, principal, tool, write).await
             }
-            Verb::Read => self.read(&runtime, principal, tool, arguments).await,
-            // The table above names no tool by these verbs.
-            Verb::Define | Verb::Erase | Verb::Share => Err(unknown_tool(tool)),
+            _ => self.read(&runtime, principal, tool, arguments).await,
         }
     }
 
@@ -269,6 +274,7 @@ impl EngramMcp {
         // state is the state at this view's watermark.
         let view = open_view(runtime, tenant).await?;
         let view = view.as_ref();
+        access::gate_read(view, principal, &read_at(tool, &arguments)?).await?;
         let source = Source {
             tenant,
             view,
@@ -302,14 +308,7 @@ impl EngramMcp {
             }
             "media_read" => {
                 let request: MediaRangeRequest = parse(arguments)?;
-                let Some(content_base) = self.runtime.content.as_ref().map(|face| &face.base)
-                else {
-                    return Err(BoundaryError::Named(
-                        ErrorCode::Unsupported,
-                        "this deployment has no content role, so it serves no media bytes"
-                            .to_owned(),
-                    ));
-                };
+                let content_base = self.content_base()?;
                 answered(
                     read_media_range(
                         &source,
@@ -364,6 +363,20 @@ impl EngramMcp {
             }
             other => Err(unknown_tool(other)),
         }
+    }
+
+    /// Where media bytes are served from, when this deployment serves any.
+    fn content_base(&self) -> Result<&String, BoundaryError> {
+        self.runtime
+            .content
+            .as_ref()
+            .map(|face| &face.base)
+            .ok_or_else(|| {
+                BoundaryError::Named(
+                    ErrorCode::Unsupported,
+                    "this deployment has no content role, so it serves no media bytes".to_owned(),
+                )
+            })
     }
 
     /// The self-description, from what this process actually assembled: the
@@ -469,6 +482,50 @@ fn kind_filter(kind: engram_contract::ItemListRequestKind) -> engram_data::ItemK
 
 /// The first sentence of a tool description: up to the first full stop that
 /// ends a sentence, or the whole text when there is none.
+/// What a read tool reads, for the check before it is served: the item an
+/// address names, the nodes of a type, or else the whole domain.
+fn read_at(tool: &str, arguments: &Value) -> Result<ReadAt, BoundaryError> {
+    #[derive(serde::Deserialize)]
+    struct Named {
+        path: Option<engram_contract::Path>,
+        item_id: Option<ItemId>,
+        version: Option<engram_contract::Version>,
+    }
+    match tool {
+        "text_read" | "media_stat" | "media_read" | "item_history" | "item_lineage"
+        | "item_locate" => {
+            let named: Named = serde_json::from_value(arguments.clone())
+                .map_err(|error| BoundaryError::InvalidRequest(error.to_string()))?;
+            let version = if tool == "item_history" {
+                None
+            } else {
+                named.version
+            };
+            Ok(ReadAt::Item(address(named.path, named.item_id, version)?))
+        }
+        "node_read" => {
+            if let Some(item_id) = arguments.get("item_id").and_then(Value::as_str) {
+                let item_id = ItemId::try_from(item_id.to_owned()).map_err(|_| {
+                    BoundaryError::InvalidRequest("`item_id` is not an item id".to_owned())
+                })?;
+                return Ok(ReadAt::Item(Address::Item {
+                    item_id,
+                    version: None,
+                }));
+            }
+            let type_name = arguments
+                .get("node")
+                .and_then(|node| node.get("type"))
+                .and_then(Value::as_str)
+                .unwrap_or_default();
+            Ok(ReadAt::Node {
+                type_name: type_name.to_owned(),
+            })
+        }
+        _ => Ok(ReadAt::Domain),
+    }
+}
+
 fn first_sentence(text: &str) -> &str {
     text.find(". ").map_or(text, |end| &text[..=end])
 }
@@ -783,14 +840,34 @@ struct Write {
     operation_id: Option<engram_contract::OperationId>,
 }
 
+/// Hand a batch to the tenant's writer for `principal`. A batch whose
+/// changes the caller's grants do not reach is refused as at the boundary:
+/// `no_grant`, saying whose grant fell short.
+async fn settle(
+    runtime: &TenantRuntime,
+    principal: &Principal,
+    operation: Option<engram_contract::OperationId>,
+    envelopes: Vec<Envelope>,
+) -> Result<Answer, BoundaryError> {
+    let answer = runtime
+        .writer
+        .settle(operation, &Batch { envelopes }, &access::caller(principal))
+        .await;
+    match answer {
+        Answer::NoGrant { message } => Err(BoundaryError::Named(ErrorCode::NoGrant, message)),
+        answer => Ok(answer),
+    }
+}
+
 /// Frame a write as a one-envelope batch and hand it to the tenant's commit
 /// coordinator. The coordinator's answer travels back unchanged.
 async fn commit_one(
     runtime: &TenantRuntime,
-    subject: &str,
+    principal: &Principal,
     tool: &str,
     write: Write,
 ) -> Result<Value, BoundaryError> {
+    let subject = principal.subject.as_str();
     let envelope = Envelope {
         kind: write.kind.to_owned(),
         target: match write.at {
@@ -804,16 +881,8 @@ async fn commit_one(
         based_on: write.based_on,
         attribution: attribution(subject, tool),
     };
-    let result = runtime
-        .writer
-        .submit(
-            write.operation_id,
-            &Batch {
-                envelopes: vec![envelope],
-            },
-        )
-        .await;
-    Ok(to_value(&result))
+    let answer = settle(runtime, principal, write.operation_id, vec![envelope]).await?;
+    Ok(to_value(&engram_contract::SubmitResult::from(answer)))
 }
 
 /// How often a read that waits for a change looks again by itself: a group
@@ -915,15 +984,7 @@ async fn edit_text(
         based_on: Some(request.based_on),
         attribution: attribution(&principal.subject, "text_edit"),
     };
-    let answer = runtime
-        .writer
-        .settle(
-            request.operation_id,
-            &Batch {
-                envelopes: vec![envelope],
-            },
-        )
-        .await;
+    let answer = settle(runtime, principal, request.operation_id, vec![envelope]).await?;
     Ok(to_value(&edit_result(answer)))
 }
 
@@ -994,6 +1055,10 @@ fn edit_result(answer: Answer) -> TextEditResult {
             details,
         },
         Answer::NotServable { code, message } => TextEditResult::NotServable { code, message },
+        Answer::NoGrant { message } => TextEditResult::NotServable {
+            code: ErrorCode::NoGrant,
+            message,
+        },
     }
 }
 
@@ -1081,10 +1146,7 @@ async fn write_graph(
             attribution: attribution(&principal.subject, "graph_write"),
         });
     }
-    let answer = runtime
-        .writer
-        .settle(request.operation_id, &Batch { envelopes })
-        .await;
+    let answer = settle(runtime, principal, request.operation_id, envelopes).await?;
     Ok(to_value(&graph_result(answer, nodes)))
 }
 
@@ -1141,6 +1203,10 @@ fn graph_result(answer: Answer, nodes: usize) -> GraphWriteResult {
             details,
         },
         Answer::NotServable { code, message } => GraphWriteResult::NotServable { code, message },
+        Answer::NoGrant { message } => GraphWriteResult::NotServable {
+            code: ErrorCode::NoGrant,
+            message,
+        },
     }
 }
 
@@ -1168,15 +1234,7 @@ async fn declare_type(
         based_on: None,
         attribution: attribution(&principal.subject, "type_define"),
     };
-    let answer = runtime
-        .writer
-        .settle(
-            request.operation_id,
-            &Batch {
-                envelopes: vec![envelope],
-            },
-        )
-        .await;
+    let answer = settle(runtime, principal, request.operation_id, vec![envelope]).await?;
     let view = open_view(runtime, &principal.tenant).await?;
     let result = type_result(view.as_ref(), answer)
         .await
@@ -1246,6 +1304,10 @@ async fn type_result(view: &dyn StateView, answer: Answer) -> Result<TypeDefineR
             details,
         },
         Answer::NotServable { code, message } => TypeDefineResult::NotServable { code, message },
+        Answer::NoGrant { message } => TypeDefineResult::NotServable {
+            code: ErrorCode::NoGrant,
+            message,
+        },
     })
 }
 

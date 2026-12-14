@@ -10,17 +10,17 @@
 use engram_contract::{
     ErrorCode, ItemHistoryResult, ItemHistoryResultKind, ItemId, ItemListResult, ItemSummary,
     ItemSummaryKind, Origin, Path, Position, TenantId, TextItem, TextReadResult,
-    TextReadResultActual, Version, VersionEntry, VersionEntryChange,
+    TextReadResultActual, Version, VersionEntry, VersionEntryActorKind, VersionEntryChange,
 };
 
 use crate::lineage;
 use crate::locate::{Address, Located, locate};
 use crate::offset;
 use crate::ports::{LogStore, StateError, StateView};
-use crate::record::{LogRecord, RecordedDerivation, RecordedValue};
+use crate::record::{AttributionRecordActorKind, LogRecord, RecordedDerivation, RecordedValue};
 use crate::revision::{Replay, Replayed, held};
 use crate::seal::read_opened;
-use crate::state::{self, Change, ItemEntry, ItemKind, SCAN_PAGE, VersionRow};
+use crate::state::{self, Change, ItemEntry, ItemKind, SCAN_PAGE, VersionRow, Who};
 use crate::structure::{self, StructEntry, StructKind, StructRow};
 
 /// The default page size when the caller does not name one.
@@ -861,14 +861,7 @@ async fn listed(
                 .iter()
                 .map(|row| VersionEntry {
                     path: Some(row.path.clone()),
-                    ..entry(
-                        &row.version,
-                        &row.position,
-                        row.change,
-                        &row.initiated_by,
-                        &row.intent,
-                        &row.occurred_at,
-                    )
+                    ..entry(&row.version, &row.position, row.change, row.who())
                 })
                 .collect(),
             item_id,
@@ -887,30 +880,14 @@ async fn listed(
         deleted: kept.deleted,
         entries: rows
             .iter()
-            .map(|row| {
-                entry(
-                    &row.version,
-                    &row.position,
-                    row.change,
-                    &row.initiated_by,
-                    &row.intent,
-                    &row.occurred_at,
-                )
-            })
+            .map(|row| entry(&row.version, &row.position, row.change, row.who()))
             .collect(),
         item_id,
     }))
 }
 
 /// One version as a caller reads it, without a path.
-fn entry(
-    version: &Version,
-    position: &Position,
-    change: Change,
-    initiated_by: &str,
-    intent: &str,
-    occurred_at: &str,
-) -> VersionEntry {
+fn entry(version: &Version, position: &Position, change: Change, who: Who<'_>) -> VersionEntry {
     VersionEntry {
         version: version.clone(),
         position: position.clone(),
@@ -921,8 +898,16 @@ fn entry(
             Change::Deleted => VersionEntryChange::Deleted,
         },
         path: None,
-        initiated_by: initiated_by.to_owned(),
-        intent: intent.to_owned(),
-        occurred_at: occurred_at.to_owned(),
+        initiated_by: who.initiated_by.to_owned(),
+        intent: who.intent.to_owned(),
+        occurred_at: who.occurred_at.to_owned(),
+        // A version recorded before kinds were kept answers as it did.
+        actor_kind: who.actor_kind.map(|kind| match kind {
+            AttributionRecordActorKind::Human => VersionEntryActorKind::Human,
+            AttributionRecordActorKind::Agent => VersionEntryActorKind::Agent,
+            AttributionRecordActorKind::Service => VersionEntryActorKind::Service,
+            AttributionRecordActorKind::Operator => VersionEntryActorKind::Operator,
+        }),
+        on_behalf_of: who.on_behalf_of.map(str::to_owned),
     }
 }

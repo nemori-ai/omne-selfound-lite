@@ -38,6 +38,8 @@ fn row(at: u64, change: Change) -> VersionRow {
         initiated_by: "agent-a".to_owned(),
         intent: "test".to_owned(),
         occurred_at: "unix:1".to_owned(),
+        actor_kind: None,
+        on_behalf_of: None,
         changed: None,
     }
 }

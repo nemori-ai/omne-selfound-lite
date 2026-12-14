@@ -90,7 +90,7 @@ pub(crate) fn display(value: &str) -> Value {
 }
 
 pub(crate) fn settle(rig: &Rig, envelopes: Vec<Envelope>) -> Answer {
-    wait(rig.writer.settle(None, &Batch { envelopes }))
+    wait(rig.writer.settle(None, &Batch { envelopes }, &owner()))
 }
 
 /// The identifiers an accepted batch settled on, one per envelope.
@@ -153,4 +153,11 @@ pub(crate) fn text_id(rig: &Rig, at: &str, body: &str) -> ItemId {
         SubmitResult::Applied { receipt } => receipt.item_id,
         other => panic!("{other:?}"),
     }
+}
+
+/// The tenant's owner: every verb on the whole tenant.
+fn owner() -> engram_data::authorize::Caller {
+    engram_data::authorize::Caller::owner(
+        engram_contract::TenantId::try_from("owner").expect("a tenant id"),
+    )
 }

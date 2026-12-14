@@ -185,6 +185,7 @@ fn long_source(records: usize) -> (tempfile::TempDir, FileLog) {
                         &Batch {
                             envelopes: vec![envelope],
                         },
+                        &owner(),
                     )
                     .await;
                 assert!(matches!(answer, SubmitResult::Applied { .. }), "{answer:?}");
@@ -375,4 +376,11 @@ async fn a_second_run_of_a_command_does_not_share_the_firsts_lease() {
         .expect("the first run takes the tenant");
     let second = to.acquire(&tenant(), &two, Duration::from_secs(10)).await;
     assert!(second.is_err(), "the second run is kept out");
+}
+
+/// The tenant's owner: every verb on the whole tenant.
+fn owner() -> engram_data::authorize::Caller {
+    engram_data::authorize::Caller::owner(
+        engram_contract::TenantId::try_from("owner").expect("a tenant id"),
+    )
 }

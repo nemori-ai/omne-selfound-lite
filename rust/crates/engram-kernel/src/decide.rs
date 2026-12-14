@@ -51,7 +51,8 @@ fn begin(model: &ActiveModel, envelopes: Vec<Result<Readable, Violation>>) -> Se
         edge_moves: BTreeMap::new(),
         steps: BTreeMap::new(),
         made: BTreeMap::new(),
-        schema: None,
+        // The system domain's types are fixed; the host is not asked.
+        schema: (model.domain == crate::schema::SYSTEM_DOMAIN).then(Schema::system),
         effects: Vec::new(),
         settled: Vec::new(),
         declared: Vec::new(),

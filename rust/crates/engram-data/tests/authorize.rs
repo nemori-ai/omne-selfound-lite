@@ -1,0 +1,371 @@
+//! Write authorization in the writer, in commit order.
+//!
+//! Guards C9, C7 and the write half of C5 and C6: the writer judges what a
+//! batch would change against the caller's grants as they stand at the
+//! batch's place in the commit order, so a write ordered after a revocation
+//! is refused whether it lands in the same group or a later one; an agent
+//! writes only where it and the party it acts for both may, and the record
+//! says who acted, as what, and for whom; a write by identifier to an item
+//! the caller cannot read is not found, one it can read but not write is
+//! `no_grant`; a move needs write where the item leaves and where it goes;
+//! sharing never gives more than the giver holds; a boundary stops grants
+//! from above it. Judging only before the batch reaches the writer, or on
+//! a view other than the one the batch is settled on, turns these red.
+
+#![expect(
+    clippy::unwrap_used,
+    reason = "in a test a failed unwrap is the failing assertion"
+)]
+
+mod common;
+
+use std::collections::BTreeSet;
+use std::future::Future;
+use std::pin::Pin;
+
+use common::mem::{Rig, all, attribution, path, wait};
+use engram_access::{Boundary, Grant, Holder, Identity, Kind, Party, Scope, Verb};
+use engram_contract::{ErrorCode, ItemId};
+use engram_data::authorize::{Caller, boundary_key, boundary_payload, grant_key, grant_payload};
+use engram_data::record::{AttributionRecordActorKind, RecordedSettled};
+use engram_data::{Address, Answer, list_versions};
+use engram_kernel::{BOUNDARY_TYPE, Batch, Envelope, GRANT_TYPE, Target};
+use serde_json::json;
+
+fn tenant() -> engram_contract::TenantId {
+    common::mem::tenant()
+}
+
+fn party(name: &str, groups: &[&str]) -> Party {
+    Party {
+        name: name.to_owned(),
+        groups: groups.iter().map(|group| (*group).to_owned()).collect(),
+    }
+}
+
+fn prefix(at: &str) -> Scope {
+    Scope::Prefix {
+        domain: "default".to_owned(),
+        prefix: at.to_owned(),
+    }
+}
+
+/// A grant to a principal.
+fn to(name: &str, scope: Scope, verb: Verb) -> Grant {
+    Grant {
+        holder: Holder::Principal(name.to_owned()),
+        scope,
+        verb,
+    }
+}
+
+/// A person the deployment gives `initial`.
+fn person(name: &str, groups: &[&str], initial: &[(Scope, Verb)]) -> Caller {
+    Caller {
+        identity: Identity {
+            tenant: tenant(),
+            actor: party(name, groups),
+            kind: Kind::Human,
+            on_behalf_of: None,
+        },
+        initial: initial
+            .iter()
+            .map(|(scope, verb)| to(name, scope.clone(), *verb))
+            .collect(),
+    }
+}
+
+fn owner() -> Caller {
+    Caller::owner(tenant())
+}
+
+fn settled_item(answer: &Answer) -> ItemId {
+    let settled = match answer {
+        Answer::Applied { receipt, .. } => &receipt.settled,
+        Answer::Unchanged { settled, .. } => settled,
+        other => panic!("expected the batch to settle an item, got {other:?}"),
+    };
+    settled
+        .iter()
+        .find_map(|settled| match settled {
+            RecordedSettled::Item { item_id, .. } => Some(item_id.clone()),
+            RecordedSettled::Type { .. } => None,
+        })
+        .unwrap()
+}
+
+fn one(envelope: Envelope) -> Batch {
+    Batch {
+        envelopes: vec![envelope],
+    }
+}
+
+fn keep(rig: &Rig, type_name: &str, key: String, payload: serde_json::Value) -> Envelope {
+    Envelope {
+        kind: "node_put".to_owned(),
+        target: Target::Key {
+            node_type: type_name.to_owned(),
+            key,
+            item_id: ItemId::try_from(rig.writer.mint_item_id()).unwrap(),
+        },
+        payload,
+        based_on: None,
+        attribution: attribution("granter", "tool:access_grant"),
+    }
+}
+
+fn give(rig: &Rig, by: &Caller, grant: &Grant) -> Answer {
+    let envelope = keep(rig, GRANT_TYPE, grant_key(grant), grant_payload(grant));
+    wait(rig.writer.govern(None, &one(envelope), by))
+}
+
+fn bound(rig: &Rig, by: &Caller, at: &str) -> Answer {
+    let boundary = Boundary {
+        domain: "default".to_owned(),
+        prefix: at.to_owned(),
+    };
+    let envelope = keep(
+        rig,
+        BOUNDARY_TYPE,
+        boundary_key(&boundary),
+        boundary_payload(&boundary),
+    );
+    wait(rig.writer.govern(None, &one(envelope), by))
+}
+
+fn removal(item_id: ItemId) -> Envelope {
+    Envelope {
+        kind: "item_delete".to_owned(),
+        target: Target::Item { item_id },
+        payload: json!({"form": "delete"}),
+        based_on: None,
+        attribution: attribution("granter", "tool:access_grant"),
+    }
+}
+
+fn take_back(rig: &Rig, by: &Caller, item_id: ItemId) -> Answer {
+    wait(rig.writer.govern(None, &one(removal(item_id)), by))
+}
+
+fn write(rig: &Rig, by: &Caller, at: &str) -> Answer {
+    wait(
+        rig.writer
+            .settle(None, &one(rig.text(at, "body", None)), by),
+    )
+}
+
+fn applied(answer: &Answer) -> u64 {
+    match answer {
+        Answer::Applied { receipt, .. } => receipt.position.0,
+        other => panic!("expected applied, got {other:?}"),
+    }
+}
+
+fn no_grant(answer: &Answer) -> &str {
+    match answer {
+        Answer::NoGrant { message } => message,
+        other => panic!("expected no_grant, got {other:?}"),
+    }
+}
+
+#[test]
+fn a_write_after_the_revocation_in_commit_order_is_refused() {
+    let rig = Rig::new();
+    let owner = owner();
+    let bob = person("bob", &[], &[]);
+    let granted = give(&rig, &owner, &to("bob", prefix("notes/"), Verb::Write));
+    applied(&granted);
+    let grant = settled_item(&granted);
+    applied(&write(&rig, &bob, "notes/a.md"));
+
+    // One group: a write queued before the revocation lands, the one
+    // queued after it is refused.
+    let before = rig.text("notes/b.md", "body", None);
+    let after = rig.text("notes/c.md", "body", None);
+    let (before, revoke, after) = (one(before), one(removal(grant)), one(after));
+    let queued: Vec<Pin<Box<dyn Future<Output = Answer> + '_>>> = vec![
+        Box::pin(rig.writer.settle(None, &before, &bob)),
+        Box::pin(rig.writer.govern(None, &revoke, &owner)),
+        Box::pin(rig.writer.settle(None, &after, &bob)),
+    ];
+    let answers = wait(all(queued));
+    let landed = applied(&answers[0]);
+    let revoked = applied(&answers[1]);
+    assert!(landed < revoked, "the earlier write is earlier in the log");
+    assert!(no_grant(&answers[2]).contains("`bob`"), "{:?}", answers[2]);
+
+    // A later group: refused as well.
+    assert!(no_grant(&write(&rig, &bob, "notes/d.md")).contains("notes/d.md"));
+}
+
+#[test]
+fn an_agent_writes_only_where_it_and_the_party_it_acts_for_both_may() {
+    let rig = Rig::new();
+    let owner = owner();
+    applied(&give(
+        &rig,
+        &owner,
+        &to("bob", prefix("notes/"), Verb::Write),
+    ));
+    let agent = Caller {
+        identity: Identity {
+            tenant: tenant(),
+            actor: party("helper", &[]),
+            kind: Kind::Agent,
+            on_behalf_of: Some(party("bob", &[])),
+        },
+        initial: vec![to("helper", Scope::Tenant, Verb::Write)],
+    };
+    applied(&write(&rig, &agent, "notes/x.md"));
+    let refused = write(&rig, &agent, "plans/y.md");
+    assert!(
+        no_grant(&refused).contains("the party the caller acts for, `bob`"),
+        "{refused:?}"
+    );
+
+    // The other way round: the represented party may, the agent may not.
+    let narrow = Caller {
+        initial: vec![to("helper", prefix("notes/"), Verb::Write)],
+        ..agent
+    };
+    applied(&give(&rig, &owner, &to("bob", Scope::Tenant, Verb::Write)));
+    let refused = write(&rig, &narrow, "plans/y.md");
+    assert!(
+        no_grant(&refused).contains("the caller `helper`"),
+        "{refused:?}"
+    );
+
+    // The record and the history say who acted, as what, and for whom.
+    let records = rig.log.records();
+    let record = records
+        .iter()
+        .find(|record| {
+            record
+                .attribution
+                .iter()
+                .any(|by| by.initiated_by == "agent-a")
+                && record.effects.len() == 1
+                && record.domain == "default"
+        })
+        .unwrap();
+    let by = &record.attribution[0];
+    assert_eq!(by.actor_kind, Some(AttributionRecordActorKind::Agent));
+    assert_eq!(by.on_behalf_of.as_deref(), Some("bob"));
+    let history = wait(list_versions(
+        rig.view().as_ref(),
+        &Address::Path(path("notes/x.md")),
+        None,
+        None,
+        None,
+    ))
+    .unwrap();
+    let entry = &serde_json::to_value(&history).unwrap()["entries"][0];
+    assert_eq!(entry["actor_kind"], "agent");
+    assert_eq!(entry["on_behalf_of"], "bob");
+}
+
+#[test]
+fn a_write_by_identifier_is_not_found_unless_the_caller_can_read_it() {
+    let rig = Rig::new();
+    let owner = owner();
+    let written = write(&rig, &owner, "notes/a.md");
+    let item = settled_item(&written);
+    let edit = |by: &Caller| {
+        let envelope =
+            common::mem::Driver::edit_envelope(&item, 1, json!([{"before": 0, "new_text": "x"}]));
+        wait(rig.writer.settle(None, &one(envelope), by))
+    };
+
+    let stranger = person("carol", &[], &[]);
+    match edit(&stranger) {
+        Answer::Rejected { violations } => {
+            assert_eq!(violations.len(), 1);
+            assert_eq!(violations[0].code, ErrorCode::NotFound);
+        }
+        other => panic!("expected not_found, got {other:?}"),
+    }
+    let reader = person("dave", &[], &[(prefix("notes/"), Verb::Read)]);
+    assert!(no_grant(&edit(&reader)).contains("`write`"));
+}
+
+#[test]
+fn a_move_needs_write_where_the_item_leaves_and_where_it_goes() {
+    let rig = Rig::new();
+    let owner = owner();
+    applied(&write(&rig, &owner, "notes/a.md"));
+    applied(&write(&rig, &owner, "plans/b.md"));
+    let bob = person("bob", &[], &[(prefix("notes/"), Verb::Write)]);
+    let moving = |from: &str, to_path: &str| {
+        let envelope = rig.envelope(
+            engram_conformance::writes::MutationKind::ItemMove,
+            from,
+            engram_conformance::writes::Payload::Move { to: path(to_path) },
+            None,
+            "tool:item_move",
+        );
+        wait(rig.writer.settle(None, &one(envelope), &bob))
+    };
+    assert!(no_grant(&moving("notes/a.md", "plans/a.md")).contains("plans/a.md"));
+    assert!(no_grant(&moving("plans/b.md", "notes/b.md")).contains("plans/b.md"));
+    applied(&moving("notes/a.md", "notes/c.md"));
+}
+
+#[test]
+fn sharing_gives_no_more_than_the_giver_holds() {
+    let rig = Rig::new();
+    let bob = person(
+        "bob",
+        &[],
+        &[
+            (prefix("notes/"), Verb::Share),
+            (prefix("notes/"), Verb::Read),
+        ],
+    );
+    let refused = give(&rig, &bob, &to("carol", prefix("notes/"), Verb::Write));
+    assert!(no_grant(&refused).contains("`write`"), "{refused:?}");
+    let refused = give(&rig, &bob, &to("carol", prefix("plans/"), Verb::Read));
+    assert!(no_grant(&refused).contains("`share`"), "{refused:?}");
+
+    let read = to("carol", prefix("notes/x/"), Verb::Read);
+    let granted = give(&rig, &bob, &read);
+    applied(&granted);
+    match give(&rig, &bob, &read) {
+        Answer::Unchanged { .. } => {}
+        other => panic!("giving a grant that stands is unchanged, got {other:?}"),
+    }
+    let carol = person("carol", &[], &[]);
+    assert!(no_grant(&take_back(&rig, &carol, settled_item(&granted))).contains("`carol`"));
+    applied(&take_back(&rig, &bob, settled_item(&granted)));
+}
+
+#[test]
+fn a_boundary_stops_the_grants_given_above_it() {
+    let rig = Rig::new();
+    let owner = owner();
+    let carol = person("carol", &[], &[(Scope::Tenant, Verb::Write)]);
+    let set = bound(&rig, &owner, "secret/");
+    applied(&set);
+    assert!(no_grant(&write(&rig, &carol, "secret/x.md")).contains("secret/x.md"));
+    applied(&write(&rig, &carol, "open/x.md"));
+    applied(&take_back(&rig, &owner, settled_item(&set)));
+    applied(&write(&rig, &carol, "secret/x.md"));
+}
+
+#[test]
+fn a_grant_to_a_group_reaches_its_members() {
+    let rig = Rig::new();
+    let owner = owner();
+    let to_team = Grant {
+        holder: Holder::Group("team".to_owned()),
+        scope: prefix("notes/"),
+        verb: Verb::Write,
+    };
+    applied(&give(&rig, &owner, &to_team));
+    applied(&write(&rig, &person("dave", &["team"], &[]), "notes/a.md"));
+    let outsider = person("erin", &["others"], &[]);
+    assert!(no_grant(&write(&rig, &outsider, "notes/b.md")).contains("`erin`"));
+    assert_eq!(
+        BTreeSet::from(["team".to_owned()]),
+        party("dave", &["team"]).groups
+    );
+}

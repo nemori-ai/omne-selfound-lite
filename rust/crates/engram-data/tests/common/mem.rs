@@ -971,6 +971,7 @@ impl Driver {
             &Batch {
                 envelopes: vec![envelope],
             },
+            &owner(),
         ))
     }
 
@@ -1003,9 +1004,10 @@ impl Driver {
                 )
             })
             .collect();
+        let owner = owner();
         wait(all(batches
             .iter()
-            .map(|(operation, batch)| self.writer.submit(operation.clone(), batch))
+            .map(|(operation, batch)| self.writer.submit(operation.clone(), batch, &owner))
             .collect()))
     }
 
@@ -1236,4 +1238,11 @@ pub(crate) fn applied(result: SubmitResult) -> Receipt {
         SubmitResult::Applied { receipt } => receipt,
         other => panic!("expected applied, got {other:?}"),
     }
+}
+
+/// The tenant's owner: every verb on the whole tenant.
+fn owner() -> engram_data::authorize::Caller {
+    engram_data::authorize::Caller::owner(
+        engram_contract::TenantId::try_from("owner").expect("a tenant id"),
+    )
 }

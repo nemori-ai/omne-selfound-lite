@@ -13,7 +13,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::keys::{self, DEFAULT_DOMAIN};
 use crate::ports::{Direction, KeyRange, StateError, StateView};
-use crate::record::{RecordedDerivation, RecordedType, kernel_type};
+use crate::record::{AttributionRecordActorKind, RecordedDerivation, RecordedType, kernel_type};
 use crate::revision::Gathered;
 
 /// How many entries one scan step asks a view for.
@@ -118,7 +118,34 @@ pub struct VersionRow {
     pub intent: String,
     pub occurred_at: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub actor_kind: Option<AttributionRecordActorKind>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub on_behalf_of: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub changed: Option<Vec<Changed>>,
+}
+
+/// Who made one version and why, as a row keeps it.
+#[derive(Clone, Copy, Debug)]
+pub struct Who<'a> {
+    pub initiated_by: &'a str,
+    pub intent: &'a str,
+    pub occurred_at: &'a str,
+    /// Absent on a row of a record written before kinds were kept.
+    pub actor_kind: Option<AttributionRecordActorKind>,
+    pub on_behalf_of: Option<&'a str>,
+}
+
+impl VersionRow {
+    pub fn who(&self) -> Who<'_> {
+        Who {
+            initiated_by: &self.initiated_by,
+            intent: &self.intent,
+            occurred_at: &self.occurred_at,
+            actor_kind: self.actor_kind,
+            on_behalf_of: self.on_behalf_of.as_deref(),
+        }
+    }
 }
 
 pub(crate) fn encode<T: Serialize>(value: &T) -> Vec<u8> {
@@ -165,7 +192,16 @@ pub async fn schema_version(view: &dyn StateView) -> Result<u64, StateError> {
 
 /// How many current items have a declared type: 0 until one is written.
 pub async fn type_count(view: &dyn StateView, number: u64) -> Result<u64, StateError> {
-    match view.get(&keys::type_count(DEFAULT_DOMAIN, number)).await? {
+    type_count_in(view, DEFAULT_DOMAIN, number).await
+}
+
+/// How many current items a type of one domain has.
+pub async fn type_count_in(
+    view: &dyn StateView,
+    domain: &str,
+    number: u64,
+) -> Result<u64, StateError> {
+    match view.get(&keys::type_count(domain, number)).await? {
         Some(bytes) => decode("type count", &bytes),
         None => Ok(0),
     }
