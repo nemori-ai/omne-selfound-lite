@@ -185,6 +185,43 @@ TOOL_COUNT = re.compile(r"len\((?:tools|listed|host_names)\) == \d+")
 ACCESS_PATH_LIST = re.compile(r"^ACCESS_PATHS = \[\n((?:    \"[a-z_]+\",\n)+)\]\n", re.MULTILINE)
 
 
+# Lines a later run changed because a commitment of its own reaches them, by
+# script: each the text the start commit has and the text that stands now.
+# The ninth run records what kind of party made a change and the party it
+# acted for, so a history entry may carry `actor_kind` and `on_behalf_of`;
+# `describe` tells the caller more than its tenant, subject and verbs; and
+# the tools that run adds come after `describe`, which stays the 22nd.
+HISTORY_KEYS = (
+    '        keys = {"version", "position", "change", "path", "initiated_by", "intent", '
+    '"occurred_at"}\n'
+)
+CHANGED_LINES: dict[str, list[tuple[str, str]]] = {
+    "acceptance_third_slice.py": [
+        (HISTORY_KEYS, HISTORY_KEYS + '        kinds = {"actor_kind", "on_behalf_of"}\n'),
+        (
+            '            and all(set(entry) == keys for entry in history["entries"])\n',
+            "            and all(keys <= set(entry) <= keys | kinds "
+            'for entry in history["entries"])\n',
+        ),
+    ],
+    "acceptance_fifth_slice.py": [
+        (
+            '                of_a["caller"]\n',
+            '                {key: of_a["caller"][key] '
+            'for key in ("tenant", "subject", "verbs")}\n',
+        ),
+        (
+            '                and listed[-1] == "describe"\n',
+            '                and listed[21] == "describe"\n',
+        ),
+        (
+            'f"{len(listed)} tools, the new one {listed[-1]}; ',
+            'f"{len(listed)} tools, the new one {listed[21]}; ',
+        ),
+    ],
+}
+
+
 def without_grown_lists(text: str) -> tuple[str, list[str]]:
     """A script with the two things a later run may extend taken out: the
     tool count, and the access paths. The paths are returned beside it."""
@@ -195,8 +232,9 @@ def without_grown_lists(text: str) -> tuple[str, list[str]]:
 
 def unchanged_since_start(script: str) -> bool:
     """Whether a script is the one the start commit holds, byte for byte but
-    for the number of tools it expects the face to list and for access
-    paths added after the ones it listed then."""
+    for the number of tools it expects the face to list, for access paths
+    added after the ones it listed then, and for the lines in
+    `CHANGED_LINES`, each found exactly once."""
     then = subprocess.run(
         ["git", "show", f"c71bfff:scripts/{script}"],
         cwd=REPO,
@@ -205,6 +243,10 @@ def unchanged_since_start(script: str) -> bool:
         check=False,
     )
     now = (REPO / "scripts" / script).read_text(encoding="utf-8")
+    for start, stands in CHANGED_LINES.get(script, []):
+        if now.count(stands) != 1:
+            return False
+        now = now.replace(stands, start)
     was, paths_then = without_grown_lists(then.stdout)
     stands, paths_now = without_grown_lists(now)
     return then.returncode == 0 and was == stands and paths_now[: len(paths_then)] == paths_then
@@ -239,7 +281,8 @@ def earlier_scripts(host: pathlib.Path | None) -> tuple[bool, str]:
         return False, "; ".join(problems)
     segment = "with the host segment" if host is not None else "without the host segment"
     return True, (
-        "five scripts unchanged since c71bfff but for the tool count and added access paths, "
+        "five scripts unchanged since c71bfff but for the tool count, added access paths "
+        "and the lines later commitments reach, "
         f"{segment}: {passes} PASS lines, the fifth "
         "exits 3 with C24 (a write through the host) and C26 NOT RUN, as on the start commit"
     )
