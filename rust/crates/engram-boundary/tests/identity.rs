@@ -340,3 +340,27 @@ fn issuing_and_revoking_check_the_name() {
             .contains("last identity")
     );
 }
+
+#[test]
+fn an_identity_added_without_a_name_or_a_tenant_is_refused() {
+    let table = IdentityTable::from_json(
+        r#"{"identities": [{"name": "a", "secret": "x", "tenant": "t", "principal": "p", "kind": "human"}]}"#,
+    )
+    .unwrap();
+    let base = table.entries()[0].clone();
+    // The file loader refuses both; adding one at a time must refuse
+    // them too, or a later restart refuses the file it wrote.
+    let nameless = IdentityEntry {
+        name: String::new(),
+        secret: "y".into(),
+        ..base.clone()
+    };
+    assert!(table.with(nameless).unwrap_err().contains("name"));
+    let tenantless = IdentityEntry {
+        name: "b".into(),
+        secret: "z".into(),
+        tenant: String::new(),
+        ..base
+    };
+    assert!(table.with(tenantless).unwrap_err().contains("tenant"));
+}

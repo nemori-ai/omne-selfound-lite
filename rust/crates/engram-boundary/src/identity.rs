@@ -263,18 +263,6 @@ impl IdentityTable {
         let mut secrets = BTreeSet::new();
         let mut names = BTreeSet::new();
         for entry in &entries {
-            if entry.secret.is_empty() {
-                return Err(format!(
-                    "identities: {:?} has an empty secret, which is not a credential",
-                    entry.name
-                ));
-            }
-            if entry.name.is_empty() {
-                return Err("identities: an identity has an empty name".to_owned());
-            }
-            TenantId::try_from(entry.tenant.as_str()).map_err(|error| {
-                format!("identities: {:?} has a bad tenant: {error}", entry.name)
-            })?;
             well_formed(entry)?;
             if !secrets.insert(entry.secret.as_str()) {
                 return Err(format!(
@@ -419,9 +407,22 @@ impl IdentityTable {
     }
 }
 
-/// Refuse an entry whose principal, groups or grants name nothing: an
-/// empty name is no party, and an empty domain, prefix or type is no scope.
+/// Refuse an entry that is no credential or names nothing: an empty secret
+/// is no credential, a bad tenant belongs nowhere, an empty name is no
+/// party, and an empty domain, prefix or type is no scope. The file loader
+/// and adding one entry share this check.
 fn well_formed(entry: &IdentityEntry) -> Result<(), String> {
+    if entry.secret.is_empty() {
+        return Err(format!(
+            "identities: {:?} has an empty secret, which is not a credential",
+            entry.name
+        ));
+    }
+    if entry.name.is_empty() {
+        return Err("identities: an identity has an empty name".to_owned());
+    }
+    TenantId::try_from(entry.tenant.as_str())
+        .map_err(|error| format!("identities: {:?} has a bad tenant: {error}", entry.name))?;
     let empty = |what: &str| Err(format!("identities: {:?} has an empty {what}", entry.name));
     if entry.principal.is_empty() {
         return empty("principal");
