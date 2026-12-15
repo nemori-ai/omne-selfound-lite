@@ -20,6 +20,7 @@ use engram_data::authorize::{
     in_force_parts, kept_boundaries, kept_grants, no_grant,
 };
 use engram_data::keys::DEFAULT_DOMAIN;
+use engram_data::scope::ReadScope;
 use engram_data::{Answer, StateView, state, structure};
 use engram_kernel::{BOUNDARY_TYPE, BUILT_IN, Batch, Envelope, GRANT_TYPE, SYSTEM_DOMAIN, Schema};
 use serde_json::{Value, json};
@@ -466,20 +467,15 @@ pub(crate) async fn list(
             let judged = judged_by(view, &caller, Boundaries::Apply).await?;
             may(&caller, &[act(Verb::Share, &scope)], &judged)?;
             // Listed as the change feed tells them: under the scope asked
-            // for, and where the caller may share; a boundary where it may
-            // be set or removed, from above the boundaries.
-            let shares = |at: &Scope| {
-                decide(&caller.identity, &act(Verb::Share, at), &judged) == Decision::Allowed
-            };
-            let above = judged.without_boundaries();
-            let bounds = |at: &Scope| {
-                decide(&caller.identity, &act(Verb::Share, at), &above) == Decision::Allowed
-            };
+            // for, and shown to the caller by the same read scope.
+            let shown = ReadScope::of(view, &caller)
+                .await
+                .map_err(|error| unreadable(&error))?;
             for (item_id, grant) in all_kept_grants(view)
                 .await
                 .map_err(|error| unreadable(&error))?
             {
-                if scope.covers(&grant.scope) && shares(&grant.scope) {
+                if scope.covers(&grant.scope) && shown.shares(grant.scope.clone()) {
                     grants.push(entry(&grant, false, Some(item_id))?);
                 }
             }
@@ -491,7 +487,7 @@ pub(crate) async fn list(
                     domain: boundary.domain.clone(),
                     prefix: boundary.prefix.clone(),
                 };
-                if scope.covers(&at) && bounds(&at) {
+                if scope.covers(&at) && shown.bounds(at) {
                     boundaries.push(AccessBoundaryEntry {
                         domain: boundary.domain,
                         prefix: boundary.prefix,
