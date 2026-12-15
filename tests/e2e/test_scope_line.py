@@ -116,6 +116,16 @@ def test_a_reader_shared_one_prefix_sees_only_that_prefix(home_daemon):
     grant = give(owner, {"kind": "prefix", "domain": "default", "prefix": "projects/alpha/"})
     for name in ("task", "about"):
         give(owner, {"kind": "type", "domain": "default", "type": name})
+    is_error, unknown = owner.call_raw(
+        "access_grant",
+        {
+            "action": "grant",
+            "holder": {"kind": "principal", "name": "bob"},
+            "scope": {"kind": "type", "domain": "default", "type": "nothing"},
+            "verb": "read",
+        },
+    )
+    assert is_error and unknown["code"] == "type_not_found", unknown
 
     # Listing: every page, each total only what bob reads.
     for prefix in ("", "projects/"):

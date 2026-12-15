@@ -116,7 +116,17 @@ def test_a_shared_prefix_is_readable_there_until_it_is_taken_back(home_daemon):
         "scope": {"kind": "tenant"},
         "verb": "read",
     }
-    assert refused(owner, "access_grant", owner_read)["code"] == "invalid_request"
+    kept_there = refused(owner, "access_grant", owner_read)
+    assert kept_there["code"] == "invalid_request", kept_there
+    assert "identity file" in kept_there["message"], kept_there
+
+    # A grant on a whole domain is given, listed and taken back the same way.
+    whole = {**read_alpha, "scope": {"kind": "domain", "domain": "default"}}
+    assert owner.call("access_grant", whole)["outcome"] == "applied"
+    listed = owner.call("access_list", {"scope": {"kind": "domain", "domain": "default"}})
+    assert {"kind": "domain", "domain": "default"} in [g["scope"] for g in listed["grants"]]
+    assert bob.call("text_read", {"path": "projects/beta/b.md"})["outcome"] == "served"
+    assert owner.call("access_grant", {**whole, "action": "revoke"})["outcome"] == "applied"
 
 
 def test_an_agent_acting_for_a_person_writes_where_both_may(home_daemon):
