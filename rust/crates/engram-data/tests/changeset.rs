@@ -960,3 +960,96 @@ fn an_activation_behind_a_new_draft_is_refused_and_the_changeset_stays_open() {
         drafted_fields(&task(&["title", "due"]))
     );
 }
+
+/// A draft's constraints are registered against its types as the draft
+/// numbers them: each new type a number of its own. An edge type whose
+/// ends are both edge types has no node end, so a center on it is refused
+/// when the draft is proposed; numbering two new types alike would let it
+/// stand on a node type that is not its end.
+#[test]
+fn a_draft_s_new_types_are_numbered_apart_when_its_constraints_are_registered() {
+    let fixture = Fixture::new();
+    let draft = Draft {
+        types: vec![
+            json!({"kind": "node", "name": "task", "fields": []}),
+            json!({"kind": "edge", "name": "links", "from": ["task"], "to": ["task"], "fields": []}),
+            json!({"kind": "edge", "name": "meta", "from": ["links"], "to": ["links"], "fields": []}),
+        ],
+        constraints: vec![
+            json!({"kind": "shape", "name": "hub", "edge_type": "meta", "center": "x"}),
+        ],
+        policy: Map::new(),
+    };
+    match fixture.propose(None, draft) {
+        Err(refusal) => {
+            assert_eq!(refusal.code, ErrorCode::InvalidRequest);
+            assert!(
+                refusal.message.contains("shape.center"),
+                "{}",
+                refusal.message
+            );
+        }
+        other => panic!("a center with no node end is refused: {other:?}"),
+    }
+}
+
+/// A shape's violation over the edges together names no value, and is
+/// counted as one value that does not conform.
+#[test]
+fn a_dry_run_counts_a_cycle_as_one() {
+    let fixture = Fixture::new();
+    let draft = |constraints: Vec<Value>| Draft {
+        types: vec![
+            json!({"kind": "node", "name": "task", "fields": [{"name": "title", "value": "text"}]}),
+            json!({"kind": "edge", "name": "depends_on", "from": ["task"], "to": ["task"], "fields": []}),
+        ],
+        constraints,
+        policy: Map::new(),
+    };
+    assert!(matches!(
+        fixture.activate(&proposed(fixture.propose(None, draft(Vec::new())))),
+        Ok(Changed::Activated { .. })
+    ));
+    for key in ["a", "b"] {
+        assert!(matches!(
+            fixture.task_node(key, &[]),
+            Answer::Applied { .. }
+        ));
+    }
+    let end = |key: &str| engram_kernel::Ref::Key {
+        node_type: "task".to_owned(),
+        key: key.to_owned(),
+    };
+    for (from, to) in [("a", "b"), ("b", "a")] {
+        let envelope = Envelope {
+            kind: "edge_put".to_owned(),
+            target: Target::Ends {
+                edge_type: "depends_on".to_owned(),
+                from: end(from),
+                to: end(to),
+                item_id: ItemId::try_from(fixture.rig.writer.mint_item_id()).unwrap(),
+            },
+            payload: json!({"form": "edge", "fields": []}),
+            based_on: None,
+            attribution: attribution("owner", "tool:graph_write"),
+        };
+        assert!(matches!(
+            wait(fixture.rig.writer.settle_in(
+                DOMAIN,
+                None,
+                &Batch {
+                    envelopes: vec![envelope],
+                },
+                &fixture.owner,
+            )),
+            Answer::Applied { .. }
+        ));
+    }
+    let acyclic =
+        json!({"kind": "shape", "name": "no_loops", "edge_type": "depends_on", "acyclic": true});
+    let report = fixture
+        .dry_run(&proposed(fixture.propose(None, draft(vec![acyclic]))))
+        .unwrap();
+    assert_eq!(report.found.violations.len(), 1, "{report:?}");
+    assert_eq!(report.found.nonconforming(), 1, "{report:?}");
+}
