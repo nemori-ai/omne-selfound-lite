@@ -497,13 +497,11 @@ pub fn within_areas(areas: &[Vec<Area>], path: &str) -> bool {
 /// part of it. A caller of whom this is not so is told no more about the
 /// domain than about one that does not exist.
 pub fn reads_in(identity: &Identity, domain: &str, grants: &GrantSet) -> bool {
+    let whole = Scope::Domain(domain.to_owned());
     let party_reads = |party: &Party| {
-        grants.held(party, Verb::Read).any(|scope| match scope {
-            Scope::Tenant => true,
-            Scope::Domain(other)
-            | Scope::Prefix { domain: other, .. }
-            | Scope::Type { domain: other, .. } => other == domain,
-        })
+        grants
+            .held(party, Verb::Read)
+            .any(|scope| scope.covers(&whole) || whole.covers(scope))
     };
     party_reads(&identity.actor) && identity.on_behalf_of.as_ref().is_none_or(party_reads)
 }
