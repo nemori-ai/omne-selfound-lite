@@ -111,6 +111,32 @@ pub enum Scope {
     Type { domain: String, name: String },
 }
 
+impl Scope {
+    /// Whether `inner` lies at or below this scope, boundaries aside: the
+    /// tenant covers everything, a domain what is in it, a prefix the longer
+    /// prefixes of its domain, and a type itself.
+    pub fn covers(&self, inner: &Self) -> bool {
+        match (self, inner) {
+            (Self::Tenant, _) => true,
+            (
+                Self::Domain(domain),
+                Self::Domain(other)
+                | Self::Prefix { domain: other, .. }
+                | Self::Type { domain: other, .. },
+            ) => domain == other,
+            (
+                Self::Prefix { domain, prefix },
+                Self::Prefix {
+                    domain: other,
+                    prefix: wanted,
+                },
+            ) => domain == other && wanted.starts_with(prefix.as_str()),
+            (Self::Type { .. }, Self::Type { .. }) => self == inner,
+            _ => false,
+        }
+    }
+}
+
 #[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct Grant {
     pub holder: Holder,
@@ -244,39 +270,14 @@ fn reaches(grants: &GrantSet, scope: &Scope, target: &Target) -> bool {
     }
 }
 
-/// Whether a grant on `outer` covers a request about the whole of `inner`.
+/// Whether a grant on `outer` covers a request about the whole of `inner`:
+/// `outer` covers it, and no boundary under `outer` stops it.
 fn contains(grants: &GrantSet, outer: &Scope, inner: &Scope) -> bool {
-    match (outer, inner) {
-        (Scope::Tenant, Scope::Tenant | Scope::Domain(_) | Scope::Type { .. }) => true,
-        (Scope::Domain(domain), Scope::Domain(other) | Scope::Type { domain: other, .. }) => {
-            domain == other
+    outer.covers(inner)
+        && match inner {
+            Scope::Prefix { domain, prefix } => !grants.stopped(outer, domain, prefix),
+            Scope::Tenant | Scope::Domain(_) | Scope::Type { .. } => true,
         }
-        (
-            Scope::Type { domain, name },
-            Scope::Type {
-                domain: other,
-                name: wanted,
-            },
-        ) => domain == other && name == wanted,
-        (
-            Scope::Tenant | Scope::Domain(_) | Scope::Prefix { .. },
-            Scope::Prefix {
-                domain: other,
-                prefix: wanted,
-            },
-        ) => {
-            let inside = match outer {
-                Scope::Tenant => true,
-                Scope::Domain(domain) => domain == other,
-                Scope::Prefix { domain, prefix } => {
-                    domain == other && wanted.starts_with(prefix.as_str())
-                }
-                Scope::Type { .. } => false,
-            };
-            inside && !grants.stopped(outer, other, wanted)
-        }
-        _ => false,
-    }
 }
 
 fn allows(grants: &GrantSet, party: &Party, verb: Verb, at: &Target) -> bool {

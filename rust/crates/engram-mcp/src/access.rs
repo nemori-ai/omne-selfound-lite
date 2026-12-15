@@ -149,26 +149,6 @@ fn wire_scope(scope: &Scope) -> AccessScope {
     }
 }
 
-/// Whether `inner` lies at or below `outer`.
-fn within(inner: &Scope, outer: &Scope) -> bool {
-    match (outer, inner) {
-        (Scope::Tenant, _) => true,
-        (
-            Scope::Domain(outer),
-            Scope::Domain(domain) | Scope::Prefix { domain, .. } | Scope::Type { domain, .. },
-        ) => outer == domain,
-        (
-            Scope::Prefix { domain, prefix },
-            Scope::Prefix {
-                domain: inner_domain,
-                prefix: inner_prefix,
-            },
-        ) => domain == inner_domain && inner_prefix.starts_with(prefix.as_str()),
-        (Scope::Type { .. }, Scope::Type { .. }) => outer == inner,
-        _ => false,
-    }
-}
-
 fn act(verb: Verb, scope: &Scope) -> Wanted {
     Wanted::Act {
         verb,
@@ -494,7 +474,7 @@ pub(crate) async fn list(
                 .await
                 .map_err(|error| unreadable(&error))?
             {
-                if within(&grant.scope, &scope) && shares(&grant.scope) {
+                if scope.covers(&grant.scope) && shares(&grant.scope) {
                     grants.push(entry(&grant, false, Some(item_id))?);
                 }
             }
@@ -506,7 +486,7 @@ pub(crate) async fn list(
                     domain: boundary.domain.clone(),
                     prefix: boundary.prefix.clone(),
                 };
-                if within(&at, &scope) && shares(&at) {
+                if scope.covers(&at) && shares(&at) {
                     boundaries.push(AccessBoundaryEntry {
                         domain: boundary.domain,
                         prefix: boundary.prefix,

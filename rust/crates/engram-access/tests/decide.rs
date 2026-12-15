@@ -624,3 +624,44 @@ fn the_areas_of_a_read_are_exactly_what_the_decision_allows() {
         "{allowed} allowed, {refused} refused"
     );
 }
+
+/// What lies at or below a scope, boundaries aside: the tenant covers all,
+/// a domain what is in it, a prefix the longer prefixes of its domain, a
+/// type itself. Each wrong arm, or one that ignores the domain, turns this
+/// red.
+#[test]
+fn a_scope_covers_what_lies_at_or_below_it() {
+    let domain = |name: &str| Scope::Domain(name.to_owned());
+    let at = |domain: &str, prefix: &str| Scope::Prefix {
+        domain: domain.to_owned(),
+        prefix: prefix.to_owned(),
+    };
+    let of = |domain: &str, name: &str| Scope::Type {
+        domain: domain.to_owned(),
+        name: name.to_owned(),
+    };
+    let table = [
+        (Scope::Tenant, Scope::Tenant, true),
+        (Scope::Tenant, at("b", "x/"), true),
+        (domain("a"), domain("a"), true),
+        (domain("a"), domain("b"), false),
+        (domain("a"), at("a", "x/"), true),
+        (domain("a"), at("b", "x/"), false),
+        (domain("a"), of("a", "task"), true),
+        (domain("a"), of("b", "task"), false),
+        (domain("a"), Scope::Tenant, false),
+        (at("a", "x/"), at("a", "x/y/"), true),
+        (at("a", "x/"), at("a", "x/"), true),
+        (at("a", "x/y/"), at("a", "x/"), false),
+        (at("a", "x/"), at("b", "x/y/"), false),
+        (at("a", "x/"), of("a", "task"), false),
+        (at("a", "x/"), domain("a"), false),
+        (of("a", "task"), of("a", "task"), true),
+        (of("a", "task"), of("a", "note"), false),
+        (of("a", "task"), of("b", "task"), false),
+        (of("a", "task"), at("a", "x/"), false),
+    ];
+    for (outer, inner, expected) in table {
+        assert_eq!(outer.covers(&inner), expected, "{outer:?} covers {inner:?}");
+    }
+}
