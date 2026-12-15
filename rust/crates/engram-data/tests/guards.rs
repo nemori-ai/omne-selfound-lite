@@ -485,3 +485,62 @@ fn an_immutable_node_or_edge_is_neither_replaced_nor_deleted() {
     refused_as_immutable(settle(cite("second")), "replace an edge");
     refused_as_immutable(settle(delete(edge)), "delete an edge");
 }
+
+/// An edge guard activated over edges that stand reads each edge's ends:
+/// one that the ends keep is activated, one they break is refused under
+/// its own name. Judging the edges without their ends answers both with
+/// `guard.error` and turns this red.
+#[test]
+fn an_edge_guard_reads_the_ends_of_the_edges_that_stand() {
+    let fixture = Fixture::new();
+    let types = vec![
+        task_type(),
+        json!({"kind": "edge", "name": "depends_on", "from": ["task"], "to": ["task"], "fields": []}),
+    ];
+    let with = |constraints: Vec<Value>| Draft {
+        types: types.clone(),
+        constraints,
+        policy: Map::new(),
+    };
+    activated(&fixture.change(with(Vec::new())));
+    applied(&fixture.put("first", &late()));
+    applied(&fixture.put("then", &late()));
+    let key = |key: &str| engram_kernel::Ref::Key {
+        node_type: "task".to_owned(),
+        key: key.to_owned(),
+    };
+    applied(&wait(fixture.rig.writer.settle_in(
+        DOMAIN,
+        None,
+        &Batch {
+            envelopes: vec![Envelope {
+                kind: "edge_put".to_owned(),
+                target: Target::Ends {
+                    edge_type: "depends_on".to_owned(),
+                    from: key("first"),
+                    to: key("then"),
+                    item_id: ItemId::try_from(fixture.rig.writer.mint_item_id()).unwrap(),
+                },
+                payload: json!({"form": "edge", "fields": []}),
+                based_on: None,
+                attribution: attribution("owner", "tool:graph_write"),
+            }],
+        },
+        &fixture.owner,
+    )));
+    let in_time = json!({"kind": "guard", "name": "in_time", "on_type": "depends_on",
+        "program": "!has(from.done_at) || from.done_at < timestamp('2030-01-01T00:00:00Z')"});
+    activated(&fixture.change(with(vec![in_time.clone()])));
+    let too_soon = json!({"kind": "guard", "name": "too_soon", "on_type": "depends_on",
+        "program": "!has(from.done_at) || from.done_at < timestamp('2020-01-01T00:00:00Z')"});
+    match fixture.change(with(vec![in_time, too_soon])) {
+        Ok(Changed::Rejected { violations, .. }) => {
+            let rules: Vec<_> = violations
+                .iter()
+                .map(|violation| violation.rule.as_ref().map(|rule| rule.as_str()))
+                .collect();
+            assert_eq!(rules, [Some("too_soon")], "{violations:?}");
+        }
+        other => panic!("an edge its ends break is refused by the guard's name: {other:?}"),
+    }
+}

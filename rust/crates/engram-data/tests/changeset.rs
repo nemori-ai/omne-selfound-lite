@@ -121,6 +121,35 @@ impl Fixture {
         ))
     }
 
+    /// Write an edge of `edge_type` from the `task` keyed `from` to the one
+    /// keyed `to`.
+    fn task_edge(&self, edge_type: &str, from: &str, to: &str) -> Answer {
+        let end = |key: &str| engram_kernel::Ref::Key {
+            node_type: "task".to_owned(),
+            key: key.to_owned(),
+        };
+        let envelope = Envelope {
+            kind: "edge_put".to_owned(),
+            target: Target::Ends {
+                edge_type: edge_type.to_owned(),
+                from: end(from),
+                to: end(to),
+                item_id: ItemId::try_from(self.rig.writer.mint_item_id()).unwrap(),
+            },
+            payload: json!({"form": "edge", "fields": []}),
+            based_on: None,
+            attribution: attribution("owner", "tool:graph_write"),
+        };
+        wait(self.rig.writer.settle_in(
+            DOMAIN,
+            None,
+            &Batch {
+                envelopes: vec![envelope],
+            },
+            &self.owner,
+        ))
+    }
+
     fn changeset(&self, id: &str) -> Changeset {
         let view = self.rig.view();
         wait(model::changeset(view.as_ref(), DOMAIN, id))
@@ -769,32 +798,9 @@ fn a_dry_run_counts_each_edge_it_judges_once() {
                 Answer::Applied { .. }
             ));
         }
-        let end = |key: &str| engram_kernel::Ref::Key {
-            node_type: "task".to_owned(),
-            key: key.to_owned(),
-        };
         for (from, to) in [("a", "b"), ("b", "c")] {
-            let envelope = Envelope {
-                kind: "edge_put".to_owned(),
-                target: Target::Ends {
-                    edge_type: "cites".to_owned(),
-                    from: end(from),
-                    to: end(to),
-                    item_id: ItemId::try_from(fixture.rig.writer.mint_item_id()).unwrap(),
-                },
-                payload: json!({"form": "edge", "fields": []}),
-                based_on: None,
-                attribution: attribution("owner", "tool:graph_write"),
-            };
             assert!(matches!(
-                wait(fixture.rig.writer.settle_in(
-                    DOMAIN,
-                    None,
-                    &Batch {
-                        envelopes: vec![envelope],
-                    },
-                    &fixture.owner,
-                )),
+                fixture.task_edge("cites", from, to),
                 Answer::Applied { .. }
             ));
         }
@@ -1016,32 +1022,9 @@ fn a_dry_run_counts_a_cycle_as_one() {
             Answer::Applied { .. }
         ));
     }
-    let end = |key: &str| engram_kernel::Ref::Key {
-        node_type: "task".to_owned(),
-        key: key.to_owned(),
-    };
     for (from, to) in [("a", "b"), ("b", "a")] {
-        let envelope = Envelope {
-            kind: "edge_put".to_owned(),
-            target: Target::Ends {
-                edge_type: "depends_on".to_owned(),
-                from: end(from),
-                to: end(to),
-                item_id: ItemId::try_from(fixture.rig.writer.mint_item_id()).unwrap(),
-            },
-            payload: json!({"form": "edge", "fields": []}),
-            based_on: None,
-            attribution: attribution("owner", "tool:graph_write"),
-        };
         assert!(matches!(
-            wait(fixture.rig.writer.settle_in(
-                DOMAIN,
-                None,
-                &Batch {
-                    envelopes: vec![envelope],
-                },
-                &fixture.owner,
-            )),
+            fixture.task_edge("depends_on", from, to),
             Answer::Applied { .. }
         ));
     }
@@ -1052,4 +1035,47 @@ fn a_dry_run_counts_a_cycle_as_one() {
         .unwrap();
     assert_eq!(report.found.violations.len(), 1, "{report:?}");
     assert_eq!(report.found.nonconforming(), 1, "{report:?}");
+}
+
+/// A dry run judges what the draft changes and counts only that: a shape
+/// that stood before and stands after is kept by what stands already, so
+/// the edges it is drawn on are neither judged nor counted again.
+#[test]
+fn a_dry_run_does_not_count_the_edges_of_a_shape_that_stood_already() {
+    let fixture = Fixture::new();
+    let acyclic =
+        json!({"kind": "shape", "name": "no_loops", "edge_type": "depends_on", "acyclic": true});
+    let draft = |constraints: Vec<Value>| Draft {
+        types: vec![
+            json!({"kind": "node", "name": "task", "fields": [{"name": "title", "value": "text"}]}),
+            json!({"kind": "edge", "name": "depends_on", "from": ["task"], "to": ["task"], "fields": []}),
+        ],
+        constraints,
+        policy: Map::new(),
+    };
+    assert!(matches!(
+        fixture.activate(&proposed(
+            fixture.propose(None, draft(vec![acyclic.clone()]))
+        )),
+        Ok(Changed::Activated { .. })
+    ));
+    for key in ["a", "b"] {
+        assert!(matches!(
+            fixture.task_node(key, &[("title", key)]),
+            Answer::Applied { .. }
+        ));
+    }
+    assert!(matches!(
+        fixture.task_edge("depends_on", "a", "b"),
+        Answer::Applied { .. }
+    ));
+    let titled = json!({"kind": "guard", "name": "titled", "on_type": "task",
+        "program": "has(self.title)", "severity": "error"});
+    let report = fixture
+        .dry_run(&proposed(
+            fixture.propose(None, draft(vec![acyclic, titled])),
+        ))
+        .unwrap();
+    assert_eq!(report.judged, ["task"], "{report:?}");
+    assert_eq!(report.found.checked, 2, "the two tasks: {report:?}");
 }
