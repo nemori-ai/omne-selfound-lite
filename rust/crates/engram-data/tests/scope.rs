@@ -419,3 +419,166 @@ fn a_keyword_search_filters_each_kind_by_where_that_kind_is_read() {
     assert!(tenant.sees_everything());
     assert!(!media_only.sees_everything());
 }
+
+/// A reader of `notes/` and of `task` nodes, and nothing else.
+fn notes_and_tasks() -> Caller {
+    let grant = |scope: Scope| Grant {
+        holder: Holder::Principal("bob".to_owned()),
+        scope,
+        verb: Verb::Read,
+    };
+    Caller {
+        identity: Identity {
+            tenant: common::mem::tenant(),
+            actor: Party {
+                name: "bob".to_owned(),
+                groups: BTreeSet::new(),
+            },
+            kind: Kind::Human,
+            on_behalf_of: None,
+        },
+        initial: vec![
+            grant(Scope::Prefix {
+                domain: "default".to_owned(),
+                prefix: "notes/".to_owned(),
+            }),
+            grant(Scope::Type {
+                domain: "default".to_owned(),
+                name: "task".to_owned(),
+            }),
+        ],
+    }
+}
+
+fn at(path: &str) -> Path {
+    Path::try_from(path.to_owned()).unwrap()
+}
+
+/// Each question a read puts to its scope answers as the decision does:
+/// an item by its path, a node by its type, and a system type never. A
+/// predicate that answers yes whatever it is asked, or that lets a type
+/// through on either half of its test, turns this red.
+#[test]
+fn each_question_a_read_asks_its_scope_is_answered_by_the_grants() {
+    let scope = ReadScope::initial(&notes_and_tasks());
+    assert!(!scope.sees_everything());
+    assert!(scope.sees_item(ItemKind::Text, &at("notes/a.md")));
+    assert!(!scope.sees_item(ItemKind::Text, &at("other/a.md")));
+    assert!(scope.sees_type("task"));
+    assert!(!scope.sees_type("person"), "a type no grant names");
+    assert!(!scope.sees_type("_grant"), "a system type");
+    assert!(
+        !ReadScope::initial(&owner()).sees_type("_grant"),
+        "a system type, even to the owner"
+    );
+
+    let refused = |answer: Result<(), engram_data::ReadError>| answer.unwrap_err().code.to_string();
+    assert!(scope.admit_path(&at("notes/a.md")).is_ok());
+    assert_eq!(refused(scope.admit_path(&at("other/a.md"))), "no_grant");
+    assert!(scope.admit_item(ItemKind::Text, &at("notes/a.md")).is_ok());
+    assert_eq!(
+        refused(scope.admit_item(ItemKind::Media, &at("other/a.png"))),
+        "no_grant"
+    );
+    assert!(scope.admit_type("task").is_ok());
+    assert_eq!(refused(scope.admit_type("person")), "no_grant");
+    assert_eq!(refused(scope.admit_type("_grant")), "type_not_found");
+
+    // A reader of every media item may name any path: something there may
+    // be read whatever it holds.
+    let media = Caller {
+        initial: vec![Grant {
+            holder: Holder::Principal("bob".to_owned()),
+            scope: Scope::Type {
+                domain: "default".to_owned(),
+                name: "media".to_owned(),
+            },
+            verb: Verb::Read,
+        }],
+        ..notes_and_tasks()
+    };
+    let media = ReadScope::initial(&media);
+    assert!(media.admit_path(&at("other/a.png")).is_ok());
+    assert_eq!(
+        refused(media.admit_item(ItemKind::Text, &at("other/a.md"))),
+        "no_grant"
+    );
+}
+
+/// What an identifier names is seen by its address now, and bytes are
+/// given to whoever reads a current media item that holds them. Seeing
+/// every identifier, matching a node to the wrong type, or giving bytes
+/// that only a deleted item or an unseen one holds, turns this red.
+#[test]
+fn an_identifier_and_a_digest_are_seen_where_what_they_name_is_read() {
+    let rig = Rig::new();
+    let owner = owner();
+    let declare = |name: &str| Envelope {
+        kind: "type_declare".to_owned(),
+        target: EnvelopeTarget::Type {
+            name: name.to_owned(),
+        },
+        payload: serde_json::json!({"form": "type", "kind": "node", "fields": []}),
+        based_on: None,
+        attribution: attribution("owner", "tool:type_define"),
+    };
+    let node = |type_name: &str| Envelope {
+        kind: "node_put".to_owned(),
+        target: EnvelopeTarget::Key {
+            node_type: type_name.to_owned(),
+            key: "k".to_owned(),
+            item_id: ItemId::try_from(rig.writer.mint_item_id()).unwrap(),
+        },
+        payload: serde_json::json!({"form": "node", "fields": []}),
+        based_on: None,
+        attribution: attribution("owner", "tool:graph_write"),
+    };
+    let settled = |envelope: Envelope| match wait(rig.writer.settle(
+        None,
+        &Batch {
+            envelopes: vec![envelope],
+        },
+        &owner,
+    )) {
+        Answer::Applied { receipt, .. } => match receipt.settled.last() {
+            Some(engram_data::record::RecordedSettled::Item { item_id, .. }) => {
+                Some(item_id.clone())
+            }
+            _ => None,
+        },
+        other => panic!("the owner writes anything: {other:?}"),
+    };
+    settled(declare("person"));
+    settled(declare("task"));
+    let person = settled(node("person")).unwrap();
+    let task = settled(node("task")).unwrap();
+    let note = common::mem::applied(rig.write("notes/a.md", "a note", None)).item_id;
+    let other = common::mem::applied(rig.write("other/a.md", "elsewhere", None)).item_id;
+    common::mem::applied(rig.media_write("notes/p.png", 0, None));
+    common::mem::applied(rig.media_write("other/q.png", 1, None));
+    common::mem::applied(rig.media_write("notes/r.png", 2, None));
+    common::mem::applied(rig.delete("notes/r.png", None));
+
+    let view = rig.view();
+    let scope = ReadScope::initial(&notes_and_tasks());
+    let sees = |item_id: &ItemId| wait(scope.sees(view.as_ref(), item_id)).unwrap();
+    assert!(sees(&note));
+    assert!(!sees(&other));
+    assert!(sees(&task));
+    assert!(!sees(&person), "a node of a type no grant names");
+    let nothing = ItemId::try_from("item-nothing".to_owned()).unwrap();
+    assert!(
+        sees(&nothing),
+        "an identifier that names nothing is answered as absent"
+    );
+
+    let gives = |index: usize| {
+        let digest = common::mem::media_digest(index);
+        wait(scope.sees_media(view.as_ref(), digest.as_str())).unwrap()
+    };
+    assert!(gives(0), "a media item under notes/");
+    assert!(!gives(1), "only an item the reader cannot see holds them");
+    assert!(!gives(2), "only a deleted item holds them");
+    let tenant = ReadScope::initial(&owner);
+    assert!(wait(tenant.sees_media(view.as_ref(), common::mem::media_digest(1).as_str())).unwrap());
+}
