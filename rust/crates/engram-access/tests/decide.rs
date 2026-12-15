@@ -479,6 +479,21 @@ fn a_boundary_stops_grants_from_above_and_lets_those_below_through() {
         decide(&reader("ann"), &read("projects/secret/plan.md"), &grants),
         Decision::Allowed
     );
+    // Without its boundaries the set keeps every grant: the tenant-wide read
+    // reaches under the prefix again, and nothing else is given.
+    let above = grants.without_boundaries();
+    assert_eq!(
+        decide(&reader("bob"), &read("projects/secret/plan.md"), &above),
+        Decision::Allowed
+    );
+    let outsider = Identity {
+        actor: person("eve", &[]),
+        ..reader("eve")
+    };
+    assert!(matches!(
+        decide(&outsider, &read("projects/open.md"), &above),
+        Decision::Refused(_)
+    ));
 }
 
 #[test]
