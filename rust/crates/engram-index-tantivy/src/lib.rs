@@ -594,7 +594,9 @@ fn seen_by(seen: &Seen, path: tantivy::schema::Field) -> Option<Vec<Clause>> {
 
 /// The paths that start with `prefix`: the path terms from `prefix` up to
 /// the least byte string after all of them. A range over the term
-/// dictionary, with no pattern to compile.
+/// dictionary, with no pattern to compile. The upper bound is a bytes term:
+/// one past the prefix need not be UTF-8, and the range reads only the value
+/// bytes of its bounds.
 fn under(prefix: &str, path: tantivy::schema::Field) -> Box<dyn Query> {
     if prefix.is_empty() {
         return Box::new(AllQuery);
