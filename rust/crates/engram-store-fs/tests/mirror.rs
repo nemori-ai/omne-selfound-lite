@@ -716,3 +716,104 @@ fn owner() -> engram_data::authorize::Caller {
         engram_contract::TenantId::try_from("owner").expect("a tenant id"),
     )
 }
+
+// --- a copy for each domain -----------------------------------------------------
+
+/// Create the domain `name`, as `domain_create` does.
+fn create_domain(served: &Served, name: &str) {
+    let envelope = Envelope {
+        kind: "node_put".to_owned(),
+        target: engram_kernel::Target::Key {
+            node_type: engram_kernel::DOMAIN_TYPE.to_owned(),
+            key: name.to_owned(),
+            item_id: ItemId::try_from(served.writer.mint_item_id()).unwrap(),
+        },
+        payload: serde_json::json!({"form": "node", "fields": []}),
+        based_on: None,
+        attribution: Attribution {
+            initiated_by: "agent-a".to_owned(),
+            intent: "mirror test".to_owned(),
+            occurred_at: "unix:1".to_owned(),
+            parent_tx: None,
+        },
+    };
+    let answer = wait(served.writer.govern(
+        None,
+        &Batch {
+            envelopes: vec![envelope],
+        },
+        &owner(),
+    ));
+    assert!(
+        matches!(answer, engram_data::Answer::Applied { .. }),
+        "{answer:?}"
+    );
+}
+
+/// Write the text at `at` in `domain`.
+fn write_in(served: &Served, domain: &str, at: &str, body: &str) {
+    let envelope = Envelope::from(Typed {
+        kind: MutationKind::TextPut,
+        item_id: ItemId::try_from(served.writer.mint_item_id()).unwrap(),
+        path: Path::try_from(at).unwrap(),
+        payload: Payload::Text {
+            body: body.to_owned(),
+            derivation: None,
+        },
+        based_on: None,
+        attribution: Attribution {
+            initiated_by: "agent-a".to_owned(),
+            intent: "mirror test".to_owned(),
+            occurred_at: "unix:1".to_owned(),
+            parent_tx: None,
+        },
+    });
+    let answer = wait(served.writer.settle_in(
+        domain,
+        None,
+        &Batch {
+            envelopes: vec![envelope],
+        },
+        &owner(),
+    ));
+    assert!(
+        matches!(answer, engram_data::Answer::Applied { .. }),
+        "{at}: {answer:?}"
+    );
+}
+
+/// A domain other than the default keeps its copy under
+/// `domains/<name>/`, from its first write on: the same path in two
+/// domains is two files. What a check finds there, and a path it skips,
+/// are named with the domain. The system domain keeps no texts and gets no
+/// copy.
+#[test]
+fn each_domain_keeps_its_own_copy_and_names_what_it_reports() {
+    let served = served();
+    create_domain(&served, "research");
+    served.write("notes/a.md", "in the default domain", None);
+    write_in(&served, "research", "notes/a.md", "in research");
+    write_in(&served, "research", "../escaped.md", "must stay inside");
+    assert_eq!(
+        served.files(),
+        texts(&[("notes/a.md", "in the default domain")])
+    );
+    let research = served.tenant_dir().join("domains").join("research");
+    assert_eq!(
+        files_under(&research.join("files")),
+        texts(&[("notes/a.md", "in research")])
+    );
+    let copies: Vec<String> = std::fs::read_dir(served.tenant_dir().join("domains"))
+        .unwrap()
+        .map(|entry| entry.unwrap().file_name().to_string_lossy().into_owned())
+        .collect();
+    assert_eq!(copies, ["research"], "the system domain has no copy");
+
+    std::fs::write(research.join("files/notes/a.md"), "edited by hand").unwrap();
+    let (drift, skipped) = wait(served.log.check_files(&tenant())).unwrap();
+    assert_eq!(drift.changed, ["research:notes/a.md"]);
+    assert_eq!(
+        skipped.into_iter().map(|one| one.path).collect::<Vec<_>>(),
+        ["research:../escaped.md"]
+    );
+}

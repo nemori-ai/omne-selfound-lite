@@ -14,7 +14,10 @@
     reason = "in a test a failed unwrap is the failing assertion"
 )]
 
-use engram_kernel::{BOUNDARY_TYPE, BUILT_IN, GRANT_TYPE, Schema, TypeKind, reserved_name};
+use engram_kernel::{
+    BOUNDARY_TYPE, BUILT_IN, CHANGESET_TYPE, COVENANT_TYPE, DOMAIN_TYPE, GRANT_TYPE, Schema,
+    TypeKind, reserved_name,
+};
 
 const BASE: u64 = 1 << 62;
 
@@ -87,4 +90,49 @@ fn system_numbers_lie_apart_from_built_in_and_declared_ones() {
     assert!(BUILT_IN.iter().all(|(_, number)| *number < BASE));
     let empty = Schema::empty();
     assert!(empty.next_type < BASE && empty.next_field < BASE);
+}
+
+/// A domain is a node of the system domain, and every other domain keeps
+/// its covenant and its changesets as nodes of two fixed types of its own.
+/// All three are written into the log as grants are, so their numbers are
+/// part of the record format in the same way.
+#[test]
+fn the_domain_covenant_and_changeset_types_keep_the_numbers_the_log_was_written_with() {
+    let field =
+        |offset: u64, name: &str, required: bool| (BASE + offset, name.to_owned(), required);
+    assert_eq!(
+        numbered(&Schema::system(), DOMAIN_TYPE),
+        (BASE + 2, Vec::new())
+    );
+    let domain = Schema {
+        types: Schema::domain_types(),
+        ..Schema::empty()
+    };
+    assert_eq!(
+        numbered(&domain, COVENANT_TYPE),
+        (
+            BASE + 3,
+            vec![
+                field(8, "constraints", true),
+                field(9, "policy", true),
+                field(10, "changeset", false),
+            ]
+        )
+    );
+    assert_eq!(
+        numbered(&domain, CHANGESET_TYPE),
+        (
+            BASE + 4,
+            vec![
+                field(11, "status", true),
+                field(12, "base_schema", true),
+                field(13, "base_covenant", true),
+                field(14, "types", true),
+                field(15, "constraints", true),
+                field(16, "policy", true),
+                field(17, "expires_at", true),
+                field(18, "covenant_version", false),
+            ]
+        )
+    );
 }

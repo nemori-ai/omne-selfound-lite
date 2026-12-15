@@ -127,6 +127,16 @@ fn a_window_longer_than_what_is_kept_is_named_first() {
         }])),
         Err(ErrorCode::AsOfExceedsRetention)
     );
+    // A window as long as what is kept is within it; what this deployment
+    // cannot do is then the answer.
+    assert_eq!(
+        checked(&json!([{
+            "layer": "domain",
+            "retention": {"kind": "period", "days": 30},
+            "as_of": {"kind": "window", "days": 30}
+        }])),
+        Err(ErrorCode::Unsupported)
+    );
 }
 
 #[test]
@@ -391,4 +401,91 @@ fn full_lineage_over_a_latest_history_is_refused_wherever_they_meet() {
         ])),
         Ok(())
     );
+}
+
+// --- how a rule is read and named ---------------------------------------------------
+
+/// An empty target is no target: a type rule and a prefix rule each name
+/// theirs, and the refusal says so rather than looking the name up.
+#[test]
+fn an_empty_target_is_refused_as_no_target() {
+    for rules in [
+        json!([{"layer": "type", "target": "", "history": "latest"}]),
+        json!([{"layer": "prefix", "target": "", "history": "latest"}]),
+    ] {
+        let refused = policy(&rules).check(&["task"]).unwrap_err();
+        assert_eq!(
+            (refused.code, refused.message.as_str()),
+            (
+                ErrorCode::InvalidRequest,
+                "a type rule names its type and a prefix rule its prefix"
+            ),
+            "{rules}"
+        );
+    }
+}
+
+/// A refusal names the target of the rules it is about as they name it.
+#[test]
+fn a_conflict_names_the_target_it_is_on() {
+    for (rules, named) in [
+        (
+            json!([{"layer": "domain", "history": "latest"}, {"layer": "domain", "history": "versioned"}]),
+            "the domain",
+        ),
+        (
+            json!([{"layer": "type", "target": "task", "history": "latest"}, {"layer": "type", "target": "task", "history": "versioned"}]),
+            "type `task`",
+        ),
+        (
+            json!([{"layer": "prefix", "target": "law/", "history": "latest"}, {"layer": "prefix", "target": "law/", "history": "versioned"}]),
+            "prefix `law/`",
+        ),
+    ] {
+        let refused = policy(&rules).check(&["task"]).unwrap_err();
+        assert_eq!(refused.code, ErrorCode::PolicyConflict, "{rules}");
+        assert!(
+            refused
+                .message
+                .starts_with(&format!("two rules for {named} give")),
+            "{}",
+            refused.message
+        );
+    }
+}
+
+/// Where a policy's answer came from is said as a rule says it: the
+/// layer's name and its target.
+#[test]
+fn a_layer_says_its_name_and_its_target() {
+    let (domain, task, law) = (
+        Layer::Domain,
+        Layer::Type("task".to_owned()),
+        Layer::Prefix("law/".to_owned()),
+    );
+    assert_eq!(
+        [domain.parts(), task.parts(), law.parts()],
+        [
+            ("domain", None),
+            ("type", Some("task")),
+            ("prefix", Some("law/"))
+        ]
+    );
+}
+
+/// A covenant keeps its policy as an object: an empty one is no rules, and
+/// one that does not read is refused, not taken for the default.
+#[test]
+fn a_policy_reads_from_a_covenant_s_object_or_is_refused() {
+    let read = |value: Value| Policy::parse(value.as_object().unwrap());
+    assert_eq!(read(json!({})).unwrap().rules.len(), 0);
+    assert_eq!(
+        read(json!({"rules": [{"layer": "domain", "history": "latest"}]}))
+            .unwrap()
+            .rules
+            .len(),
+        1
+    );
+    let refused = read(json!({"rules": [{"layer": "nowhere"}]})).unwrap_err();
+    assert_eq!(refused.code, ErrorCode::InvalidRequest);
 }

@@ -523,6 +523,34 @@ fn a_namespaced_function_the_environment_lacks_is_refused_at_registration() {
     }
 }
 
+/// A function the environment lacks is refused at registration whatever
+/// its name is made of: an underscore is a letter of a function's name,
+/// not the sign of an operator.
+#[test]
+fn a_function_the_environment_lacks_is_refused_even_with_an_underscore_in_its_name() {
+    for program in ["send_mail(self.title)", "notify(self.title)"] {
+        let problems = constraint::compile(&[guard("calls", "task", program)], &schema().types)
+            .err()
+            .unwrap_or_else(|| panic!("{program} registered"));
+        assert!(
+            problems
+                .iter()
+                .any(|problem| problem.rule == "guard.function"),
+            "{program}: {problems:?}"
+        );
+    }
+}
+
+/// The layers are numbered as the contract says: fields 1, guards 2,
+/// shapes 3.
+#[test]
+fn the_layers_are_numbered_one_to_three() {
+    assert_eq!(
+        [Layer::Fields, Layer::Guards, Layer::Shapes].map(Layer::number),
+        [1, 2, 3]
+    );
+}
+
 /// A constraint may not take a name the fixed rules use: its violations
 /// would share their buckets. Names under `guard.` and `topology.` are
 /// refused by name; others are as ever.

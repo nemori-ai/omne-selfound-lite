@@ -17,7 +17,8 @@ use std::collections::BTreeSet;
 
 use engram_access::{
     Address, Boundary, Decision, Grant, GrantSet, Holder, Identity, Kind, Missing, Party, Reach,
-    Scope, Target, Verb, Wanted, Whose, areas, decide, reach, reads_in, within_areas,
+    Scope, Target, Verb, Wanted, Whose, areas, decide, holds_anywhere, reach, reads_in,
+    within_areas,
 };
 use engram_contract::TenantId;
 
@@ -770,4 +771,96 @@ fn a_party_reads_in_a_domain_when_some_read_grant_reaches_into_it() {
         "research",
         &grants
     ));
+}
+
+/// Whether an identity may do a verb to some item of a type anywhere: a
+/// grant over the tenant, a domain or a prefix reaches every type; one over
+/// a type only that type; every party it acts as must hold one.
+#[test]
+fn a_party_holds_a_verb_on_a_type_somewhere_when_a_grant_reaches_it() {
+    let bob = person("bob", &["team"]);
+    let who = |on_behalf_of: Option<Party>| Identity {
+        tenant: TenantId::try_from("t").unwrap(),
+        actor: bob.clone(),
+        kind: if on_behalf_of.is_some() {
+            Kind::Agent
+        } else {
+            Kind::Human
+        },
+        on_behalf_of,
+    };
+    let to = |holder: &str, scope: Scope, verb: Verb| {
+        grant(Holder::Principal(holder.into()), scope, verb)
+    };
+    let typed = |name: &str| Scope::Type {
+        domain: "research".into(),
+        name: name.into(),
+    };
+    let cases = [
+        (vec![to("bob", Scope::Tenant, Verb::Write)], true),
+        (
+            vec![to("bob", Scope::Domain("research".into()), Verb::Write)],
+            true,
+        ),
+        (vec![to("bob", prefix("notes/"), Verb::Write)], true),
+        (vec![to("bob", typed("media"), Verb::Write)], true),
+        (vec![to("bob", typed("text"), Verb::Write)], false),
+        (vec![to("bob", Scope::Tenant, Verb::Read)], false),
+        (vec![to("ren", Scope::Tenant, Verb::Write)], false),
+        (
+            vec![grant(
+                Holder::Group("team".into()),
+                typed("media"),
+                Verb::Write,
+            )],
+            true,
+        ),
+        (vec![], false),
+    ];
+    for (held, holds) in cases {
+        let grants = GrantSet::new(held.clone(), []);
+        assert_eq!(
+            holds_anywhere(&who(None), Verb::Write, "media", &grants),
+            holds,
+            "{held:?}"
+        );
+    }
+    // Acting for someone, both must hold it.
+    let ren = || Some(person("ren", &[]));
+    let only_bob = GrantSet::new([to("bob", Scope::Tenant, Verb::Write)], []);
+    assert!(!holds_anywhere(
+        &who(ren()),
+        Verb::Write,
+        "media",
+        &only_bob
+    ));
+    let both = GrantSet::new(
+        [
+            to("bob", Scope::Tenant, Verb::Write),
+            to("ren", typed("media"), Verb::Write),
+        ],
+        [],
+    );
+    assert!(holds_anywhere(&who(ren()), Verb::Write, "media", &both));
+}
+
+/// A grant set says whether any boundary is in force, and taking the
+/// boundaries away leaves it with none.
+#[test]
+fn a_grant_set_says_whether_a_boundary_is_in_force() {
+    let grants = [grant(
+        Holder::Principal("bob".into()),
+        Scope::Tenant,
+        Verb::Read,
+    )];
+    assert!(!GrantSet::new(grants.clone(), []).has_boundaries());
+    let walled = GrantSet::new(
+        grants,
+        [Boundary {
+            domain: "default".into(),
+            prefix: "secret/".into(),
+        }],
+    );
+    assert!(walled.has_boundaries());
+    assert!(!walled.without_boundaries().has_boundaries());
 }

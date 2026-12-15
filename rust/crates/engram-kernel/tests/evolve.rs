@@ -219,6 +219,12 @@ fn shapes_grow_and_shrink_by_their_properties_and_bounds() {
         Class::Incomparable,
         "a property gained and one lost"
     );
+    let inverse = shape(&json!({"inverse_functional": true}));
+    assert_eq!(
+        constraints_only(&[], std::slice::from_ref(&inverse)),
+        Class::Tightening
+    );
+    assert_eq!(constraints_only(&[inverse], &[]), Class::Relaxing);
     // A bound that only warns refuses nothing.
     let warned = shape(&json!({"out": {"max": 1}, "severity": "warning"}));
     assert_eq!(constraints_only(&[], &[warned]), Class::Equivalent);
@@ -465,4 +471,115 @@ fn a_value_is_admitted_only_with_every_required_field_of_its_type() {
         undeclared[0].code,
         engram_contract::ErrorCode::FieldUndeclared
     );
+}
+
+// --- the class's name, the policy, a type that changes kind -------------------
+
+#[test]
+fn each_class_answers_by_its_name() {
+    assert_eq!(
+        [
+            Class::Equivalent,
+            Class::Relaxing,
+            Class::Tightening,
+            Class::Incomparable
+        ]
+        .map(Class::as_str),
+        ["equivalent", "relaxing", "tightening", "incomparable"]
+    );
+}
+
+fn policy(rules: &Value) -> Policy {
+    serde_json::from_value(json!({ "rules": rules })).unwrap()
+}
+
+fn policy_class(old: &Value, new: &Value) -> (Class, Vec<String>) {
+    let types = base();
+    let (old, new) = (policy(old), policy(new));
+    let classified = classify(
+        &Definition {
+            types: &types,
+            constraints: &[],
+            policy: &old,
+        },
+        &Definition {
+            types: &types,
+            constraints: &[],
+            policy: &new,
+        },
+    );
+    (
+        classified.class,
+        classified
+            .causes
+            .iter()
+            .map(|cause| cause.element.clone())
+            .collect(),
+    )
+}
+
+/// Policies are not ordered: a rule added, removed or changed is
+/// incomparable; the same rules in another order are no change.
+#[test]
+fn a_policy_changed_in_any_way_is_incomparable_and_its_rules_reordered_are_not() {
+    let latest = || json!({"layer": "domain", "history": "latest"});
+    let immutable = || json!({"layer": "prefix", "target": "law/", "history": "immutable"});
+    let versioned = || json!({"layer": "domain", "history": "versioned"});
+    assert_eq!(
+        policy_class(
+            &json!([latest(), immutable()]),
+            &json!([immutable(), latest()])
+        ),
+        (Class::Equivalent, Vec::new())
+    );
+    for (old, new) in [
+        (json!([latest()]), json!([latest(), immutable()])),
+        (json!([latest(), immutable()]), json!([latest()])),
+        (json!([latest()]), json!([versioned()])),
+    ] {
+        assert_eq!(
+            policy_class(&old, &new),
+            (Class::Incomparable, vec!["policy".to_owned()]),
+            "{old} to {new}"
+        );
+    }
+}
+
+/// A type that turns from a node into an edge, or back, is incomparable:
+/// none of its values can stand as the other kind.
+#[test]
+fn a_type_that_changes_kind_is_incomparable() {
+    let mut changed = base();
+    changed[1] = edge(4, "team", vec![3], vec![3]);
+    assert_eq!(
+        types_only(&changed),
+        (Class::Incomparable, vec!["team".to_owned()])
+    );
+}
+
+/// A time field admits a moment and nothing that does not read as one.
+#[test]
+fn a_time_field_admits_a_moment() {
+    let decl = TypeDecl {
+        number: 3,
+        kind: TypeKind::Node,
+        name: "task".to_owned(),
+        fields: vec![FieldDecl {
+            number: 1,
+            name: "due".to_owned(),
+            value: FieldType::Time,
+            required: true,
+        }],
+        from: Vec::new(),
+        to: Vec::new(),
+    };
+    assert!(
+        admits(
+            &decl,
+            &[(1, FieldValue::Time("2026-12-15T08:00:00Z".to_owned()))]
+        )
+        .is_empty()
+    );
+    let mistyped = admits(&decl, &[(1, FieldValue::Time("tomorrow".to_owned()))]);
+    assert_eq!(mistyped[0].code, engram_contract::ErrorCode::FieldType);
 }

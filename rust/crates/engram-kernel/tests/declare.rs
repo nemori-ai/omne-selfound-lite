@@ -614,3 +614,66 @@ fn an_accepted_declaration_never_narrows_a_type() {
         "four of the seven were relaxations"
     );
 }
+
+// --- an activation's declarations ---------------------------------------------------
+
+/// What an activation's declarations leave the schema at: each counted
+/// once, a type declared again in place of its old declaration, the others
+/// kept. A field may become required or start required; one declared
+/// optional stays optional. Declared on its own, the same is refused.
+#[test]
+fn an_activation_s_declarations_may_tighten_and_leave_the_other_types_as_they_were() {
+    let (standing, _) = accepted(
+        &Schema::empty(),
+        vec![
+            node(
+                "task",
+                json!([
+                    {"name": "owner", "value": "text"},
+                    {"name": "title", "value": "text", "required": true}
+                ]),
+            ),
+            node("team", json!([])),
+        ],
+    );
+    let tightened = node(
+        "task",
+        json!([
+            {"name": "owner", "value": "text", "required": true},
+            {"name": "title", "value": "text"},
+            {"name": "due", "value": "time", "required": true},
+            {"name": "note", "value": "text"}
+        ]),
+    );
+    let after = engram_kernel::evolution::declared(
+        &standing,
+        std::slice::from_ref(&tightened),
+        engram_kernel::Evolving::MayTighten,
+    )
+    .unwrap();
+    assert_eq!(after.version, standing.version + 1);
+    let task = after.find("task").unwrap();
+    let fields: Vec<(&str, bool)> = task
+        .fields
+        .iter()
+        .map(|field| (field.name.as_str(), field.required))
+        .collect();
+    assert_eq!(
+        fields,
+        [
+            ("owner", true),
+            ("title", false),
+            ("due", true),
+            ("note", false)
+        ]
+    );
+    assert!(after.find("team").is_some(), "the other types stay");
+    assert_eq!(after.types.len(), standing.types.len());
+    let refused = engram_kernel::evolution::declared(
+        &standing,
+        &[tightened],
+        engram_kernel::Evolving::RelaxOnly,
+    )
+    .unwrap_err();
+    assert_eq!(refused[0].code, ErrorCode::EvolutionNotRelaxing);
+}

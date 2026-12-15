@@ -24,7 +24,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::num::NonZeroU64;
 
 use engram_contract::{ErrorCode, ItemId, Version};
-use engram_kernel::constraint::{self, Covenant, Layer, SEARCH_BOUND, Severity};
+use engram_kernel::constraint::{self, Covenant, Layer, SEARCH_BOUND, SEARCH_EDGE_BOUND, Severity};
 use engram_kernel::{
     ActiveModel, Adjacent, AtomicOp, Attribution, Batch, Envelope, FieldDecl, FieldType, ItemValue,
     ItemView, Limits, Need, Ref, Schema, Step, Supplied, Target, TypeDecl, TypeKind, Verdict,
@@ -493,7 +493,8 @@ fn every_problem_of_a_shape_is_reported_by_name() {
             ("twice", "constraint.duplicate"),
         ]
     );
-    // A degree bound may be a warning; a center on a node end registers.
+    // A degree bound may be a warning; a center on a node end registers;
+    // a lower bound equal to the upper one is an exact degree.
     constraint::compile(
         &[
             shape(
@@ -502,6 +503,7 @@ fn every_problem_of_a_shape_is_reported_by_name() {
                 &json!({"in": {"max": 3}, "severity": "warning"}),
             ),
             shape("star", "owned_by", &json!({"center": "hub"})),
+            shape("pair", "depends_on", &json!({"out": {"min": 2, "max": 2}})),
         ],
         &schema().types,
     )
@@ -972,4 +974,183 @@ fn the_search_for_a_cycle_stops_at_its_bound_on_edges_too() {
         "it stopped on the edges it read, not on the nodes it visited: {}",
         world.asked
     );
+}
+
+// --- the edges that stand, as an activation judges them --------------------------
+
+/// What the shapes say of the `depends_on` edges `edges` as they stand,
+/// as (rule, the node named) sorted.
+fn standing(constraints: &[Value], edges: &[(&str, &str)]) -> Vec<(String, Option<String>)> {
+    let decl = schema()
+        .types
+        .into_iter()
+        .find(|decl| decl.name == "depends_on")
+        .unwrap();
+    let edges: Vec<(ItemId, ItemId)> = edges.iter().map(|(from, to)| (id(from), id(to))).collect();
+    let mut found: Vec<(String, Option<String>)> = covenant(constraints)
+        .standing(&decl, &edges)
+        .into_iter()
+        .map(|violation| {
+            (
+                rule_name(&violation),
+                violation
+                    .details
+                    .iter()
+                    .find(|(key, _)| key == "item_id")
+                    .map(|(_, item)| item.clone()),
+            )
+        })
+        .collect();
+    found.sort();
+    found
+}
+
+fn named(rule: &str, item: Option<&str>) -> (String, Option<String>) {
+    (rule.to_owned(), item.map(str::to_owned))
+}
+
+/// An activation holds the edges that stand to the shapes as a whole: each
+/// node with more edges one way than a shape allows is named once, a
+/// cycle is named when the shape is acyclic and only then, and a node at
+/// its limit is not over it.
+#[test]
+fn the_edges_that_stand_are_judged_by_their_degrees_and_by_a_cycle() {
+    // a has two edges leaving it, c two arriving; b one of each.
+    let fan = [("a", "b"), ("a", "c"), ("b", "c")];
+    assert_eq!(
+        standing(
+            &[shape("tree", "depends_on", &json!({"functional": true}))],
+            &fan
+        ),
+        [named("topology.functional", Some("a"))]
+    );
+    assert_eq!(
+        standing(
+            &[shape(
+                "one_up",
+                "depends_on",
+                &json!({"inverse_functional": true})
+            )],
+            &fan
+        ),
+        [named("topology.inverse_functional", Some("c"))]
+    );
+    assert_eq!(
+        standing(
+            &[shape("two", "depends_on", &json!({"out": {"max": 2}}))],
+            &fan
+        ),
+        Vec::new(),
+        "two leaving is at the bound, not over it"
+    );
+    assert_eq!(
+        standing(
+            &[shape("one", "depends_on", &json!({"in": {"max": 1}}))],
+            &fan
+        ),
+        [named("topology.in_degree", Some("c"))]
+    );
+    assert_eq!(
+        standing(
+            &[shape("few", "depends_on", &json!({"out": {"max": 1}}))],
+            &[("a", "b"), ("a", "c"), ("a", "d"), ("e", "f"), ("e", "g")]
+        ),
+        [
+            named("topology.out_degree", Some("a")),
+            named("topology.out_degree", Some("e")),
+        ]
+    );
+    let dag = [shape("no_loops", "depends_on", &json!({"acyclic": true}))];
+    let diamond = [("a", "b"), ("a", "c"), ("b", "d"), ("c", "d")];
+    assert_eq!(
+        standing(&dag, &diamond),
+        Vec::new(),
+        "a diamond is no cycle"
+    );
+    for (cycle, what) in [
+        (vec![("a", "b"), ("b", "c"), ("c", "a")], "three"),
+        (
+            vec![("x", "a"), ("a", "b"), ("b", "a"), ("b", "y")],
+            "two, with a way in and out",
+        ),
+        (vec![("a", "a")], "a node on itself"),
+    ] {
+        assert_eq!(
+            standing(&dag, &cycle),
+            [named("topology.acyclic", None)],
+            "{what}"
+        );
+    }
+    // A cycle where no shape is acyclic says nothing.
+    assert_eq!(
+        standing(
+            &[shape("tree", "depends_on", &json!({"functional": true}))],
+            &[("a", "b"), ("b", "a")]
+        ),
+        Vec::new()
+    );
+}
+
+/// The search for a cycle is refused past its bound and not at it: a
+/// chain of exactly as many nodes as the bound is searched to its end.
+#[test]
+fn the_search_for_a_cycle_is_refused_only_past_its_bound_on_nodes() {
+    let dag = covenant(&[shape("no_loops", "depends_on", &json!({"acyclic": true}))]);
+    for (length, refused) in [(SEARCH_BOUND, false), (SEARCH_BOUND + 1, true)] {
+        let mut world = World::chain(length);
+        world.put_node(TASK, "z");
+        let verdict = world.judge(&dag, vec![edge(DEPENDS_ON, "z", "c0")]);
+        if refused {
+            assert_eq!(rules(&verdict), ["topology.search_bound"], "{length}");
+        } else {
+            accepted(&verdict);
+        }
+    }
+}
+
+/// The same on edges: a search that reads exactly as many edges as the
+/// bound goes on to its end; one more is refused.
+#[test]
+fn the_search_for_a_cycle_is_refused_only_past_its_bound_on_edges() {
+    let dag = covenant(&[shape("no_loops", "depends_on", &json!({"acyclic": true}))]);
+    // s leads to 100 nodes; each of them to the same 999 others: the search
+    // from s reads 100 + 100 * 999 edges, the bound exactly.
+    let (wide, deep) = (100, (SEARCH_EDGE_BOUND - 100) / 100);
+    assert_eq!(wide + wide * deep, SEARCH_EDGE_BOUND);
+    for (extra, refused) in [(false, false), (true, true)] {
+        let mut world = World::default();
+        world.put_node(TASK, "z");
+        world.put_node(TASK, "s");
+        for at in 0..wide {
+            world.put_node(TASK, &format!("a{at}"));
+        }
+        for at in 0..=deep {
+            world.put_node(TASK, &format!("b{at}"));
+        }
+        let link = |world: &mut World, from: &str, to: &str| {
+            let value = ItemValue::Edge {
+                type_number: DEPENDS_ON,
+                from: id(&format!("n-{from}")),
+                to: id(&format!("n-{to}")),
+                fields: Vec::new(),
+                derivations: Vec::new(),
+            };
+            world.put(&id(&format!("e-{from}-{to}")), &version(1), &value);
+        };
+        for at in 0..wide {
+            link(&mut world, "s", &format!("a{at}"));
+            for to in 0..deep {
+                link(&mut world, &format!("a{at}"), &format!("b{to}"));
+            }
+        }
+        if extra {
+            link(&mut world, "a0", &format!("b{deep}"));
+        }
+        let verdict = world.judge(&dag, vec![edge(DEPENDS_ON, "z", "s")]);
+        if refused {
+            assert_eq!(rules(&verdict), ["topology.search_bound"]);
+        } else {
+            accepted(&verdict);
+        }
+    }
 }
