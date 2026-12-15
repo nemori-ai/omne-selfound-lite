@@ -162,6 +162,8 @@ def test_an_identity_issued_while_running_is_known_and_a_revoked_one_is_refused(
     assert "helper\tdefault\thelper\tagent" in listed.stdout
     assert secret not in listed.stdout
 
+    extra = home_daemon.run("identity", "revoke", "helper", "now")
+    assert extra.returncode != 0 and "usage" in extra.stderr, "a revoke names one identity"
     revoked = home_daemon.run("identity", "revoke", "helper")
     assert revoked.returncode == 0, revoked.stderr
     assert eventually(lambda: post(home_daemon.address, "/mcp", HANDSHAKE, secret)[0] == 401)

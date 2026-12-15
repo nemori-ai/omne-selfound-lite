@@ -204,6 +204,10 @@ def test_a_boundary_stops_grants_from_above_and_a_group_grant_reaches_its_member
     )
     assert inner["outcome"] == "applied", inner
     boundary = {"action": "boundary_set", "scope": prefix("projects/secret/")}
+    # A boundary takes a prefix and nothing else: a holder or a verb alone
+    # is refused, not ignored.
+    for extra in ({"holder": {"kind": "principal", "name": "reader"}}, {"verb": "read"}):
+        assert refused(owner, "access_grant", {**boundary, **extra})["code"] == "invalid_request"
     assert owner.call("access_grant", boundary)["outcome"] == "applied"
 
     assert refused(reader, "text_read", {"path": "projects/secret/a.md"})["code"] == "no_grant"
