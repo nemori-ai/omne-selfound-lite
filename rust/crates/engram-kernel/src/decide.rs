@@ -23,6 +23,7 @@ use crate::aggregate::{BucketKey, aggregate};
 use crate::constraint::{Covenant, Severity};
 use crate::edit;
 use crate::kinds::{self, Kind, Read};
+use crate::policy;
 use crate::schema::{Change, Evolving, declare};
 use crate::shape::{Reach, Search};
 use crate::{
@@ -996,6 +997,9 @@ pub(crate) fn delete_item(session: &Session, read: &Read) -> Attempt {
     if let Err(conflict) = check_base(envelope, &view.item_id, &view.version) {
         return Ok(Err(conflict));
     }
+    if let Some(kept) = kept_as_is(session, view, &envelope.path) {
+        return Ok(Err(kept));
+    }
     // A text or a media item can be an end of an edge; while it is, it stays.
     let edges = session.edge_count(&view.item_id)?;
     if edges > 0 {
@@ -1006,6 +1010,43 @@ pub(crate) fn delete_item(session: &Session, read: &Read) -> Attempt {
         path: envelope.path.clone(),
         version: bump(&view.version),
     }))
+}
+
+/// The refusal of a write that would replace, move or delete a value its
+/// domain's policy keeps immutable where it stands; `None` when the
+/// policy lets it change.
+pub(crate) fn kept_as_is(session: &Session, view: &ItemView, path: &Path) -> Option<Violation> {
+    let type_name = match view.value {
+        ItemValue::Text { .. } => "text",
+        ItemValue::Media { .. } => "media",
+        ItemValue::Node { .. } | ItemValue::Edge { .. } => return None,
+    };
+    let (history, source) = session
+        .model
+        .policy
+        .effective(type_name, Some(path.as_str()))
+        .history;
+    if history != policy::History::Immutable {
+        return None;
+    }
+    let from = match source {
+        policy::Source::Rule(policy::Layer::Prefix(prefix)) => format!("under `{prefix}`"),
+        policy::Source::Rule(policy::Layer::Type(name)) => format!("for `{name}`"),
+        policy::Source::Rule(policy::Layer::Domain) | policy::Source::Default => {
+            "in this domain".to_owned()
+        }
+    };
+    Some(Violation {
+        index: 0,
+        code: ErrorCode::ImmutableValue,
+        path: Some(path.clone()),
+        message: format!(
+            "the policy keeps values {from} immutable: it is not replaced, moved or deleted; \
+             append a correction with text_append"
+        ),
+        details: Vec::new(),
+        rule: None,
+    })
 }
 
 /// The refusal of a deletion of an item that current edges still end at.
@@ -1041,6 +1082,11 @@ pub(crate) fn move_item(session: &Session, read: &Read) -> Attempt {
     if let Err(conflict) = check_base(envelope, &view.item_id, &view.version) {
         return Ok(Err(conflict));
     }
+    if to != &envelope.path
+        && let Some(kept) = kept_as_is(session, view, &envelope.path)
+    {
+        return Ok(Err(kept));
+    }
     if to == &envelope.path {
         return Ok(Ok(Settles::Unchanged {
             item_id: view.item_id.clone(),
@@ -1075,6 +1121,13 @@ pub(crate) fn put_value(session: &Session, read: &Read) -> Attempt {
         return Ok(Err(misread()));
     };
     let current = session.known(&envelope.path)?;
+    if let (Some(view), false) = (
+        current,
+        matches!(envelope.payload, Payload::TextAppend { .. }),
+    ) && let Some(kept) = kept_as_is(session, view, &envelope.path)
+    {
+        return Ok(Err(kept));
+    }
     let node = match decide_one(&session.model, envelope, current.cloned()) {
         Ok(node) => node,
         Err(refused) => return Ok(Err(refused)),
@@ -1463,9 +1516,7 @@ mod tests {
     use engram_contract::{Digest, ItemId};
 
     use super::*;
-    use crate::{
-        Attribution, History, ItemValue, Limits, MutationKind, Payload, Policy, Supplied, Verdict,
-    };
+    use crate::{Attribution, ItemValue, Limits, MutationKind, Payload, Supplied, Verdict};
 
     fn model(text_bytes: u64) -> ActiveModel {
         ActiveModel {
@@ -1475,10 +1526,7 @@ mod tests {
                 media_bytes: 1024,
                 sources_per_item: 1024,
             },
-            policy: Policy {
-                text_history: History::Versioned,
-                media_bytes_immutable: true,
-            },
+            policy: crate::policy::Policy::default(),
             covenant: crate::constraint::Covenant::default(),
         }
     }

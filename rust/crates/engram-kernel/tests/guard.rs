@@ -21,9 +21,8 @@ use std::num::NonZeroU64;
 use engram_contract::{ErrorCode, ItemId, Version};
 use engram_kernel::constraint::{self, Covenant, GUARD_BUDGET, Layer, Liveness, Severity};
 use engram_kernel::{
-    ActiveModel, Attribution, Batch, Envelope, FieldDecl, FieldType, History, ItemValue, ItemView,
-    Limits, Need, Policy, Ref, Schema, Step, Supplied, Target, TypeDecl, TypeKind, Verdict,
-    Violation, start,
+    ActiveModel, Attribution, Batch, Envelope, FieldDecl, FieldType, ItemValue, ItemView, Limits,
+    Need, Ref, Schema, Step, Supplied, Target, TypeDecl, TypeKind, Verdict, Violation, start,
 };
 use serde_json::{Value, json};
 
@@ -260,10 +259,7 @@ fn model(covenant: Covenant) -> ActiveModel {
             media_bytes: 1024,
             sources_per_item: 2,
         },
-        policy: Policy {
-            text_history: History::Versioned,
-            media_bytes_immutable: true,
-        },
+        policy: engram_kernel::policy::Policy::default(),
         covenant,
     }
 }

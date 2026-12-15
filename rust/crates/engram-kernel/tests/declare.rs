@@ -14,8 +14,8 @@
 
 use engram_contract::ErrorCode;
 use engram_kernel::{
-    ActiveModel, AtomicOp, Attribution, Batch, Envelope, FieldType, History, Limits, Need, Policy,
-    Schema, Step, Supplied, Target, TypeDecl, TypeKind, Verdict, Violation, start,
+    ActiveModel, AtomicOp, Attribution, Batch, Envelope, FieldType, Limits, Need, Schema, Step,
+    Supplied, Target, TypeDecl, TypeKind, Verdict, Violation, start,
 };
 use serde_json::{Value, json};
 
@@ -27,10 +27,7 @@ fn model() -> ActiveModel {
             media_bytes: 1024,
             sources_per_item: 16,
         },
-        policy: Policy {
-            text_history: History::Versioned,
-            media_bytes_immutable: true,
-        },
+        policy: engram_kernel::policy::Policy::default(),
         covenant: engram_kernel::constraint::Covenant::default(),
     }
 }

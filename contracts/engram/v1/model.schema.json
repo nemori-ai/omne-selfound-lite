@@ -106,7 +106,7 @@
         "changeset": { "type": "string", "minLength": 1 },
         "types": { "type": "array", "items": { "$ref": "#/$defs/TypeDraft" }, "maxItems": 256 },
         "constraints": { "type": "array", "items": { "$ref": "#/$defs/Constraint" }, "maxItems": 256 },
-        "policy": { "type": "object" },
+        "policy": { "$ref": "#/$defs/Policy" },
         "query": {},
         "ownership": {},
         "lifecycle": {},
@@ -152,6 +152,88 @@
       "required": ["checked", "judged", "nonconforming", "violations", "buckets", "rebuild", "partial"],
       "additionalProperties": false
     },
+    "Policy": {
+      "description": "A domain's knowledge policy: rules, each at one layer (the domain, a type, or a path prefix as target) naming some of five facets. For each facet the most specific rule holds: the longest prefix a path starts with, then the type, then the domain, then the defaults (history versioned, attributes with_value, lineage none, retention forever, as_of unsupported). Two rules for one target that give a facet two values are policy_conflict. history immutable refuses replacing, editing, moving and deleting a value, and lets it be appended to. A promise this deployment cannot keep is refused when proposed: lineage full where history is latest (lineage_needs_history), an as_of window longer than a retention period (as_of_exceeds_retention), retention on_request (erasure_unsupported), and attributes latest_only, a retention period or an as_of window (unsupported).",
+      "type": "object",
+      "properties": {
+        "rules": {
+          "type": "array",
+          "maxItems": 256,
+          "items": {
+            "type": "object",
+            "properties": {
+              "layer": { "type": "string", "enum": ["domain", "type", "prefix"] },
+              "target": { "type": "string", "minLength": 1 },
+              "history": { "type": "string", "enum": ["latest", "versioned", "immutable"] },
+              "attributes": { "type": "string", "enum": ["with_value", "latest_only"] },
+              "lineage": { "type": "string", "enum": ["none", "audit", "full"] },
+              "retention": { "$ref": "#/$defs/Retention" },
+              "as_of": { "$ref": "#/$defs/AsOf" }
+            },
+            "required": ["layer"],
+            "additionalProperties": false
+          }
+        }
+      },
+      "additionalProperties": false
+    },
+    "Retention": {
+      "type": "object",
+      "properties": {
+        "kind": { "type": "string", "enum": ["forever", "period", "legal_hold", "on_request"] },
+        "days": { "type": "integer", "minimum": 1 }
+      },
+      "required": ["kind"],
+      "additionalProperties": false
+    },
+    "AsOf": {
+      "type": "object",
+      "properties": {
+        "kind": { "type": "string", "enum": ["unsupported", "window"] },
+        "days": { "type": "integer", "minimum": 1 }
+      },
+      "required": ["kind"],
+      "additionalProperties": false
+    },
+    "PolicySource": {
+      "description": "Where a facet's value comes from: default when no rule names it, else the layer of the rule and its target.",
+      "type": "object",
+      "properties": {
+        "layer": { "type": "string", "enum": ["default", "domain", "type", "prefix"] },
+        "target": { "type": "string" }
+      },
+      "required": ["layer"],
+      "additionalProperties": false
+    },
+    "EffectivePolicy": {
+      "description": "The policy that holds at one address: each facet's value and the layer it comes from.",
+      "type": "object",
+      "properties": {
+        "history": { "type": "string", "enum": ["latest", "versioned", "immutable"] },
+        "history_from": { "$ref": "#/$defs/PolicySource" },
+        "attributes": { "type": "string", "enum": ["with_value", "latest_only"] },
+        "attributes_from": { "$ref": "#/$defs/PolicySource" },
+        "lineage": { "type": "string", "enum": ["none", "audit", "full"] },
+        "lineage_from": { "$ref": "#/$defs/PolicySource" },
+        "retention": { "$ref": "#/$defs/Retention" },
+        "retention_from": { "$ref": "#/$defs/PolicySource" },
+        "as_of": { "$ref": "#/$defs/AsOf" },
+        "as_of_from": { "$ref": "#/$defs/PolicySource" }
+      },
+      "required": [
+        "history",
+        "history_from",
+        "attributes",
+        "attributes_from",
+        "lineage",
+        "lineage_from",
+        "retention",
+        "retention_from",
+        "as_of",
+        "as_of_from"
+      ],
+      "additionalProperties": false
+    },
     "ChangesetStatus": {
       "type": "string",
       "enum": ["open", "committed", "abandoned"]
@@ -177,12 +259,22 @@
       "additionalProperties": false
     },
     "ModelReadRequest": {
-      "description": "A domain's definition as it stands: its types, constraints and policy, and the versions they are at; with changeset, that changeset's draft and status instead.",
+      "description": "A domain's definition as it stands: its types, constraints and policy, and the versions they are at; with effective, also the policy that holds at that address and the layer each facet comes from; with changeset, that changeset's draft and status instead.",
       "type": "object",
       "properties": {
         "domain": { "$ref": "common.schema.json#/$defs/Domain" },
         "changeset": { "type": "string", "minLength": 1 },
-        "at_least": { "$ref": "common.schema.json#/$defs/Position" }
+        "at_least": { "$ref": "common.schema.json#/$defs/Position" },
+        "effective": {
+          "description": "An address to give the policy that holds at: a type, and for a text or media item its path.",
+          "type": "object",
+          "properties": {
+            "type": { "type": "string", "minLength": 1 },
+            "path": { "$ref": "common.schema.json#/$defs/Path" }
+          },
+          "required": ["type"],
+          "additionalProperties": false
+        }
       },
       "additionalProperties": false
     },
@@ -213,6 +305,7 @@
         "types": { "type": "array", "items": { "$ref": "graph.schema.json#/$defs/TypeDeclaration" } },
         "constraints": { "type": "array", "items": { "$ref": "#/$defs/Constraint" }, "maxItems": 256 },
         "policy": { "type": "object" },
+        "effective": { "$ref": "#/$defs/EffectivePolicy" },
         "changeset": { "$ref": "#/$defs/ChangesetDraft" }
       },
       "required": ["outcome", "domain", "position"],

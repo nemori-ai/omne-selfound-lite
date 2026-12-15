@@ -40,8 +40,7 @@ use engram_data::record::LogRecord;
 use engram_data::seal::SealedRecord;
 use engram_data::{IdSource, Projector, Source, Stores, Writer, WriterLimits, catch_up};
 use engram_kernel::{
-    ActiveModel, Attribution, Batch, ByteSpan, Envelope, History, Limits, Policy, RangeUnit,
-    SourceRange, Target,
+    ActiveModel, Attribution, Batch, ByteSpan, Envelope, Limits, RangeUnit, SourceRange, Target,
 };
 
 pub(crate) fn tenant() -> TenantId {
@@ -787,10 +786,7 @@ pub(crate) fn model_with_limit(sources_per_item: u64) -> ActiveModel {
             media_bytes: 1 << 20,
             sources_per_item,
         },
-        policy: Policy {
-            text_history: History::Versioned,
-            media_bytes_immutable: true,
-        },
+        policy: engram_kernel::policy::Policy::default(),
         covenant: engram_kernel::constraint::Covenant::default(),
     }
 }

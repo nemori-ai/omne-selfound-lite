@@ -131,6 +131,7 @@ def steps() -> list[Step]:
                 ],
             ),
             Step("t1", "rust-conformance", [sys.executable, "scripts/check_conformance.py"]),
+            Step("t1", "rust-access", [sys.executable, "scripts/check_access.py"]),
         ]
     else:
         table.append(Step("t1", "rust", [], skip="no .rs source yet"))

@@ -126,6 +126,38 @@ CASES = [
         with_module_member,
         "plugin-members",
     ),
+    Case(
+        "second-decider",
+        "check_access.py",
+        "rust/crates/engram-data/src/scope.rs",
+        lambda text: text + "\npub fn decide(verb: u8) -> bool {\n    verb == 0\n}\n",
+        "access-decision",
+    ),
+    Case(
+        "verbs-as-permission",
+        "check_access.py",
+        "rust/crates/engram-mcp/src/access.rs",
+        lambda text: text + "\nfn writes(verbs: &[u8]) -> bool {\n    verbs.contains(&1)\n}\n",
+        "access-decision",
+    ),
+    Case(
+        "grants-from-elsewhere",
+        "check_access.py",
+        "rust/crates/engramd/src/main.rs",
+        lambda text: (
+            text + "\nfn everyone() {\n    let _ = engram_access::GrantSet::new([], []);\n}\n"
+        ),
+        "grant-source",
+    ),
+    Case(
+        "data-on-boundary",
+        "check_access.py",
+        "rust/crates/engram-data/Cargo.toml",
+        lambda text: text.replace(
+            "[dependencies]\n", "[dependencies]\nengram-boundary.workspace = true\n", 1
+        ),
+        "data-without-boundary",
+    ),
 ]
 
 
@@ -213,7 +245,7 @@ def main() -> int:
         tree = prepare(Path(directory))
 
         clean_ok = True
-        for script in ("check_docs.py", "check_design.py", "check_plugin.py"):
+        for script in ("check_docs.py", "check_design.py", "check_plugin.py", "check_access.py"):
             code, output = run(tree, script)
             print(f"{'PASS' if code == 0 else 'FAIL'}  clean-{script}")
             if code != 0:

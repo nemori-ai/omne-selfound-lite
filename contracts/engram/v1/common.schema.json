@@ -94,7 +94,12 @@
         "domain_not_found",
         "stale",
         "changeset_closed",
-        "constraint_violated"
+        "constraint_violated",
+        "immutable_value",
+        "policy_conflict",
+        "lineage_needs_history",
+        "as_of_exceeds_retention",
+        "erasure_unsupported"
       ]
     },
     "Origin": {

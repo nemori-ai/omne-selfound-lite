@@ -5,10 +5,10 @@
 use engram_boundary::{BoundaryError, Principal};
 use engram_contract::{
     ChangesetDraft, ChangesetStatus, Classification, ClassificationCausesItem,
-    ClassificationCausesItemClass, ClassificationClass, Constraint, DryRunReport, ErrorCode,
-    GuardCheck, GuardCheckLiveness, ModelChangeRequest, ModelChangeRequestAction,
+    ClassificationCausesItemClass, ClassificationClass, Constraint, DryRunReport, EffectivePolicy,
+    ErrorCode, GuardCheck, GuardCheckLiveness, ModelChangeRequest, ModelChangeRequestAction,
     ModelChangeResult, ModelChangeResultOutcome, ModelReadRequest, ModelReadResult,
-    ModelReadResultOutcome, TypeListResult,
+    ModelReadResultOutcome, PolicySource, PolicySourceLayer, TypeListResult,
 };
 use engram_data::Source;
 use engram_data::bucket::Rejection;
@@ -19,6 +19,7 @@ use engram_data::model::{
 use engram_data::read::ReadError;
 use engram_kernel::constraint::Liveness;
 use engram_kernel::evolution;
+use engram_kernel::policy::{self, Policy};
 use serde_json::Value;
 
 use crate::access::caller;
@@ -101,6 +102,7 @@ pub(crate) async fn read(source: &Source<'_>, arguments: Value) -> Result<Value,
         types: Vec::new(),
         constraints: Vec::new(),
         policy: serde_json::Map::new(),
+        effective: None,
         changeset: None,
     };
     if let Some(id) = request.changeset {
@@ -125,7 +127,47 @@ pub(crate) async fn read(source: &Source<'_>, arguments: Value) -> Result<Value,
     } else {
         result.covenant_version = Some(0);
     }
+    if let Some(address) = &request.effective {
+        let declared = Policy::parse(&result.policy).map_err(|refusal| unreadable(&refusal))?;
+        let path = address.path.as_ref().map(|path| path.as_str());
+        result.effective = Some(effective(&declared.effective(&address.type_, path))?);
+    }
     Ok(to_value(&result))
+}
+
+/// Where a facet's value comes from, in the contract's shape.
+fn source_of(source: &policy::Source) -> PolicySource {
+    let (layer, target) = match source {
+        policy::Source::Default => (PolicySourceLayer::Default, None),
+        policy::Source::Rule(on) => match on.parts() {
+            ("domain", _) => (PolicySourceLayer::Domain, None),
+            ("type", target) => (PolicySourceLayer::Type, target.map(str::to_owned)),
+            (_, target) => (PolicySourceLayer::Prefix, target.map(str::to_owned)),
+        },
+    };
+    PolicySource { layer, target }
+}
+
+/// A facet's value in the contract's type, read through serde, which spells
+/// it the way the rules do.
+fn wire<T: serde::de::DeserializeOwned>(value: &impl serde::Serialize) -> Result<T, BoundaryError> {
+    serde_json::from_value(to_value(value)).map_err(|error| unreadable(&error))
+}
+
+/// The policy that holds at an address, in the contract's shape.
+fn effective(held: &policy::Effective) -> Result<EffectivePolicy, BoundaryError> {
+    Ok(EffectivePolicy {
+        history: wire(&held.history.0)?,
+        history_from: source_of(&held.history.1),
+        attributes: wire(&held.attributes.0)?,
+        attributes_from: source_of(&held.attributes.1),
+        lineage: wire(&held.lineage.0)?,
+        lineage_from: source_of(&held.lineage.1),
+        retention: wire(&held.retention.0)?,
+        retention_from: source_of(&held.retention.1),
+        as_of: wire(&held.as_of.0)?,
+        as_of_from: source_of(&held.as_of.1),
+    })
 }
 
 /// Whether a facet the request names says anything: `null`, `{}` and `[]`
@@ -186,7 +228,10 @@ pub(crate) async fn change(
         let draft = Draft {
             types: request.types.iter().map(to_value).collect(),
             constraints: request.constraints.iter().map(to_value).collect(),
-            policy: request.policy,
+            policy: match request.policy.as_ref().map(to_value) {
+                Some(Value::Object(policy)) => policy,
+                _ => serde_json::Map::new(),
+            },
         };
         let lifetime = request
             .lifetime_seconds
@@ -206,7 +251,7 @@ pub(crate) async fn change(
     }
     if !(request.types.is_empty()
         && request.constraints.is_empty()
-        && request.policy.is_empty()
+        && request.policy.is_none()
         && request.apply.is_none()
         && request.lifetime_seconds.is_none())
     {

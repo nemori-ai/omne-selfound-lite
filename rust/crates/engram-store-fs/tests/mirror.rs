@@ -30,7 +30,7 @@ use engram_data::ports::ContentStore;
 use engram_data::record::sha256_hex;
 use engram_data::seal::read_opened;
 use engram_data::{Stores, UuidIds, Writer, WriterLimits, catch_up};
-use engram_kernel::{ActiveModel, Attribution, Batch, Envelope, History, Limits, Policy};
+use engram_kernel::{ActiveModel, Attribution, Batch, Envelope, Limits};
 use engram_store_fs::{
     Case, Drift, FileContent, FileLog, FileState, Mirror, Skipped, Unplaced, folded, placement,
 };
@@ -68,10 +68,7 @@ fn serve(root: &FsPath) -> (Arc<FileLog>, Writer) {
             media_bytes: 1 << 16,
             sources_per_item: 16,
         },
-        policy: Policy {
-            text_history: History::Versioned,
-            media_bytes_immutable: true,
-        },
+        policy: engram_kernel::policy::Policy::default(),
         covenant: engram_kernel::constraint::Covenant::default(),
     };
     let writer = wait(async {

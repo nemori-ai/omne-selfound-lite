@@ -18,6 +18,7 @@ use engram_contract::{ErrorCode, ItemId, Position, TenantId, Version, Violation}
 use engram_kernel::Evolving;
 use engram_kernel::constraint;
 use engram_kernel::evolution;
+use engram_kernel::policy::Policy;
 use engram_kernel::{
     AtomicOp, Attribution, Batch, CHANGESET_TYPE, COVENANT_TYPE, Envelope, FieldValue, ItemValue,
     Schema, Target, TypeDecl, Violation as KernelViolation,
@@ -679,6 +680,11 @@ impl Governing<'_> {
         let schema = state::schema(view.as_ref(), self.domain)
             .await
             .map_err(|error| Refused::unreadable(&error))?;
+        let types = drafted_types(&schema, &draft.types);
+        let names: Vec<&str> = types.iter().map(|decl| decl.name.as_str()).collect();
+        Policy::parse(&draft.policy)
+            .and_then(|policy| policy.check(&names))
+            .map_err(|refusal| Refused::new(refusal.code, refusal.message))?;
         constraint::compile(&draft.constraints, &drafted_types(&schema, &draft.types))
             .map(|(_, checks)| checks)
             .map_err(|problems| {
@@ -1201,17 +1207,17 @@ pub fn problems_said(problems: &[constraint::Problem]) -> String {
         .join("; ")
 }
 
-/// The covenant that stands in `domain`, compiled against its schema: the
-/// empty one before a changeset was first activated there.
+/// The covenant that stands in `domain`, compiled against its schema, and
+/// its policy: the empty ones before a changeset was first activated there.
 ///
 /// # Errors
 /// The view cannot be read, or the covenant kept there does not compile.
 pub async fn standing(
     view: &dyn StateView,
     domain: &str,
-) -> Result<(u64, constraint::Covenant), StateError> {
+) -> Result<(u64, constraint::Covenant, Policy), StateError> {
     let Some(kept) = covenant(view, domain).await? else {
-        return Ok((0, constraint::Covenant::default()));
+        return Ok((0, constraint::Covenant::default(), Policy::default()));
     };
     let schema = state::schema(view, domain).await?;
     let (compiled, _) = compiled(&kept.constraints, &schema).map_err(|problems| {
@@ -1220,7 +1226,13 @@ pub async fn standing(
             problems_said(&problems)
         ))
     })?;
-    Ok((kept.version, compiled))
+    let policy = Policy::parse(&kept.policy).map_err(|refusal| {
+        StateError::Corrupt(format!(
+            "the policy of `{domain}` does not read: {}",
+            refusal.message
+        ))
+    })?;
+    Ok((kept.version, compiled, policy))
 }
 
 /// The covenant a batch puts in its domain, when it puts one: the

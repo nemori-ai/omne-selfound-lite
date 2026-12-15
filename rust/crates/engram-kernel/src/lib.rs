@@ -550,24 +550,13 @@ pub struct Limits {
     pub sources_per_item: u64,
 }
 
-/// The only history policy this slice implements.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum History {
-    Versioned,
-}
-
-#[derive(Clone, Debug)]
-pub struct Policy {
-    pub text_history: History,
-    pub media_bytes_immutable: bool,
-}
-
 /// The declared model a session decides against.
 #[derive(Clone, Debug)]
 pub struct ActiveModel {
     pub domain: DomainId,
     pub limits: Limits,
-    pub policy: Policy,
+    /// The domain's knowledge policy as its covenant declares it.
+    pub policy: policy::Policy,
     /// The domain's covenant as it stands, compiled.
     pub covenant: constraint::Covenant,
 }
@@ -582,6 +571,7 @@ pub mod decide;
 pub mod edit;
 pub mod evolution;
 mod kinds;
+pub mod policy;
 mod revise;
 mod schema;
 mod shape;

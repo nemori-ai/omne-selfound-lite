@@ -26,9 +26,9 @@ use std::num::NonZeroU64;
 use engram_contract::{ErrorCode, ItemId, Version};
 use engram_kernel::constraint::{self, Covenant, Layer, SEARCH_BOUND, Severity};
 use engram_kernel::{
-    ActiveModel, Adjacent, AtomicOp, Attribution, Batch, Envelope, FieldDecl, FieldType, History,
-    ItemValue, ItemView, Limits, Need, Policy, Ref, Schema, Step, Supplied, Target, TypeDecl,
-    TypeKind, Verdict, Violation, Way, start,
+    ActiveModel, Adjacent, AtomicOp, Attribution, Batch, Envelope, FieldDecl, FieldType, ItemValue,
+    ItemView, Limits, Need, Ref, Schema, Step, Supplied, Target, TypeDecl, TypeKind, Verdict,
+    Violation, Way, start,
 };
 use serde_json::{Value, json};
 
@@ -352,10 +352,7 @@ impl World {
                 media_bytes: 1024,
                 sources_per_item: 2,
             },
-            policy: Policy {
-                text_history: History::Versioned,
-                media_bytes_immutable: true,
-            },
+            policy: engram_kernel::policy::Policy::default(),
             covenant: covenant.clone(),
         };
         self.asked = 0;

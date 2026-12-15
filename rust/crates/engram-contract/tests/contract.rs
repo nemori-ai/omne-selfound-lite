@@ -16,7 +16,7 @@ use engram_contract::{
 };
 use serde_json::{Value, json};
 
-const ERROR_CODES: [&str; 43] = [
+const ERROR_CODES: [&str; 48] = [
     "invalid_request",
     "no_grant",
     "not_found",
@@ -60,6 +60,11 @@ const ERROR_CODES: [&str; 43] = [
     "stale",
     "changeset_closed",
     "constraint_violated",
+    "immutable_value",
+    "policy_conflict",
+    "lineage_needs_history",
+    "as_of_exceeds_retention",
+    "erasure_unsupported",
 ];
 
 const COMMON_SCHEMA: &str = include_str!("../../../../contracts/engram/v1/common.schema.json");

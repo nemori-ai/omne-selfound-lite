@@ -2204,7 +2204,7 @@
       "description": "Read a domain's definition as it stands: its types, constraints and policy, with the schema and covenant versions; or, with changeset, that changeset's draft and status. Needs read in that domain.",
       "input_schema": {
         "additionalProperties": false,
-        "description": "A domain's definition as it stands: its types, constraints and policy, and the versions they are at; with changeset, that changeset's draft and status instead.",
+        "description": "A domain's definition as it stands: its types, constraints and policy, and the versions they are at; with effective, also the policy that holds at that address and the layer each facet comes from; with changeset, that changeset's draft and status instead.",
         "properties": {
           "at_least": {
             "description": "Log position. 0 is the empty log; every accepted write appends one record.",
@@ -2220,6 +2220,26 @@
             "maxLength": 63,
             "minLength": 1,
             "type": "string"
+          },
+          "effective": {
+            "additionalProperties": false,
+            "description": "An address to give the policy that holds at: a type, and for a text or media item its path.",
+            "properties": {
+              "path": {
+                "description": "Item path. Text and media share one path space; one path holds at most one current item.",
+                "maxLength": 1024,
+                "minLength": 1,
+                "type": "string"
+              },
+              "type": {
+                "minLength": 1,
+                "type": "string"
+              }
+            },
+            "required": [
+              "type"
+            ],
+            "type": "object"
           }
         },
         "type": "object"
@@ -2400,6 +2420,100 @@
           },
           "ownership": {},
           "policy": {
+            "additionalProperties": false,
+            "description": "A domain's knowledge policy: rules, each at one layer (the domain, a type, or a path prefix as target) naming some of five facets. For each facet the most specific rule holds: the longest prefix a path starts with, then the type, then the domain, then the defaults (history versioned, attributes with_value, lineage none, retention forever, as_of unsupported). Two rules for one target that give a facet two values are policy_conflict. history immutable refuses replacing, editing, moving and deleting a value, and lets it be appended to. A promise this deployment cannot keep is refused when proposed: lineage full where history is latest (lineage_needs_history), an as_of window longer than a retention period (as_of_exceeds_retention), retention on_request (erasure_unsupported), and attributes latest_only, a retention period or an as_of window (unsupported).",
+            "properties": {
+              "rules": {
+                "items": {
+                  "additionalProperties": false,
+                  "properties": {
+                    "as_of": {
+                      "additionalProperties": false,
+                      "properties": {
+                        "days": {
+                          "minimum": 1,
+                          "type": "integer"
+                        },
+                        "kind": {
+                          "enum": [
+                            "unsupported",
+                            "window"
+                          ],
+                          "type": "string"
+                        }
+                      },
+                      "required": [
+                        "kind"
+                      ],
+                      "type": "object"
+                    },
+                    "attributes": {
+                      "enum": [
+                        "with_value",
+                        "latest_only"
+                      ],
+                      "type": "string"
+                    },
+                    "history": {
+                      "enum": [
+                        "latest",
+                        "versioned",
+                        "immutable"
+                      ],
+                      "type": "string"
+                    },
+                    "layer": {
+                      "enum": [
+                        "domain",
+                        "type",
+                        "prefix"
+                      ],
+                      "type": "string"
+                    },
+                    "lineage": {
+                      "enum": [
+                        "none",
+                        "audit",
+                        "full"
+                      ],
+                      "type": "string"
+                    },
+                    "retention": {
+                      "additionalProperties": false,
+                      "properties": {
+                        "days": {
+                          "minimum": 1,
+                          "type": "integer"
+                        },
+                        "kind": {
+                          "enum": [
+                            "forever",
+                            "period",
+                            "legal_hold",
+                            "on_request"
+                          ],
+                          "type": "string"
+                        }
+                      },
+                      "required": [
+                        "kind"
+                      ],
+                      "type": "object"
+                    },
+                    "target": {
+                      "minLength": 1,
+                      "type": "string"
+                    }
+                  },
+                  "required": [
+                    "layer"
+                  ],
+                  "type": "object"
+                },
+                "maxItems": 256,
+                "type": "array"
+              }
+            },
             "type": "object"
           },
           "query": {},

@@ -23,9 +23,7 @@ use engram_data::seal::{SealedRecord, read_opened};
 use engram_data::{
     Address, ItemKind, Source, Stores, UuidIds, Writer, WriterLimits, catch_up, read_text,
 };
-use engram_kernel::{
-    ActiveModel, Attribution, Batch, Envelope, History, Limits, Policy, RangeUnit, SourceRange,
-};
+use engram_kernel::{ActiveModel, Attribution, Batch, Envelope, Limits, RangeUnit, SourceRange};
 use engram_store_fs::{FileContent, FileLog, FileState};
 use tempfile::TempDir;
 
@@ -63,10 +61,7 @@ fn model(text_bytes: u64) -> ActiveModel {
             media_bytes: 1024,
             sources_per_item: 1024,
         },
-        policy: Policy {
-            text_history: History::Versioned,
-            media_bytes_immutable: true,
-        },
+        policy: engram_kernel::policy::Policy::default(),
         covenant: engram_kernel::constraint::Covenant::default(),
     }
 }
