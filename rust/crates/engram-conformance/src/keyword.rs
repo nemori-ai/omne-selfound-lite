@@ -18,7 +18,9 @@
 )]
 
 use engram_contract::{ItemId, Origin, Path, Position, TenantId, Version};
-use engram_data::ports::{IndexError, IndexMark, IndexOp, KeywordIndex, KeywordQuery, PassageDoc};
+use engram_data::ports::{
+    Area, IndexError, IndexMark, IndexOp, KeywordIndex, KeywordQuery, PassageDoc, Seen,
+};
 
 fn tenant(name: &str) -> TenantId {
     TenantId::try_from(name).unwrap()
@@ -51,6 +53,7 @@ fn query(text: &str) -> KeywordQuery {
         text: text.to_owned(),
         all_terms: true,
         prefix: None,
+        seen: Seen::Everything,
         origin: None,
         offset: 0,
         limit: 10,
@@ -156,4 +159,117 @@ pub async fn an_empty_passage_list_only_drops_the_item(index: &dyn KeywordIndex)
     assert_eq!(found.candidates[0].item_id.to_string(), "i2");
     assert_eq!(total(index, &a, "first").await, 0);
     assert_eq!(watermark(index, &a).await, Some(3));
+}
+
+/// Where the reader sees is part of the query: a passage is matched and
+/// counted only when its path lies, for every party, in one of that
+/// party's areas, a prefix less the prefixes cut out of it. A party with no
+/// area sees nothing.
+pub async fn only_what_the_reader_sees_is_matched_and_counted(index: &dyn KeywordIndex) {
+    let a = tenant("tenant-a");
+    let ops = [
+        op("i1", "notes/a.md", "tide table"),
+        op("i2", "notes/secret/b.md", "tide table"),
+        op("i3", "plans/c.md", "tide table"),
+        op("i4", "other/d.md", "tide table"),
+    ];
+    index.apply(&a, &ops, &mark(4)).await.unwrap();
+    let area = |prefix: &str, except: &[&str]| Area {
+        prefix: prefix.to_owned(),
+        except: except.iter().map(|cut| (*cut).to_owned()).collect(),
+    };
+    let seen_by = |parties: Vec<Vec<Area>>| KeywordQuery {
+        seen: Seen::Parties(parties),
+        ..query("tide")
+    };
+    let page = index
+        .search(
+            &a,
+            &seen_by(vec![vec![
+                area("notes/", &["notes/secret/"]),
+                area("plans/", &[]),
+            ]]),
+        )
+        .await
+        .unwrap();
+    let mut found: Vec<String> = page
+        .candidates
+        .iter()
+        .map(|candidate| candidate.item_id.to_string())
+        .collect();
+    found.sort();
+    assert_eq!(
+        (page.total, found),
+        (2, vec!["i1".to_owned(), "i3".to_owned()])
+    );
+    let both = seen_by(vec![vec![area("", &[])], vec![area("notes/secret/", &[])]]);
+    assert_eq!(index.search(&a, &both).await.unwrap().total, 1);
+    let nobody = seen_by(vec![vec![area("", &[])], Vec::new()]);
+    assert_eq!(index.search(&a, &nobody).await.unwrap().total, 0);
+    assert_eq!(total(index, &a, "tide").await, 4);
+
+    // A prefix is literal, and only the paths that start with it are in
+    // its area: not a neighbour just after it, not one a pattern would
+    // match.
+    let b = tenant("tenant-b");
+    let near = [
+        op("j1", "a.b/x.md", "tide table"),
+        op("j2", "axb/y.md", "tide table"),
+        op("j3", "a.b0.md", "tide table"),
+        op("j4", "a.b", "tide table"),
+        op("j5", "a.b/é/z.md", "tide table"),
+    ];
+    index.apply(&b, &near, &mark(5)).await.unwrap();
+    for (prefix, except, wanted) in [
+        ("a.b/", &[][..], &["j1", "j5"][..]),
+        ("a.b", &[][..], &["j1", "j3", "j4", "j5"][..]),
+        ("a.b/", &["a.b/é/"][..], &["j1"][..]),
+    ] {
+        let page = index
+            .search(&b, &seen_by(vec![vec![area(prefix, except)]]))
+            .await
+            .unwrap();
+        let mut found: Vec<String> = page
+            .candidates
+            .iter()
+            .map(|candidate| candidate.item_id.to_string())
+            .collect();
+        found.sort();
+        assert_eq!(found, wanted, "{prefix:?} less {except:?}");
+    }
+}
+
+/// A search for any of its terms still needs one of them in a passage when
+/// the reader's areas or a prefix narrow it: a filter does not make the
+/// terms optional.
+pub async fn a_filter_does_not_make_the_terms_optional(index: &dyn KeywordIndex) {
+    let a = tenant("tenant-a");
+    let ops = [
+        op("i1", "notes/a.md", "tide table"),
+        op("i2", "notes/b.md", "harbor crane"),
+    ];
+    index.apply(&a, &ops, &mark(2)).await.unwrap();
+    let any = |seen: Seen, prefix: Option<&str>| KeywordQuery {
+        all_terms: false,
+        seen,
+        prefix: prefix.map(|at| Path::try_from(at.to_owned()).unwrap()),
+        ..query("tide")
+    };
+    let area = Area {
+        prefix: "notes/".to_owned(),
+        except: Vec::new(),
+    };
+    for asked in [
+        any(Seen::Everything, None),
+        any(Seen::Parties(vec![vec![area]]), None),
+        any(Seen::Everything, Some("notes/")),
+    ] {
+        let page = index.search(&a, &asked).await.unwrap();
+        let found: Vec<String> = page
+            .candidates
+            .iter()
+            .map(|candidate| candidate.item_id.to_string())
+            .collect();
+        assert_eq!((page.total, found), (1, vec!["i1".to_owned()]), "{asked:?}");
+    }
 }

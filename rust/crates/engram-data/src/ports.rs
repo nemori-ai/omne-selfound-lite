@@ -4,6 +4,7 @@
 //! its own I/O stays off the caller's thread. The log role stores sealed
 //! records and does not look inside them.
 
+pub use engram_access::Area;
 use std::time::{Duration, SystemTime};
 
 use async_trait::async_trait;
@@ -422,12 +423,26 @@ pub struct IndexMark {
     pub fingerprint: String,
 }
 
+/// Where a reader of a keyword search sees. There is no default: whoever
+/// builds a query says which.
+#[derive(Clone, Debug)]
+pub enum Seen {
+    /// Every path: the reader is not narrowed.
+    Everything,
+    /// For each party that must be allowed, the areas its grants reach: a
+    /// passage is matched and counted only when its path lies in one area
+    /// of every party. A party with no area sees nothing.
+    Parties(Vec<Vec<Area>>),
+}
+
 /// A keyword search, already admitted by the read face.
 #[derive(Clone, Debug)]
 pub struct KeywordQuery {
     pub text: String,
     pub all_terms: bool,
     pub prefix: Option<engram_contract::Path>,
+    /// Where the reader sees.
+    pub seen: Seen,
     /// Only passages of this origin, counted the same way.
     pub origin: Option<engram_contract::Origin>,
     pub offset: u64,

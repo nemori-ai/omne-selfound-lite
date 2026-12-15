@@ -10,17 +10,18 @@
 use engram_contract::{
     ErrorCode, ItemHistoryResult, ItemHistoryResultKind, ItemId, ItemListResult, ItemSummary,
     ItemSummaryKind, Origin, Path, Position, TenantId, TextItem, TextReadResult,
-    TextReadResultActual, Version, VersionEntry, VersionEntryChange,
+    TextReadResultActual, Version, VersionEntry, VersionEntryActorKind, VersionEntryChange,
 };
 
 use crate::lineage;
 use crate::locate::{Address, Located, locate};
 use crate::offset;
 use crate::ports::{LogStore, StateError, StateView};
-use crate::record::{LogRecord, RecordedDerivation, RecordedValue};
+use crate::record::{AttributionRecordActorKind, LogRecord, RecordedDerivation, RecordedValue};
 use crate::revision::{Replay, Replayed, held};
+use crate::scope::ReadScope;
 use crate::seal::read_opened;
-use crate::state::{self, Change, ItemEntry, ItemKind, SCAN_PAGE, VersionRow};
+use crate::state::{self, Change, ItemEntry, ItemKind, PathEntry, SCAN_PAGE, VersionRow, Who};
 use crate::structure::{self, StructEntry, StructKind, StructRow};
 
 /// The default page size when the caller does not name one.
@@ -59,6 +60,8 @@ pub struct Source<'a> {
     pub tenant: &'a TenantId,
     pub view: &'a dyn StateView,
     pub log: &'a dyn LogStore,
+    /// What the read may see.
+    pub scope: &'a ReadScope,
 }
 
 // The view and the log are trait objects with no Debug of their own.
@@ -177,7 +180,21 @@ async fn admit(
         });
     }
     let by_item = matches!(address, Address::Item { .. });
-    let target = match locate(source.view, address).await? {
+    if let Address::Path(path) = address {
+        source.scope.admit_path(path)?;
+    }
+    let located = locate(source.view, address).await?;
+    if let Some((kind, path)) = seen_at(source.view, &located).await?
+        && !source.scope.sees_item(kind, &path)
+    {
+        // Named by identifier, an item the caller may not read is not
+        // there; named by path, the path is refused.
+        if by_item {
+            return Ok(Admitted::Absent);
+        }
+        source.scope.admit_item(kind, &path)?;
+    }
+    let target = match located {
         Located::Absent => return Ok(Admitted::Absent),
         Located::Tombstone { item_id, row, kind } => {
             return Ok(Admitted::Tombstone(Tombstone {
@@ -216,6 +233,28 @@ async fn admit(
         },
     };
     Ok(Admitted::Found(Box::new(target)))
+}
+
+/// The kind and the path an item located for a read is judged at: where
+/// it is now, or where it was when it was deleted.
+async fn seen_at(
+    view: &dyn StateView,
+    located: &Located,
+) -> Result<Option<(ItemKind, Path)>, ReadError> {
+    Ok(match located {
+        Located::Absent => None,
+        Located::Tombstone { row, kind, .. } => Some((*kind, row.path.clone())),
+        Located::Live { entry, .. } => Some((entry.kind, entry.path.clone())),
+        // An item whose entry is missing is judged where this version was,
+        // never let through unjudged.
+        Located::Past {
+            item_id, kind, row, ..
+        } => Some(
+            state::item(view, item_id)
+                .await?
+                .map_or_else(|| (*kind, row.path.clone()), |entry| (*kind, entry.path)),
+        ),
+    })
 }
 
 /// The record at one position of the log.
@@ -473,8 +512,26 @@ pub async fn read_text_range(
     })
 }
 
+fn summary(path: Path, reference: PathEntry) -> ItemSummary {
+    ItemSummary {
+        item_id: reference.item_id,
+        kind: match reference.kind {
+            ItemKind::Text => ItemSummaryKind::Text,
+            ItemKind::Media => ItemSummaryKind::Media,
+        },
+        path,
+        version: reference.version,
+        origin: if reference.derived {
+            Origin::Derived
+        } else {
+            Origin::Original
+        },
+    }
+}
+
 pub async fn list_items(
     view: &dyn StateView,
+    scope: &ReadScope,
     prefix: &str,
     kind: Option<ItemKind>,
     cursor: Option<&Path>,
@@ -499,42 +556,34 @@ pub async fn list_items(
     let mut items = Vec::new();
     let mut total = 0u64;
     let mut partial = false;
-    // `total` counts every item under the prefix, so the scan walks them
-    // all, a page of keys at a time.
-    let mut after: Option<Path> = None;
-    loop {
-        let page = state::path_page(view, prefix, after.as_ref()).await?;
-        let last = page.len() < SCAN_PAGE;
-        for (path, reference) in page {
-            after = Some(path.clone());
-            if kind.is_some_and(|filter| reference.kind != filter) {
-                continue;
+    // `total` counts every item under the prefix that the caller sees, so
+    // the scan walks them all, a page of keys at a time, over the parts of
+    // the prefix the caller's grants reach, in path order.
+    for scanned in scope.scan(prefix) {
+        let mut after: Option<Path> = None;
+        loop {
+            let page = state::path_page(view, &scanned, after.as_ref()).await?;
+            let last = page.len() < SCAN_PAGE;
+            for (path, reference) in page {
+                after = Some(path.clone());
+                if kind.is_some_and(|filter| reference.kind != filter)
+                    || !scope.sees_item(reference.kind, &path)
+                {
+                    continue;
+                }
+                total += 1;
+                if cursor.is_some_and(|cursor| &path <= cursor) {
+                    continue;
+                }
+                if offset::wire(items.len()) == limit {
+                    partial = true;
+                    continue;
+                }
+                items.push(summary(path, reference));
             }
-            total += 1;
-            if cursor.is_some_and(|cursor| &path <= cursor) {
-                continue;
+            if last {
+                break;
             }
-            if offset::wire(items.len()) == limit {
-                partial = true;
-                continue;
-            }
-            items.push(ItemSummary {
-                item_id: reference.item_id,
-                kind: match reference.kind {
-                    ItemKind::Text => ItemSummaryKind::Text,
-                    ItemKind::Media => ItemSummaryKind::Media,
-                },
-                path,
-                version: reference.version,
-                origin: if reference.derived {
-                    Origin::Derived
-                } else {
-                    Origin::Original
-                },
-            });
-        }
-        if last {
-            break;
         }
     }
     let next = partial
@@ -773,6 +822,7 @@ pub async fn read_media_range(
 /// version the item has now.
 pub async fn list_versions(
     view: &dyn StateView,
+    scope: &ReadScope,
     address: &Address,
     cursor: Option<&Version>,
     limit: Option<u64>,
@@ -793,10 +843,16 @@ pub async fn list_versions(
         ));
     }
     let item_id = match address {
-        Address::Path(path) => state::at_path(view, path)
-            .await?
-            .map(|reference| reference.item_id),
-        Address::Item { item_id, .. } => Some(item_id.clone()),
+        Address::Path(path) => {
+            scope.admit_path(path)?;
+            let found = state::at_path(view, path).await?;
+            if let Some(reference) = &found {
+                scope.admit_item(reference.kind, path)?;
+            }
+            found.map(|reference| reference.item_id)
+        }
+        // An item the caller may not read is not there.
+        Address::Item { item_id, .. } => scope.sees(view, item_id).await?.then(|| item_id.clone()),
     };
     // One row more than the page shows whether older versions remain.
     let page = offset::bound(limit);
@@ -861,14 +917,7 @@ async fn listed(
                 .iter()
                 .map(|row| VersionEntry {
                     path: Some(row.path.clone()),
-                    ..entry(
-                        &row.version,
-                        &row.position,
-                        row.change,
-                        &row.initiated_by,
-                        &row.intent,
-                        &row.occurred_at,
-                    )
+                    ..entry(&row.version, &row.position, row.change, row.who())
                 })
                 .collect(),
             item_id,
@@ -887,30 +936,14 @@ async fn listed(
         deleted: kept.deleted,
         entries: rows
             .iter()
-            .map(|row| {
-                entry(
-                    &row.version,
-                    &row.position,
-                    row.change,
-                    &row.initiated_by,
-                    &row.intent,
-                    &row.occurred_at,
-                )
-            })
+            .map(|row| entry(&row.version, &row.position, row.change, row.who()))
             .collect(),
         item_id,
     }))
 }
 
 /// One version as a caller reads it, without a path.
-fn entry(
-    version: &Version,
-    position: &Position,
-    change: Change,
-    initiated_by: &str,
-    intent: &str,
-    occurred_at: &str,
-) -> VersionEntry {
+fn entry(version: &Version, position: &Position, change: Change, who: Who<'_>) -> VersionEntry {
     VersionEntry {
         version: version.clone(),
         position: position.clone(),
@@ -921,8 +954,16 @@ fn entry(
             Change::Deleted => VersionEntryChange::Deleted,
         },
         path: None,
-        initiated_by: initiated_by.to_owned(),
-        intent: intent.to_owned(),
-        occurred_at: occurred_at.to_owned(),
+        initiated_by: who.initiated_by.to_owned(),
+        intent: who.intent.to_owned(),
+        occurred_at: who.occurred_at.to_owned(),
+        // A version recorded before kinds were kept answers as it did.
+        actor_kind: who.actor_kind.map(|kind| match kind {
+            AttributionRecordActorKind::Human => VersionEntryActorKind::Human,
+            AttributionRecordActorKind::Agent => VersionEntryActorKind::Agent,
+            AttributionRecordActorKind::Service => VersionEntryActorKind::Service,
+            AttributionRecordActorKind::Operator => VersionEntryActorKind::Operator,
+        }),
+        on_behalf_of: who.on_behalf_of.map(str::to_owned),
     }
 }

@@ -15,6 +15,10 @@ use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt};
 use std::path::{Path, PathBuf};
 
 use engram_boundary::Tokens;
+use engram_boundary::identity::{
+    GrantEntry, IdentityEntry, IdentityTable, KindName, Represented, ScopeEntry, TenantWord,
+    VerbName, kind_named,
+};
 use engram_data::{IdSource, UuidIds};
 
 const TOKENS_FILE: &str = "tokens.json";
@@ -91,6 +95,7 @@ pub enum StartupError {
     Io { path: PathBuf, error: io::Error },
     TokensFromEnvironment,
     NotOneToken { count: usize },
+    Identity(String),
 }
 
 impl fmt::Display for StartupError {
@@ -112,6 +117,7 @@ impl fmt::Display for StartupError {
                 f,
                 "the token file holds {count} tokens; `engramd token` prints a table of exactly one"
             ),
+            Self::Identity(reason) => f.write_str(reason),
         }
     }
 }
@@ -123,7 +129,8 @@ impl std::error::Error for StartupError {
             Self::NoHome
             | Self::BadTokens { .. }
             | Self::TokensFromEnvironment
-            | Self::NotOneToken { .. } => None,
+            | Self::NotOneToken { .. }
+            | Self::Identity(_) => None,
         }
     }
 }
@@ -210,7 +217,7 @@ pub fn load_tokens(source: &TokenSource) -> Result<Tokens, StartupError> {
         }
         TokenSource::File(path) => {
             let text = read_or_create(path)?;
-            Tokens::from_json(&text).map_err(|reason| StartupError::BadTokens {
+            Tokens::from_file(path.clone(), &text).map_err(|reason| StartupError::BadTokens {
                 from: path.display().to_string(),
                 reason,
             })
@@ -231,9 +238,8 @@ pub fn owner_token(source: &TokenSource) -> Result<String, StartupError> {
     let tokens = load_tokens(source)?;
     tokens
         .sole_secret()
-        .map(str::to_owned)
         .ok_or_else(|| StartupError::NotOneToken {
-            count: tokens.grants().count(),
+            count: tokens.table().entries().len(),
         })
 }
 
@@ -283,17 +289,132 @@ fn private_dir(path: &Path) -> Result<(), StartupError> {
         .map_err(|error| io_error(path, error))
 }
 
-/// One token for the owner: tenant `default`, both verbs, a v4 uuid secret.
+/// One identity for the owner: a human in tenant `default` holding every
+/// verb on the whole tenant, with a v4 uuid secret.
 fn generated_table() -> String {
-    let grant = serde_json::json!({
-        "tenant": OWNER_TENANT,
-        "subject": OWNER_SUBJECT,
-        "verbs": ["read", "write"],
-    });
-    let mut tokens = serde_json::Map::new();
-    tokens.insert(UuidIds.item_id(), grant);
-    let table = serde_json::json!({ "tokens": tokens });
-    format!("{table:#}\n")
+    let owner = IdentityEntry {
+        name: OWNER_SUBJECT.to_owned(),
+        secret: UuidIds.item_id(),
+        tenant: OWNER_TENANT.to_owned(),
+        principal: OWNER_SUBJECT.to_owned(),
+        kind: KindName(engram_access::Kind::Human),
+        groups: Vec::new(),
+        on_behalf_of: None,
+        grants: engram_access::Verb::ALL
+            .into_iter()
+            .map(|verb| GrantEntry {
+                scope: ScopeEntry::Tenant(TenantWord::Tenant),
+                verb: VerbName(verb),
+            })
+            .collect(),
+    };
+    let mut table = IdentityTable::default();
+    table = table.with(owner).unwrap_or(table);
+    table.to_json()
+}
+
+/// What `engramd identity issue` is asked to create.
+#[derive(Clone, Debug, Default)]
+pub struct Issue {
+    pub name: String,
+    pub tenant: String,
+    pub principal: String,
+    pub kind: String,
+    pub groups: Vec<String>,
+    pub on_behalf_of: Option<String>,
+    pub on_behalf_of_groups: Vec<String>,
+    pub grants: Vec<GrantEntry>,
+}
+
+fn identity_file(source: &TokenSource) -> Result<&Path, StartupError> {
+    match source {
+        TokenSource::File(path) => Ok(path),
+        TokenSource::Inline(_) => Err(StartupError::TokensFromEnvironment),
+    }
+}
+
+fn read_table(path: &Path) -> Result<IdentityTable, StartupError> {
+    let text = fs::read_to_string(path).map_err(|error| io_error(path, error))?;
+    IdentityTable::from_json(&text).map_err(|reason| StartupError::BadTokens {
+        from: path.display().to_string(),
+        reason,
+    })
+}
+
+/// Replace the identity file with `table`: written to a private temporary
+/// file, then renamed over the old one, so a reader sees one or the other.
+fn write_table(path: &Path, table: &IdentityTable) -> Result<(), StartupError> {
+    let parent = path.parent().unwrap_or_else(|| Path::new("."));
+    let temporary = parent.join(format!(".{TOKENS_FILE}.{}.tmp", UuidIds.item_id()));
+    write_private(&temporary, &table.to_json()).map_err(|error| io_error(&temporary, error))?;
+    fs::rename(&temporary, path).map_err(|error| io_error(path, error))
+}
+
+/// Add an identity to the identity file and return its secret, the one time
+/// it is shown. A running daemon picks the change up within a second.
+///
+/// # Errors
+/// The table comes from the environment; the file cannot be read or does
+/// not parse; the kind is unknown; the name is taken.
+pub fn issue_identity(source: &TokenSource, issue: Issue) -> Result<String, StartupError> {
+    let path = identity_file(source)?;
+    let table = read_table(path)?;
+    let kind = kind_named(&issue.kind).ok_or_else(|| {
+        StartupError::Identity(format!(
+            "unknown kind {:?}; known: human, agent, service, operator",
+            issue.kind
+        ))
+    })?;
+    let secret = UuidIds.item_id();
+    let entry = IdentityEntry {
+        name: issue.name,
+        secret: secret.clone(),
+        tenant: issue.tenant,
+        principal: issue.principal,
+        kind: KindName(kind),
+        groups: issue.groups,
+        on_behalf_of: issue.on_behalf_of.map(|principal| Represented {
+            principal,
+            groups: issue.on_behalf_of_groups,
+        }),
+        grants: issue.grants,
+    };
+    let table = table.with(entry).map_err(StartupError::Identity)?;
+    let check = IdentityTable::from_json(&table.to_json()).map_err(StartupError::Identity)?;
+    write_table(path, &check)?;
+    Ok(secret)
+}
+
+/// Remove the identity named `name` from the identity file. A running daemon
+/// refuses its secret from the next request after it reads the file again.
+///
+/// # Errors
+/// The table comes from the environment; the file cannot be read or does
+/// not parse; no identity has the name, or it is the last one.
+pub fn revoke_identity(source: &TokenSource, name: &str) -> Result<(), StartupError> {
+    let path = identity_file(source)?;
+    let table = read_table(path)?
+        .without(name)
+        .map_err(StartupError::Identity)?;
+    write_table(path, &table)
+}
+
+/// One line per identity: name, tenant, principal, kind and the party it
+/// acts for. Never a secret.
+///
+/// # Errors
+/// The file cannot be read or does not parse.
+pub fn list_identities(source: &TokenSource) -> Result<Vec<String>, StartupError> {
+    let table = match source {
+        TokenSource::File(path) => read_table(path)?,
+        TokenSource::Inline(text) => {
+            IdentityTable::from_json(text).map_err(|reason| StartupError::BadTokens {
+                from: "ENGRAM_TOKENS".to_owned(),
+                reason,
+            })?
+        }
+    };
+    Ok(table.entries().iter().map(ToString::to_string).collect())
 }
 
 fn io_error(path: &Path, error: io::Error) -> StartupError {

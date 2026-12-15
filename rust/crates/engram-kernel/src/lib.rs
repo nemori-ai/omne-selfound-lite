@@ -554,5 +554,8 @@ mod schema;
 mod structure;
 pub use decide::{Session, start};
 pub use kinds::{ContentNeed, canonical_request, content_needs, kind_names};
-pub use schema::{BUILT_IN, FIELDS_PER_TYPE, FieldDecl, FieldType, Schema, TypeDecl, TypeKind};
+pub use schema::{
+    BOUNDARY_TYPE, BUILT_IN, FIELDS_PER_TYPE, FieldDecl, FieldType, GRANT_TYPE, SYSTEM_DOMAIN,
+    Schema, TypeDecl, TypeKind, reserved_name,
+};
 pub use structure::KEY_BYTES;

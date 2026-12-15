@@ -17,7 +17,10 @@
 //! Format 2 keeps the checksum beside the bytes. A backend with columns
 //! stores the five things apart; a backend that keeps one line per record
 //! stores [`SealedRecord::line`], one JSON object whose last member is the
-//! record's bytes exactly as they were sealed.
+//! record's bytes exactly as they were sealed. Formats 3 and 4 keep the
+//! same frame; what changed is inside the record: format 3 leaves out the
+//! members that hold nothing, and format 4 says of each attribution what
+//! kind of party acted and for whom.
 
 use engram_contract::{Digest, OperationId, Position, TenantId};
 use serde::{Deserialize, Serialize};
@@ -26,7 +29,7 @@ use crate::ports::{LogError, LogStore};
 use crate::record::{LogRecord, RecordV1, Sha256Hex, sha256_hex, upcast};
 
 /// The format this program writes.
-pub const WRITTEN_FORMAT: u32 = 3;
+pub const WRITTEN_FORMAT: u32 = 4;
 
 /// How a line that carries its header begins.
 const FRAMED: &[u8] = b"{\"format\":";
@@ -235,7 +238,7 @@ impl SealedRecord {
                 let old: RecordV1 = serde_json::from_slice(&self.bytes).map_err(unreadable)?;
                 upcast(old)
             }
-            2 | 3 => {
+            2..=4 => {
                 if self.checksum.is_none() {
                     return Err(SealError::Corrupt(format!(
                         "record {at} has no checksum beside it"

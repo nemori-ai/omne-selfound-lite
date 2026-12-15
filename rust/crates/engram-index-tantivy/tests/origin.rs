@@ -15,7 +15,7 @@
 use std::path::Path as FsPath;
 
 use engram_contract::{ItemId, Origin, Path, Position, TenantId, Version};
-use engram_data::{IndexMark, IndexOp, KeywordIndex, KeywordQuery, PassageDoc};
+use engram_data::{IndexMark, IndexOp, KeywordIndex, KeywordQuery, PassageDoc, Seen};
 use engram_index_tantivy::TantivyIndex;
 
 /// Run a future to its end on this thread. The tests stay synchronous; only
@@ -59,6 +59,7 @@ fn query(text: &str, origin: Option<Origin>, limit: u64) -> KeywordQuery {
         text: text.to_owned(),
         all_terms: true,
         prefix: None,
+        seen: Seen::Everything,
         origin,
         offset: 0,
         limit,

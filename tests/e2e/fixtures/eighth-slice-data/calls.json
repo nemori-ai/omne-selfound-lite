@@ -1,0 +1,609 @@
+[
+ {
+  "token": "token-a",
+  "tool": "text_write",
+  "arguments": {
+   "path": "projects/alpha/minutes.md",
+   "body": "Decision: ship the queue migration.\nOwner: Lin.\nRisk: rollback untested.\n",
+   "operation_id": "op-minutes-1"
+  },
+  "is_error": false,
+  "reply": {
+   "outcome": "applied",
+   "receipt": {
+    "item_id": "3d7b0fa4-657d-45c4-8ddf-c7bed312b0e9",
+    "operation_id": "op-minutes-1",
+    "position": 1,
+    "version": 1,
+    "warnings": []
+   }
+  }
+ },
+ {
+  "token": "token-a",
+  "tool": "text_edit",
+  "arguments": {
+   "item_id": "3d7b0fa4-657d-45c4-8ddf-c7bed312b0e9",
+   "based_on": 1,
+   "edits": [
+    {
+     "old_text": "Owner: Lin.",
+     "new_text": "Owner: Zhao."
+    }
+   ],
+   "operation_id": "op-edit-1"
+  },
+  "is_error": false,
+  "reply": {
+   "outcome": "applied",
+   "receipt": {
+    "item_id": "3d7b0fa4-657d-45c4-8ddf-c7bed312b0e9",
+    "operation_id": "op-edit-1",
+    "placed": [
+     {
+      "end": 47,
+      "start": 36
+     }
+    ],
+    "position": 2,
+    "version": 2,
+    "warnings": []
+   }
+  }
+ },
+ {
+  "token": "token-a",
+  "tool": "text_edit",
+  "arguments": {
+   "item_id": "3d7b0fa4-657d-45c4-8ddf-c7bed312b0e9",
+   "based_on": 1,
+   "edits": [
+    {
+     "before": 0,
+     "new_text": "# Weekly\n"
+    }
+   ]
+  },
+  "is_error": false,
+  "reply": {
+   "outcome": "applied",
+   "receipt": {
+    "item_id": "3d7b0fa4-657d-45c4-8ddf-c7bed312b0e9",
+    "placed": [
+     {
+      "end": 8,
+      "start": 0
+     }
+    ],
+    "position": 3,
+    "version": 3,
+    "warnings": []
+   }
+  }
+ },
+ {
+  "token": "token-a",
+  "tool": "text_write",
+  "arguments": {
+   "path": "projects/beta/plan.md",
+   "body": "Plan: repaint the east wall before winter."
+  },
+  "is_error": false,
+  "reply": {
+   "outcome": "applied",
+   "receipt": {
+    "item_id": "a61b2a9a-8b68-4197-8fef-9d0a2b55f7ce",
+    "position": 4,
+    "version": 1,
+    "warnings": []
+   }
+  }
+ },
+ {
+  "token": "token-a",
+  "tool": "text_append",
+  "arguments": {
+   "path": "projects/beta/plan.md",
+   "addition": " Budget approved."
+  },
+  "is_error": false,
+  "reply": {
+   "outcome": "applied",
+   "receipt": {
+    "item_id": "a61b2a9a-8b68-4197-8fef-9d0a2b55f7ce",
+    "position": 5,
+    "version": 2,
+    "warnings": []
+   }
+  }
+ },
+ {
+  "token": "token-a",
+  "tool": "text_write",
+  "arguments": {
+   "path": "projects/alpha/summary.md",
+   "body": "The queue migration ships; Zhao owns it.",
+   "derived_from": {
+    "kind": "summary",
+    "processor": "agent-a",
+    "sources": [
+     {
+      "item_id": "3d7b0fa4-657d-45c4-8ddf-c7bed312b0e9",
+      "version": 2,
+      "range": {
+       "unit": "bytes",
+       "start": 0,
+       "end": 34
+      }
+     },
+     {
+      "item_id": "a61b2a9a-8b68-4197-8fef-9d0a2b55f7ce",
+      "version": 1
+     }
+    ]
+   }
+  },
+  "is_error": false,
+  "reply": {
+   "outcome": "applied",
+   "receipt": {
+    "item_id": "f356eddf-034f-43f7-bc6f-7dfeb6953bf0",
+    "position": 6,
+    "version": 1,
+    "warnings": []
+   }
+  }
+ },
+ {
+  "token": "token-a",
+  "tool": "text_edit",
+  "arguments": {
+   "item_id": "3d7b0fa4-657d-45c4-8ddf-c7bed312b0e9",
+   "based_on": 3,
+   "edits": [
+    {
+     "old_text": "Risk: rollback untested.",
+     "new_text": "Risk: rollback tested."
+    }
+   ]
+  },
+  "is_error": false,
+  "reply": {
+   "outcome": "applied",
+   "receipt": {
+    "item_id": "3d7b0fa4-657d-45c4-8ddf-c7bed312b0e9",
+    "placed": [
+     {
+      "end": 79,
+      "start": 58
+     }
+    ],
+    "position": 7,
+    "version": 4,
+    "warnings": []
+   }
+  }
+ },
+ {
+  "token": "token-a",
+  "tool": "text_edit",
+  "arguments": {
+   "item_id": "3d7b0fa4-657d-45c4-8ddf-c7bed312b0e9",
+   "based_on": 2,
+   "edits": [
+    {
+     "old_text": "Owner: Zhao.",
+     "new_text": "Owner: Wu."
+    }
+   ]
+  },
+  "is_error": false,
+  "reply": {
+   "outcome": "applied",
+   "receipt": {
+    "item_id": "3d7b0fa4-657d-45c4-8ddf-c7bed312b0e9",
+    "placed": [
+     {
+      "end": 54,
+      "start": 45
+     }
+    ],
+    "position": 8,
+    "version": 5,
+    "warnings": []
+   }
+  }
+ },
+ {
+  "token": "token-a",
+  "tool": "media_write",
+  "arguments": {
+   "path": "projects/alpha/standup.wav",
+   "media_type": "audio/wav",
+   "size": 5120,
+   "digest": "sha256:4345361085c730756d843f13849c50a996fe2f1fac3a7ac05fb063bb743a423e"
+  },
+  "is_error": false,
+  "reply": {
+   "outcome": "applied",
+   "receipt": {
+    "item_id": "6859165d-d2b0-41f9-8f7e-650433e7383f",
+    "position": 9,
+    "version": 1,
+    "warnings": []
+   }
+  }
+ },
+ {
+  "token": "token-a",
+  "tool": "type_define",
+  "arguments": {
+   "kind": "node",
+   "name": "task",
+   "fields": [
+    {
+     "name": "title",
+     "value": "text",
+     "required": true
+    }
+   ]
+  },
+  "is_error": false,
+  "reply": {
+   "outcome": "applied",
+   "receipt": {
+    "position": 10,
+    "schema_version": 1,
+    "type": {
+     "builtin": false,
+     "count": 0,
+     "fields": [
+      {
+       "name": "title",
+       "required": true,
+       "value": "text"
+      }
+     ],
+     "kind": "node",
+     "name": "task"
+    },
+    "warnings": []
+   }
+  }
+ },
+ {
+  "token": "token-a",
+  "tool": "type_define",
+  "arguments": {
+   "kind": "node",
+   "name": "person",
+   "fields": [
+    {
+     "name": "title",
+     "value": "text",
+     "required": true
+    }
+   ]
+  },
+  "is_error": false,
+  "reply": {
+   "outcome": "applied",
+   "receipt": {
+    "position": 11,
+    "schema_version": 2,
+    "type": {
+     "builtin": false,
+     "count": 0,
+     "fields": [
+      {
+       "name": "title",
+       "required": true,
+       "value": "text"
+      }
+     ],
+     "kind": "node",
+     "name": "person"
+    },
+    "warnings": []
+   }
+  }
+ },
+ {
+  "token": "token-a",
+  "tool": "type_define",
+  "arguments": {
+   "kind": "edge",
+   "name": "owned_by",
+   "from": [
+    "task"
+   ],
+   "to": [
+    "person"
+   ]
+  },
+  "is_error": false,
+  "reply": {
+   "outcome": "applied",
+   "receipt": {
+    "position": 12,
+    "schema_version": 3,
+    "type": {
+     "builtin": false,
+     "count": 0,
+     "fields": [],
+     "from": [
+      "task"
+     ],
+     "kind": "edge",
+     "name": "owned_by",
+     "to": [
+      "person"
+     ]
+    },
+    "warnings": []
+   }
+  }
+ },
+ {
+  "token": "token-a",
+  "tool": "type_define",
+  "arguments": {
+   "kind": "edge",
+   "name": "depends_on",
+   "from": [
+    "task"
+   ],
+   "to": [
+    "task"
+   ]
+  },
+  "is_error": false,
+  "reply": {
+   "outcome": "applied",
+   "receipt": {
+    "position": 13,
+    "schema_version": 4,
+    "type": {
+     "builtin": false,
+     "count": 0,
+     "fields": [],
+     "from": [
+      "task"
+     ],
+     "kind": "edge",
+     "name": "depends_on",
+     "to": [
+      "task"
+     ]
+    },
+    "warnings": []
+   }
+  }
+ },
+ {
+  "token": "token-a",
+  "tool": "graph_write",
+  "arguments": {
+   "nodes": [
+    {
+     "type": "task",
+     "key": "migrate-queue",
+     "fields": [
+      {
+       "name": "title",
+       "type": "text",
+       "value": "Migrate the queue"
+      }
+     ],
+     "derived_from": {
+      "kind": "extraction",
+      "processor": "agent-a",
+      "sources": [
+       {
+        "item_id": "3d7b0fa4-657d-45c4-8ddf-c7bed312b0e9",
+        "version": 2
+       }
+      ]
+     }
+    },
+    {
+     "type": "task",
+     "key": "test-rollback",
+     "fields": [
+      {
+       "name": "title",
+       "type": "text",
+       "value": "Test the rollback"
+      }
+     ]
+    },
+    {
+     "type": "person",
+     "key": "zhao",
+     "fields": [
+      {
+       "name": "title",
+       "type": "text",
+       "value": "Zhao"
+      }
+     ]
+    }
+   ],
+   "edges": [
+    {
+     "type": "owned_by",
+     "from": {
+      "type": "task",
+      "key": "migrate-queue"
+     },
+     "to": {
+      "type": "person",
+      "key": "zhao"
+     }
+    },
+    {
+     "type": "depends_on",
+     "from": {
+      "type": "task",
+      "key": "migrate-queue"
+     },
+     "to": {
+      "type": "task",
+      "key": "test-rollback"
+     }
+    }
+   ],
+   "operation_id": "op-graph-1"
+  },
+  "is_error": false,
+  "reply": {
+   "outcome": "applied",
+   "receipt": {
+    "edges": [
+     {
+      "item_id": "75354fc7-db18-48e4-bab0-3b978666cfca",
+      "version": 1
+     },
+     {
+      "item_id": "e35809a8-e2f4-4509-9b40-957c14476622",
+      "version": 1
+     }
+    ],
+    "nodes": [
+     {
+      "item_id": "0f44d560-4ae1-4aa2-9749-1acd1cf005a2",
+      "version": 1
+     },
+     {
+      "item_id": "d8ddac22-148a-48f0-b880-7c24799c6c75",
+      "version": 1
+     },
+     {
+      "item_id": "9ee4cdb9-eaec-45ce-9be5-8a29e29fbbb9",
+      "version": 1
+     }
+    ],
+    "operation_id": "op-graph-1",
+    "position": 14,
+    "warnings": []
+   }
+  }
+ },
+ {
+  "token": "token-a",
+  "tool": "type_define",
+  "arguments": {
+   "kind": "node",
+   "name": "task",
+   "fields": [
+    {
+     "name": "title",
+     "value": "text",
+     "required": true
+    },
+    {
+     "name": "due",
+     "value": "time"
+    }
+   ]
+  },
+  "is_error": false,
+  "reply": {
+   "outcome": "applied",
+   "receipt": {
+    "position": 15,
+    "schema_version": 5,
+    "type": {
+     "builtin": false,
+     "count": 2,
+     "fields": [
+      {
+       "name": "title",
+       "required": true,
+       "value": "text"
+      },
+      {
+       "name": "due",
+       "required": false,
+       "value": "time"
+      }
+     ],
+     "kind": "node",
+     "name": "task"
+    },
+    "warnings": []
+   }
+  }
+ },
+ {
+  "token": "token-a",
+  "tool": "item_move",
+  "arguments": {
+   "from": "projects/beta/plan.md",
+   "to": "projects/gamma/plan.md"
+  },
+  "is_error": false,
+  "reply": {
+   "outcome": "applied",
+   "receipt": {
+    "item_id": "a61b2a9a-8b68-4197-8fef-9d0a2b55f7ce",
+    "position": 16,
+    "version": 3,
+    "warnings": []
+   }
+  }
+ },
+ {
+  "token": "token-a",
+  "tool": "text_write",
+  "arguments": {
+   "path": "scratch/tmp.md",
+   "body": "Scratch that will be deleted."
+  },
+  "is_error": false,
+  "reply": {
+   "outcome": "applied",
+   "receipt": {
+    "item_id": "260667b5-ccc4-4d84-b840-d9197103c1f4",
+    "position": 17,
+    "version": 1,
+    "warnings": []
+   }
+  }
+ },
+ {
+  "token": "token-a",
+  "tool": "item_delete",
+  "arguments": {
+   "path": "scratch/tmp.md"
+  },
+  "is_error": false,
+  "reply": {
+   "outcome": "applied",
+   "receipt": {
+    "item_id": "260667b5-ccc4-4d84-b840-d9197103c1f4",
+    "position": 18,
+    "version": 2,
+    "warnings": []
+   }
+  }
+ },
+ {
+  "token": "token-b",
+  "tool": "text_write",
+  "arguments": {
+   "path": "projects/alpha/minutes.md",
+   "body": "Tenant B keeps its own minutes."
+  },
+  "is_error": false,
+  "reply": {
+   "outcome": "applied",
+   "receipt": {
+    "item_id": "e98bc983-a315-4e4c-9f88-f0626bafdcbf",
+    "position": 1,
+    "version": 1,
+    "warnings": []
+   }
+  }
+ }
+]

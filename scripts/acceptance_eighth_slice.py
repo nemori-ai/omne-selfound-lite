@@ -404,7 +404,8 @@ def keyframes_and_patches(root: pathlib.Path, composition: str) -> tuple:
         and growth <= KIB
         and not differing
         and furthest <= declared
-        and formats == [3]
+        and formats
+        and all(written >= 3 for written in formats)
         and 1 < whole < len(records) // 8
     )
     return holds, (

@@ -1892,7 +1892,7 @@
       "name": "item_locate"
     },
     {
-      "description": "Start here: what this store offers you now, with every tool on this face, the limits in force and whether each way of reading works. The reply names the service, you (tenant, subject and the verbs your token grants), the position it reflects, each tool with the first sentence of its description, the limits (text body, media and range bytes, citations per item, page sizes, and the bounds on structure, edits and the change feed) and every access path with a status: ready answers and reflects every committed write; stale answers but may miss writes after its watermark; degraded refuses until repaired; unsupported has no provider installed and is refused with unsupported. If a tool listed here is not loaded in your session yet, search your tools for its bare name. It needs only the read verb and carries nothing that was stored.",
+      "description": "Start here: what this store offers you now, with every tool on this face, the limits in force and whether each way of reading works. The reply names the service, you (tenant, subject, kind, groups, the party you act for, the verbs you hold on the whole tenant and where you read), the position it reflects, each tool with the first sentence of its description, the limits (text body, media and range bytes, citations per item, page sizes, and the bounds on structure, edits and the change feed) and every access path with a status: ready answers and reflects every committed write; stale answers but may miss writes after its watermark; degraded refuses until repaired; unsupported has no provider installed and is refused with unsupported. If a tool listed here is not loaded in your session yet, search your tools for its bare name. It needs only the read verb and carries nothing that was stored.",
       "input_schema": {
         "additionalProperties": false,
         "description": "Ask what the store offers this caller now. Nothing is required; at_least asks for a view no older than a position.",
@@ -1906,6 +1906,147 @@
         "type": "object"
       },
       "name": "describe"
+    },
+    {
+      "description": "Give another principal or a group a verb on a scope, take a grant back, or set or remove an inheritance boundary on a prefix. You can give only what you hold: share and the verb itself where the scope reaches, else no_grant naming what is missing. Taking a grant back takes effect at the returned position: a read or write that waits for that position, or comes after it, is judged without the grant. Giving a grant that stands, or taking back one that does not, returns unchanged. Grants from the deployment's identity file are not taken back here.",
+      "input_schema": {
+        "additionalProperties": false,
+        "description": "Give or take back one grant, or set or remove an inheritance boundary. grant and revoke take holder, scope and verb; giving or taking back needs share and the verb itself where the scope reaches. boundary_set and boundary_remove take a prefix scope and need share at that prefix: under a boundary, grants given above it no longer reach. A grant the deployment gave in its identity file is not taken back here.",
+        "properties": {
+          "action": {
+            "enum": [
+              "grant",
+              "revoke",
+              "boundary_set",
+              "boundary_remove"
+            ],
+            "type": "string"
+          },
+          "holder": {
+            "additionalProperties": false,
+            "description": "Who a grant is given to: one principal, or every member of a group.",
+            "properties": {
+              "kind": {
+                "enum": [
+                  "principal",
+                  "group"
+                ],
+                "type": "string"
+              },
+              "name": {
+                "minLength": 1,
+                "type": "string"
+              }
+            },
+            "required": [
+              "kind",
+              "name"
+            ],
+            "type": "object"
+          },
+          "operation_id": {
+            "description": "Caller-supplied identifier that makes a retried write return its original receipt.",
+            "maxLength": 128,
+            "minLength": 1,
+            "type": "string"
+          },
+          "scope": {
+            "additionalProperties": false,
+            "description": "Where a grant reaches: the whole tenant, one domain, the paths of a domain that start with a prefix, or the nodes and edges of one type of a domain. domain is given for every kind but tenant; prefix only for prefix, type only for type.",
+            "properties": {
+              "domain": {
+                "minLength": 1,
+                "type": "string"
+              },
+              "kind": {
+                "enum": [
+                  "tenant",
+                  "domain",
+                  "prefix",
+                  "type"
+                ],
+                "type": "string"
+              },
+              "prefix": {
+                "minLength": 1,
+                "type": "string"
+              },
+              "type": {
+                "minLength": 1,
+                "type": "string"
+              }
+            },
+            "required": [
+              "kind"
+            ],
+            "type": "object"
+          },
+          "verb": {
+            "description": "What a grant allows: read; write items; define types; erase; share, that is give and take back grants of the verbs one holds.",
+            "enum": [
+              "read",
+              "write",
+              "define",
+              "erase",
+              "share"
+            ],
+            "type": "string"
+          }
+        },
+        "required": [
+          "action",
+          "scope"
+        ],
+        "type": "object"
+      },
+      "name": "access_grant"
+    },
+    {
+      "description": "List grants. Without scope: the grants you hold, those the deployment gives you marked initial. With scope: every grant and inheritance boundary given at or below it, which needs share there.",
+      "input_schema": {
+        "additionalProperties": false,
+        "description": "Without scope: the grants the caller holds, its own and its groups', with those the deployment gives it marked initial. With scope: every grant and boundary given at or below that scope; this needs share on it.",
+        "properties": {
+          "at_least": {
+            "description": "Log position. 0 is the empty log; every accepted write appends one record.",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "scope": {
+            "additionalProperties": false,
+            "description": "Where a grant reaches: the whole tenant, one domain, the paths of a domain that start with a prefix, or the nodes and edges of one type of a domain. domain is given for every kind but tenant; prefix only for prefix, type only for type.",
+            "properties": {
+              "domain": {
+                "minLength": 1,
+                "type": "string"
+              },
+              "kind": {
+                "enum": [
+                  "tenant",
+                  "domain",
+                  "prefix",
+                  "type"
+                ],
+                "type": "string"
+              },
+              "prefix": {
+                "minLength": 1,
+                "type": "string"
+              },
+              "type": {
+                "minLength": 1,
+                "type": "string"
+              }
+            },
+            "required": [
+              "kind"
+            ],
+            "type": "object"
+          }
+        },
+        "type": "object"
+      },
+      "name": "access_list"
     }
   ]
 }

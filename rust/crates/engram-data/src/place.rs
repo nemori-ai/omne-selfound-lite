@@ -113,11 +113,15 @@ pub async fn item_locate(
         item_id: item_id.clone(),
         version: Some(version.clone()),
     };
-    let Some(entry) = state::item(source.view, item_id).await? else {
-        return Ok(ItemLocateResult::NotFound {
-            item_id: item_id.clone(),
-            version: None,
-        });
+    // An item the caller may not read is not there.
+    let entry = match state::item(source.view, item_id).await? {
+        Some(entry) if source.scope.sees_item(entry.kind, &entry.path) => entry,
+        Some(_) | None => {
+            return Ok(ItemLocateResult::NotFound {
+                item_id: item_id.clone(),
+                version: None,
+            });
+        }
     };
     if entry.kind != ItemKind::Text {
         return Err(ReadError::new(

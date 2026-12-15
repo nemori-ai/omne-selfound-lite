@@ -1,0 +1,215 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://omne-selfound.local/contracts/engram/v1/access.schema.json",
+  "$defs": {
+    "AccessHolder": {
+      "description": "Who a grant is given to: one principal, or every member of a group.",
+      "type": "object",
+      "properties": {
+        "kind": {
+          "type": "string",
+          "enum": [
+            "principal",
+            "group"
+          ]
+        },
+        "name": {
+          "type": "string",
+          "minLength": 1
+        }
+      },
+      "required": [
+        "kind",
+        "name"
+      ],
+      "additionalProperties": false
+    },
+    "AccessScope": {
+      "description": "Where a grant reaches: the whole tenant, one domain, the paths of a domain that start with a prefix, or the nodes and edges of one type of a domain. domain is given for every kind but tenant; prefix only for prefix, type only for type.",
+      "type": "object",
+      "properties": {
+        "kind": {
+          "type": "string",
+          "enum": [
+            "tenant",
+            "domain",
+            "prefix",
+            "type"
+          ]
+        },
+        "domain": {
+          "type": "string",
+          "minLength": 1
+        },
+        "prefix": {
+          "type": "string",
+          "minLength": 1
+        },
+        "type": {
+          "type": "string",
+          "minLength": 1
+        }
+      },
+      "required": [
+        "kind"
+      ],
+      "additionalProperties": false
+    },
+    "AccessVerb": {
+      "description": "What a grant allows: read; write items; define types; erase; share, that is give and take back grants of the verbs one holds.",
+      "type": "string",
+      "enum": [
+        "read",
+        "write",
+        "define",
+        "erase",
+        "share"
+      ]
+    },
+    "AccessGrantRequest": {
+      "description": "Give or take back one grant, or set or remove an inheritance boundary. grant and revoke take holder, scope and verb; giving or taking back needs share and the verb itself where the scope reaches. boundary_set and boundary_remove take a prefix scope and need share at that prefix: under a boundary, grants given above it no longer reach. A grant the deployment gave in its identity file is not taken back here.",
+      "type": "object",
+      "properties": {
+        "action": {
+          "type": "string",
+          "enum": [
+            "grant",
+            "revoke",
+            "boundary_set",
+            "boundary_remove"
+          ]
+        },
+        "holder": {
+          "$ref": "#/$defs/AccessHolder"
+        },
+        "scope": {
+          "$ref": "#/$defs/AccessScope"
+        },
+        "verb": {
+          "$ref": "#/$defs/AccessVerb"
+        },
+        "operation_id": {
+          "$ref": "common.schema.json#/$defs/OperationId"
+        }
+      },
+      "required": [
+        "action",
+        "scope"
+      ],
+      "additionalProperties": false
+    },
+    "AccessGrantResult": {
+      "description": "applied: the grant or boundary is now in force, or is gone, from position on. unchanged: it already stood as asked; position is where the store stood when that was read. item_id names the node that keeps the grant or boundary, when there is one.",
+      "type": "object",
+      "properties": {
+        "outcome": {
+          "type": "string",
+          "enum": [
+            "applied",
+            "unchanged"
+          ]
+        },
+        "position": {
+          "$ref": "common.schema.json#/$defs/Position"
+        },
+        "item_id": {
+          "$ref": "common.schema.json#/$defs/ItemId"
+        }
+      },
+      "required": [
+        "outcome",
+        "position"
+      ],
+      "additionalProperties": false
+    },
+    "AccessListRequest": {
+      "description": "Without scope: the grants the caller holds, its own and its groups', with those the deployment gives it marked initial. With scope: every grant and boundary given at or below that scope; this needs share on it.",
+      "type": "object",
+      "properties": {
+        "scope": {
+          "$ref": "#/$defs/AccessScope"
+        },
+        "at_least": {
+          "$ref": "common.schema.json#/$defs/Position"
+        }
+      },
+      "additionalProperties": false
+    },
+    "AccessGrantEntry": {
+      "description": "One grant. initial: the deployment gives it in its identity file, so it cannot be taken back with access_grant. item_id names the node that keeps a grant that is not initial.",
+      "type": "object",
+      "properties": {
+        "holder": {
+          "$ref": "#/$defs/AccessHolder"
+        },
+        "scope": {
+          "$ref": "#/$defs/AccessScope"
+        },
+        "verb": {
+          "$ref": "#/$defs/AccessVerb"
+        },
+        "initial": {
+          "type": "boolean"
+        },
+        "item_id": {
+          "$ref": "common.schema.json#/$defs/ItemId"
+        }
+      },
+      "required": [
+        "holder",
+        "scope",
+        "verb",
+        "initial"
+      ],
+      "additionalProperties": false
+    },
+    "AccessBoundaryEntry": {
+      "description": "One inheritance boundary: under prefix in domain, grants given above it do not reach.",
+      "type": "object",
+      "properties": {
+        "domain": {
+          "type": "string"
+        },
+        "prefix": {
+          "type": "string"
+        },
+        "item_id": {
+          "$ref": "common.schema.json#/$defs/ItemId"
+        }
+      },
+      "required": [
+        "domain",
+        "prefix",
+        "item_id"
+      ],
+      "additionalProperties": false
+    },
+    "AccessListResult": {
+      "description": "The grants and boundaries asked for, and the position the store stood at when they were read.",
+      "type": "object",
+      "properties": {
+        "grants": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/AccessGrantEntry"
+          }
+        },
+        "boundaries": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/AccessBoundaryEntry"
+          }
+        },
+        "position": {
+          "$ref": "common.schema.json#/$defs/Position"
+        }
+      },
+      "required": [
+        "grants",
+        "boundaries",
+        "position"
+      ],
+      "additionalProperties": false
+    }
+  }
+}

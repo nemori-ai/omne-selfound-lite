@@ -70,6 +70,7 @@ ACCESS_PATHS = [
     "types",
     "changes",
     "range_location",
+    "grants",
 ]
 COMMAND_SECONDS = 120
 # `engramd token` and a refused start answer at once; a process still running
@@ -327,7 +328,7 @@ def face_criteria(root: pathlib.Path) -> None:
             found = a.call("search", {"query": "kingfisher"})
             read_only = described(reader)["caller"]["verbs"]
             held = (
-                of_a["caller"]
+                {key: of_a["caller"][key] for key in ("tenant", "subject", "verbs")}
                 == {"tenant": "tenant-a", "subject": "agent-a", "verbs": ["read", "write"]}
                 and [tool["name"] for tool in of_a["tools"]] == [tool["name"] for tool in a.tools()]
                 and [path["name"] for path in of_a["access_paths"]] == ACCESS_PATHS
@@ -374,14 +375,14 @@ def face_criteria(root: pathlib.Path) -> None:
             violation = appended["violations"][0]
             held = (
                 listed == TOOLS
-                and len(listed) == 22
-                and listed[-1] == "describe"
+                and len(listed) == 24
+                and listed[21] == "describe"
                 and generated.returncode == 0
                 and violation["code"] == "not_found"
                 and "text_write" in violation["message"]
             )
             return held, (
-                f"{len(listed)} tools, the new one {listed[-1]}; contract-gen --check exit "
+                f"{len(listed)} tools, the new one {listed[21]}; contract-gen --check exit "
                 f"{generated.returncode}; append at a missing path: {violation['code']}, "
                 f"message {violation['message']!r}"
             )
@@ -653,7 +654,7 @@ def host_criterion(checkout: pathlib.Path) -> None:
             before == "none"
             and after == "ready"
             and host_names == face_names
-            and len(host_names) == 22
+            and len(host_names) == 24
             and authorized
             and not leaked
         )

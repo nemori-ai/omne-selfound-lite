@@ -14,6 +14,8 @@
 
 mod common;
 
+use common::mem::everything;
+
 use common::graph::{
     accepted, declaration, display, drawn_from, drop_item, edge, keyed, node, seeded, settle,
     text_id,
@@ -74,6 +76,7 @@ fn list(
 ) -> Result<NodeListResult, ReadError> {
     wait(list_nodes(
         rig.view().as_ref(),
+        everything(),
         node_type,
         prefix,
         cursor,
@@ -137,6 +140,7 @@ fn walked(rig: &Rig, asked: &Asked<'_>) -> Result<GraphWalkResult, ReadError> {
         .collect();
     wait(walk(
         rig.view().as_ref(),
+        everything(),
         Walk {
             from: &asked.from,
             edge_types: &edge_types,
@@ -1007,6 +1011,7 @@ fn every_structural_read_honours_the_position_asked_for() {
     assert!(matches!(
         wait(list_nodes(
             source.view,
+            everything(),
             "person",
             None,
             None,
@@ -1017,7 +1022,7 @@ fn every_structural_read_honours_the_position_asked_for() {
         NodeListResult::Served { .. }
     ));
     assert!(matches!(
-        wait(walk(source.view, asked(&ada), Some(&head))).unwrap(),
+        wait(walk(source.view, everything(), asked(&ada), Some(&head))).unwrap(),
         GraphWalkResult::Served { .. }
     ));
 
@@ -1030,6 +1035,7 @@ fn every_structural_read_honours_the_position_asked_for() {
     }
     match wait(list_nodes(
         source.view,
+        everything(),
         "person",
         None,
         None,
@@ -1044,7 +1050,7 @@ fn every_structural_read_honours_the_position_asked_for() {
         } => assert_eq!((requested.0, watermark.0), (head.0 + 1, head.0)),
         NodeListResult::Served { .. } => panic!("the view is behind what was asked"),
     }
-    match wait(walk(source.view, asked(&ada), Some(&ahead))).unwrap() {
+    match wait(walk(source.view, everything(), asked(&ada), Some(&ahead))).unwrap() {
         GraphWalkResult::NotCaughtUp {
             requested,
             watermark,

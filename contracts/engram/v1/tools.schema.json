@@ -151,9 +151,23 @@
     },
     {
       "name": "describe",
-      "description": "Start here: what this store offers you now, with every tool on this face, the limits in force and whether each way of reading works. The reply names the service, you (tenant, subject and the verbs your token grants), the position it reflects, each tool with the first sentence of its description, the limits (text body, media and range bytes, citations per item, page sizes, and the bounds on structure, edits and the change feed) and every access path with a status: ready answers and reflects every committed write; stale answers but may miss writes after its watermark; degraded refuses until repaired; unsupported has no provider installed and is refused with unsupported. If a tool listed here is not loaded in your session yet, search your tools for its bare name. It needs only the read verb and carries nothing that was stored.",
+      "description": "Start here: what this store offers you now, with every tool on this face, the limits in force and whether each way of reading works. The reply names the service, you (tenant, subject, kind, groups, the party you act for, the verbs you hold on the whole tenant and where you read), the position it reflects, each tool with the first sentence of its description, the limits (text body, media and range bytes, citations per item, page sizes, and the bounds on structure, edits and the change feed) and every access path with a status: ready answers and reflects every committed write; stale answers but may miss writes after its watermark; degraded refuses until repaired; unsupported has no provider installed and is refused with unsupported. If a tool listed here is not loaded in your session yet, search your tools for its bare name. It needs only the read verb and carries nothing that was stored.",
       "input_schema": {
         "$ref": "describe.schema.json#/$defs/DescribeRequest"
+      }
+    },
+    {
+      "name": "access_grant",
+      "description": "Give another principal or a group a verb on a scope, take a grant back, or set or remove an inheritance boundary on a prefix. You can give only what you hold: share and the verb itself where the scope reaches, else no_grant naming what is missing. Taking a grant back takes effect at the returned position: a read or write that waits for that position, or comes after it, is judged without the grant. Giving a grant that stands, or taking back one that does not, returns unchanged. Grants from the deployment's identity file are not taken back here.",
+      "input_schema": {
+        "$ref": "access.schema.json#/$defs/AccessGrantRequest"
+      }
+    },
+    {
+      "name": "access_list",
+      "description": "List grants. Without scope: the grants you hold, those the deployment gives you marked initial. With scope: every grant and inheritance boundary given at or below it, which needs share there.",
+      "input_schema": {
+        "$ref": "access.schema.json#/$defs/AccessListRequest"
       }
     }
   ]

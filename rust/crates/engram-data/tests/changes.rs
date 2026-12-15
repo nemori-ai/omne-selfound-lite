@@ -509,6 +509,7 @@ fn each_change_of_a_batch_is_told_by_the_envelope_that_made_it() {
         &Batch {
             envelopes: vec![append, moved],
         },
+        &owner(),
     ));
     assert!(
         matches!(answer, engram_data::Answer::Applied { .. }),
@@ -575,4 +576,11 @@ fn each_declaration_of_a_batch_is_told_by_its_own_envelope() {
             (1, "declared", "place", "declare place")
         ]
     );
+}
+
+/// The tenant's owner: every verb on the whole tenant.
+fn owner() -> engram_data::authorize::Caller {
+    engram_data::authorize::Caller::owner(
+        engram_contract::TenantId::try_from("owner").expect("a tenant id"),
+    )
 }

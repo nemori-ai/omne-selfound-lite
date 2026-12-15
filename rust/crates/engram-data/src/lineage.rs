@@ -31,6 +31,7 @@ use crate::read::{
 use crate::record::{
     RecordedCitation, RecordedDerivation, RecordedRange, RecordedSpan, RecordedUnit,
 };
+use crate::scope::ReadScope;
 use crate::state::{self, Change, ItemEntry, ItemKind, SCAN_PAGE, VersionRow};
 use crate::structure::{self, StructEntry, StructKind, StructRow};
 
@@ -179,8 +180,12 @@ pub async fn item_lineage(
     let derivations = provenance_of(source, &located).await?;
 
     let rows = match direction {
-        LineageDirection::Sources => Rows::Sources(source_rows(source.view, &derivations).await?),
-        LineageDirection::Derived => Rows::Derived(derived_rows(source.view, &located).await?),
+        LineageDirection::Sources => {
+            Rows::Sources(source_rows(source.view, source.scope, &derivations).await?)
+        }
+        LineageDirection::Derived => {
+            Rows::Derived(derived_rows(source.view, source.scope, &located).await?)
+        }
     };
     Ok(page(
         rows,
@@ -208,7 +213,28 @@ async fn find(
             watermark: position,
         }));
     }
-    Ok(match locate_for(source.view, address).await? {
+    if let Address::Path(path) = address {
+        source.scope.admit_path(path)?;
+    }
+    let found = locate_for(source.view, address).await?;
+    let item_id = match &found {
+        Found::Absent => None,
+        Found::Tombstone(tombstone) => Some(&tombstone.item_id),
+        Found::Version(located) => Some(&located.item_id),
+    };
+    if let Some(item_id) = item_id
+        && !source.scope.sees(source.view, item_id).await?
+    {
+        // By identifier, an item the caller may not read is not there; by
+        // path, the item at the path is refused.
+        if let (Address::Path(path), Some(entry)) =
+            (address, state::item(source.view, item_id).await?)
+        {
+            source.scope.admit_item(entry.kind, path)?;
+        }
+        return Ok(Err(not_found(address)));
+    }
+    Ok(match found {
         Found::Absent => Err(not_found(address)),
         Found::Tombstone(tombstone) if direction == LineageDirection::Sources => {
             Err(ItemLineageResult::Deleted {
@@ -351,15 +377,23 @@ enum Rows {
 }
 
 /// The located version's citations in record order, each with its state.
+/// The sources a version cites that the caller sees. A source keeps its
+/// place among all the citations, so a cursor means the same to every
+/// reader.
 async fn source_rows(
     view: &dyn StateView,
+    scope: &ReadScope,
     derivations: &[RecordedDerivation],
 ) -> Result<Vec<(Place, SourceEntry)>, ReadError> {
     let mut rows = Vec::new();
+    let mut place = 0u64;
     for record in derivations {
         for citation in &record.citations {
-            let place = Place::Source(offset::wire(rows.len()));
-            rows.push((place, source_entry(view, record, citation).await?));
+            let at = Place::Source(place);
+            place += 1;
+            if scope.sees(view, &citation.item_id).await? {
+                rows.push((at, source_entry(view, record, citation).await?));
+            }
         }
     }
     Ok(rows)
@@ -504,20 +538,22 @@ async fn cited(
 /// them as `sources` rows.
 pub(crate) async fn first_sources(
     view: &dyn StateView,
+    scope: &ReadScope,
     derivations: &[RecordedDerivation],
     most: usize,
 ) -> Result<(u64, Vec<SourceEntry>), ReadError> {
-    let total: usize = derivations
-        .iter()
-        .map(|record| record.citations.len())
-        .sum();
+    // Only the sources the caller sees are listed and counted.
+    let mut total = 0usize;
     let mut first = Vec::new();
-    'records: for record in derivations {
+    for record in derivations {
         for citation in &record.citations {
-            if first.len() == most {
-                break 'records;
+            if !scope.sees(view, &citation.item_id).await? {
+                continue;
             }
-            first.push(source_entry(view, record, citation).await?);
+            total += 1;
+            if first.len() < most {
+                first.push(source_entry(view, record, citation).await?);
+            }
         }
     }
     Ok((offset::wire(total), first))
@@ -537,6 +573,7 @@ pub(crate) async fn state_of(
 /// for a text that is not derived.
 pub(crate) async fn hit_sources(
     view: &dyn StateView,
+    scope: &ReadScope,
     derivations: &[RecordedDerivation],
     start: u64,
     end: u64,
@@ -544,17 +581,19 @@ pub(crate) async fn hit_sources(
     if derivations.is_empty() {
         return Ok(None);
     }
-    let meeting: Vec<&RecordedCitation> = derivations
-        .iter()
-        .flat_map(|record| {
-            record.citations.iter().filter(move |citation| {
-                citation
-                    .at
-                    .or(record.span)
-                    .is_some_and(|governed| governed.start <= end && start <= governed.end)
-            })
-        })
-        .collect();
+    let mut meeting: Vec<&RecordedCitation> = Vec::new();
+    for record in derivations {
+        for citation in &record.citations {
+            let governs = citation
+                .at
+                .or(record.span)
+                .is_some_and(|governed| governed.start <= end && start <= governed.end);
+            // Only the sources the caller sees are named and counted.
+            if governs && scope.sees(view, &citation.item_id).await? {
+                meeting.push(citation);
+            }
+        }
+    }
     let mut sources = Vec::new();
     for citation in meeting.iter().take(SOURCES_PER_HIT) {
         sources.push(HitSource {
@@ -587,6 +626,7 @@ fn unreachable_citation(citation: &RecordedCitation) -> ReadError {
 /// version when the address named one, in (citing item, record) order.
 async fn derived_rows(
     view: &dyn StateView,
+    scope: &ReadScope,
     located: &Target,
 ) -> Result<Vec<(Place, DerivedEntry)>, ReadError> {
     let mut rows = Vec::new();
@@ -597,13 +637,17 @@ async fn derived_rows(
         let citers = state::citer_page(view, &located.item_id, after.as_ref()).await?;
         let last = citers.len() < SCAN_PAGE;
         for item_id in citers {
+            after = Some(item_id.clone());
+            // Only what the caller sees was derived, as far as it can tell.
+            if !scope.sees(view, &item_id).await? {
+                continue;
+            }
             let citer = citer(view, &mut schema, &item_id).await?;
             for (index, record) in citer.derivations.iter().enumerate() {
                 if let Some(row) = derived_row(view, located, &citer, record).await? {
                     rows.push((Place::Derived(item_id.clone(), offset::wire(index)), row));
                 }
             }
-            after = Some(item_id);
         }
         if last {
             return Ok(rows);

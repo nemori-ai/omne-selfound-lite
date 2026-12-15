@@ -687,15 +687,24 @@ dependencies = [
 ]
 
 [[package]]
+name = "engram-access"
+version = "0.1.0"
+dependencies = [
+ "engram-contract",
+]
+
+[[package]]
 name = "engram-boundary"
 version = "0.1.0"
 dependencies = [
  "axum",
+ "engram-access",
  "engram-contract",
  "engram-data",
  "http",
  "serde",
  "serde_json",
+ "tempfile",
  "tokio",
 ]
 
@@ -723,6 +732,7 @@ name = "engram-data"
 version = "0.1.0"
 dependencies = [
  "async-trait",
+ "engram-access",
  "engram-conformance",
  "engram-contract",
  "engram-index-tantivy",
@@ -768,6 +778,7 @@ dependencies = [
 name = "engram-mcp"
 version = "0.1.0"
 dependencies = [
+ "engram-access",
  "engram-boundary",
  "engram-contract",
  "engram-data",
@@ -814,6 +825,7 @@ name = "engramd"
 version = "0.1.0"
 dependencies = [
  "axum",
+ "engram-access",
  "engram-boundary",
  "engram-conformance",
  "engram-contract",
@@ -823,6 +835,7 @@ dependencies = [
  "engram-mcp",
  "engram-store-fs",
  "engram-store-sqlite",
+ "http",
  "rmcp",
  "serde_json",
  "tempfile",

@@ -120,7 +120,7 @@ impl Served {
         let batch = Batch {
             envelopes: vec![envelope],
         };
-        let answer = wait(self.writer.submit(None, &batch));
+        let answer = wait(self.writer.submit(None, &batch, &owner()));
         assert!(
             matches!(answer, SubmitResult::Applied { .. }),
             "{at}: {answer:?}"
@@ -710,4 +710,11 @@ fn a_copy_that_cannot_be_written_does_not_fail_the_write_and_catches_up() {
         ])
     );
     assert!(served.check().is_none());
+}
+
+/// The tenant's owner: every verb on the whole tenant.
+fn owner() -> engram_data::authorize::Caller {
+    engram_data::authorize::Caller::owner(
+        engram_contract::TenantId::try_from("owner").expect("a tenant id"),
+    )
 }

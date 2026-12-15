@@ -13,6 +13,8 @@
 
 mod common;
 
+use common::mem::everything;
+
 use common::mem::{Rig, attribution, wait};
 use engram_data::record::{RecordedEffect, RecordedSettled};
 use engram_data::{Answer, state};
@@ -37,6 +39,7 @@ fn declare(rig: &Rig, name: &str, payload: Value) -> Answer {
         &Batch {
             envelopes: vec![declaration(name, payload)],
         },
+        &owner(),
     ))
 }
 
@@ -221,6 +224,7 @@ fn a_later_declaration_of_a_batch_sees_an_earlier_one() {
                 ),
             ],
         },
+        &owner(),
     ));
     match answer {
         Answer::Applied { receipt, .. } => {
@@ -264,7 +268,7 @@ fn the_listing_names_types_fields_and_ends_and_counts_current_items() {
     ));
 
     let view = rig.view();
-    let listed = wait(list_types(view.as_ref(), None)).unwrap();
+    let listed = wait(list_types(view.as_ref(), everything(), None)).unwrap();
     let TypeListResult::Served {
         types,
         schema_version,
@@ -311,7 +315,13 @@ fn the_listing_names_types_fields_and_ends_and_counts_current_items() {
     let owns = wait(type_as_it_stands(view.as_ref(), &kept)).unwrap();
     assert_eq!(serde_json::to_value(&owns).unwrap(), seen[3]);
 
-    match wait(list_types(view.as_ref(), Some(&Position::from(9)))).unwrap() {
+    match wait(list_types(
+        view.as_ref(),
+        everything(),
+        Some(&Position::from(9)),
+    ))
+    .unwrap()
+    {
         TypeListResult::NotCaughtUp {
             requested,
             watermark,
@@ -336,10 +346,18 @@ fn the_built_in_counts_cover_more_paths_than_one_page_of_keys() {
         ));
     }
     let view = rig.view();
-    let TypeListResult::Served { types, .. } = wait(list_types(view.as_ref(), None)).unwrap()
+    let TypeListResult::Served { types, .. } =
+        wait(list_types(view.as_ref(), everything(), None)).unwrap()
     else {
         panic!("the listing is served");
     };
     assert_eq!(types[0].count, texts);
     assert_eq!(types[1].count, 0);
+}
+
+/// The tenant's owner: every verb on the whole tenant.
+fn owner() -> engram_data::authorize::Caller {
+    engram_data::authorize::Caller::owner(
+        engram_contract::TenantId::try_from("owner").expect("a tenant id"),
+    )
 }

@@ -45,6 +45,8 @@ TOOLS = [
     "changes",
     "item_locate",
     "describe",
+    "access_grant",
+    "access_list",
 ]
 
 # The storage compositions the suites can run on. `file` is the minimal one:
@@ -101,15 +103,24 @@ TOKENS = {
 }
 
 
+_BUILT: list[bool] = []
+
+
 def build_binary() -> None:
-    if BINARY.exists():
+    """Build the daemon from the sources as they are, once per process: a
+    binary left from an earlier build is not what the sources say. A binary
+    named by ENGRAM_BINARY is used as it is."""
+    if "ENGRAM_BINARY" in os.environ:
+        assert BINARY.exists(), f"ENGRAM_BINARY points at a missing binary: {BINARY}"
         return
-    assert "ENGRAM_BINARY" not in os.environ, f"ENGRAM_BINARY points at a missing binary: {BINARY}"
+    if _BUILT:
+        return
     subprocess.run(
         ["cargo", "build", "--quiet", "-p", "engramd"],
         cwd=REPO / "rust",
         check=True,
     )
+    _BUILT.append(True)
 
 
 class Daemon:
@@ -260,7 +271,7 @@ class Mcp:
 FIXTURES = REPO / "tests" / "e2e" / "fixtures"
 # Each holds `data/` as its program left it, `reads.json` (every read that
 # program's successor answered on it) and `digests.json` (its logs' digests).
-OLD_DIRECTORIES = ["third-slice-data", "fifth-slice-data"]
+OLD_DIRECTORIES = ["third-slice-data", "fifth-slice-data", "eighth-slice-data"]
 
 _DAEMON_ADDRESS = re.compile(r"http://127\.0\.0\.1:\d+")
 

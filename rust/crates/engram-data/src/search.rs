@@ -17,6 +17,7 @@ use crate::passage::passages;
 use crate::ports::{IndexError, KeywordQuery, StateView};
 use crate::project::{Projector, Readiness, readiness};
 use crate::read::{ReadError, not_reached};
+use crate::scope::ReadScope;
 use crate::state::{self, ItemKind, PathEntry, SCAN_PAGE};
 
 /// The default page size when the caller does not name one.
@@ -71,6 +72,7 @@ fn decode_cursor(raw: &str) -> Result<(String, u64), ReadError> {
 /// the ordered hits; `total` counts every matching passage, not the rest.
 pub async fn search_literal(
     view: &dyn StateView,
+    scope: &ReadScope,
     query: &LiteralQuery,
     at_least: Option<&Position>,
 ) -> Result<SearchResult, ReadError> {
@@ -115,27 +117,33 @@ pub async fn search_literal(
         .map_or_default(|prefix| prefix.to_string());
 
     let mut hits = Vec::new();
-    let mut scanned: Option<Path> = None;
-    loop {
-        let page = state::path_page(view, &prefix, scanned.as_ref()).await?;
-        let last = page.len() < SCAN_PAGE;
-        for (path, reference) in page {
-            scanned = Some(path.clone());
-            // The filters come before counting, so `total` is of this origin.
-            let wanted = reference.kind == ItemKind::Text
-                && query
-                    .origin
-                    .is_none_or(|origin| origin == origin_of(&reference));
-            if !wanted {
-                continue;
+    // Only the parts of the prefix the caller's grants reach are scanned,
+    // in path order.
+    for reached in scope.scan(&prefix) {
+        let mut scanned: Option<Path> = None;
+        loop {
+            let page = state::path_page(view, &reached, scanned.as_ref()).await?;
+            let last = page.len() < SCAN_PAGE;
+            for (path, reference) in page {
+                scanned = Some(path.clone());
+                // The filters come before counting, so `total` is of this
+                // origin and of what the caller sees.
+                let wanted = reference.kind == ItemKind::Text
+                    && query
+                        .origin
+                        .is_none_or(|origin| origin == origin_of(&reference))
+                    && scope.sees_item(reference.kind, &path);
+                if !wanted {
+                    continue;
+                }
+                let Some(body) = state::body(view, &reference.item_id).await? else {
+                    continue;
+                };
+                collect_hits(&path, &reference, &body, &query.text, &mut hits);
             }
-            let Some(body) = state::body(view, &reference.item_id).await? else {
-                continue;
-            };
-            collect_hits(&path, &reference, &body, &query.text, &mut hits);
-        }
-        if last {
-            break;
+            if last {
+                break;
+            }
         }
     }
     let total = offset::wire(hits.len());
@@ -148,7 +156,7 @@ pub async fn search_literal(
     }
     let partial = offset::wire(hits.len()) > query.limit;
     hits.truncate(offset::bound(query.limit));
-    let hits = with_sources(view, hits).await?;
+    let hits = with_sources(view, scope, hits).await?;
     let next = partial
         .then(|| {
             hits.last()
@@ -240,6 +248,7 @@ fn collect_hits(
 /// its range. Both search modes finish their page here.
 async fn with_sources(
     view: &dyn StateView,
+    scope: &ReadScope,
     hits: Vec<SearchHit>,
 ) -> Result<Vec<SearchHit>, ReadError> {
     let mut served = Vec::with_capacity(hits.len());
@@ -250,8 +259,14 @@ async fn with_sources(
                 "a hit names an item the current state does not hold",
             )
         })?;
-        hit.derived_from =
-            lineage::hit_sources(view, &item.derivations, hit.range.start, hit.range.end).await?;
+        hit.derived_from = lineage::hit_sources(
+            view,
+            scope,
+            &item.derivations,
+            hit.range.start,
+            hit.range.end,
+        )
+        .await?;
         served.push(hit);
     }
     Ok(served)
@@ -322,6 +337,7 @@ fn decode_offset(raw: &str) -> Result<u64, ReadError> {
 /// times. `total` is the index's match count at its watermark.
 pub async fn search_keyword(
     view: &dyn StateView,
+    scope: &ReadScope,
     projector: &Projector,
     tenant: &TenantId,
     query: &KeywordRequest,
@@ -367,6 +383,7 @@ pub async fn search_keyword(
                     text: query.text.clone(),
                     all_terms: query.all_terms,
                     prefix: query.prefix.clone(),
+                    seen: scope.seen(ItemKind::Text),
                     origin: query.origin,
                     offset,
                     limit: want,
@@ -387,7 +404,7 @@ pub async fn search_keyword(
         let mut consumed = 0u64;
         for candidate in &page.candidates {
             consumed += 1;
-            if let Some(hit) = review(view, projector, query, candidate).await? {
+            if let Some(hit) = review(view, scope, projector, query, candidate).await? {
                 hits.push(hit);
                 if offset::wire(hits.len()) == query.limit {
                     break;
@@ -404,7 +421,7 @@ pub async fn search_keyword(
             break;
         }
     }
-    let hits = with_sources(view, hits).await?;
+    let hits = with_sources(view, scope, hits).await?;
     let partial = offset < total;
     let next = partial.then(|| encode_offset(offset));
     Ok(SearchResult::Served {
@@ -457,6 +474,7 @@ fn admit(text: &str, limit: u64) -> Result<(), ReadError> {
 /// page is not authority.
 async fn review(
     view: &dyn StateView,
+    scope: &ReadScope,
     projector: &Projector,
     query: &KeywordRequest,
     candidate: &crate::ports::Candidate,
@@ -464,7 +482,13 @@ async fn review(
     let Some(item) = state::item(view, &candidate.item_id).await? else {
         return Ok(None);
     };
-    if item.deleted || item.kind != ItemKind::Text || item.version != candidate.version {
+    // The index's path may be older than the item's: the caller sees the
+    // item where it is now.
+    if item.deleted
+        || item.kind != ItemKind::Text
+        || item.version != candidate.version
+        || !scope.sees_item(item.kind, &item.path)
+    {
         return Ok(None);
     }
     let Some(body) = state::body(view, &candidate.item_id).await? else {

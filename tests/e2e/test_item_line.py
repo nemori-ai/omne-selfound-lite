@@ -672,7 +672,7 @@ def _last_record(tmp_path) -> dict:
 
 @pytest.mark.data_files
 def test_the_tools_write_the_spelling_the_log_tests_assume(client, tmp_path):
-    """The line a write leaves, in format 3: a header with the checksum of
+    """The line a write leaves, in format 4: a header with the checksum of
     the record's bytes, and a record that names its domain and schema
     version. A member that holds nothing is left out: the operation id of a
     write asked under none, the base version of a write that named none, an
@@ -683,7 +683,7 @@ def test_the_tools_write_the_spelling_the_log_tests_assume(client, tmp_path):
     log = tmp_path / "tenant-a" / "log.jsonl"
     header, text = split_log_line(log.read_text().splitlines()[-1])
     assert list(header) == ["format", "position", "checksum"]
-    assert (header["format"], header["position"]) == (3, 1)
+    assert (header["format"], header["position"]) == (4, 1)
     assert header["checksum"] == "sha256:" + hashlib.sha256(text.encode()).hexdigest()
     record = _last_record(tmp_path)
     assert sorted(record) == [

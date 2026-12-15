@@ -29,6 +29,7 @@ ACCESS_PATHS = [
     "types",
     "changes",
     "range_location",
+    "grants",
 ]
 
 
@@ -91,7 +92,8 @@ def test_describe_names_the_caller_and_lists_the_face_it_is_served_on(daemon):
     """C21: caller, tools equal to tools/list, nine access paths."""
     client = Mcp(daemon.address)
     description = described(client)
-    assert description["caller"] == {
+    # Later runs add members to the caller; these three stay as they were.
+    assert {key: description["caller"][key] for key in ("tenant", "subject", "verbs")} == {
         "tenant": "tenant-a",
         "subject": "agent-a",
         "verbs": ["read", "write"],

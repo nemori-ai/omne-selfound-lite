@@ -3,7 +3,7 @@
   "$id": "https://omne.selfound/contracts/engram/v1/record.schema.json",
   "$defs": {
     "LogRecord": {
-      "description": "A log record of format 2 or 3: one accepted batch. It names the domain the batch was judged in and the schema version it was judged against; the checksum over its bytes is kept beside the bytes, not inside them. Format 3 keeps a text version whole or as the parts it changed, and leaves out the members that hold nothing: an absent operation id, base version or warning list reads as none.",
+      "description": "A log record of format 2, 3 or 4: one accepted batch. It names the domain the batch was judged in and the schema version it was judged against; the checksum over its bytes is kept beside the bytes, not inside them. Format 3 keeps a text version whole or as the parts it changed, and leaves out the members that hold nothing: an absent operation id, base version or warning list reads as none. Format 4 says in each attribution what kind of party acted and the party it acted for.",
       "type": "object",
       "properties": {
         "position": { "type": "integer", "minimum": 0 },
@@ -321,7 +321,13 @@
         "initiated_by": { "type": "string" },
         "intent": { "type": "string" },
         "occurred_at": { "type": "string" },
-        "parent_tx": { "type": ["string", "null"] }
+        "parent_tx": { "type": ["string", "null"] },
+        "actor_kind": {
+          "description": "What kind of party acted: human, agent, service or operator. Absent on records written before kinds were kept.",
+          "type": "string",
+          "enum": ["human", "agent", "service", "operator"]
+        },
+        "on_behalf_of": { "description": "The party the actor acted for, when it acted for one.", "type": "string" }
       },
       "required": ["initiated_by", "intent", "occurred_at", "parent_tx"]
     },

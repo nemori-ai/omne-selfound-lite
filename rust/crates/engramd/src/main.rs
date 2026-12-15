@@ -17,6 +17,12 @@ use std::process::ExitCode;
 use std::sync::Arc;
 use std::time::Duration;
 
+use axum::extract::{Request, State};
+use axum::middleware::Next;
+use axum::response::{IntoResponse, Response};
+use engram_boundary::identity::{
+    DomainScope, GrantEntry, PrefixScope, ScopeEntry, TenantWord, TypeScope, VerbName, verb_named,
+};
 use engram_boundary::{Tokens, content::ContentState, content_router};
 use engram_data::composition::Composition;
 use engram_data::ports::{ContentStore, UploadLimits};
@@ -58,9 +64,12 @@ async fn run() -> Result<(), String> {
         Some("import") => return commands::import(&startup).await,
         Some("rebuild-files") => return commands::files(&startup, FilesWork::Rebuild).await,
         Some("check-files") => return commands::files(&startup, FilesWork::Check).await,
+        Some("identity") => {
+            return identity_command(&startup, &std::env::args().skip(2).collect::<Vec<_>>());
+        }
         Some(other) => {
             return Err(format!(
-                "unknown subcommand {other:?}; known: token, rebuild-index, import, \
+                "unknown subcommand {other:?}; known: token, identity, rebuild-index, import, \
                  rebuild-files, check-files"
             ));
         }
@@ -70,6 +79,114 @@ async fn run() -> Result<(), String> {
     let tokens = home::load_tokens(&startup.tokens).map_err(|error| error.to_string())?;
     let settings = Settings::from_env()?;
     serve(&startup, &tokens, &settings).await
+}
+
+/// Let an MCP request through only with a credential the identities know:
+/// opening a session and listing the tools need one as much as a call does.
+/// The refusal is a bare 401 that names the scheme and nothing else.
+async fn authenticated(State(tokens): State<Tokens>, request: Request, next: Next) -> Response {
+    match tokens.authenticate(request.headers()) {
+        Ok(_) => next.run(request).await,
+        Err(_) => (
+            axum::http::StatusCode::UNAUTHORIZED,
+            [(axum::http::header::WWW_AUTHENTICATE, "Bearer")],
+        )
+            .into_response(),
+    }
+}
+
+/// `engramd identity issue|revoke|list`: change or show the identity file.
+/// `issue` prints the new secret once on standard output.
+fn identity_command(startup: &Startup, args: &[String]) -> Result<(), String> {
+    match args.first().map(String::as_str) {
+        Some("issue") => {
+            let issue = parse_issue(&args[1..])?;
+            let secret =
+                home::issue_identity(&startup.tokens, issue).map_err(|error| error.to_string())?;
+            println!("{secret}");
+            Ok(())
+        }
+        Some("revoke") => match args.get(1) {
+            Some(name) if args.len() == 2 => {
+                home::revoke_identity(&startup.tokens, name).map_err(|error| error.to_string())
+            }
+            _ => Err("usage: engramd identity revoke <name>".to_owned()),
+        },
+        Some("list") => {
+            for line in home::list_identities(&startup.tokens).map_err(|error| error.to_string())? {
+                println!("{line}");
+            }
+            Ok(())
+        }
+        _ => Err(ISSUE_USAGE.to_owned()),
+    }
+}
+
+const ISSUE_USAGE: &str = "usage: engramd identity issue --name <name> --tenant <tenant> \
+     --principal <principal> --kind human|agent|service|operator [--group <group>]... \
+     [--on-behalf-of <principal> [--on-behalf-of-group <group>]...] \
+     [--grant <verb>@tenant | <verb>@<domain> | <verb>@<domain>:<prefix> | <verb>@<domain>#<type>]...; \
+     engramd identity revoke <name>; engramd identity list";
+
+fn parse_issue(args: &[String]) -> Result<home::Issue, String> {
+    let mut issue = home::Issue::default();
+    let mut rest = args.iter();
+    while let Some(flag) = rest.next() {
+        let value = rest
+            .next()
+            .ok_or_else(|| format!("{flag} needs a value; {ISSUE_USAGE}"))?
+            .clone();
+        match flag.as_str() {
+            "--name" => issue.name = value,
+            "--tenant" => issue.tenant = value,
+            "--principal" => issue.principal = value,
+            "--kind" => issue.kind = value,
+            "--group" => issue.groups.push(value),
+            "--on-behalf-of" => issue.on_behalf_of = Some(value),
+            "--on-behalf-of-group" => issue.on_behalf_of_groups.push(value),
+            "--grant" => issue.grants.push(parse_grant(&value)?),
+            other => return Err(format!("unknown option {other:?}; {ISSUE_USAGE}")),
+        }
+    }
+    if issue.name.is_empty()
+        || issue.tenant.is_empty()
+        || issue.principal.is_empty()
+        || issue.kind.is_empty()
+    {
+        return Err(ISSUE_USAGE.to_owned());
+    }
+    Ok(issue)
+}
+
+/// `read@tenant`, `write@default`, `read@default:notes/`, `read@default#task`.
+fn parse_grant(text: &str) -> Result<GrantEntry, String> {
+    let (verb, scope) = text
+        .split_once('@')
+        .ok_or_else(|| format!("bad grant {text:?}; {ISSUE_USAGE}"))?;
+    let verb = verb_named(verb).ok_or_else(|| {
+        format!("unknown verb in {text:?}; known: read, write, define, erase, share")
+    })?;
+    let scope = if scope == "tenant" {
+        ScopeEntry::Tenant(TenantWord::Tenant)
+    } else if let Some((domain, prefix)) = scope.split_once(':') {
+        ScopeEntry::Prefix(PrefixScope {
+            domain: domain.to_owned(),
+            prefix: prefix.to_owned(),
+        })
+    } else if let Some((domain, name)) = scope.split_once('#') {
+        ScopeEntry::Type(TypeScope {
+            domain: domain.to_owned(),
+            r#type: name.to_owned(),
+        })
+    } else {
+        ScopeEntry::Domain(DomainScope {
+            domain: scope.to_owned(),
+        })
+    };
+    Ok(GrantEntry {
+        scope,
+        verb: VerbName(verb),
+    })
 }
 
 /// Write the generated owner token to standard output: the one place a
@@ -201,10 +318,12 @@ async fn serve(startup: &Startup, tokens: &Tokens, settings: &Settings) -> Resul
         content_router(ContentState {
             tokens: tokens.clone(),
             content: Arc::clone(content),
+            states: Arc::clone(&assembled.states),
             max_bytes: settings.media_put_bytes,
         })
     });
     let runtime = Arc::new(runtime);
+    let guard = tokens.clone();
     let tokens = tokens.clone();
 
     let service: StreamableHttpService<EngramMcp, LocalSessionManager> = StreamableHttpService::new(
@@ -212,7 +331,9 @@ async fn serve(startup: &Startup, tokens: &Tokens, settings: &Settings) -> Resul
         Arc::new(LocalSessionManager::default()),
         StreamableHttpServerConfig::default(),
     );
-    let mut router = axum::Router::new().nest_service("/mcp", service);
+    let mut router = axum::Router::new()
+        .nest_service("/mcp", service)
+        .layer(axum::middleware::from_fn_with_state(guard, authenticated));
     if let Some(content_routes) = content_routes {
         router = router.merge(content_routes);
     }
@@ -245,15 +366,12 @@ async fn serve(startup: &Startup, tokens: &Tokens, settings: &Settings) -> Resul
 async fn sweep_uploads(content: Arc<dyn ContentStore>, tokens: Tokens, kept_for: Duration) {
     let pause = (kept_for / 4).clamp(Duration::from_secs(1), Duration::from_secs(3600));
     loop {
-        let mut seen = std::collections::BTreeSet::new();
-        for grant in tokens.grants() {
-            if seen.insert(grant.tenant.to_string()) {
-                // An upload that could not be dropped now is met again at
-                // the next pass.
-                let _ = content
-                    .expire_uploads(&grant.tenant, std::time::SystemTime::now())
-                    .await;
-            }
+        for tenant in tokens.tenants() {
+            // An upload that could not be dropped now is met again at the
+            // next pass.
+            let _ = content
+                .expire_uploads(&tenant, std::time::SystemTime::now())
+                .await;
         }
         tokio::time::sleep(pause).await;
     }
@@ -292,8 +410,7 @@ async fn tenants(
         .as_ref()
         .map(|index| Arc::new(Projector::new(Arc::clone(index))));
     let mut tenants = BTreeMap::new();
-    for grant in tokens.grants() {
-        let tenant = grant.tenant.clone();
+    for tenant in tokens.tenants() {
         let tenant_id = tenant.to_string();
         if tenants.contains_key(&tenant_id) {
             continue;

@@ -16,7 +16,9 @@ use serde::{Deserialize, Serialize};
 
 use crate::keys::{self, DEFAULT_DOMAIN, Way};
 use crate::ports::{Direction, StateError, StateView};
-use crate::record::{LogRecord, RecordedDerivation, RecordedEffect, RecordedFieldValue};
+use crate::record::{
+    AttributionRecordActorKind, LogRecord, RecordedDerivation, RecordedEffect, RecordedFieldValue,
+};
 use crate::state::{self, Change};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -60,6 +62,22 @@ pub struct StructRow {
     pub initiated_by: String,
     pub intent: String,
     pub occurred_at: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub actor_kind: Option<AttributionRecordActorKind>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub on_behalf_of: Option<String>,
+}
+
+impl StructRow {
+    pub fn who(&self) -> state::Who<'_> {
+        state::Who {
+            initiated_by: &self.initiated_by,
+            intent: &self.intent,
+            occurred_at: &self.occurred_at,
+            actor_kind: self.actor_kind,
+            on_behalf_of: self.on_behalf_of.as_deref(),
+        }
+    }
 }
 
 fn decode<T: serde::de::DeserializeOwned>(family: &str, bytes: &[u8]) -> Result<T, StateError> {
@@ -122,10 +140,17 @@ pub async fn node_at(
     type_number: u64,
     key: &str,
 ) -> Result<Option<ItemId>, StateError> {
-    match view
-        .get(&keys::node_key(DEFAULT_DOMAIN, type_number, key))
-        .await?
-    {
+    node_in(view, DEFAULT_DOMAIN, type_number, key).await
+}
+
+/// The current node a type and a key name in one domain.
+pub async fn node_in(
+    view: &dyn StateView,
+    domain: &str,
+    type_number: u64,
+    key: &str,
+) -> Result<Option<ItemId>, StateError> {
+    match view.get(&keys::node_key(domain, type_number, key)).await? {
         Some(bytes) => stored_id("node key", bytes).map(Some),
         None => Ok(None),
     }
@@ -140,15 +165,27 @@ pub async fn node_page(
     after: Option<&str>,
     limit: usize,
 ) -> Result<Vec<(String, ItemId)>, StateError> {
+    node_page_in(view, DEFAULT_DOMAIN, type_number, prefix, after, limit).await
+}
+
+/// One page of a type's current nodes in one domain, as [`node_page`].
+pub async fn node_page_in(
+    view: &dyn StateView,
+    domain: &str,
+    type_number: u64,
+    prefix: &str,
+    after: Option<&str>,
+    limit: usize,
+) -> Result<Vec<(String, ItemId)>, StateError> {
     view.scan(
-        &keys::node_keys(DEFAULT_DOMAIN, type_number, prefix, after),
+        &keys::node_keys(domain, type_number, prefix, after),
         Direction::Ascending,
         limit,
     )
     .await?
     .into_iter()
     .map(|(key, value)| {
-        let node_key = keys::node_key_of(DEFAULT_DOMAIN, type_number, &key)
+        let node_key = keys::node_key_of(domain, type_number, &key)
             .ok_or_else(|| StateError::Corrupt("a node key does not parse".to_owned()))?;
         Ok((node_key, stored_id("node key", value)?))
     })

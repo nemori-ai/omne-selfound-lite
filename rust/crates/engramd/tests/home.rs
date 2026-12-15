@@ -16,9 +16,11 @@ use std::os::unix::ffi::OsStringExt;
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 
+use engram_boundary::identity::{GrantEntry, PrefixScope, ScopeEntry, VerbName};
 use engram_data::{IdSource, UuidIds};
 use engramd::home::{
-    Env, ProcessEnv, StartupError, TokenSource, load_tokens, owner_token, prepare, resolve,
+    Env, Issue, ProcessEnv, StartupError, TokenSource, issue_identity, list_identities,
+    load_tokens, owner_token, prepare, resolve, revoke_identity,
 };
 
 const VALID: &str =
@@ -90,7 +92,7 @@ fn both_variables_given_leave_the_home_alone() {
     let startup = resolve(&vars).unwrap();
     prepare(&startup).unwrap();
     let tokens = load_tokens(&startup.tokens).unwrap();
-    assert_eq!(tokens.grants().count(), 1);
+    assert_eq!(tokens.table().entries().len(), 1);
     assert_eq!(startup.data_root, data);
     assert_eq!(startup.home, None);
     assert!(!home.exists(), "the home directory must not be created");
@@ -182,7 +184,7 @@ fn given_parseable_and_no_file_uses_the_variable_and_writes_nothing() {
     let startup = resolve(&vars).unwrap();
     prepare(&startup).unwrap();
     let tokens = load_tokens(&startup.tokens).unwrap();
-    assert_eq!(tokens.sole_secret(), Some("given-secret"));
+    assert_eq!(tokens.sole_secret().as_deref(), Some("given-secret"));
     assert!(!home.join("tokens.json").exists(), "no file is generated");
 }
 
@@ -193,7 +195,7 @@ fn given_parseable_and_a_parseable_file_uses_the_variable() {
     write_tokens_file(&home, TWO);
     let vars = env(&[("ENGRAM_HOME", path_str(&home)), ("ENGRAM_TOKENS", VALID)]);
     let tokens = load_tokens(&resolve(&vars).unwrap().tokens).unwrap();
-    assert_eq!(tokens.sole_secret(), Some("given-secret"));
+    assert_eq!(tokens.sole_secret().as_deref(), Some("given-secret"));
 }
 
 #[test]
@@ -205,7 +207,7 @@ fn given_parseable_and_a_broken_file_uses_the_variable() {
     let startup = resolve(&vars).unwrap();
     prepare(&startup).unwrap();
     let tokens = load_tokens(&startup.tokens).unwrap();
-    assert_eq!(tokens.sole_secret(), Some("given-secret"));
+    assert_eq!(tokens.sole_secret().as_deref(), Some("given-secret"));
     assert_eq!(fs::read_to_string(file).unwrap(), BROKEN);
 }
 
@@ -246,11 +248,14 @@ fn not_given_and_no_file_generates_one_owner_only_token() {
     assert_eq!(mode_of(&file), 0o600, "the token file is owner-only");
     assert_eq!(mode_of(&home), 0o700, "the home is owner-only");
     assert!(startup.data_root.is_dir(), "the data directory exists");
-    let grant = tokens.grants().next().unwrap();
-    assert_eq!(tokens.grants().count(), 1);
-    assert_eq!(grant.tenant.to_string(), "default");
-    assert_eq!(grant.subject, "owner");
-    assert_eq!(grant.verbs.len(), 2, "read and write");
+    let table = tokens.table();
+    let [owner] = table.entries() else {
+        panic!("one identity is generated");
+    };
+    assert_eq!(owner.tenant, "default");
+    assert_eq!(owner.principal, "owner");
+    assert_eq!(owner.kind.0, engram_access::Kind::Human);
+    assert_eq!(owner.grants.len(), 5, "every verb on the whole tenant");
     let secret = tokens.sole_secret().unwrap();
     assert_eq!(secret.len(), 36, "a hyphenated uuid: {}", secret.len());
     assert_eq!(secret.chars().nth(14), Some('4'), "version four");
@@ -273,7 +278,7 @@ fn not_given_and_a_parseable_file_uses_the_file_unchanged() {
     let file = write_tokens_file(&home, TWO);
     let vars = env(&[("ENGRAM_HOME", path_str(&home))]);
     let tokens = load_tokens(&resolve(&vars).unwrap().tokens).unwrap();
-    assert_eq!(tokens.grants().count(), 2);
+    assert_eq!(tokens.table().entries().len(), 2);
     assert_eq!(fs::read_to_string(file).unwrap(), TWO);
 }
 
@@ -375,7 +380,7 @@ fn token_generates_the_file_when_it_is_missing() {
     let secret = owner_token(&source).unwrap();
     assert_eq!(mode_of(&home.join("tokens.json")), 0o600);
     assert_eq!(
-        load_tokens(&source).unwrap().sole_secret(),
+        load_tokens(&source).unwrap().sole_secret().as_deref(),
         Some(secret.as_str())
     );
 }
@@ -479,4 +484,108 @@ fn an_io_failure_keeps_its_cause() {
         cause.downcast_ref::<std::io::Error>().is_some(),
         "{cause:?}"
     );
+}
+
+// --- engramd identity issue | revoke | list ------------------------------
+
+fn bearer(secret: &str) -> http::HeaderMap {
+    let mut headers = http::HeaderMap::new();
+    headers.insert(
+        http::header::AUTHORIZATION,
+        format!("Bearer {secret}").parse().unwrap(),
+    );
+    headers
+}
+
+/// C2: an identity issued into the file authenticates with the secret
+/// printed once; the earlier entries are kept, in the current shape; the
+/// file stays owner-only; revoking it takes it out; list shows no secret.
+#[test]
+fn an_issued_identity_authenticates_and_a_revoked_one_does_not() {
+    let scratch = Scratch::new();
+    let home = scratch.home();
+    let file = write_tokens_file(&home, TWO);
+    fs::set_permissions(&file, fs::Permissions::from_mode(0o600)).unwrap();
+    let source = TokenSource::File(file.clone());
+    let issue = Issue {
+        name: "helper".into(),
+        tenant: "default".into(),
+        principal: "helper-agent".into(),
+        kind: "agent".into(),
+        groups: vec!["team".into()],
+        on_behalf_of: Some("a".into()),
+        on_behalf_of_groups: Vec::new(),
+        grants: vec![GrantEntry {
+            scope: ScopeEntry::Prefix(PrefixScope {
+                domain: "default".into(),
+                prefix: "notes/".into(),
+            }),
+            verb: VerbName(engram_access::Verb::Write),
+        }],
+    };
+    let secret = issue_identity(&source, issue.clone()).unwrap();
+    assert_eq!(mode_of(&file), 0o600, "the rewritten file is owner-only");
+    let tokens = load_tokens(&source).unwrap();
+    assert_eq!(
+        tokens.table().entries().len(),
+        3,
+        "the two earlier entries are kept"
+    );
+    let helper = tokens.authenticate(&bearer(&secret)).unwrap();
+    assert_eq!(helper.identity.kind, engram_access::Kind::Agent);
+    assert_eq!(helper.identity.on_behalf_of.unwrap().name, "a");
+    assert!(
+        tokens.authenticate(&bearer("secret-alpha")).is_ok(),
+        "an earlier token still works"
+    );
+
+    assert!(
+        issue_identity(&source, issue)
+            .unwrap_err()
+            .to_string()
+            .contains("already exists")
+    );
+    let listed = list_identities(&source).unwrap();
+    assert_eq!(listed.len(), 3);
+    assert!(
+        listed
+            .iter()
+            .all(|line| !line.contains(&secret) && !line.contains("secret-alpha"))
+    );
+    assert!(
+        listed
+            .iter()
+            .any(|line| line.starts_with("helper\tdefault\thelper-agent\tagent\tfor a"))
+    );
+
+    revoke_identity(&source, "helper").unwrap();
+    let tokens = load_tokens(&source).unwrap();
+    assert!(tokens.authenticate(&bearer(&secret)).is_err());
+    assert!(
+        revoke_identity(&source, "helper")
+            .unwrap_err()
+            .to_string()
+            .contains("no identity")
+    );
+}
+
+#[test]
+fn identities_from_the_environment_cannot_be_changed() {
+    let source = TokenSource::Inline(VALID.to_owned());
+    let issue = Issue {
+        name: "x".into(),
+        tenant: "t".into(),
+        principal: "p".into(),
+        kind: "human".into(),
+        ..Issue::default()
+    };
+    assert!(matches!(
+        issue_identity(&source, issue),
+        Err(StartupError::TokensFromEnvironment)
+    ));
+    assert!(matches!(
+        revoke_identity(&source, "x"),
+        Err(StartupError::TokensFromEnvironment)
+    ));
+    assert_eq!(list_identities(&source).unwrap().len(), 1);
 }

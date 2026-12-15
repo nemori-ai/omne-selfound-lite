@@ -10,16 +10,21 @@
 //! is a position to go on from: pages taken one after another hold every
 //! change once, in order, whatever their size.
 
+use engram_access::Scope as AccessScope;
 use engram_contract::{
-    Change, ChangeVerb, ChangedBy, ChangedKind, ChangesResult, ErrorCode, ItemId, NodeKey, Path,
-    Place, PlacedPoint, PlacedRange, Position, TypeName, Version,
+    Change, ChangeVerb, ChangedBy, ChangedByKind, ChangedKind, ChangesResult, ErrorCode, ItemId,
+    NodeKey, Path, Place, PlacedPoint, PlacedRange, Position, TypeName, Version,
 };
-use engram_kernel::Schema;
+use engram_kernel::{SYSTEM_DOMAIN, Schema};
 
+use crate::authorize::{boundary_kept, grant_kept};
 use crate::graph::type_name_of;
 use crate::offset;
-use crate::read::{ReadError, Source};
-use crate::record::{LogRecord, RecordedEffect, RecordedSettled, RecordedTarget, RecordedValue};
+use crate::read::{ReadError, Source, past_structure};
+use crate::record::{
+    AttributionRecord, AttributionRecordActorKind, LogRecord, RecordedEffect, RecordedSettled,
+    RecordedTarget, RecordedValue,
+};
 use crate::seal::read_opened;
 use crate::state::{self, Changed, ItemKind};
 use crate::structure::{self, StructKind};
@@ -78,7 +83,15 @@ pub async fn changes(source: &Source<'_>, asked: Asked<'_>) -> Result<ChangesRes
     let mut page = Vec::new();
     let mut next = since;
     let mut looked = 0;
-    'records: while next < head.0 && looked < RECORDS_PER_READ {
+    // A reader who does not see everything passes over most of what it
+    // reads; it reads one log page a read, so its read costs what the whole
+    // tenant's does, and goes on from where it stopped.
+    let budget = if source.scope.sees_everything() {
+        RECORDS_PER_READ
+    } else {
+        LOG_PAGE
+    };
+    'records: while next < head.0 && looked < budget {
         let records = read_opened(
             source.log,
             source.tenant,
@@ -99,7 +112,14 @@ pub async fn changes(source: &Source<'_>, asked: Asked<'_>) -> Result<ChangesRes
             if record.position > head.0 {
                 break 'records;
             }
-            let found = changes_of(source, record, asked.prefix, &mut schema).await?;
+            // A grant or a boundary is told only to a caller who may share
+            // where it reaches; a record with nothing the caller sees moves
+            // the feed on all the same.
+            let found = if record.domain == SYSTEM_DOMAIN {
+                governance_changes(source, record, asked.prefix).await?
+            } else {
+                changes_of(source, record, asked.prefix, &mut schema).await?
+            };
             if !page.is_empty() && page.len() + found.len() > limit {
                 break 'records;
             }
@@ -342,6 +362,11 @@ async fn changes_of(
 ) -> Result<Vec<Change>, ReadError> {
     let mut all = Vec::new();
     for effect in &record.effects {
+        // Only what the caller sees, where it is now: asked before anything
+        // else about the effect is read.
+        if !seen(source, effect).await? {
+            continue;
+        }
         let found = found_in(source, record, effect, schema).await?;
         let about = found.about;
         if let Some(prefix) = prefix {
@@ -376,13 +401,123 @@ async fn changes_of(
             key: about.key,
             from: about.from,
             to: about.to,
-            by: ChangedBy {
-                subject: by.map_or_else(String::new, |by| by.initiated_by.clone()),
-            },
+            by: changed_by(by),
             intent: by.map_or_else(String::new, |by| by.intent.clone()),
             occurred_at: by.map_or_else(String::new, |by| by.occurred_at.clone()),
             ranges: found.ranges.0,
             ranges_total: found.ranges.1,
+        });
+    }
+    Ok(all)
+}
+
+/// Whether the caller sees what an effect changed: an item where it is now,
+/// a type by its name.
+async fn seen(source: &Source<'_>, effect: &RecordedEffect) -> Result<bool, ReadError> {
+    let item_id = match effect {
+        RecordedEffect::PutType { type_, .. } => return Ok(source.scope.sees_type(&type_.name)),
+        RecordedEffect::PutNode { item_id, .. }
+        | RecordedEffect::DeleteNode { item_id, .. }
+        | RecordedEffect::PutKeyedNode { item_id, .. }
+        | RecordedEffect::PutEdge { item_id, .. }
+        | RecordedEffect::DeleteStructure { item_id, .. } => item_id,
+    };
+    Ok(source.scope.sees(source.view, item_id).await?)
+}
+
+/// Who made a change, as its record says.
+fn changed_by(by: Option<&AttributionRecord>) -> ChangedBy {
+    ChangedBy {
+        subject: by.map_or_else(String::new, |by| by.initiated_by.clone()),
+        // A change recorded before kinds were kept answers as it did.
+        kind: by.and_then(|by| by.actor_kind).map(|kind| match kind {
+            AttributionRecordActorKind::Human => ChangedByKind::Human,
+            AttributionRecordActorKind::Agent => ChangedByKind::Agent,
+            AttributionRecordActorKind::Service => ChangedByKind::Service,
+            AttributionRecordActorKind::Operator => ChangedByKind::Operator,
+        }),
+        on_behalf_of: by.and_then(|by| by.on_behalf_of.clone()),
+    }
+}
+
+/// The grants given and taken back, and the boundaries set and removed, by
+/// one record of the system domain that the caller may share where they
+/// reach. A prefix keeps text and media items only, so it keeps none.
+async fn governance_changes(
+    source: &Source<'_>,
+    record: &LogRecord,
+    prefix: Option<&str>,
+) -> Result<Vec<Change>, ReadError> {
+    if prefix.is_some() {
+        return Ok(Vec::new());
+    }
+    let mut all = Vec::new();
+    for (index, effect) in record.effects.iter().enumerate() {
+        let (item_id, version, fields, deleted) = match effect {
+            RecordedEffect::PutKeyedNode {
+                item_id,
+                version,
+                fields,
+                ..
+            } => (item_id, version, fields.clone(), false),
+            RecordedEffect::DeleteStructure { item_id, version } => {
+                // A tombstone keeps no fields: the grant is the one the
+                // version before it held.
+                let before = std::num::NonZeroU64::new(version.get().saturating_sub(1))
+                    .map(Version::from)
+                    .ok_or_else(|| kept_wrong("a system node deleted at its first version"))?;
+                let row = structure::row(source.view, item_id, &before)
+                    .await?
+                    .ok_or_else(|| kept_wrong("a system node without its version before"))?;
+                let kept = past_structure(source.log, source.tenant, item_id, &row).await?;
+                (item_id, version, kept.fields, true)
+            }
+            _ => continue,
+        };
+        let (kind, reaches) = if let Some(grant) = grant_kept(&fields) {
+            (ChangedKind::Grant, grant.scope)
+        } else if let Some(boundary) = boundary_kept(&fields) {
+            let at = AccessScope::Prefix {
+                domain: boundary.domain,
+                prefix: boundary.prefix,
+            };
+            (ChangedKind::Boundary, at)
+        } else {
+            return Err(kept_wrong(
+                "a system node that keeps no grant and no boundary",
+            ));
+        };
+        let shown = match kind {
+            ChangedKind::Boundary => source.scope.bounds(reaches),
+            _ => source.scope.shares(reaches),
+        };
+        if !shown {
+            continue;
+        }
+        let by = record
+            .attribution
+            .get(index)
+            .or_else(|| record.attribution.last());
+        all.push(Change {
+            position: Position::from(record.position),
+            kind,
+            change: if deleted {
+                ChangeVerb::Deleted
+            } else {
+                ChangeVerb::Created
+            },
+            item_id: Some(item_id.clone()),
+            version: Some(version.clone()),
+            path: None,
+            type_: None,
+            key: None,
+            from: None,
+            to: None,
+            by: changed_by(by),
+            intent: by.map_or_else(String::new, |by| by.intent.clone()),
+            occurred_at: by.map_or_else(String::new, |by| by.occurred_at.clone()),
+            ranges: Vec::new(),
+            ranges_total: 0,
         });
     }
     Ok(all)

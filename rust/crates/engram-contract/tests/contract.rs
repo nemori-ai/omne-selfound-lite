@@ -229,7 +229,9 @@ fn every_tool_carries_a_fully_inlined_schema() {
             "text_edit",
             "changes",
             "item_locate",
-            "describe"
+            "describe",
+            "access_grant",
+            "access_list"
         ]
     );
     for (name, schema) in &tools {
@@ -283,6 +285,11 @@ fn tool_schemas_agree_with_their_request_types() {
         ),
         ("describe", json!({})),
         (
+            "access_grant",
+            json!({"action": "grant", "scope": {"kind": "tenant"}}),
+        ),
+        ("access_list", json!({})),
+        (
             "text_edit",
             json!({"item_id": "i1", "based_on": 1, "edits": [{"before": 0, "new_text": "x"}]}),
         ),
@@ -306,57 +313,68 @@ fn tool_schemas_agree_with_their_request_types() {
                 "{name}: the sample must fill required field {field}"
             );
         }
-        match name {
-            "text_write" => {
-                serde_json::from_value::<TextPutRequest>(sample).unwrap();
-            }
-            "text_append" => {
-                serde_json::from_value::<TextAppendRequest>(sample).unwrap();
-            }
-            "text_read" => {
-                serde_json::from_value::<TextReadRequest>(sample).unwrap();
-            }
-            "item_list" => {
-                serde_json::from_value::<ItemListRequest>(sample).unwrap();
-            }
-            "media_write" => {
-                serde_json::from_value::<MediaPutRequest>(sample).unwrap();
-            }
-            "media_stat" => {
-                serde_json::from_value::<MediaStatRequest>(sample).unwrap();
-            }
-            "media_read" => {
-                serde_json::from_value::<MediaRangeRequest>(sample).unwrap();
-            }
-            "search" => {
-                serde_json::from_value::<SearchRequest>(sample).unwrap();
-            }
-            "item_move" => {
-                serde_json::from_value::<ItemMoveRequest>(sample).unwrap();
-            }
-            "item_delete" => {
-                serde_json::from_value::<ItemDeleteRequest>(sample).unwrap();
-            }
-            "item_history" => {
-                serde_json::from_value::<ItemHistoryRequest>(sample).unwrap();
-            }
-            "item_lineage" => {
-                serde_json::from_value::<ItemLineageRequest>(sample).unwrap();
-            }
-            "describe" => {
-                serde_json::from_value::<DescribeRequest>(sample).unwrap();
-            }
-            "text_edit" => {
-                serde_json::from_value::<TextEditRequest>(sample).unwrap();
-            }
-            "changes" => {
-                serde_json::from_value::<ChangesRequest>(sample).unwrap();
-            }
-            "item_locate" => {
-                serde_json::from_value::<ItemLocateRequest>(sample).unwrap();
-            }
-            other => panic!("unexpected tool {other}"),
+        parses_as_its_request(name, sample);
+    }
+}
+
+/// A tool's sample reads as the request type the face parses it into.
+fn parses_as_its_request(name: &str, sample: Value) {
+    match name {
+        "text_write" => {
+            serde_json::from_value::<TextPutRequest>(sample).unwrap();
         }
+        "text_append" => {
+            serde_json::from_value::<TextAppendRequest>(sample).unwrap();
+        }
+        "text_read" => {
+            serde_json::from_value::<TextReadRequest>(sample).unwrap();
+        }
+        "item_list" => {
+            serde_json::from_value::<ItemListRequest>(sample).unwrap();
+        }
+        "media_write" => {
+            serde_json::from_value::<MediaPutRequest>(sample).unwrap();
+        }
+        "media_stat" => {
+            serde_json::from_value::<MediaStatRequest>(sample).unwrap();
+        }
+        "media_read" => {
+            serde_json::from_value::<MediaRangeRequest>(sample).unwrap();
+        }
+        "search" => {
+            serde_json::from_value::<SearchRequest>(sample).unwrap();
+        }
+        "item_move" => {
+            serde_json::from_value::<ItemMoveRequest>(sample).unwrap();
+        }
+        "item_delete" => {
+            serde_json::from_value::<ItemDeleteRequest>(sample).unwrap();
+        }
+        "item_history" => {
+            serde_json::from_value::<ItemHistoryRequest>(sample).unwrap();
+        }
+        "item_lineage" => {
+            serde_json::from_value::<ItemLineageRequest>(sample).unwrap();
+        }
+        "describe" => {
+            serde_json::from_value::<DescribeRequest>(sample).unwrap();
+        }
+        "text_edit" => {
+            serde_json::from_value::<TextEditRequest>(sample).unwrap();
+        }
+        "changes" => {
+            serde_json::from_value::<ChangesRequest>(sample).unwrap();
+        }
+        "item_locate" => {
+            serde_json::from_value::<ItemLocateRequest>(sample).unwrap();
+        }
+        "access_grant" => {
+            serde_json::from_value::<engram_contract::AccessGrantRequest>(sample).unwrap();
+        }
+        "access_list" => {
+            serde_json::from_value::<engram_contract::AccessListRequest>(sample).unwrap();
+        }
+        other => panic!("unexpected tool {other}"),
     }
 }
 

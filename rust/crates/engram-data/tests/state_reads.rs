@@ -17,6 +17,8 @@
 
 mod common;
 
+use common::mem::everything;
+
 use std::collections::BTreeSet;
 use std::panic::{AssertUnwindSafe, catch_unwind};
 
@@ -158,6 +160,7 @@ fn listed(view: &dyn StateView, prefix: &str, limit: u64, total: usize) -> Vec<S
     loop {
         let page = wait(list_items(
             view,
+            everything(),
             prefix,
             None,
             cursor.as_ref(),
@@ -253,6 +256,7 @@ fn a_read_longer_than_one_scan_page_is_whole() {
 
     let found = wait(search_literal(
         view,
+        everything(),
         &LiteralQuery {
             text: "needle".to_owned(),
             prefix: Some(path("many/")),

@@ -193,7 +193,9 @@ macro_rules! keyword_port {
             replacing_an_item_drops_its_old_terms,
             reset_leaves_an_empty_index_at_zero,
             a_query_without_terms_is_refused,
-            an_empty_passage_list_only_drops_the_item
+            an_empty_passage_list_only_drops_the_item,
+            only_what_the_reader_sees_is_matched_and_counted,
+            a_filter_does_not_make_the_terms_optional
         }
     };
 }

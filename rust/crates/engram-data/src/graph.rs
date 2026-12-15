@@ -20,6 +20,7 @@ use crate::offset;
 use crate::ports::StateView;
 use crate::read::{DEFAULT_LIMIT, MAX_LIMIT, ReadError, Source, not_reached, past_structure};
 use crate::record::{RecordedFieldValue, RecordedType, kernel_type};
+use crate::scope::ReadScope;
 use crate::state::{self, ItemKind};
 use crate::structure::{self, StructEntry, StructKind};
 
@@ -124,16 +125,18 @@ pub async fn type_as_it_stands(
 
 /// How many current text items and media items there are. Every path is
 /// looked at once, a page of keys at a time.
-async fn built_in_counts(view: &dyn StateView) -> Result<(u64, u64), ReadError> {
+async fn built_in_counts(view: &dyn StateView, scope: &ReadScope) -> Result<(u64, u64), ReadError> {
     let (mut texts, mut media) = (0u64, 0u64);
     let mut after = None;
     loop {
         let page = state::path_page(view, "", after.as_ref()).await?;
         let last = page.len() < state::SCAN_PAGE;
         for (path, reference) in page {
-            match reference.kind {
-                ItemKind::Text => texts += 1,
-                ItemKind::Media => media += 1,
+            if scope.sees_item(reference.kind, &path) {
+                match reference.kind {
+                    ItemKind::Text => texts += 1,
+                    ItemKind::Media => media += 1,
+                }
             }
             after = Some(path);
         }
@@ -144,9 +147,12 @@ async fn built_in_counts(view: &dyn StateView) -> Result<(u64, u64), ReadError> 
 }
 
 /// The types of the domain as they stand: the two built-in ones, then the
-/// declared ones in name order, each with its current count.
+/// declared ones in name order, each with its current count. The built-in
+/// counts are of the items the caller sees; a declared type the caller
+/// does not see is not listed.
 pub async fn list_types(
     view: &dyn StateView,
+    scope: &ReadScope,
     at_least: Option<&Position>,
 ) -> Result<TypeListResult, ReadError> {
     let position = view.watermark();
@@ -157,9 +163,13 @@ pub async fn list_types(
         });
     }
     let schema = state::schema(view).await?;
-    let (texts, media) = built_in_counts(view).await?;
+    let (texts, media) = built_in_counts(view, scope).await?;
     let mut types = vec![built_in("text", texts)?, built_in("media", media)?];
-    for decl in &schema.types {
+    for decl in schema
+        .types
+        .iter()
+        .filter(|decl| scope.sees_type(&decl.name))
+    {
         let count = state::type_count(view, decl.number).await?;
         types.push(described(&schema, decl, count)?);
     }
@@ -324,6 +334,7 @@ pub async fn read_node(
                     "a version is read by identifier: name the node as {id} to read one",
                 ));
             }
+            source.scope.admit_type(&by_key.type_)?;
             let decl = declared(&schema, &by_key.type_, TypeKind::Node)?;
             let Some(item_id) = structure::node_at(view, decl.number, &by_key.key).await? else {
                 return Ok(not_found());
@@ -335,9 +346,13 @@ pub async fn read_node(
             (item_id, entry, None)
         }
         NodeRef::ItemRef(by_id) => {
+            // A node or an edge the caller may not read is not there.
             let Some(latest) = structure::entry(view, &by_id.id).await? else {
                 return Ok(not_found());
             };
+            if !source.scope.sees(view, &by_id.id).await? {
+                return Ok(not_found());
+            }
             let standing = Standing {
                 latest: latest.version.clone(),
                 deleted: latest.deleted,
@@ -365,7 +380,7 @@ pub async fn read_node(
         }
     };
     let (sources_total, sources) =
-        lineage::first_sources(view, &entry.derivations, SOURCES_PER_NODE).await?;
+        lineage::first_sources(view, source.scope, &entry.derivations, SOURCES_PER_NODE).await?;
     Ok(NodeReadResult::Served {
         item: graph_item(&schema, &item_id, &entry)?,
         latest_version: standing.as_ref().map(|standing| standing.latest.clone()),
@@ -381,6 +396,7 @@ pub async fn read_node(
 /// `total` counts every current node of the type.
 pub async fn list_nodes(
     view: &dyn StateView,
+    scope: &ReadScope,
     type_name: &str,
     prefix: Option<&str>,
     cursor: Option<&str>,
@@ -401,6 +417,7 @@ pub async fn list_nodes(
             format!("the limit is {limit}; it must be between 1 and {MAX_LIMIT}"),
         ));
     }
+    scope.admit_type(type_name)?;
     let schema = state::schema(view).await?;
     let decl = declared(&schema, type_name, TypeKind::Node)?;
 

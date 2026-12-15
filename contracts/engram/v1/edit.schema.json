@@ -333,14 +333,16 @@
       "additionalProperties": false
     },
     "ChangedKind": {
-      "description": "What kind of thing a change is about.",
+      "description": "What kind of thing a change is about. grant and boundary are a grant given or taken back and an inheritance boundary set or removed; only a caller who may share where it reaches is told of one.",
       "type": "string",
       "enum": [
         "text",
         "media",
         "node",
         "edge",
-        "type"
+        "type",
+        "grant",
+        "boundary"
       ]
     },
     "ChangeVerb": {
@@ -357,10 +359,24 @@
       ]
     },
     "ChangedBy": {
-      "description": "Who made a change.",
+      "description": "Who made a change: the actor, what kind of party it is, and the party it acted for.",
       "type": "object",
       "properties": {
         "subject": {
+          "type": "string"
+        },
+        "kind": {
+          "description": "What kind of party acted: human, agent, service or operator. Absent on a change recorded before kinds were kept.",
+          "type": "string",
+          "enum": [
+            "human",
+            "agent",
+            "service",
+            "operator"
+          ]
+        },
+        "on_behalf_of": {
+          "description": "The party the actor acted for, when it acted for one.",
           "type": "string"
         }
       },

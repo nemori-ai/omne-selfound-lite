@@ -22,6 +22,8 @@
 
 mod common;
 
+use common::mem::everything;
+
 use common::compositions::{Composition, log_of, said};
 use common::graph::{declaration, display, drawn_from, drop_item, edge, keyed, node};
 use common::mem::{MemStates, StateFault, item_id, path, tenant, version, wait};
@@ -53,6 +55,7 @@ fn answers(composition: &Composition, ids: &[(String, u64)]) -> Vec<(String, Val
         tenant: &tenant,
         view,
         log: composition.log.as_ref(),
+        scope: everything(),
     };
     let mut answers = vec![("watermark".to_owned(), json!(view.watermark().0))];
     let mut answer = |label: String, value: Value| answers.push((label, value));
@@ -89,6 +92,7 @@ fn answers(composition: &Composition, ids: &[(String, u64)]) -> Vec<(String, Val
                 format!("versions of {id} before {cursor:?} limit {limit}"),
                 said(wait(list_versions(
                     view,
+                    everything(),
                     &item(None),
                     before.as_ref(),
                     Some(limit),
@@ -123,6 +127,7 @@ fn answers(composition: &Composition, ids: &[(String, u64)]) -> Vec<(String, Val
             format!("list {prefix:?} after {cursor:?} limit {limit}"),
             said(wait(list_items(
                 view,
+                everything(),
                 prefix,
                 None,
                 after.as_ref(),
@@ -141,7 +146,7 @@ fn answers(composition: &Composition, ids: &[(String, u64)]) -> Vec<(String, Val
         };
         answer(
             format!("search {text:?}"),
-            said(wait(search_literal(view, &query, None))),
+            said(wait(search_literal(view, everything(), &query, None))),
         );
     }
     answers
@@ -297,6 +302,7 @@ fn item_answers(source: &Source<'_>, id: &str) -> Vec<(String, Value)> {
             format!("versions of {id} before {cursor:?}"),
             said(wait(list_versions(
                 view,
+                everything(),
                 &address,
                 before.as_ref(),
                 Some(3),
@@ -331,11 +337,15 @@ fn structure_answers(composition: &Composition, minted: &[String]) -> Vec<(Strin
         tenant: &tenant,
         view,
         log: composition.log.as_ref(),
+        scope: everything(),
     };
     let mut answers = vec![("watermark".to_owned(), json!(view.watermark().0))];
     let mut answer = |label: String, value: Value| answers.push((label, value));
 
-    answer("types".to_owned(), said(wait(list_types(view, None))));
+    answer(
+        "types".to_owned(),
+        said(wait(list_types(view, everything(), None))),
+    );
     // Listings: whole, in pages, under a prefix, after a cursor, and of
     // types that have no node or are not declared.
     for (node_type, prefix, cursor, limit) in [
@@ -351,6 +361,7 @@ fn structure_answers(composition: &Composition, minted: &[String]) -> Vec<(Strin
             format!("nodes of {node_type} with {prefix:?} after {cursor:?} limit {limit}"),
             said(wait(list_nodes(
                 view,
+                everything(),
                 node_type,
                 prefix,
                 cursor,
@@ -387,7 +398,7 @@ fn structure_answers(composition: &Composition, minted: &[String]) -> Vec<(Strin
                     "walk from {key} {direction:?} depth {depth} limit {limit} along {}",
                     edge_types.len()
                 ),
-                said(wait(walk(view, asked, None))),
+                said(wait(walk(view, everything(), asked, None))),
             );
         }
     }
@@ -485,7 +496,10 @@ fn settle_on_all(compositions: &[Composition], envelopes: &[Envelope]) -> Vec<St
             let batch = Batch {
                 envelopes: envelopes.to_vec(),
             };
-            format!("{:?}", wait(composition.driver.writer.settle(None, &batch)))
+            format!(
+                "{:?}",
+                wait(composition.driver.writer.settle(None, &batch, &owner()))
+            )
         })
         .collect()
 }
@@ -661,4 +675,11 @@ fn a_backend_that_breaks_the_port_answers_structure_differently() {
         });
         assert!(noticed, "{fault:?} went unnoticed");
     }
+}
+
+/// The tenant's owner: every verb on the whole tenant.
+fn owner() -> engram_data::authorize::Caller {
+    engram_data::authorize::Caller::owner(
+        engram_contract::TenantId::try_from("owner").expect("a tenant id"),
+    )
 }

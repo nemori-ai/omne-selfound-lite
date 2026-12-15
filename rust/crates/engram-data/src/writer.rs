@@ -24,12 +24,13 @@ use std::time::Duration;
 use engram_contract::{
     ErrorCode, OperationId, Position, SubmitResult, TenantId, Warning, WarningCode,
 };
-use engram_kernel::{ActiveModel, Batch};
+use engram_kernel::{ActiveModel, Batch, SYSTEM_DOMAIN};
 use tokio::sync::mpsc::error::TrySendError;
 use tokio::sync::{mpsc, oneshot, watch};
 use tokio::time::Instant;
 
-use crate::commit::{Answer, Deciding, IdSource, Landed, Settled};
+use crate::authorize::Caller;
+use crate::commit::{Answer, Asked, Deciding, IdSource, Landed, Settled};
 use crate::fold::catch_up;
 use crate::offset;
 use crate::overlay::Overlay;
@@ -111,14 +112,24 @@ impl std::fmt::Debug for Writer {
 }
 
 enum Message {
-    Batch(Job),
+    Batch(Box<Job>),
     /// Give the lease up and refuse every batch from here on.
     Stop(oneshot::Sender<()>),
+}
+
+/// The domain a batch is judged in: the one this writer serves, or the
+/// system domain, where grants and inheritance boundaries are kept.
+#[derive(Clone, Copy)]
+enum JudgedIn {
+    Served,
+    System,
 }
 
 struct Job {
     operation: Option<OperationId>,
     batch: Batch,
+    caller: Caller,
+    judged_in: JudgedIn,
     answer: oneshot::Sender<Answer>,
 }
 
@@ -197,15 +208,50 @@ impl Writer {
         self.holds_lease.load(Ordering::SeqCst)
     }
 
-    /// Commit one batch, or say why not. The answer comes once the batch's
-    /// group is durable; dropping this future does not take the batch back.
     /// Submit a batch that writes one item and wait for its answer in the
     /// shape the item tools give.
-    pub async fn submit(&self, operation: Option<OperationId>, batch: &Batch) -> SubmitResult {
-        self.settle(operation, batch).await.into()
+    pub async fn submit(
+        &self,
+        operation: Option<OperationId>,
+        batch: &Batch,
+        caller: &Caller,
+    ) -> SubmitResult {
+        self.settle(operation, batch, caller).await.into()
     }
 
-    pub async fn settle(&self, operation: Option<OperationId>, batch: &Batch) -> Answer {
+    /// Commit one batch for `caller`, or say why not. The answer comes once
+    /// the batch's group is durable; dropping this future does not take the
+    /// batch back. What the batch would change must be within the caller's
+    /// grants as they stand at the batch's place in the commit order.
+    pub async fn settle(
+        &self,
+        operation: Option<OperationId>,
+        batch: &Batch,
+        caller: &Caller,
+    ) -> Answer {
+        self.enqueue(operation, batch, caller, JudgedIn::Served)
+            .await
+    }
+
+    /// Commit one batch of the system domain for `caller`: grants and
+    /// inheritance boundaries, kept as its nodes.
+    pub async fn govern(
+        &self,
+        operation: Option<OperationId>,
+        batch: &Batch,
+        caller: &Caller,
+    ) -> Answer {
+        self.enqueue(operation, batch, caller, JudgedIn::System)
+            .await
+    }
+
+    async fn enqueue(
+        &self,
+        operation: Option<OperationId>,
+        batch: &Batch,
+        caller: &Caller,
+        judged_in: JudgedIn,
+    ) -> Answer {
         if batch.envelopes.is_empty() {
             return not_servable(
                 ErrorCode::InvalidRequest,
@@ -213,11 +259,13 @@ impl Writer {
             );
         }
         let (answer, answered) = oneshot::channel();
-        let job = Message::Batch(Job {
+        let job = Message::Batch(Box::new(Job {
             operation,
             batch: batch.clone(),
+            caller: caller.clone(),
+            judged_in,
             answer,
-        });
+        }));
         let gone = || not_servable(ErrorCode::Internal, "the tenant's writer is not running");
         match self.queue.try_send(job) {
             Ok(()) => {}
@@ -368,7 +416,7 @@ impl Task {
         let mut next = Some(first);
         while let Some(message) = next {
             match message {
-                Message::Batch(job) => jobs.push(job),
+                Message::Batch(job) => jobs.push(*job),
                 Message::Stop(done) => return (jobs, Some(done)),
             }
             next = (jobs.len() < self.limits.group.max(1))
@@ -481,18 +529,29 @@ impl Task {
     /// earlier ones of the group did: their writes are laid over the view
     /// and their records are at hand.
     async fn settle(&self, jobs: &[Job], view: &dyn StateView) -> Group {
-        let deciding = Deciding {
+        let system = ActiveModel {
+            domain: SYSTEM_DOMAIN.to_owned(),
+            ..self.model.clone()
+        };
+        let deciding = |model| Deciding {
             tenant: &self.tenant,
             log: self.stores.log.as_ref(),
             content: self.stores.content.as_deref(),
-            model: &self.model,
+            model,
         };
         let mut state = Overlay::new(view);
         let mut group = Group::default();
         for job in jobs {
-            let settled = deciding
-                .settle(job.operation.clone(), &job.batch, &state, &group.records)
-                .await;
+            let model = match job.judged_in {
+                JudgedIn::Served => &self.model,
+                JudgedIn::System => &system,
+            };
+            let asked = Asked {
+                operation: job.operation.clone(),
+                batch: &job.batch,
+                caller: &job.caller,
+            };
+            let settled = deciding(model).settle(&asked, &state, &group.records).await;
             group.outcomes.push(match settled {
                 Settled::Answered(answer) => Outcome::Answered(answer),
                 Settled::Decided(answer) => Outcome::Decided(answer),

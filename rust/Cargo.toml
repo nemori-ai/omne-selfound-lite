@@ -3,6 +3,7 @@ resolver = "3"
 members = [
     "crates/engram-contract",
     "crates/engram-kernel",
+    "crates/engram-access",
     "crates/engram-data",
     "crates/engram-index-tantivy",
     "crates/engram-store-fs",
@@ -29,6 +30,7 @@ schemars = "0.8.22"
 typify = "0.10.2"
 engram-contract = { path = "crates/engram-contract" }
 engram-kernel = { path = "crates/engram-kernel" }
+engram-access = { path = "crates/engram-access" }
 engram-data = { path = "crates/engram-data" }
 engram-index-tantivy = { path = "crates/engram-index-tantivy" }
 engram-store-fs = { path = "crates/engram-store-fs" }

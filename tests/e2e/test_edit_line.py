@@ -66,7 +66,7 @@ def test_a_small_change_to_a_large_text_grows_the_log_by_a_small_record(tmp_path
         assert growth <= 1024, f"a 40-byte change grew the log by {growth} bytes"
 
         header, text = split_log_line(log.read_text().splitlines()[-1])
-        assert header["format"] == 3
+        assert header["format"] == 4
         assert '"kind":"text_patch"' in text
         assert version_of(client, item["item_id"], 2) == body + addition
         assert version_of(client, item["item_id"], 1) == body
@@ -800,7 +800,7 @@ def test_the_change_feed_tells_every_kind_of_change_in_order_at_any_page_size(tm
             (11, "media", "deleted"),
         ]
         by_position = {c["position"]: c for c in changes}
-        assert all(c["by"] == {"subject": "agent-a"} for c in changes)
+        assert all(c["by"] == {"subject": "agent-a", "kind": "human"} for c in changes)
         assert all("body" not in c for c in changes)
         # A text: its item, its version, the path it had then, where it changed.
         assert [(c["version"], c["path"]) for c in changes[:4]] == [

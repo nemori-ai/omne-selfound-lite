@@ -185,9 +185,10 @@ def item_criteria(daemon: Daemon, root: pathlib.Path) -> None:
         history = client.call("item_history", {"item_id": receipt["item_id"]})
         changes = [entry["change"] for entry in history["entries"]]
         keys = {"version", "position", "change", "path", "initiated_by", "intent", "occurred_at"}
+        kinds = {"actor_kind", "on_behalf_of"}
         ok = (
             changes == ["deleted", "moved", "written", "created"]
-            and all(set(entry) == keys for entry in history["entries"])
+            and all(keys <= set(entry) <= keys | kinds for entry in history["entries"])
             and (history["latest_version"], history["deleted"]) == (4, True)
         )
         return ok, f"changes {changes}"
