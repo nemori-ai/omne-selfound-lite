@@ -562,7 +562,7 @@ def fold_criterion(root: pathlib.Path) -> None:
             and found["total"] >= 1
             and found["coverage"]["readiness"] == "ready"
             and old_rule
-            and "passages-v2" in json.loads(meta.read_text())["payload"]
+            and "passages-v3" in json.loads(meta.read_text())["payload"]
             and (third / "tenant-a" / "log.jsonl").read_bytes() == third_log
         )
         ok = lost and older and same_log and upgraded

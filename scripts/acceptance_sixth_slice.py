@@ -191,6 +191,8 @@ ACCESS_PATH_LIST = re.compile(r"^ACCESS_PATHS = \[\n((?:    \"[a-z_]+\",\n)+)\]\
 # acted for, so a history entry may carry `actor_kind` and `on_behalf_of`;
 # `describe` tells the caller more than its tenant, subject and verbs; and
 # the tools that run adds come after `describe`, which stays the 22nd.
+# The tenth run gives the keyword index a domain and so a new rule: the
+# directory the third run wrote is rebuilt under `passages-v3`.
 HISTORY_KEYS = (
     '        keys = {"version", "position", "change", "path", "initiated_by", "intent", '
     '"occurred_at"}\n'
@@ -202,6 +204,12 @@ CHANGED_LINES: dict[str, list[tuple[str, str]]] = {
             '            and all(set(entry) == keys for entry in history["entries"])\n',
             "            and all(keys <= set(entry) <= keys | kinds "
             'for entry in history["entries"])\n',
+        ),
+    ],
+    "acceptance_fourth_slice.py": [
+        (
+            '            and "passages-v2" in json.loads(meta.read_text())["payload"]\n',
+            '            and "passages-v3" in json.loads(meta.read_text())["payload"]\n',
         ),
     ],
     "acceptance_fifth_slice.py": [
