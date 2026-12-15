@@ -15,7 +15,7 @@ use engram_contract::{
     SubmitResult, TenantId, Version, Violation as WireViolation, ViolationAggregationKey,
     ViolationRule, ViolationSeverity,
 };
-use engram_kernel::constraint::{Layer, Severity};
+use engram_kernel::constraint::Severity;
 use engram_kernel::{
     ActiveModel, AtomicOp, Batch, ContentNeed, ItemValue, ItemView, Need, NodeValue, SYSTEM_DOMAIN,
     Schema, Step, Supplied, TypeStanding, Verdict, content_needs, start, start_governed,
@@ -703,11 +703,7 @@ pub(crate) fn on_the_wire(violation: engram_kernel::Violation, batch: &Batch) ->
         aggregation_key: None,
     };
     if let Some(rule) = violation.rule {
-        wire.layer = std::num::NonZeroU64::new(match rule.layer {
-            Layer::Fields => 1,
-            Layer::Guards => 2,
-            Layer::Shapes => 3,
-        });
+        wire.layer = std::num::NonZeroU64::new(rule.layer.number());
         wire.rule = ViolationRule::try_from(rule.name).ok();
         wire.severity = Some(match rule.severity {
             Severity::Error => ViolationSeverity::Error,

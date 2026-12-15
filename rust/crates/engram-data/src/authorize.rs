@@ -397,6 +397,11 @@ pub async fn in_force_parts(
 /// domain: every party it acts as has a grant of `write` that reaches some
 /// media path.
 ///
+/// This only gates an upload. It does not look at boundaries, and it takes
+/// any prefix grant as reaching media. The write that places the uploaded
+/// bytes is judged in the writer, so passing here and failing there costs
+/// only the bytes uploaded.
+///
 /// # Errors
 /// The view's grants cannot be read.
 pub async fn may_write_media(view: &dyn StateView, caller: &Caller) -> Result<bool, StateError> {
