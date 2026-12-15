@@ -392,6 +392,57 @@ fn a_domain_name_has_its_shape_or_is_refused() {
     }
 }
 
+/// A walk starts only from an item that stands in the domain it reads: a
+/// text of another domain, or a deleted one, is not there. Taking a deleted
+/// text, or one elsewhere, for a start turns this red.
+#[test]
+fn a_walk_starts_only_from_an_item_that_stands_in_its_domain() {
+    use engram_contract::{GraphWalkResult, ItemRef, NodeRef};
+    use engram_data::walk::{Walk, walk};
+    let rig = Rig::new();
+    applied(&create(&rig, "research"));
+    let here = settled(&write_in(&rig, "default", "notes/a.md", "here"));
+    let gone = settled(&write_in(&rig, "default", "notes/gone.md", "gone"));
+    let there = settled(&write_in(&rig, "research", "notes/b.md", "there"));
+    applied(&wait(rig.writer.settle_in(
+        "default",
+        None,
+        &one(rig.delete_envelope("notes/gone.md", None)),
+        &owner(),
+    )));
+    let view = rig.view();
+    let scope = ReadScope::initial(&owner(), "default");
+    let walked = |item: &ItemId| {
+        let from = NodeRef::ItemRef(ItemRef { id: item.clone() });
+        wait(walk(
+            view.as_ref(),
+            &scope,
+            Walk {
+                from: &from,
+                edge_types: &[],
+                direction: None,
+                depth: None,
+                limit: None,
+            },
+            None,
+        ))
+        .unwrap()
+    };
+    assert!(
+        matches!(walked(&here), GraphWalkResult::Served { .. }),
+        "a text that stands here"
+    );
+    for (item, what) in [
+        (&gone, "a deleted text"),
+        (&there, "a text of another domain"),
+    ] {
+        assert!(
+            matches!(walked(item), GraphWalkResult::NotFound { .. }),
+            "{what}"
+        );
+    }
+}
+
 fn settled(answer: &Answer) -> ItemId {
     match answer {
         Answer::Applied { receipt, .. } => match &receipt.settled[0] {
