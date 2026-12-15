@@ -736,3 +736,75 @@ fn a_dry_run_counts_each_value_that_does_not_conform_once() {
     assert_eq!(report.found.violations.len(), 3, "{report:?}");
     assert_eq!(report.found.nonconforming(), 2, "{report:?}");
 }
+
+/// A dry run counts each value it judges once. A field made required on an
+/// edge type judges each edge of it for its fields, and, where a shape is
+/// drawn on the type, for the shape too: two edges are two checked either
+/// way, not four.
+#[test]
+fn a_dry_run_counts_each_edge_it_judges_once() {
+    for shaped in [false, true] {
+        let fixture = Fixture::new();
+        let constraints = if shaped {
+            vec![json!({"kind": "shape", "name": "few", "edge_type": "cites", "out": {"max": 5}})]
+        } else {
+            Vec::new()
+        };
+        let draft = |required: bool| Draft {
+            types: vec![
+                json!({"kind": "node", "name": "task", "fields": [{"name": "title", "value": "text"}]}),
+                json!({"kind": "edge", "name": "cites", "from": ["task"], "to": ["task"],
+                    "fields": [{"name": "why", "value": "text", "required": required}]}),
+            ],
+            constraints: constraints.clone(),
+            policy: Map::new(),
+        };
+        assert!(matches!(
+            fixture.activate(&proposed(fixture.propose(None, draft(false)))),
+            Ok(Changed::Activated { .. })
+        ));
+        for key in ["a", "b", "c"] {
+            assert!(matches!(
+                fixture.task_node(key, &[]),
+                Answer::Applied { .. }
+            ));
+        }
+        let end = |key: &str| engram_kernel::Ref::Key {
+            node_type: "task".to_owned(),
+            key: key.to_owned(),
+        };
+        for (from, to) in [("a", "b"), ("b", "c")] {
+            let envelope = Envelope {
+                kind: "edge_put".to_owned(),
+                target: Target::Ends {
+                    edge_type: "cites".to_owned(),
+                    from: end(from),
+                    to: end(to),
+                    item_id: ItemId::try_from(fixture.rig.writer.mint_item_id()).unwrap(),
+                },
+                payload: json!({"form": "edge", "fields": []}),
+                based_on: None,
+                attribution: attribution("owner", "tool:graph_write"),
+            };
+            assert!(matches!(
+                wait(fixture.rig.writer.settle_in(
+                    DOMAIN,
+                    None,
+                    &Batch {
+                        envelopes: vec![envelope],
+                    },
+                    &fixture.owner,
+                )),
+                Answer::Applied { .. }
+            ));
+        }
+        let tight = proposed(fixture.propose(None, draft(true)));
+        let report = fixture.dry_run(&tight).unwrap();
+        assert_eq!(report.judged, ["cites"], "shaped {shaped}: {report:?}");
+        assert_eq!(
+            (report.found.checked, report.found.nonconforming()),
+            (2, 2),
+            "shaped {shaped}: {report:?}"
+        );
+    }
+}

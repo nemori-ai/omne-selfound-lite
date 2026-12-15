@@ -839,13 +839,14 @@ impl Governing<'_> {
         } else {
             domain_types(&schema)
                 .into_iter()
+                // A type a new constraint names has that guard or shape in
+                // the draft's covenant, so renewed is enough.
                 .filter(|decl| {
                     standing
                         .types
                         .iter()
                         .any(|known| known.number == decl.number && known != decl)
-                        || ((covenant.guards(&decl.name) || covenant.shaped(&decl.name))
-                            && renewed.contains(&decl.name))
+                        || renewed.contains(&decl.name)
                 })
                 .map(|decl| decl.name)
                 .collect()
@@ -1471,6 +1472,11 @@ pub async fn judged(
             .any(|known| known.number == decl.number && known != decl)
     };
     let again = |decl: &engram_kernel::TypeDecl| retyped(decl) || renewed.contains(&decl.name);
+    // Whether a type's values are judged one by one, for their fields or
+    // their guards; each is then counted there, and not again for a shape.
+    let one_by_one = |decl: &engram_kernel::TypeDecl| {
+        retyped(decl) || (covenant.guards(&decl.name) && again(decl))
+    };
     for decl in schema
         .types
         .iter()
@@ -1526,6 +1532,7 @@ pub async fn judged(
         .iter()
         .filter(|decl| covenant.shaped(&decl.name) && again(decl))
     {
+        let counted = one_by_one(decl);
         let mut edges = Vec::new();
         for (_, value) in state::scan_all(view, keys::edges_of_type(domain, decl.number)).await? {
             let item_id = structure::stored_id("current value", value)?;
@@ -1537,7 +1544,7 @@ pub async fn judged(
                 ..
             }) = entry
             {
-                if !found.admit(limit) {
+                if !counted && !found.admit(limit) {
                     return Ok(found);
                 }
                 edges.push((from, to));
