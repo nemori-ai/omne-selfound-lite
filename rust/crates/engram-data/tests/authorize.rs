@@ -349,6 +349,25 @@ fn a_grant_on_a_kind_reaches_items_of_that_kind_by_identifier() {
         other => panic!("a media grant does not reach a text: {other:?}"),
     }
     assert!(no_grant(&write(&rig, &media, "notes/c.md")).contains("notes/c.md"));
+    // A text found already as asked is still a text: a move onto its own
+    // path changes nothing, and the media grant does not make it the
+    // caller's.
+    let stay = rig.envelope(
+        engram_conformance::writes::MutationKind::ItemMove,
+        "notes/a.md",
+        engram_conformance::writes::Payload::Move {
+            to: path("notes/a.md"),
+        },
+        None,
+        "tool:item_move",
+    );
+    assert!(
+        no_grant(&wait(rig.writer.settle(None, &one(stay.clone()), &media))).contains("notes/a.md")
+    );
+    match wait(rig.writer.settle(None, &one(stay), &texts)) {
+        Answer::Unchanged { .. } => {}
+        other => panic!("a move onto its own path is unchanged, got {other:?}"),
+    }
 }
 
 #[test]
