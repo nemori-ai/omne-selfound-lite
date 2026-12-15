@@ -189,9 +189,10 @@ pub struct Check {
 pub struct Problem {
     /// The constraint's name, or its place in the list when it has none.
     pub constraint: String,
-    /// `constraint.shape`, `constraint.duplicate`, `constraint.type`,
-    /// `guard.compile`, `guard.variable`, `guard.function`, `shape.empty`,
-    /// `shape.bounds`, `shape.severity` or `shape.center`.
+    /// `constraint.shape`, `constraint.duplicate`, `constraint.reserved`,
+    /// `constraint.type`, `guard.compile`, `guard.variable`,
+    /// `guard.function`, `shape.empty`, `shape.bounds`, `shape.severity` or
+    /// `shape.center`.
     pub rule: &'static str,
     pub message: String,
 }
@@ -310,6 +311,18 @@ impl Registry {
             return Err((
                 "constraint.duplicate",
                 format!("another constraint is named `{name}`"),
+            ));
+        }
+        if ["guard.", "topology."]
+            .iter()
+            .any(|reserved| name.starts_with(reserved))
+        {
+            return Err((
+                "constraint.reserved",
+                format!(
+                    "`{name}` is under `guard.` or `topology.`, which name the fixed rules; \
+                     a constraint is named otherwise"
+                ),
             ));
         }
         self.taken.push(name.clone());

@@ -458,7 +458,9 @@ pub struct DryRun {
     pub found: Found,
     /// The types whose standing values the new definition judges.
     pub judged: Vec<String>,
-    /// The projections that would have to be rebuilt.
+    /// The projections that would have to be rebuilt. None does in this
+    /// deployment: the keyword index holds texts, which a definition does
+    /// not change.
     pub rebuild: Vec<String>,
 }
 
@@ -1332,6 +1334,25 @@ pub struct Found {
 }
 
 impl Found {
+    /// How many values the violations are of: those of one value count
+    /// once; one that names no value, a shape's over the edges together,
+    /// counts on its own.
+    pub fn nonconforming(&self) -> u64 {
+        let mut named = BTreeSet::new();
+        let mut unnamed = 0_u64;
+        for violation in &self.violations {
+            match violation.details.iter().find(|(key, _)| key == "item_id") {
+                Some((_, item_id)) => {
+                    named.insert(item_id.as_str());
+                }
+                None => unnamed += 1,
+            }
+        }
+        u64::try_from(named.len())
+            .unwrap_or(u64::MAX)
+            .saturating_add(unnamed)
+    }
+
     /// Whether one more value may be judged; past the limit the scan is
     /// partial.
     fn admit(&mut self, limit: Option<u64>) -> bool {

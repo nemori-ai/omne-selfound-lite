@@ -500,3 +500,44 @@ fn an_end_a_guard_cannot_read_refuses_the_edge() {
         other @ Verdict::Accept { .. } => panic!("an end that does not read: {other:?}"),
     }
 }
+
+/// A namespaced function the environment does not have is refused at
+/// registration, not let through as an operator to fail at every write:
+/// the language reads `math.greatest(..)` as a call on a name `math`, and
+/// a guard reads no such name.
+#[test]
+fn a_namespaced_function_the_environment_lacks_is_refused_at_registration() {
+    for program in [
+        "math.greatest(self.n, 1) > 0",
+        "strings.quote(self.title) != ''",
+    ] {
+        let problems = constraint::compile(&[guard("ns", "task", program)], &schema().types)
+            .err()
+            .unwrap_or_else(|| panic!("{program} registered"));
+        assert!(
+            problems
+                .iter()
+                .any(|problem| ["guard.function", "guard.variable"].contains(&problem.rule)),
+            "{program}: {problems:?}"
+        );
+    }
+}
+
+/// A constraint may not take a name the fixed rules use: its violations
+/// would share their buckets. Names under `guard.` and `topology.` are
+/// refused by name; others are as ever.
+#[test]
+fn a_constraint_named_like_a_fixed_rule_is_refused() {
+    for name in ["guard.error", "topology.acyclic"] {
+        let problems = constraint::compile(&[guard(name, "task", "true")], &schema().types)
+            .err()
+            .unwrap_or_else(|| panic!("{name} registered"));
+        assert!(
+            problems
+                .iter()
+                .any(|problem| problem.rule == "constraint.reserved"),
+            "{name}: {problems:?}"
+        );
+    }
+    compiled(&[guard("guarded", "task", "has(self.title)")]);
+}

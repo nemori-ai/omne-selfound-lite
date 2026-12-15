@@ -340,7 +340,7 @@ async fn dry_run_result(
         .position()
         .await
         .map_err(|refused| BoundaryError::Named(refused.code, refused.message))?;
-    let nonconforming = u64::try_from(ran.found.violations.len()).unwrap_or(u64::MAX);
+    let nonconforming = ran.found.nonconforming();
     let wire: Vec<_> = ran
         .found
         .violations

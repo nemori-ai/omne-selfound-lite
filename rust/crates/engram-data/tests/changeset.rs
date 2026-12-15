@@ -712,3 +712,27 @@ fn a_dry_run_judges_only_what_the_draft_changes() {
     let report = fixture.dry_run(&same).unwrap();
     assert!(report.judged.is_empty(), "{report:?}");
 }
+
+/// A dry run counts the values that do not conform, not their violations:
+/// a task that lacks two fields made required is one task.
+#[test]
+fn a_dry_run_counts_each_value_that_does_not_conform_once() {
+    let fixture = Fixture::new();
+    assert!(matches!(
+        fixture.activate(&proposed(fixture.propose(None, task(&["title", "owner"])))),
+        Ok(Changed::Activated { .. })
+    ));
+    assert!(matches!(
+        fixture.task_node("bare", &[]),
+        Answer::Applied { .. }
+    ));
+    assert!(matches!(
+        fixture.task_node("titled", &[("title", "t")]),
+        Answer::Applied { .. }
+    ));
+    let tight =
+        proposed(fixture.propose(None, task_with(&["title", "owner"], &["title", "owner"])));
+    let report = fixture.dry_run(&tight).unwrap();
+    assert_eq!(report.found.violations.len(), 3, "{report:?}");
+    assert_eq!(report.found.nonconforming(), 2, "{report:?}");
+}

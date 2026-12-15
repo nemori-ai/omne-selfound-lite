@@ -589,9 +589,14 @@ impl Session {
         let key = (self.index, type_number, start.clone(), target.clone());
         let mut searches = self.searches.borrow_mut();
         let search = searches
-            .entry(key)
+            .entry(key.clone())
             .or_insert_with(|| Search::from(start.clone()));
-        search.run(target, |item| self.adjacent(item, Way::Out, type_number))
+        let reached = search.run(target, |item| self.adjacent(item, Way::Out, type_number));
+        // A search that came out is not asked again: what it visited goes.
+        if reached.is_ok() {
+            searches.remove(&key);
+        }
+        reached
     }
 
     /// Show this batch's added or removed edge at both of its ends.
