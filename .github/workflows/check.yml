@@ -85,8 +85,21 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
+      # The debug builds of every test target, and the daemon the end-to-end
+      # suites start, outgrow what the runner leaves free; the toolchains
+      # removed here are ones this repository never uses.
+      - name: Room for the builds
+        run: |
+          df -h /
+          sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc /usr/local/.ghcup /opt/hostedtoolcache/CodeQL
+          df -h /
       - uses: astral-sh/setup-uv@v5
       - name: Python environment
         run: uv sync --locked
       - name: T4 through T7
         run: python3 scripts/check.py --tier t4 --tier t5 --tier t6 --tier t7 --strict --no-fail-fast
+      - name: Room left
+        if: always()
+        run: |
+          df -h /
+          du -sh rust/target 2>/dev/null || true
