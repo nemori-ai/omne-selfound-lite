@@ -2227,14 +2227,15 @@
       "name": "model_read"
     },
     {
-      "description": "Change a domain's definition through a changeset: propose a draft of types, constraints and policy, then activate it, or abandon it. Activation applies the whole draft at once, and only while the definition it was based on still stands; otherwise stale. With apply if_relaxing a draft that only relaxes is activated at once. Needs define in that domain.",
+      "description": "Change a domain's definition through a changeset: propose a draft of types, constraints and policy, then activate it, or abandon it. A proposal says whether the draft relaxes or tightens; dry_run reports, without writing, what of what stands the draft would refuse. Activation applies the whole draft at once, only while the definition it was based on still stands (otherwise stale), and a tightening only once what stands conforms. With apply if_relaxing a draft that only relaxes is activated at once. Needs define in that domain.",
       "input_schema": {
         "additionalProperties": false,
-        "description": "Change a domain's definition through a changeset. propose opens one with a draft, or replaces the draft of an open one named by changeset; activate makes an open changeset's draft the definition when the definition it was based on still stands, else stale; abandon closes it. apply if_relaxing activates a new draft at once when it only relaxes; a draft that does not stays open. A changeset not touched before its lifetime ends is abandoned at the next touch. query, ownership and lifecycle are not declarable here.",
+        "description": "Change a domain's definition through a changeset. propose opens one with a draft, or replaces the draft of an open one named by changeset; dry_run reports, writing nothing, what activating an open changeset would do: how the draft changes the definition and what of what stands the new definition refuses; activate makes an open changeset's draft the definition when the definition it was based on still stands, else stale, and a draft that tightens only once what stands conforms to it; abandon closes it. apply if_relaxing activates a new draft at once when it only relaxes; a draft that does not stays open. A changeset not touched before its lifetime ends is abandoned at the next touch. query, ownership and lifecycle are not declarable here.",
         "properties": {
           "action": {
             "enum": [
               "propose",
+              "dry_run",
               "activate",
               "abandon"
             ],

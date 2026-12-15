@@ -107,7 +107,7 @@ fn declared<'a>(schema: &'a Schema, name: &str, kind: TypeKind) -> Result<&'a Ty
 
 /// Whether a text is an RFC 3339 timestamp: a date, `T`, a time with
 /// optional fractions of a second, and `Z` or an offset.
-fn is_timestamp(text: &str) -> bool {
+pub(crate) fn is_timestamp(text: &str) -> bool {
     fn number(bytes: &[u8]) -> Option<u32> {
         bytes.iter().try_fold(0u32, |value, byte| {
             byte.is_ascii_digit()

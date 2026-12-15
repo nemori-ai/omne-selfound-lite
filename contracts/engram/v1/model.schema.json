@@ -98,11 +98,11 @@
       "additionalProperties": false
     },
     "ModelChangeRequest": {
-      "description": "Change a domain's definition through a changeset. propose opens one with a draft, or replaces the draft of an open one named by changeset; activate makes an open changeset's draft the definition when the definition it was based on still stands, else stale; abandon closes it. apply if_relaxing activates a new draft at once when it only relaxes; a draft that does not stays open. A changeset not touched before its lifetime ends is abandoned at the next touch. query, ownership and lifecycle are not declarable here.",
+      "description": "Change a domain's definition through a changeset. propose opens one with a draft, or replaces the draft of an open one named by changeset; dry_run reports, writing nothing, what activating an open changeset would do: how the draft changes the definition and what of what stands the new definition refuses; activate makes an open changeset's draft the definition when the definition it was based on still stands, else stale, and a draft that tightens only once what stands conforms to it; abandon closes it. apply if_relaxing activates a new draft at once when it only relaxes; a draft that does not stays open. A changeset not touched before its lifetime ends is abandoned at the next touch. query, ownership and lifecycle are not declarable here.",
       "type": "object",
       "properties": {
         "domain": { "$ref": "common.schema.json#/$defs/Domain" },
-        "action": { "type": "string", "enum": ["propose", "activate", "abandon"] },
+        "action": { "type": "string", "enum": ["propose", "dry_run", "activate", "abandon"] },
         "changeset": { "type": "string", "minLength": 1 },
         "types": { "type": "array", "items": { "$ref": "#/$defs/TypeDraft" }, "maxItems": 256 },
         "constraints": { "type": "array", "items": { "$ref": "#/$defs/Constraint" }, "maxItems": 256 },
@@ -115,15 +115,52 @@
       },
       "additionalProperties": false
     },
+    "Classification": {
+      "description": "How a change of a definition relates the states it admits: relaxing when everything the old definition admits the new one admits too, tightening the other way round, equivalent both ways, incomparable neither. causes names each element the change touched. Whether one guard entails another is not decided: a guard whose program changed is incomparable. What only warns does not count.",
+      "type": "object",
+      "properties": {
+        "class": { "type": "string", "enum": ["equivalent", "relaxing", "tightening", "incomparable"] },
+        "causes": {
+          "type": "array",
+          "items": {
+            "type": "object",
+            "properties": {
+              "element": { "type": "string" },
+              "class": { "type": "string", "enum": ["equivalent", "relaxing", "tightening", "incomparable"] },
+              "change": { "type": "string" }
+            },
+            "required": ["element", "class", "change"],
+            "additionalProperties": false
+          }
+        }
+      },
+      "required": ["class", "causes"],
+      "additionalProperties": false
+    },
+    "DryRunReport": {
+      "description": "What the new definition finds in what stands: how many values it judged, of which types, how many it refuses with buckets of the violations and the first 50 of them, the projections that would have to be rebuilt, and partial when it stopped at 10,000 values before judging them all. Nothing is judged for a change that only relaxes.",
+      "type": "object",
+      "properties": {
+        "checked": { "type": "integer", "minimum": 0 },
+        "judged": { "type": "array", "items": { "type": "string" } },
+        "nonconforming": { "type": "integer", "minimum": 0 },
+        "violations": { "type": "array", "items": { "$ref": "common.schema.json#/$defs/Violation" } },
+        "buckets": { "type": "array", "items": { "$ref": "common.schema.json#/$defs/ViolationBucket" } },
+        "rebuild": { "type": "array", "items": { "type": "string" } },
+        "partial": { "type": "boolean" }
+      },
+      "required": ["checked", "judged", "nonconforming", "violations", "buckets", "rebuild", "partial"],
+      "additionalProperties": false
+    },
     "ChangesetStatus": {
       "type": "string",
       "enum": ["open", "committed", "abandoned"]
     },
     "ModelChangeResult": {
-      "description": "Where the changeset stands after the call. proposed: it is open with this draft. activated: its draft is the definition from position on, at schema_version and covenant_version; activating it again returns the same. abandoned: it is closed. rejected: the draft was not activated, violations say why, and the changeset stays open. stale and changeset_closed are errors.",
+      "description": "Where the changeset stands after the call. proposed: it is open with this draft, and classification says how activating it would change the definition. dry_run: what activating it would do, and report what of what stands the new definition refuses. activated: its draft is the definition from position on, at schema_version and covenant_version; activating it again returns the same. abandoned: it is closed. rejected: the draft was not activated, violations say why, and the changeset stays open. stale and changeset_closed are errors.",
       "type": "object",
       "properties": {
-        "outcome": { "type": "string", "enum": ["proposed", "activated", "abandoned", "rejected"] },
+        "outcome": { "type": "string", "enum": ["proposed", "dry_run", "activated", "abandoned", "rejected"] },
         "changeset": { "type": "string" },
         "status": { "$ref": "#/$defs/ChangesetStatus" },
         "position": { "$ref": "common.schema.json#/$defs/Position" },
@@ -132,7 +169,9 @@
         "violations": { "type": "array", "items": { "$ref": "common.schema.json#/$defs/Violation" } },
         "buckets": { "type": "array", "items": { "$ref": "common.schema.json#/$defs/ViolationBucket" } },
         "violations_total": { "type": "integer", "minimum": 0 },
-        "checks": { "type": "array", "items": { "$ref": "#/$defs/GuardCheck" } }
+        "checks": { "type": "array", "items": { "$ref": "#/$defs/GuardCheck" } },
+        "classification": { "$ref": "#/$defs/Classification" },
+        "report": { "$ref": "#/$defs/DryRunReport" }
       },
       "required": ["outcome", "changeset", "status", "position"],
       "additionalProperties": false

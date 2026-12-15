@@ -186,7 +186,7 @@
     },
     {
       "name": "model_change",
-      "description": "Change a domain's definition through a changeset: propose a draft of types, constraints and policy, then activate it, or abandon it. Activation applies the whole draft at once, and only while the definition it was based on still stands; otherwise stale. With apply if_relaxing a draft that only relaxes is activated at once. Needs define in that domain.",
+      "description": "Change a domain's definition through a changeset: propose a draft of types, constraints and policy, then activate it, or abandon it. A proposal says whether the draft relaxes or tightens; dry_run reports, without writing, what of what stands the draft would refuse. Activation applies the whole draft at once, only while the definition it was based on still stands (otherwise stale), and a tightening only once what stands conforms. With apply if_relaxing a draft that only relaxes is activated at once. Needs define in that domain.",
       "input_schema": {
         "$ref": "model.schema.json#/$defs/ModelChangeRequest"
       }

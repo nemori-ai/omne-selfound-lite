@@ -54,9 +54,12 @@ def put(client, key: str, fields: list[dict]) -> dict:
 
 
 def change(client, *constraints: dict) -> dict:
-    return client.call(
-        "model_change", {"types": [TASK], "constraints": list(constraints), "apply": "if_relaxing"}
-    )
+    """Propose a draft and activate it: a guard or a shape tightens, so it
+    is not applied at once."""
+    proposed = client.call("model_change", {"types": [TASK], "constraints": list(constraints)})
+    if proposed["outcome"] != "proposed":
+        return proposed
+    return client.call("model_change", {"action": "activate", "changeset": proposed["changeset"]})
 
 
 def test_a_guard_judges_every_write_once_activated(home):

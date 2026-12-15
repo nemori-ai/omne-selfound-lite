@@ -4,18 +4,21 @@
 
 use engram_boundary::{BoundaryError, Principal};
 use engram_contract::{
-    ChangesetDraft, ChangesetStatus, Constraint, ErrorCode, GuardCheck, GuardCheckLiveness,
-    ModelChangeRequest, ModelChangeRequestAction, ModelChangeResult, ModelChangeResultOutcome,
-    ModelReadRequest, ModelReadResult, ModelReadResultOutcome, TypeListResult,
+    ChangesetDraft, ChangesetStatus, Classification, ClassificationCausesItem,
+    ClassificationCausesItemClass, ClassificationClass, Constraint, DryRunReport, ErrorCode,
+    GuardCheck, GuardCheckLiveness, ModelChangeRequest, ModelChangeRequestAction,
+    ModelChangeResult, ModelChangeResultOutcome, ModelReadRequest, ModelReadResult,
+    ModelReadResultOutcome, TypeListResult,
 };
 use engram_data::Source;
 use engram_data::bucket::Rejection;
 use engram_data::graph::list_types;
 use engram_data::model::{
-    self, Apply, Changed, Changeset, Draft, Governing, LIFETIME_SECONDS, Status,
+    self, Apply, Changed, Changeset, Draft, DryRun, Governing, LIFETIME_SECONDS, Status,
 };
 use engram_data::read::ReadError;
 use engram_kernel::constraint::Liveness;
+use engram_kernel::evolution;
 use serde_json::Value;
 
 use crate::access::caller;
@@ -179,8 +182,7 @@ pub(crate) async fn change(
     };
     let id = request.changeset.as_ref().map(|id| id.as_str());
     let action = request.action.unwrap_or(ModelChangeRequestAction::Propose);
-    let mut checked = None;
-    let changed = if action == ModelChangeRequestAction::Propose {
+    if action == ModelChangeRequestAction::Propose {
         let draft = Draft {
             types: request.types.iter().map(to_value).collect(),
             constraints: request.constraints.iter().map(to_value).collect(),
@@ -194,46 +196,57 @@ pub(crate) async fn change(
         } else {
             Apply::OnActivation
         };
-        checked = Some(draft.clone());
-        governing.propose(id, draft, lifetime, apply).await
-    } else {
-        if !(request.types.is_empty()
-            && request.constraints.is_empty()
-            && request.policy.is_empty()
-            && request.apply.is_none()
-            && request.lifetime_seconds.is_none())
-        {
-            return Err(invalid(
-                "activate and abandon take only a changeset; a draft is given with propose",
-            ));
-        }
-        let id = id.ok_or_else(|| invalid("activate and abandon name the changeset"))?;
-        if action == ModelChangeRequestAction::Activate {
-            governing.activate(id).await
-        } else {
-            governing.abandon(id).await
-        }
-    };
-    let changed = changed.map_err(|refused| BoundaryError::Named(refused.code, refused.message))?;
-    let mut result = result_of(changed);
-    // What registration tells of the draft's guards, once the draft is in.
-    if let Some(draft) = checked {
-        result.checks = governing
-            .checks(&draft)
+        let changed = governing
+            .propose(id, draft.clone(), lifetime, apply)
             .await
-            .map_err(|refused| BoundaryError::Named(refused.code, refused.message))?
-            .into_iter()
-            .map(|check| GuardCheck {
-                guard: check.guard,
-                liveness: match check.liveness {
-                    Liveness::AlwaysAccepts => GuardCheckLiveness::AlwaysAccepts,
-                    Liveness::AlwaysRejects => GuardCheckLiveness::AlwaysRejects,
-                    Liveness::Undecided => GuardCheckLiveness::Undecided,
-                },
-            })
-            .collect();
+            .map_err(|refused| BoundaryError::Named(refused.code, refused.message))?;
+        let mut result = result_of(changed);
+        result.checks = guard_checks(&governing, &draft).await?;
+        return Ok(to_value(&result));
     }
-    Ok(to_value(&result))
+    if !(request.types.is_empty()
+        && request.constraints.is_empty()
+        && request.policy.is_empty()
+        && request.apply.is_none()
+        && request.lifetime_seconds.is_none())
+    {
+        return Err(invalid(
+            "dry_run, activate and abandon take only a changeset; a draft is given with propose",
+        ));
+    }
+    let id = id.ok_or_else(|| invalid("dry_run, activate and abandon name the changeset"))?;
+    let named = |refused: model::Refused| BoundaryError::Named(refused.code, refused.message);
+    let changed = match action {
+        ModelChangeRequestAction::DryRun => {
+            let ran = governing.dry_run(id).await.map_err(named)?;
+            return Ok(to_value(&dry_run_result(ran, &governing).await?));
+        }
+        ModelChangeRequestAction::Activate => governing.activate(id).await,
+        ModelChangeRequestAction::Abandon => governing.abandon(id).await,
+        ModelChangeRequestAction::Propose => unreachable!("a proposal was answered above"),
+    };
+    Ok(to_value(&result_of(changed.map_err(named)?)))
+}
+
+/// What registration tells of each guard of a draft, once the draft is in.
+async fn guard_checks(
+    governing: &Governing<'_>,
+    draft: &Draft,
+) -> Result<Vec<GuardCheck>, BoundaryError> {
+    Ok(governing
+        .checks(draft)
+        .await
+        .map_err(|refused| BoundaryError::Named(refused.code, refused.message))?
+        .into_iter()
+        .map(|check| GuardCheck {
+            guard: check.guard,
+            liveness: match check.liveness {
+                Liveness::AlwaysAccepts => GuardCheckLiveness::AlwaysAccepts,
+                Liveness::AlwaysRejects => GuardCheckLiveness::AlwaysRejects,
+                Liveness::Undecided => GuardCheckLiveness::Undecided,
+            },
+        })
+        .collect())
 }
 
 /// A covenant's constraints as they were kept, in the contract's shape.
@@ -242,6 +255,76 @@ fn kept_constraints(kept: Vec<Value>) -> Result<Vec<Constraint>, BoundaryError> 
         .map(serde_json::from_value)
         .collect::<Result<_, _>>()
         .map_err(|error| unreadable(&error))
+}
+
+/// A classification in the contract's shape.
+fn classified(classification: &evolution::Classification) -> Classification {
+    let class = |class: evolution::Class| match class {
+        evolution::Class::Equivalent => ClassificationClass::Equivalent,
+        evolution::Class::Relaxing => ClassificationClass::Relaxing,
+        evolution::Class::Tightening => ClassificationClass::Tightening,
+        evolution::Class::Incomparable => ClassificationClass::Incomparable,
+    };
+    let cause_class = |class: evolution::Class| match class {
+        evolution::Class::Equivalent => ClassificationCausesItemClass::Equivalent,
+        evolution::Class::Relaxing => ClassificationCausesItemClass::Relaxing,
+        evolution::Class::Tightening => ClassificationCausesItemClass::Tightening,
+        evolution::Class::Incomparable => ClassificationCausesItemClass::Incomparable,
+    };
+    Classification {
+        class: class(classification.class),
+        causes: classification
+            .causes
+            .iter()
+            .map(|cause| ClassificationCausesItem {
+                element: cause.element.clone(),
+                class: cause_class(cause.class),
+                change: cause.change.clone(),
+            })
+            .collect(),
+    }
+}
+
+/// A dry run's answer: the changeset as it stands, how its draft changes
+/// the definition, and what it found.
+async fn dry_run_result(
+    ran: DryRun,
+    governing: &Governing<'_>,
+) -> Result<ModelChangeResult, BoundaryError> {
+    let position = governing
+        .position()
+        .await
+        .map_err(|refused| BoundaryError::Named(refused.code, refused.message))?;
+    let nonconforming = u64::try_from(ran.found.violations.len()).unwrap_or(u64::MAX);
+    let wire: Vec<_> = ran
+        .found
+        .violations
+        .into_iter()
+        .map(engram_data::commit::on_the_wire_alone)
+        .collect();
+    let rejection = Rejection::from(wire);
+    Ok(ModelChangeResult {
+        outcome: ModelChangeResultOutcome::DryRun,
+        changeset: ran.changeset,
+        status: ChangesetStatus::Open,
+        position,
+        schema_version: None,
+        covenant_version: None,
+        violations: Vec::new(),
+        buckets: Vec::new(),
+        violations_total: None,
+        checks: Vec::new(),
+        classification: Some(classified(&ran.classification)),
+        report: Some(DryRunReport {
+            checked: ran.found.checked,
+            judged: ran.judged,
+            nonconforming,
+            violations: rejection.violations,
+            buckets: rejection.buckets,
+            rebuild: ran.rebuild,
+            partial: ran.found.partial,
+        }),
+    })
 }
 
 /// A change's answer in the shape `model_change` gives.
@@ -257,17 +340,23 @@ fn result_of(changed: Changed) -> ModelChangeResult {
         buckets: Vec::new(),
         violations_total: None,
         checks: Vec::new(),
+        classification: None,
+        report: None,
     };
     match changed {
         Changed::Proposed {
             changeset,
             position,
-        } => result(
-            ModelChangeResultOutcome::Proposed,
-            changeset,
-            position,
-            ChangesetStatus::Open,
-        ),
+            classification,
+        } => ModelChangeResult {
+            classification: classification.as_ref().map(classified),
+            ..result(
+                ModelChangeResultOutcome::Proposed,
+                changeset,
+                position,
+                ChangesetStatus::Open,
+            )
+        },
         Changed::Activated {
             changeset,
             position,

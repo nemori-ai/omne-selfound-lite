@@ -580,15 +580,16 @@ pub mod aggregate;
 pub mod constraint;
 pub mod decide;
 pub mod edit;
+pub mod evolution;
 mod kinds;
 mod revise;
 mod schema;
 mod shape;
 mod structure;
-pub use decide::{Session, start};
+pub use decide::{Session, start, start_governed};
 pub use kinds::{ContentNeed, canonical_request, content_needs, kind_names};
 pub use schema::{
-    BOUNDARY_TYPE, BUILT_IN, CHANGESET_TYPE, COVENANT_TYPE, DOMAIN_TYPE, FIELDS_PER_TYPE,
+    BOUNDARY_TYPE, BUILT_IN, CHANGESET_TYPE, COVENANT_TYPE, DOMAIN_TYPE, Evolving, FIELDS_PER_TYPE,
     FieldDecl, FieldType, GRANT_TYPE, SYSTEM_DOMAIN, Schema, TypeDecl, TypeKind, reserved_name,
 };
 pub use structure::KEY_BYTES;

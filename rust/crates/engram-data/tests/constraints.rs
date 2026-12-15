@@ -52,19 +52,22 @@ impl Fixture {
             constraints,
             policy: Map::new(),
         };
-        wait(
-            Governing {
-                tenant: &self.tenant,
-                writer: &self.rig.writer,
-                states: self.rig.states.as_ref(),
-                log: self.rig.log.as_ref(),
-                domain: DOMAIN,
-                caller: &self.owner,
-                attribution: attribution("owner", "tool:model_change"),
-                now: 1_000,
-            }
-            .propose(None, draft, LIFETIME_SECONDS, Apply::IfRelaxing),
-        )
+        let governing = Governing {
+            tenant: &self.tenant,
+            writer: &self.rig.writer,
+            states: self.rig.states.as_ref(),
+            log: self.rig.log.as_ref(),
+            domain: DOMAIN,
+            caller: &self.owner,
+            attribution: attribution("owner", "tool:model_change"),
+            now: 1_000,
+        };
+        // A shape tightens, so it is proposed and then activated.
+        let proposed = wait(governing.propose(None, draft, LIFETIME_SECONDS, Apply::OnActivation))?;
+        let Changed::Proposed { changeset, .. } = proposed else {
+            return Ok(proposed);
+        };
+        wait(governing.activate(&changeset))
     }
 
     fn minted(&self) -> ItemId {

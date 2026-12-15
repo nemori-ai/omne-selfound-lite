@@ -55,11 +55,18 @@ impl Fixture {
         }
     }
 
+    /// Propose `draft` and activate it: a guard tightens, so it is not
+    /// applied at once.
     fn change(&self, draft: Draft) -> Result<Changed, Refused> {
-        wait(
-            self.governing()
-                .propose(None, draft, LIFETIME_SECONDS, Apply::IfRelaxing),
-        )
+        let proposed =
+            wait(
+                self.governing()
+                    .propose(None, draft, LIFETIME_SECONDS, Apply::OnActivation),
+            )?;
+        let Changed::Proposed { changeset, .. } = proposed else {
+            return Ok(proposed);
+        };
+        wait(self.governing().activate(&changeset))
     }
 
     fn put(&self, key: &str, fields: &Value) -> Answer {

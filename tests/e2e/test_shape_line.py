@@ -31,10 +31,14 @@ def shape(name: str, **properties) -> dict:
 
 
 def change(client, *constraints: dict) -> dict:
-    return client.call(
-        "model_change",
-        {"types": [TASK, DEPENDS_ON], "constraints": list(constraints), "apply": "if_relaxing"},
+    """Propose a draft and activate it: a guard or a shape tightens, so it
+    is not applied at once."""
+    proposed = client.call(
+        "model_change", {"types": [TASK, DEPENDS_ON], "constraints": list(constraints)}
     )
+    if proposed["outcome"] != "proposed":
+        return proposed
+    return client.call("model_change", {"action": "activate", "changeset": proposed["changeset"]})
 
 
 def task(key: str, titled: bool = True) -> dict:

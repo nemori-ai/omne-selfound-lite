@@ -23,7 +23,7 @@ use crate::aggregate::{BucketKey, aggregate};
 use crate::constraint::{Covenant, Severity};
 use crate::edit;
 use crate::kinds::{self, Kind, Read};
-use crate::schema::{Change, declare};
+use crate::schema::{Change, Evolving, declare};
 use crate::shape::{Reach, Search};
 use crate::{
     ActiveModel, Adjacent, AtomicOp, Batch, ByteSpan, Citation, CitationClaim, Derivation,
@@ -35,6 +35,15 @@ use crate::{
 /// Open a decision session over a batch.
 pub fn start(model: &ActiveModel, batch: &Batch) -> Session {
     begin(model, batch.envelopes.iter().map(kinds::resolve).collect())
+}
+
+/// Open a decision session over the batch that activates a changeset. Its
+/// declarations may tighten a type: the host checks the values that stand
+/// against what the batch leaves before it commits.
+pub fn start_governed(model: &ActiveModel, batch: &Batch) -> Session {
+    let mut session = start(model, batch);
+    session.evolving = Evolving::MayTighten;
+    session
 }
 
 /// An envelope as its kind read it, with the entry that judges it.
@@ -67,6 +76,7 @@ fn begin(model: &ActiveModel, envelopes: Vec<Result<Readable, Violation>>) -> Se
         declared: Vec::new(),
         violations: Vec::new(),
         warned: Vec::new(),
+        evolving: Evolving::RelaxOnly,
     }
 }
 
@@ -125,6 +135,9 @@ pub struct Session {
     /// What the covenant noted of the batch without refusing it, one by one;
     /// the verdict tells them by rule.
     warned: Vec<Violation>,
+    /// What a declaration may do to a type: tighten it only in the batch
+    /// that activates a changeset.
+    evolving: Evolving,
 }
 
 /// What one admissible envelope comes to.
@@ -926,7 +939,7 @@ pub(crate) fn declare_type(session: &Session, read: &Read) -> Attempt {
     let Some(schema) = session.schema.as_ref() else {
         return Err(Wanted::Schema);
     };
-    Ok(match declare(schema, asked) {
+    Ok(match declare(schema, asked, session.evolving) {
         Ok(Change::Unchanged(decl)) => Ok(Settles::Standing(decl)),
         Ok(Change::Declared {
             decl,

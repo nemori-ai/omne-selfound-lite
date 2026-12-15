@@ -28,10 +28,11 @@ use engram_access::{Grant, Holder, Identity, Kind, Party, Scope, Verb};
 use engram_contract::{ErrorCode, ItemId, ItemRef, NodeReadResult, NodeRef, TenantId};
 use engram_data::authorize::Caller;
 use engram_data::model::{
-    self, Apply, Changed, Changeset, Draft, Governing, LIFETIME_SECONDS, Refused, Status,
+    self, Apply, Changed, Changeset, Draft, DryRun, Governing, LIFETIME_SECONDS, Refused, Status,
 };
 use engram_data::ports::{StateStore, StateView};
 use engram_data::{Answer, WriterLimits, catch_up, state};
+use engram_kernel::evolution::Class;
 use engram_kernel::{Batch, COVENANT_TYPE, Envelope, Target};
 use serde_json::{Map, Value, json};
 
@@ -87,6 +88,37 @@ impl Fixture {
 
     fn abandon(&self, id: &str) -> Result<Changed, Refused> {
         wait(self.at(NOW).abandon(id))
+    }
+
+    fn dry_run(&self, id: &str) -> Result<DryRun, Refused> {
+        wait(self.at(NOW).dry_run(id))
+    }
+
+    /// Write the `task` keyed `key` with these text fields.
+    fn task_node(&self, key: &str, fields: &[(&str, &str)]) -> Answer {
+        let fields: Vec<Value> = fields
+            .iter()
+            .map(|(name, value)| json!({"name": name, "type": "text", "value": value}))
+            .collect();
+        let envelope = Envelope {
+            kind: "node_put".to_owned(),
+            target: Target::Key {
+                node_type: "task".to_owned(),
+                key: key.to_owned(),
+                item_id: ItemId::try_from(self.rig.writer.mint_item_id()).unwrap(),
+            },
+            payload: json!({"form": "node", "fields": fields}),
+            based_on: None,
+            attribution: attribution("owner", "tool:graph_write"),
+        };
+        wait(self.rig.writer.settle_in(
+            DOMAIN,
+            None,
+            &Batch {
+                envelopes: vec![envelope],
+            },
+            &self.owner,
+        ))
     }
 
     fn changeset(&self, id: &str) -> Changeset {
@@ -232,17 +264,10 @@ fn every_cell_of_the_changeset_table_answers_as_the_table_says() {
     assert_eq!(fixture.rig.log.len(), before + 1, "expiry is a record");
     assert_eq!(fixture.changeset(&late).status, Status::Abandoned);
 
-    // Open but not conforming: making `title` required tightens, so the
-    // activation is refused with the kernel's violation and stays open.
-    let tight = proposed(fixture.propose(None, task_with(&["title", "due"], &["title"])));
-    match fixture.activate(&tight) {
-        Ok(Changed::Rejected { violations, .. }) => {
-            assert_eq!(violations[0].code, ErrorCode::EvolutionNotRelaxing);
-        }
-        other => panic!("a tightening draft is rejected: {other:?}"),
-    }
-    assert_eq!(fixture.changeset(&tight).status, Status::Open);
-
+    assert_eq!(
+        fixture.dry_run(&dropped).unwrap_err().code,
+        ErrorCode::ChangesetClosed
+    );
     // A draft that only relaxes, with if_relaxing, is activated at once and
     // never open; one that does not stays open.
     let relaxing = wait(fixture.at(NOW).propose(
@@ -261,7 +286,7 @@ fn every_cell_of_the_changeset_table_answers_as_the_table_says() {
     );
     let held = wait(fixture.at(NOW).propose(
         None,
-        task_with(&["title", "due", "notes"], &["title"]),
+        task_with(&["title", "due", "notes", "owner"], &["owner"]),
         LIFETIME_SECONDS,
         Apply::IfRelaxing,
     ));
@@ -271,6 +296,57 @@ fn every_cell_of_the_changeset_table_answers_as_the_table_says() {
     assert_eq!(fixture.changeset(&changeset).status, Status::Open);
 
     refused(fixture.activate("nowhere"), ErrorCode::NotFound);
+}
+
+#[test]
+fn a_tightening_is_dry_run_and_refused_while_what_stands_breaks_it() {
+    let fixture = Fixture::new();
+    assert!(matches!(
+        fixture.activate(&proposed(fixture.propose(None, task(&["title", "due"])))),
+        Ok(Changed::Activated { .. })
+    ));
+    // Open but not conforming: making `title` required tightens, and a
+    // task that stands has none, so the dry run reports it and the
+    // activation is refused with the violation; it stays open.
+    assert!(matches!(
+        fixture.task_node("untitled", &[]),
+        Answer::Applied { .. }
+    ));
+    let tight = proposed(fixture.propose(None, task_with(&["title", "due"], &["title"])));
+    let report = fixture.dry_run(&tight).unwrap();
+    assert_eq!(report.classification.class, Class::Tightening);
+    assert_eq!(
+        (report.found.violations.len(), report.found.partial),
+        (1, false)
+    );
+    assert_eq!(report.found.violations[0].code, ErrorCode::FieldMissing);
+    assert_eq!(report.judged, ["task"]);
+    let records = fixture.rig.log.len();
+    match fixture.activate(&tight) {
+        Ok(Changed::Rejected { violations, .. }) => {
+            assert_eq!(violations[0].code, ErrorCode::FieldMissing);
+        }
+        other => panic!("a tightening what stands breaks is rejected: {other:?}"),
+    }
+    assert_eq!(fixture.changeset(&tight).status, Status::Open);
+    assert_eq!(
+        fixture.rig.log.len(),
+        records,
+        "a dry run and a refusal write nothing"
+    );
+    // Once what stands conforms, the same changeset activates.
+    assert!(matches!(
+        fixture.task_node("untitled", &[("title", "now titled")]),
+        Answer::Applied { .. }
+    ));
+    assert!(matches!(
+        fixture.activate(&tight),
+        Ok(Changed::Activated { .. })
+    ));
+    assert_eq!(
+        fixture.dry_run(&tight).unwrap_err().code,
+        ErrorCode::ChangesetClosed
+    );
 }
 
 /// Conversion item 3: an activation based on a definition that moved is

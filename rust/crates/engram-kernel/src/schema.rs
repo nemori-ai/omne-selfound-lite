@@ -289,9 +289,23 @@ fn refuse(code: ErrorCode, message: String) -> Refused {
     }
 }
 
+/// What a declaration may do to a type that stands.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Evolving {
+    /// Only relax it: a declaration made on its own.
+    RelaxOnly,
+    /// Also make a field required: a declaration of the batch that
+    /// activates a changeset, whose host checks what stands.
+    MayTighten,
+}
+
 /// Judge one declaration against the schema as it stands. At most one
 /// refusal, in the order of the rows of the totalization table.
-pub(crate) fn declare(schema: &Schema, asked: &Declaration) -> Result<Change, Refused> {
+pub(crate) fn declare(
+    schema: &Schema,
+    asked: &Declaration,
+    evolving: Evolving,
+) -> Result<Change, Refused> {
     well_formed(asked)?;
     if reserved_name(&asked.name) {
         return Err(refuse(
@@ -324,7 +338,7 @@ pub(crate) fn declare(schema: &Schema, asked: &Declaration) -> Result<Change, Re
             ),
         ));
     }
-    relaxed(schema, known, asked)
+    evolved(schema, known, asked, evolving)
 }
 
 /// What can be told from the declaration alone.
@@ -408,13 +422,23 @@ fn fresh(schema: &Schema, asked: &Declaration) -> Result<Change, Refused> {
     })
 }
 
-/// A name the schema has, of the same kind: only relaxations are taken.
-fn relaxed(schema: &Schema, known: &TypeDecl, asked: &Declaration) -> Result<Change, Refused> {
+/// A name the schema has, of the same kind. Fields and ends are added to
+/// what stands; a field keeps its value type. A field declared optional
+/// becomes optional; one declared required becomes required only when the
+/// declaration may tighten.
+fn evolved(
+    schema: &Schema,
+    known: &TypeDecl,
+    asked: &Declaration,
+    evolving: Evolving,
+) -> Result<Change, Refused> {
+    let tightening = evolving == Evolving::MayTighten;
     let not_relaxing = |message: String| refuse(ErrorCode::EvolutionNotRelaxing, message);
     let standing = |name: &str| known.fields.iter().find(|field| field.name == name);
     // A required field that is new, or was optional.
     for (name, _, required) in &asked.fields {
         match standing(name) {
+            _ if tightening => {}
             None if *required => {
                 return Err(not_relaxing(format!(
                     "`{name}` is a new required field; a field can only be added as optional"
@@ -442,13 +466,17 @@ fn relaxed(schema: &Schema, known: &TypeDecl, asked: &Declaration) -> Result<Cha
     let mut next_field = schema.next_field;
     for (name, value, required) in &asked.fields {
         if let Some(field) = decl.fields.iter_mut().find(|field| &field.name == name) {
-            field.required = field.required && *required;
+            field.required = if tightening {
+                *required
+            } else {
+                field.required && *required
+            };
         } else {
             decl.fields.push(FieldDecl {
                 number: next_field,
                 name: name.clone(),
                 value: *value,
-                required: false,
+                required: tightening && *required,
             });
             next_field += 1;
         }

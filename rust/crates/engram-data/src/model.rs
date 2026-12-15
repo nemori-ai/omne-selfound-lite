@@ -15,7 +15,9 @@ use std::collections::HashMap;
 
 use engram_access::{Decision, Scope, Target as AccessTarget, Verb, Wanted, decide};
 use engram_contract::{ErrorCode, ItemId, Position, TenantId, Version, Violation};
+use engram_kernel::Evolving;
 use engram_kernel::constraint;
+use engram_kernel::evolution;
 use engram_kernel::{
     AtomicOp, Attribution, Batch, CHANGESET_TYPE, COVENANT_TYPE, Envelope, FieldValue, ItemValue,
     Schema, Target, TypeDecl, Violation as KernelViolation,
@@ -375,6 +377,7 @@ pub fn activation(
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Asked {
     Propose,
+    DryRun,
     Activate,
     Abandon,
 }
@@ -413,10 +416,13 @@ pub enum Apply {
 /// How a change of a domain's definition came out.
 #[derive(Clone, Debug)]
 pub enum Changed {
-    /// The changeset is open with the draft, from `position` on.
+    /// The changeset is open with the draft, from `position` on; activating
+    /// it would change the definition as `classification` says, which is
+    /// absent when the draft's types cannot be declared.
     Proposed {
         changeset: String,
         position: Position,
+        classification: Option<evolution::Classification>,
     },
     /// The changeset's draft is the definition from `position` on, at these
     /// versions. Activating it again answers the same.
@@ -438,6 +444,21 @@ pub enum Changed {
         position: Position,
         violations: Vec<Violation>,
     },
+}
+
+/// What activating an open changeset would do, worked out without writing
+/// anything: how it changes the definition, and what of what stands the
+/// new definition refuses. Nothing is judged for a change that only
+/// relaxes.
+#[derive(Debug)]
+pub struct DryRun {
+    pub changeset: String,
+    pub classification: evolution::Classification,
+    pub found: Found,
+    /// The types whose standing values the new definition judges.
+    pub judged: Vec<String>,
+    /// The projections that would have to be rebuilt.
+    pub rebuild: Vec<String>,
 }
 
 /// Why a change of a domain's definition was refused: `stale`,
@@ -489,6 +510,57 @@ impl std::fmt::Debug for Governing<'_> {
     }
 }
 
+/// A draft assessed against the definition that stands.
+struct Assessed {
+    classification: evolution::Classification,
+    /// The schema that stands, and the one the draft would leave.
+    standing: Schema,
+    schema: Schema,
+    covenant: constraint::Covenant,
+}
+
+/// Whether a change takes nothing away: what stands needs no checking.
+fn relaxes(classification: &evolution::Classification) -> bool {
+    matches!(
+        classification.class,
+        evolution::Class::Relaxing | evolution::Class::Equivalent
+    )
+}
+
+/// Why a draft asked to apply if it relaxes is left open: what it changes
+/// beyond relaxing.
+fn not_relaxing(classification: &evolution::Classification) -> Violation {
+    let causes: Vec<String> = classification
+        .causes
+        .iter()
+        .filter(|cause| cause.class != evolution::Class::Relaxing)
+        .map(|cause| {
+            format!(
+                "{} ({}: {})",
+                cause.element,
+                cause.class.as_str(),
+                cause.change
+            )
+        })
+        .collect();
+    Violation {
+        code: ErrorCode::EvolutionNotRelaxing,
+        message: format!(
+            "the draft is {}, not relaxing: {}; activate its changeset to have what stands \
+             checked",
+            classification.class.as_str(),
+            causes.join(", ")
+        ),
+        path: None,
+        element: None,
+        details: std::collections::HashMap::new(),
+        layer: None,
+        rule: None,
+        severity: None,
+        aggregation_key: None,
+    }
+}
+
 /// The schema version a batch's receipt says it left, when it declared a
 /// type.
 fn schema_after(settled: &[RecordedSettled]) -> Option<u64> {
@@ -507,6 +579,14 @@ impl Governing<'_> {
             .view(self.tenant)
             .await
             .map_err(|error| Refused::unreadable(&error))
+    }
+
+    /// Where the state stands now.
+    ///
+    /// # Errors
+    /// The state cannot be read.
+    pub async fn position(&self) -> Result<Position, Refused> {
+        Ok(self.view().await?.watermark())
     }
 
     fn minted(&self) -> Result<ItemId, Refused> {
@@ -612,6 +692,145 @@ impl Governing<'_> {
             })
     }
 
+    /// How `draft` changes the definition that stands, with the schema
+    /// before and after it and the covenant it would put. Inside, what keeps
+    /// the draft from being declared or registered.
+    async fn assess(
+        &self,
+        view: &dyn StateView,
+        draft: &Draft,
+    ) -> Result<Result<Assessed, Refused>, Refused> {
+        let unreadable = |error: StateError| Refused::unreadable(&error);
+        let standing = state::schema(view, self.domain).await.map_err(unreadable)?;
+        let kept = covenant(view, self.domain).await.map_err(unreadable)?;
+        let Some(envelopes) = draft
+            .types
+            .iter()
+            .map(|drafted| declaration(drafted, self.attribution.clone()))
+            .collect::<Option<Vec<Envelope>>>()
+        else {
+            return Ok(Err(Refused::new(
+                ErrorCode::InvalidRequest,
+                "every type of a draft has a name",
+            )));
+        };
+        let schema = match evolution::declared(&standing, &envelopes, Evolving::MayTighten) {
+            Ok(schema) => schema,
+            Err(refused) => {
+                let said: Vec<String> = refused
+                    .iter()
+                    .map(|violation| violation.message.clone())
+                    .collect();
+                return Ok(Err(Refused::new(
+                    refused
+                        .first()
+                        .map_or(ErrorCode::InvalidRequest, |violation| violation.code),
+                    format!("the draft's types cannot be declared: {}", said.join("; ")),
+                )));
+            }
+        };
+        let compiled = match constraint::compile(&draft.constraints, &domain_types(&schema)) {
+            Ok((compiled, _)) => compiled,
+            Err(problems) => {
+                return Ok(Err(Refused::new(
+                    ErrorCode::InvalidRequest,
+                    format!(
+                        "the draft's constraints cannot be registered: {}",
+                        problems_said(&problems)
+                    ),
+                )));
+            }
+        };
+        let decls = |values: &[Value]| -> Vec<constraint::ConstraintDecl> {
+            values
+                .iter()
+                .filter_map(|value| serde_json::from_value(value.clone()).ok())
+                .collect()
+        };
+        let (was, stands) = (
+            decls(
+                kept.as_ref()
+                    .map_or(&[][..], |kept| kept.constraints.as_slice()),
+            ),
+            decls(&draft.constraints),
+        );
+        let classification = evolution::classify(
+            &evolution::Definition {
+                types: &domain_types(&standing),
+                constraints: &was,
+            },
+            &evolution::Definition {
+                types: &domain_types(&schema),
+                constraints: &stands,
+            },
+        );
+        Ok(Ok(Assessed {
+            classification,
+            standing,
+            schema,
+            covenant: compiled,
+        }))
+    }
+
+    /// Work out what activating the open changeset `id` would do, writing
+    /// nothing but the abandonment of one past its lifetime.
+    ///
+    /// # Errors
+    /// `changeset_closed` for a committed or abandoned changeset, and what
+    /// [`Refused`] lists.
+    pub async fn dry_run(&self, id: &str) -> Result<DryRun, Refused> {
+        let (found, _) = self.touch(id).await?;
+        if step(found.status, Asked::DryRun) != Step::Write {
+            return Err(closed(&found));
+        }
+        let view = self.view().await?;
+        let view = view.as_ref();
+        let Assessed {
+            classification,
+            standing,
+            schema,
+            covenant,
+        } = self.assess(view, &found.draft).await??;
+        let relaxes = relaxes(&classification);
+        let found_now = if relaxes {
+            Found::default()
+        } else {
+            judged(
+                view,
+                self.domain,
+                &standing,
+                &schema,
+                &covenant,
+                Some(DRY_RUN_LIMIT),
+            )
+            .await
+            .map_err(|error| Refused::unreadable(&error))?
+        };
+        let judged_types = if relaxes {
+            Vec::new()
+        } else {
+            domain_types(&schema)
+                .into_iter()
+                .filter(|decl| {
+                    standing
+                        .types
+                        .iter()
+                        .any(|known| known.number == decl.number && known != decl)
+                        || covenant.guards(&decl.name)
+                        || covenant.shaped(&decl.name)
+                })
+                .map(|decl| decl.name)
+                .collect()
+        };
+        Ok(DryRun {
+            changeset: found.id,
+            classification,
+            found: found_now,
+            judged: judged_types,
+            rebuild: Vec::new(),
+        })
+    }
+
     /// Open a changeset with `draft`, or, with `id`, replace the draft of
     /// that open changeset; either way it is based on the definition as it
     /// stands and lives `lifetime` seconds from now. With
@@ -642,11 +861,19 @@ impl Governing<'_> {
         };
         // A draft whose constraints cannot be registered changes nothing.
         self.checks(&draft).await?;
-        let base = {
+        let (base, classification) = {
             let view = self.view().await?;
-            based(view.as_ref(), self.domain)
+            let base = based(view.as_ref(), self.domain)
                 .await
-                .map_err(|error| Refused::unreadable(&error))?
+                .map_err(|error| Refused::unreadable(&error))?;
+            // A draft whose types cannot be declared is kept all the same;
+            // its activation names what is wrong with it.
+            let classification = self
+                .assess(view.as_ref(), &draft)
+                .await?
+                .ok()
+                .map(|assessed| assessed.classification);
+            (base, classification)
         };
         let (id, item_id, version) = if let Some(found) = standing {
             (found.id, found.item_id, found.version)
@@ -664,13 +891,17 @@ impl Governing<'_> {
             expires_at: self.now.saturating_add(lifetime),
             covenant_version: None,
         };
-        let violations = if apply == Apply::IfRelaxing {
-            match self.activate_as(&changeset).await? {
+        let violations = match (apply, &classification) {
+            // A draft that does more than relax waits for its activation,
+            // which checks what stands.
+            (Apply::IfRelaxing, Some(classification)) if !relaxes(classification) => {
+                Some(vec![not_relaxing(classification)])
+            }
+            (Apply::IfRelaxing, _) => match self.activate_as(&changeset).await? {
                 Err(violations) => Some(violations),
                 Ok(activated) => return Ok(activated),
-            }
-        } else {
-            None
+            },
+            (Apply::OnActivation, _) => None,
         };
         let batch = Batch {
             envelopes: vec![changeset_put(&changeset, self.attribution.clone())],
@@ -685,6 +916,7 @@ impl Governing<'_> {
             None => Changed::Proposed {
                 changeset: changeset.id,
                 position,
+                classification,
             },
         })
     }
@@ -1054,11 +1286,54 @@ fn violation(code: ErrorCode, message: String) -> KernelViolation {
     }
 }
 
-/// Whether what stands in `domain` keeps the covenant a governing batch
-/// puts: the error violations of its guards by every current node and
-/// edge of a guarded type, judged as a write of it would be, and of its
-/// shapes by the edges of each shaped type as they stand. Nothing when the
-/// batch puts no covenant.
+/// How many standing values a dry run judges before it says it is partial.
+pub const DRY_RUN_LIMIT: u64 = 10_000;
+
+/// What a definition finds in what stands: the error violations of the
+/// values it judged, how many it judged, and whether it stopped at its
+/// limit before judging them all.
+#[derive(Debug, Default)]
+pub struct Found {
+    pub violations: Vec<KernelViolation>,
+    pub checked: u64,
+    pub partial: bool,
+}
+
+impl Found {
+    /// Whether one more value may be judged; past the limit the scan is
+    /// partial.
+    fn admit(&mut self, limit: Option<u64>) -> bool {
+        if limit.is_some_and(|limit| self.checked >= limit) {
+            self.partial = true;
+            return false;
+        }
+        self.checked += 1;
+        true
+    }
+
+    fn keep(&mut self, mut broken: KernelViolation, item_id: &ItemId, key: Option<&String>) {
+        let error = broken
+            .rule
+            .as_ref()
+            .is_none_or(|rule| rule.severity == constraint::Severity::Error);
+        if !error {
+            return;
+        }
+        broken
+            .details
+            .push(("item_id".to_owned(), item_id.as_str().to_owned()));
+        if let Some(key) = key {
+            broken.details.push(("key".to_owned(), key.clone()));
+        }
+        self.violations.push(broken);
+    }
+}
+
+/// Whether what stands in `domain` keeps the definition a governing batch
+/// leaves: the values of each type whose declaration it changes, judged
+/// against the new declaration; the values of each guarded type, judged as
+/// a write of them would be; and the edges of each shaped type as they
+/// stand. Nothing when the batch puts no covenant.
 ///
 /// # Errors
 /// The view cannot be read.
@@ -1074,6 +1349,7 @@ pub async fn conformance(
         Ok(constraints) => constraints,
         Err(message) => return Ok(vec![violation(ErrorCode::InvalidRequest, message)]),
     };
+    let standing = state::schema(view, domain).await?;
     let schema = schema_declared(view, domain, effects).await?;
     let covenant = match compiled(&constraints, &schema) {
         Ok((covenant, _)) => covenant,
@@ -1084,12 +1360,38 @@ pub async fn conformance(
             )]);
         }
     };
-    let mut found = Vec::new();
+    Ok(judged(view, domain, &standing, &schema, &covenant, None)
+        .await?
+        .violations)
+}
+
+/// What `schema` and `covenant` find in what stands in `domain`, which
+/// stood under `standing`, judging at most `limit` values.
+///
+/// # Errors
+/// The view cannot be read.
+pub async fn judged(
+    view: &dyn StateView,
+    domain: &str,
+    standing: &Schema,
+    schema: &Schema,
+    covenant: &constraint::Covenant,
+    limit: Option<u64>,
+) -> Result<Found, StateError> {
+    let mut found = Found::default();
     for decl in schema
         .types
         .iter()
-        .filter(|decl| covenant.guards(&decl.name))
+        .filter(|decl| !engram_kernel::reserved_name(&decl.name))
     {
+        let retyped = standing
+            .types
+            .iter()
+            .any(|known| known.number == decl.number && known != decl);
+        let guarded = covenant.guards(&decl.name);
+        if !(retyped || guarded) {
+            continue;
+        }
         let range = match decl.kind {
             engram_kernel::TypeKind::Node => keys::node_keys(domain, decl.number, "", None),
             engram_kernel::TypeKind::Edge => keys::edges_of_type(domain, decl.number),
@@ -1102,28 +1404,26 @@ pub async fn conformance(
             else {
                 continue;
             };
+            if !found.admit(limit) {
+                return Ok(found);
+            }
             let fields = structure::kernel_fields(&entry.fields);
-            let ends = match (&entry.from, &entry.to) {
-                (Some(from), Some(to)) => Some((
-                    end_fields(view, &schema, from).await?,
-                    end_fields(view, &schema, to).await?,
-                )),
-                _ => None,
-            };
-            let ends = ends.as_ref().map(|(from, to)| (from, to));
-            for mut broken in covenant.judge(decl, &fields, ends) {
-                let error = broken
-                    .rule
-                    .as_ref()
-                    .is_none_or(|rule| rule.severity == constraint::Severity::Error);
-                if error {
-                    broken
-                        .details
-                        .push(("item_id".to_owned(), item_id.as_str().to_owned()));
-                    if let Some(key) = &entry.key {
-                        broken.details.push(("key".to_owned(), key.clone()));
-                    }
-                    found.push(broken);
+            if retyped {
+                for broken in evolution::admits(decl, &fields) {
+                    found.keep(broken, &item_id, entry.key.as_ref());
+                }
+            }
+            if guarded {
+                let ends = match (&entry.from, &entry.to) {
+                    (Some(from), Some(to)) => Some((
+                        end_fields(view, schema, from).await?,
+                        end_fields(view, schema, to).await?,
+                    )),
+                    _ => None,
+                };
+                let ends = ends.as_ref().map(|(from, to)| (from, to));
+                for broken in covenant.judge(decl, &fields, ends) {
+                    found.keep(broken, &item_id, entry.key.as_ref());
                 }
             }
         }
@@ -1144,20 +1444,21 @@ pub async fn conformance(
                 ..
             }) = entry
             {
+                if !found.admit(limit) {
+                    return Ok(found);
+                }
                 edges.push((from, to));
             }
         }
-        found.extend(
-            covenant
-                .standing(decl, &edges)
-                .into_iter()
-                .filter(|broken| {
-                    broken
-                        .rule
-                        .as_ref()
-                        .is_none_or(|rule| rule.severity == constraint::Severity::Error)
-                }),
-        );
+        for broken in covenant.standing(decl, &edges) {
+            let error = broken
+                .rule
+                .as_ref()
+                .is_none_or(|rule| rule.severity == constraint::Severity::Error);
+            if error {
+                found.violations.push(broken);
+            }
+        }
     }
     Ok(found)
 }

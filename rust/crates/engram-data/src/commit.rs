@@ -18,7 +18,7 @@ use engram_contract::{
 use engram_kernel::constraint::{Layer, Severity};
 use engram_kernel::{
     ActiveModel, AtomicOp, Batch, ContentNeed, ItemValue, ItemView, Need, NodeValue, SYSTEM_DOMAIN,
-    Schema, Step, Supplied, TypeStanding, Verdict, content_needs, start,
+    Schema, Step, Supplied, TypeStanding, Verdict, content_needs, start, start_governed,
 };
 
 use crate::authorize::{self, Caller};
@@ -432,7 +432,13 @@ impl Deciding<'_> {
             tenant: self.tenant,
             pending,
         };
-        let mut session = start(self.model, batch);
+        // Only the batch that activates a changeset may tighten a type; what
+        // stands is checked against what it leaves before it commits.
+        let mut session = if self.governing {
+            start_governed(self.model, batch)
+        } else {
+            start(self.model, batch)
+        };
         let mut reply = session.step(Supplied::Missing);
         loop {
             match reply {
@@ -673,6 +679,17 @@ fn element_of(batch: &Batch, index: usize) -> Option<ElementRef> {
 }
 
 /// A kernel violation in the shape a caller receives.
+/// A violation the kernel found without a batch, such as one of a value
+/// that stands, in the shape the tools give.
+pub fn on_the_wire_alone(violation: engram_kernel::Violation) -> WireViolation {
+    on_the_wire(
+        violation,
+        &Batch {
+            envelopes: Vec::new(),
+        },
+    )
+}
+
 pub(crate) fn on_the_wire(violation: engram_kernel::Violation, batch: &Batch) -> WireViolation {
     let mut wire = WireViolation {
         code: violation.code,

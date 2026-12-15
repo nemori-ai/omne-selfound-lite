@@ -149,8 +149,7 @@ def test_changing_a_definition_needs_define_and_keeps_system_types_out(home):
 
 def test_every_cell_of_the_changeset_table_through_model_change(home):
     """C17: each state of a changeset against each request, as the table
-    in the model governance page says; the dry-run column is the tenth
-    run's later slice."""
+    in the model governance page says, the dry-run column included."""
     daemon = DomainDaemon(home)
     try:
         owner = owner_of(daemon)
@@ -181,17 +180,33 @@ def test_every_cell_of_the_changeset_table_through_model_change(home):
         closed(action="abandon", changeset=opened)
         assert change(action="activate", changeset=opened) == activated
 
-        # Open, not conforming: the activation is rejected and it stays open.
-        tight = change(types=[task("title", "due", required=("title",))])["changeset"]
+        # Open, not conforming: a task stands without a title, so making it
+        # required is dry run with the task named, the activation is
+        # rejected with it, and the changeset stays open.
+        untitled = {"type": "task", "key": "untitled", "fields": []}
+        assert owner.call("graph_write", {"nodes": [untitled]})["outcome"] == "applied"
+        tight = change(types=[task("title", "due", required=("title",))])
+        assert tight["classification"]["class"] == "tightening", tight
+        tight = tight["changeset"]
+        ran = change(action="dry_run", changeset=tight)
+        assert ran["outcome"] == "dry_run", ran
+        report = ran["report"]
+        assert (report["nonconforming"], report["partial"], report["judged"]) == (
+            1,
+            False,
+            ["task"],
+        ), report
+        assert report["buckets"][0]["rule"] == "field_missing", report
         rejected = change(action="activate", changeset=tight)
         assert (rejected["outcome"], rejected["status"]) == ("rejected", "open"), rejected
-        assert rejected["violations"][0]["code"] == "evolution_not_relaxing", rejected
+        assert rejected["violations"][0]["code"] == "field_missing", rejected
 
         # Abandoned: closed to a draft and to activation; abandon answers again.
         dropped = change(action="abandon", changeset=tight)
         assert dropped["outcome"] == "abandoned", dropped
         closed(changeset=tight, types=[task("x")])
         closed(action="activate", changeset=tight)
+        closed(action="dry_run", changeset=tight)
         assert change(action="abandon", changeset=tight) == dropped
 
         # Open past its lifetime: the next touch abandons it, then it is closed.
