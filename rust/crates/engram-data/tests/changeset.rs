@@ -808,3 +808,155 @@ fn a_dry_run_counts_each_edge_it_judges_once() {
         );
     }
 }
+
+/// Run two futures together on this thread, each polled in turn until both
+/// are done: what one sends the writer, the other sends before the writer
+/// has answered either.
+fn both<A: Future, B: Future>(one: A, other: B) -> (A::Output, B::Output) {
+    let (mut one, mut other) = (Box::pin(one), Box::pin(other));
+    let (mut first, mut second) = (None, None);
+    wait(std::future::poll_fn(move |context| {
+        if first.is_none()
+            && let std::task::Poll::Ready(done) = one.as_mut().poll(context)
+        {
+            first = Some(done);
+        }
+        if second.is_none()
+            && let std::task::Poll::Ready(done) = other.as_mut().poll(context)
+        {
+            second = Some(done);
+        }
+        if first.is_some() && second.is_some() {
+            std::task::Poll::Ready((first.take().unwrap(), second.take().unwrap()))
+        } else {
+            std::task::Poll::Pending
+        }
+    }))
+}
+
+/// Two activations of one changeset sent together: both read it open, the
+/// writer takes the first, and the second, finding the changeset moved,
+/// answers as it now stands, the same activation at the same position.
+/// One record is written. Answering the second with its refusal turns this
+/// red.
+#[test]
+fn two_activations_sent_together_are_one_activation() {
+    let fixture = Fixture::new();
+    let id = proposed(fixture.propose(None, task(&["title"])));
+    let records = fixture.rig.log.len();
+    let (first, second) = both(fixture.at(NOW).activate(&id), fixture.at(NOW).activate(&id));
+    let (first, second) = (first.unwrap(), second.unwrap());
+    assert!(matches!(first, Changed::Activated { .. }), "{first:?}");
+    assert_eq!(format!("{first:?}"), format!("{second:?}"));
+    assert_eq!(
+        fixture.rig.log.len(),
+        records + 1,
+        "one activation, one record"
+    );
+}
+
+/// Two abandonments of one changeset sent together: the second finds it
+/// moved, reads it again, and answers it abandoned where the first left it.
+/// Answering the second with the conflict turns this red.
+#[test]
+fn two_abandonments_sent_together_are_one_abandonment() {
+    let fixture = Fixture::new();
+    let id = proposed(fixture.propose(None, task(&["title"])));
+    let records = fixture.rig.log.len();
+    let (first, second) = both(fixture.at(NOW).abandon(&id), fixture.at(NOW).abandon(&id));
+    let (first, second) = (first.unwrap(), second.unwrap());
+    assert!(matches!(first, Changed::Abandoned { .. }), "{first:?}");
+    assert_eq!(format!("{first:?}"), format!("{second:?}"));
+    assert_eq!(
+        fixture.rig.log.len(),
+        records + 1,
+        "one abandonment, one record"
+    );
+}
+
+/// A draft applied at once if it relaxes is activated before its changeset
+/// is ever written. When another activation lands first, its activation is
+/// stale and the answer says so; there is no changeset yet to read again.
+/// Reading it again answers `not_found` and turns this red.
+#[test]
+fn a_draft_applied_at_once_behind_another_activation_is_stale() {
+    let fixture = Fixture::new();
+    fixture
+        .activate(&proposed(fixture.propose(None, task(&["title"]))))
+        .unwrap();
+    let other = proposed(fixture.propose(None, task(&["title", "due"])));
+    let (activated, at_once) = both(
+        fixture.at(NOW).activate(&other),
+        fixture.at(NOW).propose(
+            None,
+            task(&["title", "owner"]),
+            LIFETIME_SECONDS,
+            Apply::IfRelaxing,
+        ),
+    );
+    assert!(
+        matches!(activated, Ok(Changed::Activated { .. })),
+        "{activated:?}"
+    );
+    refused(at_once, ErrorCode::Stale);
+}
+
+/// An activation answers the schema and covenant versions it left, the
+/// ones the domain then stands at: each activation moves both.
+#[test]
+fn an_activation_answers_the_versions_it_left() {
+    let fixture = Fixture::new();
+    for (fields, version) in [(&["title"][..], 1), (&["title", "due"][..], 2)] {
+        let id = proposed(fixture.propose(None, task(fields)));
+        let Ok(Changed::Activated {
+            schema_version,
+            covenant_version,
+            ..
+        }) = fixture.activate(&id)
+        else {
+            panic!("activation {version} commits");
+        };
+        let view = fixture.rig.view();
+        let stands = wait(model::based(view.as_ref(), DOMAIN)).unwrap();
+        assert_eq!(
+            (schema_version, covenant_version),
+            (stands.schema, stands.covenant)
+        );
+        assert_eq!((schema_version, covenant_version), (version, version));
+    }
+}
+
+/// An activation sent together with a new draft for the same changeset:
+/// the writer takes the draft first, so the activation finds the changeset
+/// moved and still open; it is answered as refused, and the changeset
+/// stays open with the new draft.
+#[test]
+fn an_activation_behind_a_new_draft_is_refused_and_the_changeset_stays_open() {
+    let fixture = Fixture::new();
+    let id = proposed(fixture.propose(None, task(&["title"])));
+    let (replaced, activated) = both(
+        fixture.at(NOW).propose(
+            Some(&id),
+            task(&["title", "due"]),
+            LIFETIME_SECONDS,
+            Apply::OnActivation,
+        ),
+        fixture.at(NOW).activate(&id),
+    );
+    assert_eq!(proposed(replaced), id);
+    match activated {
+        Ok(Changed::Rejected { violations, .. }) => assert!(
+            violations
+                .iter()
+                .any(|violation| violation.code == ErrorCode::VersionConflict),
+            "{violations:?}"
+        ),
+        other => panic!("the activation behind a new draft is refused: {other:?}"),
+    }
+    let now = fixture.changeset(&id);
+    assert_eq!(now.status, Status::Open);
+    assert_eq!(
+        drafted_fields(&now.draft),
+        drafted_fields(&task(&["title", "due"]))
+    );
+}
