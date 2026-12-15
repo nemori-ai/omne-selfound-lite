@@ -287,6 +287,111 @@ fn an_edge_end_in_another_domain_is_named_when_it_is_read_there() {
     }
 }
 
+/// The same for an end that is a node: a node of another domain the
+/// caller reads there is named by its domain. Taking it for a system node
+/// and answering `not_found` turns this red.
+#[test]
+fn a_node_end_in_another_domain_is_named_when_it_is_read_there() {
+    let rig = Rig::new();
+    applied(&create(&rig, "research"));
+    let declare = |name: &str, payload: serde_json::Value| Envelope {
+        kind: "type_declare".to_owned(),
+        target: Target::Type {
+            name: name.to_owned(),
+        },
+        payload,
+        based_on: None,
+        attribution: attribution("owner", "tool:type_define"),
+    };
+    let node_type = json!({"form": "type", "kind": "node", "fields": []});
+    applied(&wait(rig.writer.settle_in(
+        "research",
+        None,
+        &one(declare("task", node_type.clone())),
+        &owner(),
+    )));
+    applied(&wait(rig.writer.settle_in(
+        "default",
+        None,
+        &one(declare("task", node_type)),
+        &owner(),
+    )));
+    applied(&wait(rig.writer.settle_in(
+        "default",
+        None,
+        &one(declare(
+            "depends_on",
+            json!({"form": "type", "kind": "edge", "fields": [], "from": ["task"], "to": ["task"]}),
+        )),
+        &owner(),
+    )));
+    let task = |key: &str| Envelope {
+        kind: "node_put".to_owned(),
+        target: Target::Key {
+            node_type: "task".to_owned(),
+            key: key.to_owned(),
+            item_id: ItemId::try_from(rig.writer.mint_item_id()).unwrap(),
+        },
+        payload: json!({"form": "node", "fields": []}),
+        based_on: None,
+        attribution: attribution("owner", "tool:graph_write"),
+    };
+    let here = settled(&wait(rig.writer.settle_in(
+        "default",
+        None,
+        &one(task("here")),
+        &owner(),
+    )));
+    let there = settled(&wait(rig.writer.settle_in(
+        "research",
+        None,
+        &one(task("there")),
+        &owner(),
+    )));
+    let edge = Envelope {
+        kind: "edge_put".to_owned(),
+        target: Target::Ends {
+            edge_type: "depends_on".to_owned(),
+            from: Ref::Item(here),
+            to: Ref::Item(there),
+            item_id: ItemId::try_from(rig.writer.mint_item_id()).unwrap(),
+        },
+        payload: json!({"form": "edge", "fields": []}),
+        based_on: None,
+        attribution: attribution("owner", "tool:graph_write"),
+    };
+    match wait(rig.writer.settle_in("default", None, &one(edge), &owner())) {
+        Answer::NotServable { code, message } => {
+            assert_eq!(code, ErrorCode::InvalidRequest);
+            assert!(message.contains("`research`"), "{message}");
+        }
+        other => panic!("a node end in another domain is named: {other:?}"),
+    }
+}
+
+/// A domain's name is lowercase letters, digits and hyphens, starts with a
+/// letter or a digit, and is at most the limit long; a name that starts
+/// with `_` is the system's and is never well formed.
+#[test]
+fn a_domain_name_has_its_shape_or_is_refused() {
+    use engram_data::domain::{NAME_LIMIT, well_formed};
+    for name in ["research", "r2-d2", "9lives", &"a".repeat(NAME_LIMIT)] {
+        assert!(well_formed(name), "{name}");
+    }
+    for name in [
+        "",
+        "_system",
+        "-lead",
+        "Research",
+        "two words",
+        "dots.in",
+        "tab\t",
+        &"a".repeat(NAME_LIMIT + 1),
+    ] {
+        assert!(!well_formed(name), "{name:?}");
+    }
+}
+
 fn settled(answer: &Answer) -> ItemId {
     match answer {
         Answer::Applied { receipt, .. } => match &receipt.settled[0] {
