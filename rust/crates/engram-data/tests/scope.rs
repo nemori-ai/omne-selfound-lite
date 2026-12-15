@@ -3,10 +3,10 @@
 //! Guards C8 and A-6: on generated grants, boundaries and delegations over
 //! one set of texts, a reader's listing (every page and its total), literal
 //! search (every page and its total) and change feed hold exactly the items
-//! the decision lets it read, and no grant or boundary change unless it may
-//! share where that reaches. A total counted before narrowing, a page that
-//! skips by the unnarrowed order, or a boundary that the scan ignores turns
-//! these red.
+//! the decision lets it read, no grant change unless it may share where
+//! that reaches, and no boundary change unless it may set the boundary. A
+//! total counted before narrowing, a page that skips by the unnarrowed
+//! order, or a boundary that the scan ignores turns these red.
 
 #![expect(
     clippy::unwrap_used,
@@ -283,6 +283,48 @@ fn searched(rig: &Rig, scope: &ReadScope) -> (Vec<String>, BTreeSet<u64>) {
     }
 }
 
+/// How many grant and boundary changes the reader's feed shows: a grant's
+/// to whom may share where it reaches; a boundary's to whom may set or
+/// remove it, judged from above it.
+fn governance_shown(case: &Case) -> usize {
+    let held: Vec<Grant> = case
+        .reader
+        .initial
+        .iter()
+        .chain(&case.kept)
+        .cloned()
+        .collect();
+    let bounded = GrantSet::new(held.iter().cloned(), case.boundaries.iter().cloned());
+    let from_above = GrantSet::new(held, []);
+    let allows = |at: Scope, grants: &GrantSet| {
+        decide(
+            &case.reader.identity,
+            &Wanted::Act {
+                verb: Verb::Share,
+                at: Target::Scope(at),
+            },
+            grants,
+        ) == Decision::Allowed
+    };
+    let grants = case
+        .kept
+        .iter()
+        .filter(|grant| allows(grant.scope.clone(), &bounded))
+        .count();
+    let boundaries = case
+        .boundaries
+        .iter()
+        .filter(|boundary| {
+            let at = Scope::Prefix {
+                domain: boundary.domain.clone(),
+                prefix: boundary.prefix.clone(),
+            };
+            allows(at, &from_above)
+        })
+        .count();
+    grants + boundaries
+}
+
 #[test]
 fn a_reader_lists_searches_and_follows_only_what_it_may_read() {
     let mut rng = Lcg(41);
@@ -352,31 +394,9 @@ fn a_reader_lists_searches_and_follows_only_what_it_may_read() {
             .iter()
             .filter(|change| matches!(change.kind, ChangedKind::Grant | ChangedKind::Boundary))
             .count();
-        let may_share = GrantSet::new(
-            case.reader.initial.iter().chain(&case.kept).cloned(),
-            case.boundaries.iter().cloned(),
-        );
-        let shared = case
-            .kept
-            .iter()
-            .map(|grant| grant.scope.clone())
-            .chain(case.boundaries.iter().map(|boundary| Scope::Prefix {
-                domain: boundary.domain.clone(),
-                prefix: boundary.prefix.clone(),
-            }))
-            .filter(|at| {
-                decide(
-                    &case.reader.identity,
-                    &Wanted::Act {
-                        verb: Verb::Share,
-                        at: Target::Scope(at.clone()),
-                    },
-                    &may_share,
-                ) == Decision::Allowed
-            })
-            .count();
+        let shown = governance_shown(&case);
         assert_eq!(
-            told, shared,
+            told, shown,
             "grant and boundary changes go to whom may share"
         );
     }

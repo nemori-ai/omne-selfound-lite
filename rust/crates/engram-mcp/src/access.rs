@@ -466,9 +466,14 @@ pub(crate) async fn list(
             let judged = judged_by(view, &caller, Boundaries::Apply).await?;
             may(&caller, &[act(Verb::Share, &scope)], &judged)?;
             // Listed as the change feed tells them: under the scope asked
-            // for, and where the caller may share, boundaries included.
+            // for, and where the caller may share; a boundary where it may
+            // be set or removed, from above the boundaries.
             let shares = |at: &Scope| {
                 decide(&caller.identity, &act(Verb::Share, at), &judged) == Decision::Allowed
+            };
+            let above = judged.without_boundaries();
+            let bounds = |at: &Scope| {
+                decide(&caller.identity, &act(Verb::Share, at), &above) == Decision::Allowed
             };
             for (item_id, grant) in all_kept_grants(view)
                 .await
@@ -486,7 +491,7 @@ pub(crate) async fn list(
                     domain: boundary.domain.clone(),
                     prefix: boundary.prefix.clone(),
                 };
-                if scope.covers(&at) && shares(&at) {
+                if scope.covers(&at) && bounds(&at) {
                     boundaries.push(AccessBoundaryEntry {
                         domain: boundary.domain,
                         prefix: boundary.prefix,

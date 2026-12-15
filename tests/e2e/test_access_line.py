@@ -78,10 +78,18 @@ def test_a_shared_prefix_is_readable_there_until_it_is_taken_back(home_daemon):
     )
     assert "share" in passed_on["message"], passed_on
 
+    # A grant and a boundary outside the scope asked for are not listed.
+    carol_notes = {**read_alpha, "holder": {"kind": "principal", "name": "carol"}}
+    carol_notes["scope"] = prefix("notes/")
+    assert owner.call("access_grant", carol_notes)["outcome"] == "applied"
+    for at in ("projects/alpha/secret/", "notes/x/"):
+        bounded = owner.call("access_grant", {"action": "boundary_set", "scope": prefix(at)})
+        assert bounded["outcome"] == "applied", bounded
     under = owner.call("access_list", {"scope": prefix("projects/")})
     assert [(grant["holder"]["name"], grant["verb"]) for grant in under["grants"]] == [
         ("bob", "read")
     ]
+    assert [boundary["prefix"] for boundary in under["boundaries"]] == ["projects/alpha/secret/"]
     assert refused(bob, "access_list", {"scope": prefix("projects/")})["code"] == "no_grant"
 
     taken = owner.call("access_grant", {**read_alpha, "action": "revoke"})
@@ -91,6 +99,11 @@ def test_a_shared_prefix_is_readable_there_until_it_is_taken_back(home_daemon):
     )
     assert after["code"] == "no_grant", after
     assert owner.call("access_grant", {**read_alpha, "action": "revoke"})["outcome"] == "unchanged"
+    # A listing waits for nothing at the head and refuses a position not reached.
+    head = taken["position"]
+    assert owner.call("access_list", {"at_least": head})["position"] == head
+    behind = refused(owner, "access_list", {"at_least": head + 1000})
+    assert behind["code"] == "not_caught_up", behind
 
     # The owner's own grants come from the identity file: listed as initial,
     # not taken back here.

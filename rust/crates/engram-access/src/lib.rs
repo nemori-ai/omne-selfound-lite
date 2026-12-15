@@ -169,6 +169,16 @@ impl GrantSet {
         }
     }
 
+    /// The same grants with no boundary: how a boundary itself is judged,
+    /// from above it, by whoever sets, removes or is shown it.
+    #[must_use]
+    pub fn without_boundaries(&self) -> Self {
+        Self {
+            grants: self.grants.clone(),
+            boundaries: BTreeSet::new(),
+        }
+    }
+
     /// The grants a party holds for `verb`, its own and its groups'.
     fn held<'a>(&'a self, party: &'a Party, verb: Verb) -> impl Iterator<Item = &'a Scope> + 'a {
         let holders: Vec<Holder> = party.holders().collect();

@@ -487,7 +487,11 @@ async fn governance_changes(
                 "a system node that keeps no grant and no boundary",
             ));
         };
-        if !source.scope.shares(reaches) {
+        let shown = match kind {
+            ChangedKind::Boundary => source.scope.bounds(reaches),
+            _ => source.scope.shares(reaches),
+        };
+        if !shown {
             continue;
         }
         let by = record

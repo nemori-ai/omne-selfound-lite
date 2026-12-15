@@ -265,9 +265,20 @@ impl ReadScope {
     }
 
     /// Whether the caller may share where `scope` reaches: whom the changes
-    /// of a grant or a boundary there are shown to.
+    /// of a grant there are shown to.
     pub fn shares(&self, scope: Scope) -> bool {
         self.decide(Verb::Share, Target::Scope(scope)) == Decision::Allowed
+    }
+
+    /// Whether the caller may set or remove a boundary at `scope`: share
+    /// there, judged from above the boundaries. Whom the changes of a
+    /// boundary there are shown to.
+    pub fn bounds(&self, scope: Scope) -> bool {
+        let wanted = Wanted::Act {
+            verb: Verb::Share,
+            at: Target::Scope(scope),
+        };
+        decide(&self.identity, &wanted, &self.grants.without_boundaries()) == Decision::Allowed
     }
 }
 
