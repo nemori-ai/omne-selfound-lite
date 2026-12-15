@@ -86,9 +86,10 @@ def test_a_shared_prefix_is_readable_there_until_it_is_taken_back(home_daemon):
         bounded = owner.call("access_grant", {"action": "boundary_set", "scope": prefix(at)})
         assert bounded["outcome"] == "applied", bounded
     under = owner.call("access_list", {"scope": prefix("projects/")})
-    assert [(grant["holder"]["name"], grant["verb"]) for grant in under["grants"]] == [
-        ("bob", "read")
-    ]
+    assert [
+        (grant["holder"], grant["scope"], grant["verb"], grant["initial"])
+        for grant in under["grants"]
+    ] == [({"kind": "principal", "name": "bob"}, prefix("projects/alpha/"), "read", False)]
     assert [boundary["prefix"] for boundary in under["boundaries"]] == ["projects/alpha/secret/"]
     assert refused(bob, "access_list", {"scope": prefix("projects/")})["code"] == "no_grant"
 
