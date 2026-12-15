@@ -177,6 +177,9 @@ fn an_entry_kept_before_domains_reads_as_in_its_domain() {
         .unwrap()
         .item_id
     };
+    // A node of a type the domain declared, kept the same way.
+    declare_task(&rig, "default");
+    let task = task_in(&rig, "default", "t");
     let grant = {
         let view = rig.view();
         let number = engram_kernel::Schema::system()
@@ -200,6 +203,7 @@ fn an_entry_kept_before_domains_reads_as_in_its_domain() {
     };
     rig.states.rewrite(&keys::item(&item), without_domain);
     rig.states.rewrite(&keys::structure(&grant), without_domain);
+    rig.states.rewrite(&keys::structure(&task), without_domain);
 
     let view = rig.view();
     let view = view.as_ref();
@@ -213,6 +217,11 @@ fn an_entry_kept_before_domains_reads_as_in_its_domain() {
             .unwrap()
             .domain,
         "_system"
+    );
+    assert_eq!(
+        wait(structure::entry(view, &task)).unwrap().unwrap().domain,
+        "default",
+        "a node of a declared type is the default domain's"
     );
 }
 
@@ -441,6 +450,46 @@ fn a_walk_starts_only_from_an_item_that_stands_in_its_domain() {
             "{what}"
         );
     }
+}
+
+/// Declare the node type `task` in `domain`.
+fn declare_task(rig: &Rig, domain: &str) {
+    let declare = Envelope {
+        kind: "type_declare".to_owned(),
+        target: Target::Type {
+            name: "task".to_owned(),
+        },
+        payload: json!({"form": "type", "kind": "node", "fields": []}),
+        based_on: None,
+        attribution: attribution("owner", "tool:type_define"),
+    };
+    applied(&wait(rig.writer.settle_in(
+        domain,
+        None,
+        &one(declare),
+        &owner(),
+    )));
+}
+
+/// Write the `task` keyed `key` in `domain`, and give its identifier.
+fn task_in(rig: &Rig, domain: &str, key: &str) -> ItemId {
+    let put = Envelope {
+        kind: "node_put".to_owned(),
+        target: Target::Key {
+            node_type: "task".to_owned(),
+            key: key.to_owned(),
+            item_id: ItemId::try_from(rig.writer.mint_item_id()).unwrap(),
+        },
+        payload: json!({"form": "node", "fields": []}),
+        based_on: None,
+        attribution: attribution("owner", "tool:graph_write"),
+    };
+    settled(&wait(rig.writer.settle_in(
+        domain,
+        None,
+        &one(put),
+        &owner(),
+    )))
 }
 
 fn settled(answer: &Answer) -> ItemId {
