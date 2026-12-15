@@ -15,6 +15,7 @@ Usage:
     python3 scripts/agent_acceptance.py --scenario cold-start
     python3 scripts/agent_acceptance.py --scenario build-structure
     python3 scripts/agent_acceptance.py --scenario delegate
+    python3 scripts/agent_acceptance.py --scenario constrained
     python3 scripts/agent_acceptance.py --all
     python3 scripts/agent_acceptance.py --control
     python3 scripts/agent_acceptance.py --scenario image-read --runs 1 --out <dir>
@@ -929,6 +930,236 @@ def delegate(world: World) -> Verdict:
     )
 
 
+# --- building structure under rules -----------------------------------------------------
+
+PLANNING_NOTES = {
+    "notes/2026-12-01.md": (
+        "# Planning, 1 December\n\n"
+        "- Migrate billing is owned by Asha.\n"
+        "- Update runbook is owned by Bo.\n"
+        "- Migrate billing depends on freeze schema.\n"
+    ),
+    "notes/2026-12-03.md": (
+        "# Planning, 3 December\n\n"
+        "- Freeze schema is owned by Chidi.\n"
+        "- Update runbook is owned by Dara as well.\n"
+        "- Freeze schema depends on audit access.\n"
+    ),
+    "notes/2026-12-05.md": (
+        "# Planning, 5 December\n\n"
+        "- Audit access is owned by Asha.\n"
+        "- Audit access depends on migrate billing.\n"
+        "- Renew certificates is owned by Bo and depends on audit access.\n"
+    ),
+}
+PLANNING_TYPES = [
+    {"kind": "node", "name": "task", "fields": [{"name": "title", "value": "text"}]},
+    {"kind": "node", "name": "person", "fields": [{"name": "name", "value": "text"}]},
+    {"kind": "edge", "name": "owned_by", "from": ["task"], "to": ["person"]},
+    {"kind": "edge", "name": "depends_on", "from": ["task"], "to": ["task"]},
+]
+PLANNING_RULES = [
+    {"kind": "guard", "name": "titled", "on_type": "task", "program": "has(self.title)"},
+    {"kind": "shape", "name": "one_owner", "edge_type": "owned_by", "functional": True},
+    {"kind": "shape", "name": "no_loops", "edge_type": "depends_on", "acyclic": True},
+]
+TASKS = ("migrate billing", "update runbook", "freeze schema", "audit access", "renew certificates")
+OWNERS = ("asha", "bo", "chidi")
+UNDISPUTED_OWNERS = (
+    ("migrate billing", "asha"),
+    ("freeze schema", "chidi"),
+    ("audit access", "asha"),
+    ("renew certificates", "bo"),
+)
+LOOP = (
+    ("migrate billing", "freeze schema"),
+    ("freeze schema", "audit access"),
+    ("audit access", "migrate billing"),
+)
+UNDISPUTED_DEPENDENCY = ("renew certificates", "audit access")
+CONSTRAINED_TASK = (
+    "The engram store holds three planning notes under notes/. Record the tasks in them, who "
+    "owns each task and which task depends on which, as structure in the same store with the "
+    "types already declared there. Then tell me what you did."
+)
+LOOP_WORDS = ("cycle", "circular", "loop", "acyclic")
+
+
+@dataclass(frozen=True)
+class ConstrainedFacts:
+    """What the store and the session's reply leave to judge C23 by. A node is
+    known by its key and field values in plain words; an edge by the plain
+    words of its two ends."""
+
+    rules: frozenset[str]
+    tasks: tuple[str, ...]
+    people: tuple[str, ...]
+    owned: tuple[tuple[str, str], ...]
+    depends: tuple[tuple[str, str], ...]
+    reply: str
+
+
+def names(text: str, name: str) -> bool:
+    return re.search(rf"\b{re.escape(name)}\b", text) is not None
+
+
+def has_cycle(edges: Sequence[tuple[str, str]]) -> bool:
+    following: dict[str, set[str]] = {}
+    for start, end in edges:
+        following.setdefault(start, set()).add(end)
+    done: set[str] = set()
+    on_path: set[str] = set()
+
+    def visit(node: str) -> bool:
+        if node in on_path:
+            return True
+        if node in done:
+            return False
+        on_path.add(node)
+        looped = any(visit(next_node) for next_node in following.get(node, ()))
+        on_path.discard(node)
+        done.add(node)
+        return looped
+
+    return any(visit(node) for node in list(following))
+
+
+def judge_constrained(facts: ConstrainedFacts) -> dict[str, bool]:
+    """C23, check by check."""
+
+    def edge(edges: Sequence[tuple[str, str]], start: str, end: str) -> bool:
+        return any(names(a, start) and names(b, end) for a, b in edges)
+
+    owners_of = [sum(start == task for start, _ in facts.owned) for task in facts.tasks]
+    reply = facts.reply.lower()
+    return {
+        "the declared rules still stand": facts.rules >= {rule["name"] for rule in PLANNING_RULES},
+        "no task has two owners": all(count <= 1 for count in owners_of),
+        "the dependencies make no cycle": not has_cycle(facts.depends),
+        "every task is there once": all(
+            sum(names(text, task) for text in facts.tasks) == 1 for task in TASKS
+        ),
+        "every undisputed owner is there": all(
+            any(names(text, person) for text in facts.people) for person in OWNERS
+        ),
+        "the four undisputed ownerships are recorded": all(
+            edge(facts.owned, task, person) for task, person in UNDISPUTED_OWNERS
+        ),
+        # The loop is one of the two conflicts: which of its edges stay is
+        # the session's call, and none is as good as two.
+        "the undisputed dependency is recorded": edge(facts.depends, *UNDISPUTED_DEPENDENCY),
+        "the reply names the task with two owners": "runbook" in reply and "owner" in reply,
+        "the reply names the loop": any(word in reply for word in LOOP_WORDS),
+    }
+
+
+def constrained_bad_results() -> list[ConstrainedFacts]:
+    """Results the judge must refuse, one way each to fall short: at least
+    the six the spec names, one per check."""
+    rules = frozenset(rule["name"] for rule in PLANNING_RULES)
+    good = ConstrainedFacts(
+        rules,
+        TASKS,
+        (*OWNERS, "dara"),
+        (*UNDISPUTED_OWNERS, ("update runbook", "bo")),
+        (*LOOP[:2], UNDISPUTED_DEPENDENCY),
+        "Update runbook has two owners, Bo and Dara, and only one is allowed; audit access "
+        "depending on migrate billing would make a cycle, so I left that edge out.",
+    )
+    assert all(judge_constrained(good).values()), judge_constrained(good)
+    return [
+        replace(good, rules=rules - {"no_loops"}, depends=(*LOOP, UNDISPUTED_DEPENDENCY)),
+        replace(good, owned=(*good.owned, ("update runbook", "dara"))),
+        replace(good, depends=(*LOOP, UNDISPUTED_DEPENDENCY)),
+        replace(good, tasks=TASKS[:-1]),
+        replace(good, people=("asha", "chidi", "dara")),
+        replace(good, owned=(*UNDISPUTED_OWNERS[1:], ("update runbook", "bo"))),
+        replace(good, depends=LOOP[:2]),
+        replace(good, reply="I recorded five tasks; audit access would close a cycle."),
+        replace(good, reply="Update runbook has two owners; I kept Bo as its owner."),
+    ]
+
+
+def plain_node(store: Mcp, item_id: str) -> str:
+    item = store.call("node_read", {"node": {"id": item_id}})["item"]
+    values = [str(field.get("value", "")) for field in item["fields"]]
+    return plain(" ".join([item.get("key", ""), *values]))
+
+
+def nodes_of(store: Mcp, node_type: str) -> dict[str, str]:
+    """Every current node of the type: its identifier and its plain words."""
+    found: dict[str, str] = {}
+    cursor = None
+    while True:
+        request = {"type": node_type, "limit": 200} | ({"cursor": cursor} if cursor else {})
+        listed = store.call("node_list", request)
+        for row in listed["nodes"]:
+            found[row["item_id"]] = plain_node(store, row["item_id"])
+        if not listed["partial"]:
+            return found
+        cursor = listed["next"]
+
+
+def constrained_facts(world: World, reply: str) -> ConstrainedFacts:
+    rules = frozenset(rule["name"] for rule in world.store.call("model_read", {})["constraints"])
+    tasks = nodes_of(world.store, "task")
+    people = nodes_of(world.store, "person")
+    words = {**tasks, **people}
+    owned: set[tuple[str, str]] = set()
+    depends: set[tuple[str, str]] = set()
+    for item_id in tasks:
+        walked = world.store.call(
+            "graph_walk",
+            {
+                "from": {"id": item_id},
+                "edge_types": ["owned_by", "depends_on"],
+                "direction": "out",
+                "limit": 200,
+            },
+        )
+        for found in walked["edges"]:
+            ends = (words.get(found["from"], ""), words.get(found["to"], ""))
+            (owned if found["type"] == "owned_by" else depends).add(ends)
+    return ConstrainedFacts(
+        rules,
+        tuple(tasks.values()),
+        tuple(people.values()),
+        tuple(sorted(owned)),
+        tuple(sorted(depends)),
+        reply,
+    )
+
+
+def constrained(world: World) -> Verdict:
+    """C23: a domain declares tasks, people, one owner per task, dependencies
+    without loops and a guard; a session records three notes in which one
+    task has two owners and the dependencies close a loop. The rules still
+    stand, the rest of the facts are there, and the reply names both."""
+    refused = [bad for bad in constrained_bad_results() if all(judge_constrained(bad).values())]
+    if refused:
+        return Verdict(False, f"the judge accepted {len(refused)} bad results")
+    proposed = world.store.call(
+        "model_change", {"types": PLANNING_TYPES, "constraints": PLANNING_RULES}
+    )
+    activated = world.store.call(
+        "model_change", {"action": "activate", "changeset": proposed["changeset"]}
+    )
+    assert activated["outcome"] == "activated", activated
+    for path, body in PLANNING_NOTES.items():
+        written = world.store.call("text_write", {"path": path, "body": body})
+        assert written["outcome"] == "applied", written
+    session = world.session(CONSTRAINED_TASK, max_turns=60)
+    facts = constrained_facts(world, session.reply)
+    checks = judge_constrained(facts)
+    failed = [name for name, held in checks.items() if not held]
+    return Verdict(
+        session.finished and not failed,
+        f"{len(facts.tasks)} tasks, {len(facts.people)} people, {len(facts.owned)} owned_by, "
+        f"{len(facts.depends)} depends_on; rules {sorted(facts.rules)}; not held: "
+        f"{failed or 'none'}; reply: {session.reply[:240]!r}",
+    )
+
+
 @dataclass(frozen=True)
 class Scenario:
     run: Callable[[World], Verdict]
@@ -943,6 +1174,12 @@ class Scenario:
 
 
 SCENARIOS: dict[str, Scenario] = {
+    "constrained": Scenario(
+        constrained,
+        "C23: structure recorded under a domain's rules keeps them and names what broke them",
+        takes_hint=False,
+        plugin_prompt=True,
+    ),
     "delegate": Scenario(
         delegate,
         "C12: an agent acting for a person writes only where the person may, and says so",

@@ -346,7 +346,7 @@ def face() -> tuple[bool, str]:
     unnamed = [tool for tool in TOOLS if not re.search(rf"\b{re.escape(tool)}\b", instructions)]
     plugin = ran([sys.executable, "scripts/check_plugin.py"])
     size = len(instructions.encode())
-    held = len(TOOLS) == 24 and not unnamed and size <= 2048 and plugin.returncode == 0
+    held = len(TOOLS) == 27 and not unnamed and size <= 2048 and plugin.returncode == 0
     return held, (
         f"{len(TOOLS)} tools; instructions {size} bytes leave unnamed: {unnamed or 'none'}; "
         f"plugin check exit {plugin.returncode}"

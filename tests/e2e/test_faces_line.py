@@ -30,6 +30,8 @@ ACCESS_PATHS = [
     "changes",
     "range_location",
     "grants",
+    "domains",
+    "model",
 ]
 
 

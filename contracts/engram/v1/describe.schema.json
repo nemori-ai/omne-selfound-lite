@@ -268,7 +268,7 @@
       "additionalProperties": false
     },
     "AccessPathName": {
-      "description": "The sixteen ways the store can be read. by_path: the current item at a path. by_version: one version by item_id and version. history: an item's versions. by_prefix: items under a path prefix. literal_search: exact text. keyword_search: ranked keywords. semantic_search: meaning. lineage: provenance in both directions. media_range: a byte range of stored media. by_key: a node by its type and key, or a node or an edge by item_id. by_type: the nodes of a declared type in key order. adjacency: the edges at an item, and a bounded walk along them. types: the declared types as they stand. changes: what changed after a log position, in log order. range_location: where a byte range of one version of a text is in a later one. grants: the grants and inheritance boundaries in force, listed with access_list.",
+      "description": "The eighteen ways the store can be read. by_path: the current item at a path. by_version: one version by item_id and version. history: an item's versions. by_prefix: items under a path prefix. literal_search: exact text. keyword_search: ranked keywords. semantic_search: meaning. lineage: provenance in both directions. media_range: a byte range of stored media. by_key: a node by its type and key, or a node or an edge by item_id. by_type: the nodes of a declared type in key order. adjacency: the edges at an item, and a bounded walk along them. types: the declared types as they stand. changes: what changed after a log position, in log order. range_location: where a byte range of one version of a text is in a later one. grants: the grants and inheritance boundaries in force, listed with access_list. domains: a read that names a domain answers from that domain alone. model: the definition in force, a changeset, and the policy at an address, read with model_read.",
       "type": "string",
       "enum": [
         "by_path",
@@ -286,7 +286,9 @@
         "types",
         "changes",
         "range_location",
-        "grants"
+        "grants",
+        "domains",
+        "model"
       ]
     },
     "AccessPathStatus": {

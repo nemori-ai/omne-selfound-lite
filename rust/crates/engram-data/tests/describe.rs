@@ -294,6 +294,8 @@ fn the_fifteen_access_paths_come_in_the_contract_order() {
             AccessPathName::Changes,
             AccessPathName::RangeLocation,
             AccessPathName::Grants,
+            AccessPathName::Domains,
+            AccessPathName::Model,
         ]
     );
 }
@@ -570,7 +572,7 @@ fn the_writer_advances_the_side_band_once_per_group() {
 /// Who serves each path under the composition the next test gives: the
 /// state backend `now`, the log backend `ledger`, the content backend
 /// `bytes`, the first keyword backend `words`, and nobody.
-const SERVED_BY: [(AccessPathName, Option<&str>); 16] = [
+const SERVED_BY: [(AccessPathName, Option<&str>); 18] = [
     (AccessPathName::ByPath, Some("now")),
     (AccessPathName::ByVersion, Some("ledger")),
     (AccessPathName::History, Some("now")),
@@ -589,6 +591,9 @@ const SERVED_BY: [(AccessPathName, Option<&str>); 16] = [
     (AccessPathName::RangeLocation, Some("now")),
     // The grants in force are kept in current state.
     (AccessPathName::Grants, Some("now")),
+    // So are the domains and the definition each one has.
+    (AccessPathName::Domains, Some("now")),
+    (AccessPathName::Model, Some("now")),
 ];
 
 /// Each access path names the backend of the plan that serves it: the state
