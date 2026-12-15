@@ -139,10 +139,12 @@ def test_changing_a_definition_needs_define_and_keeps_system_types_out(home):
         assert listed["code"] in ("type_not_found", "invalid_request"), listed
 
         for facet in ("query", "ownership", "lifecycle"):
-            answer = refused(owner, "model_change", {facet: {"paths": ["a"]}})
-            assert answer["code"] == "unsupported", (facet, answer)
-        empty = owner.call("model_change", {"types": [task("title")], "query": {}})
-        assert empty["outcome"] == "proposed", empty
+            for said in ({"paths": ["a"]}, ["a"]):
+                answer = refused(owner, "model_change", {facet: said})
+                assert answer["code"] == "unsupported", (facet, said, answer)
+        for nothing in ({}, []):
+            empty = owner.call("model_change", {"types": [task("title")], "query": nothing})
+            assert empty["outcome"] == "proposed", (nothing, empty)
     finally:
         daemon.stop()
 

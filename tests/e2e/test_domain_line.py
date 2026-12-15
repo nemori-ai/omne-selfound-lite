@@ -165,8 +165,15 @@ def test_a_grant_on_a_domain_reaches_that_domain_only(home):
     daemon = started(home)
     try:
         owner = owner_of(daemon)
-        for name in ("research", "secret"):
-            applied(owner, "domain_create", {"name": name})
+        created = {
+            name: applied(owner, "domain_create", {"name": name})["position"]
+            for name in ("research", "secret")
+        }
+        # A domain created after another is answered, standing, where it was
+        # created, not where the log starts.
+        again = owner.call("domain_create", {"name": "secret"})
+        assert (again["outcome"], again["position"]) == ("unchanged", created["secret"])
+        assert created["secret"] != created["research"]
         for domain in ("default", "research", "secret"):
             applied(owner, "text_write", {"path": "notes/a.md", "body": domain, "domain": domain})
         bob = issue(daemon, "bob", "--principal", "bob", "--kind", "human")
@@ -183,6 +190,19 @@ def test_a_grant_on_a_domain_reaches_that_domain_only(home):
         read = bob.call("text_read", {"path": "notes/a.md", "domain": "research"})
         assert read["item"]["body"] == "research"
         assert refused(bob, "text_read", {"path": "notes/a.md"})["code"] == "no_grant"
+        # A grant on a domain the tenant does not have is refused as one that
+        # does not exist, even for an owner who reads everywhere.
+        nowhere = refused(
+            owner,
+            "access_grant",
+            {
+                "action": "grant",
+                "holder": {"kind": "principal", "name": "bob"},
+                "scope": {"kind": "domain", "domain": "nowhere"},
+                "verb": "read",
+            },
+        )
+        assert nowhere["code"] == "domain_not_found", nowhere
         hidden = refused(bob, "text_read", {"path": "notes/a.md", "domain": "secret"})
         missing = refused(bob, "text_read", {"path": "notes/a.md", "domain": "nowhere"})
         assert hidden["code"] == missing["code"] == "domain_not_found"

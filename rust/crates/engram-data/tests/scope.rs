@@ -602,8 +602,16 @@ fn an_identifier_and_a_digest_are_seen_where_what_they_name_is_read() {
     assert!(gives(0), "a media item under notes/");
     assert!(!gives(1), "only an item the reader cannot see holds them");
     assert!(!gives(2), "only a deleted item holds them");
+    // A reader of the whole tenant, with no boundary anywhere, is not asked
+    // which item holds the bytes: those only a deleted item held too.
     let tenant = ReadScope::initial(&owner, "default");
-    assert!(wait(tenant.sees_media(view.as_ref(), common::mem::media_digest(1).as_str())).unwrap());
+    for index in [1, 2] {
+        let digest = common::mem::media_digest(index);
+        assert!(
+            wait(tenant.sees_media(view.as_ref(), digest.as_str())).unwrap(),
+            "{index}"
+        );
+    }
 }
 
 /// A reader of `notes/`, of `task` nodes and of `about` edges.
