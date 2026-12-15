@@ -522,7 +522,7 @@ fn an_identifier_and_a_digest_are_seen_where_what_they_name_is_read() {
         based_on: None,
         attribution: attribution("owner", "tool:type_define"),
     };
-    let node = |type_name: &str| Envelope {
+    let node_of = |type_name: &str| Envelope {
         kind: "node_put".to_owned(),
         target: EnvelopeTarget::Key {
             node_type: type_name.to_owned(),
@@ -550,8 +550,8 @@ fn an_identifier_and_a_digest_are_seen_where_what_they_name_is_read() {
     };
     settled(declare("person"));
     settled(declare("task"));
-    let person = settled(node("person")).unwrap();
-    let task = settled(node("task")).unwrap();
+    let person = settled(node_of("person")).unwrap();
+    let task = settled(node_of("task")).unwrap();
     let note = common::mem::applied(rig.write("notes/a.md", "a note", None)).item_id;
     let other = common::mem::applied(rig.write("other/a.md", "elsewhere", None)).item_id;
     common::mem::applied(rig.media_write("notes/p.png", 0, None));
@@ -581,4 +581,381 @@ fn an_identifier_and_a_digest_are_seen_where_what_they_name_is_read() {
     assert!(!gives(2), "only a deleted item holds them");
     let tenant = ReadScope::initial(&owner);
     assert!(wait(tenant.sees_media(view.as_ref(), common::mem::media_digest(1).as_str())).unwrap());
+}
+
+/// A reader of `notes/`, of `task` nodes and of `about` edges.
+fn notes_tasks_and_about() -> Caller {
+    let mut caller = notes_and_tasks();
+    caller.initial.push(Grant {
+        holder: Holder::Principal("bob".to_owned()),
+        scope: Scope::Type {
+            domain: "default".to_owned(),
+            name: "about".to_owned(),
+        },
+        verb: Verb::Read,
+    });
+    caller
+}
+
+/// Two task nodes joined by an `about` and a `blocks` edge, a secret node,
+/// and a text and a media item each under `notes/` and `other/`. Answers
+/// the receipt of the text under `other/`.
+fn tasks_secrets_and_items() -> (Rig, engram_contract::Receipt) {
+    use common::graph::{accepted, declaration, edge, keyed, node, settle};
+
+    let rig = Rig::new();
+    for (name, payload) in [
+        ("task", serde_json::json!({"form": "type", "kind": "node"})),
+        (
+            "secret",
+            serde_json::json!({"form": "type", "kind": "node"}),
+        ),
+        (
+            "about",
+            serde_json::json!({"form": "type", "kind": "edge", "from": ["task"], "to": ["task"]}),
+        ),
+        (
+            "blocks",
+            serde_json::json!({"form": "type", "kind": "edge", "from": ["task"], "to": ["task"]}),
+        ),
+    ] {
+        assert!(
+            matches!(
+                settle(&rig, vec![declaration(name, payload)]),
+                Answer::Applied { .. }
+            ),
+            "{name} is declared"
+        );
+    }
+    let empty = serde_json::json!([]);
+    accepted(
+        &rig,
+        vec![
+            node("task", "t1", empty.clone(), "n-t1"),
+            node("task", "t2", empty.clone(), "n-t2"),
+            node("secret", "s1", empty, "n-s1"),
+            edge("about", keyed("task", "t1"), keyed("task", "t2"), "e-about"),
+            edge(
+                "blocks",
+                keyed("task", "t2"),
+                keyed("task", "t1"),
+                "e-blocks",
+            ),
+        ],
+    );
+    let other = common::mem::applied(rig.write("other/a.md", "elsewhere", None));
+    common::mem::applied(rig.write("notes/a.md", "a note", None));
+    common::mem::applied(rig.media_write("notes/p.png", 0, None));
+    common::mem::applied(rig.media_write("other/q.png", 1, None));
+
+    (rig, other)
+}
+
+/// A read by identifier, a locate, a listing of one kind and a walk give a
+/// narrow reader only what it reads: an item elsewhere is not there, an
+/// edge of a type it does not read is not followed, and a walk from a node
+/// it does not read finds nothing. Judging none of these, or judging an
+/// edge by its type or its far end alone, turns this red.
+#[test]
+fn reads_by_identifier_by_kind_and_by_walk_give_a_narrow_reader_what_it_reads() {
+    use engram_contract::{ByteRange, GraphWalkResult, ItemLocateResult, TextReadResult};
+    use engram_data::place::item_locate;
+    use engram_data::read::read_text;
+    use engram_data::walk::{Walk, walk};
+
+    let (rig, other) = tasks_secrets_and_items();
+    let scope = ReadScope::initial(&notes_tasks_and_about());
+    let view = rig.view();
+    let source = Source {
+        tenant: &common::mem::tenant(),
+        view: view.as_ref(),
+        log: rig.log.as_ref(),
+        scope: &scope,
+    };
+
+    let by_identifier = engram_data::Address::Item {
+        item_id: other.item_id.clone(),
+        version: None,
+    };
+    assert!(
+        matches!(
+            wait(read_text(&source, &by_identifier, None)).unwrap(),
+            TextReadResult::NotFound { .. }
+        ),
+        "a text elsewhere, by identifier"
+    );
+    let located = wait(item_locate(
+        &source,
+        &other.item_id,
+        &other.version,
+        &ByteRange { start: 0, end: 3 },
+        None,
+        None,
+    ))
+    .unwrap();
+    assert!(
+        matches!(located, ItemLocateResult::NotFound { version: None, .. }),
+        "a text elsewhere, located: {located:?}"
+    );
+
+    let ItemListResult::Served { items, total, .. } = wait(list_items(
+        view.as_ref(),
+        &scope,
+        "",
+        Some(ItemKind::Media),
+        None,
+        None,
+        None,
+    ))
+    .unwrap() else {
+        panic!("a listing is served");
+    };
+    let listed: Vec<String> = items.iter().map(|item| item.path.to_string()).collect();
+    assert_eq!((listed, total), (vec!["notes/p.png".to_owned()], 1));
+
+    let walked = |from: engram_contract::NodeRef| {
+        wait(walk(
+            view.as_ref(),
+            &scope,
+            Walk {
+                from: &from,
+                edge_types: &[],
+                direction: None,
+                depth: Some(3),
+                limit: None,
+            },
+            None,
+        ))
+        .unwrap()
+    };
+    let by_id = |minted: &str| {
+        engram_contract::NodeRef::ItemRef(engram_contract::ItemRef {
+            id: common::mem::item_id(minted),
+        })
+    };
+    let GraphWalkResult::Served { edges, .. } = walked(by_id("n-t1")) else {
+        panic!("a walk from a task is served");
+    };
+    let followed: Vec<String> = edges.iter().map(|edge| edge.item_id.to_string()).collect();
+    assert_eq!(followed, ["e-about"], "an edge of a type not read");
+    assert!(
+        matches!(walked(by_id("n-s1")), GraphWalkResult::NotFound { .. }),
+        "a walk from a node of a type not read"
+    );
+}
+
+/// What the keyword index hands back, in order: every text, whatever the
+/// reader sees, so the review alone decides what is shown.
+#[derive(Default)]
+struct Candidates {
+    mark: std::sync::Mutex<Option<engram_data::ports::IndexMark>>,
+    given: std::sync::Mutex<Vec<engram_data::ports::Candidate>>,
+}
+
+#[async_trait::async_trait]
+impl engram_data::ports::KeywordIndex for Candidates {
+    fn analysis(&self) -> String {
+        "fake".to_owned()
+    }
+    async fn mark(
+        &self,
+        _tenant: &engram_contract::TenantId,
+    ) -> Result<Option<engram_data::ports::IndexMark>, engram_data::ports::IndexError> {
+        Ok(self.mark.lock().unwrap().clone())
+    }
+    async fn apply(
+        &self,
+        _tenant: &engram_contract::TenantId,
+        _ops: &[engram_data::ports::IndexOp],
+        mark: &engram_data::ports::IndexMark,
+    ) -> Result<(), engram_data::ports::IndexError> {
+        *self.mark.lock().unwrap() = Some(mark.clone());
+        Ok(())
+    }
+    async fn reset(
+        &self,
+        _tenant: &engram_contract::TenantId,
+        fingerprint: &str,
+    ) -> Result<(), engram_data::ports::IndexError> {
+        *self.mark.lock().unwrap() = Some(engram_data::ports::IndexMark {
+            watermark: engram_contract::Position::from(0u64),
+            fingerprint: fingerprint.to_owned(),
+        });
+        Ok(())
+    }
+    async fn search(
+        &self,
+        _tenant: &engram_contract::TenantId,
+        query: &engram_data::ports::KeywordQuery,
+    ) -> Result<engram_data::ports::CandidatePage, engram_data::ports::IndexError> {
+        let given = self.given.lock().unwrap();
+        let from = usize::try_from(query.offset).unwrap().min(given.len());
+        let to = from
+            .saturating_add(usize::try_from(query.limit).unwrap())
+            .min(given.len());
+        Ok(engram_data::ports::CandidatePage {
+            candidates: given[from..to].to_vec(),
+            total: u64::try_from(given.len()).unwrap(),
+        })
+    }
+    fn spans(&self, _query: &str, _passage: &str) -> Vec<(u64, u64)> {
+        Vec::new()
+    }
+}
+
+/// A keyword hit is shown only for a current text, at the version the
+/// index matched, that the reader reads where the text is now; the pages
+/// move past every candidate they looked at. Dropping the review, letting
+/// a stale or a hidden candidate through on either side of a test, or a
+/// cursor that does not move, turns this red.
+#[test]
+fn a_keyword_hit_is_a_current_text_the_reader_reads() {
+    use engram_data::ports::Candidate;
+    use engram_data::search::{KeywordRequest, search_keyword};
+    use std::sync::Arc;
+
+    let index = Arc::new(Candidates::default());
+    let projector = Arc::new(engram_data::Projector::new(Arc::<Candidates>::clone(
+        &index,
+    )));
+    let rig = Rig::indexed(Arc::clone(&projector));
+    let shown = common::mem::applied(rig.write("notes/a.md", "tide one", None));
+    let hidden = common::mem::applied(rig.write("other/a.md", "tide two", None));
+    let stale = common::mem::applied(rig.write("notes/b.md", "tide three", None));
+    common::mem::applied(rig.write("notes/b.md", "tide three again", Some(1)));
+    let gone = common::mem::applied(rig.write("notes/c.md", "tide four", None));
+    let deleted = common::mem::applied(rig.delete("notes/c.md", None));
+    let media = common::mem::applied(rig.media_write("notes/p.png", 0, None));
+    let also = common::mem::applied(rig.write("notes/d.md", "tide five", None));
+    let candidate = |item_id: &ItemId, version: &engram_contract::Version| Candidate {
+        item_id: item_id.clone(),
+        version: version.clone(),
+        start: 0,
+        end: 3,
+        score: 1.0,
+    };
+    *index.given.lock().unwrap() = vec![
+        candidate(&shown.item_id, &shown.version),
+        candidate(&hidden.item_id, &hidden.version),
+        candidate(&stale.item_id, &stale.version),
+        candidate(&gone.item_id, &deleted.version),
+        candidate(&media.item_id, &media.version),
+        candidate(&also.item_id, &also.version),
+    ];
+
+    let scope = ReadScope::initial(&notes_and_tasks());
+    let view = rig.view();
+    let (mut hits, mut cursor, mut pages) = (Vec::new(), None, 0);
+    loop {
+        pages += 1;
+        assert!(pages <= 8, "the pages move on: {hits:?}");
+        let query = KeywordRequest {
+            text: "tide".to_owned(),
+            all_terms: false,
+            prefix: None,
+            origin: None,
+            cursor,
+            limit: 1,
+        };
+        let SearchResult::Served {
+            hits: page, next, ..
+        } = wait(search_keyword(
+            view.as_ref(),
+            &scope,
+            &projector,
+            &common::mem::tenant(),
+            &query,
+            None,
+        ))
+        .unwrap()
+        else {
+            panic!("a keyword search is served");
+        };
+        hits.extend(page.iter().map(|hit| hit.path.to_string()));
+        match next {
+            Some(next) => cursor = Some(next),
+            None => break,
+        }
+    }
+    assert_eq!(hits, ["notes/a.md", "notes/d.md"]);
+}
+
+/// Taking a grant back is in the feed of whoever may share where it
+/// reached, as the grant's deletion, after its creation. Leaving the
+/// deletion out of the feed turns this red.
+#[test]
+fn a_revocation_is_in_the_feed_of_whoever_may_share_there() {
+    use engram_contract::ChangeVerb;
+
+    let rig = Rig::new();
+    let owner = owner();
+    let grant = Grant {
+        holder: Holder::Principal("bob".to_owned()),
+        scope: Scope::Prefix {
+            domain: "default".to_owned(),
+            prefix: "notes/".to_owned(),
+        },
+        verb: Verb::Read,
+    };
+    let given = Envelope {
+        kind: "node_put".to_owned(),
+        target: EnvelopeTarget::Key {
+            node_type: GRANT_TYPE.to_owned(),
+            key: grant_key(&grant),
+            item_id: ItemId::try_from(rig.writer.mint_item_id()).unwrap(),
+        },
+        payload: grant_payload(&grant),
+        based_on: None,
+        attribution: attribution("owner", "tool:access_grant"),
+    };
+    let one = |envelope: Envelope| Batch {
+        envelopes: vec![envelope],
+    };
+    let item_id = match wait(rig.writer.govern(None, &one(given), &owner)) {
+        Answer::Applied { receipt, .. } => match receipt.settled.last() {
+            Some(engram_data::record::RecordedSettled::Item { item_id, .. }) => item_id.clone(),
+            other => panic!("a grant is an item: {other:?}"),
+        },
+        other => panic!("the owner gives any grant: {other:?}"),
+    };
+    let taken = Envelope {
+        kind: "item_delete".to_owned(),
+        target: EnvelopeTarget::Item { item_id },
+        payload: serde_json::json!({"form": "delete"}),
+        based_on: None,
+        attribution: attribution("owner", "tool:access_grant"),
+    };
+    assert!(matches!(
+        wait(rig.writer.govern(None, &one(taken), &owner)),
+        Answer::Applied { .. }
+    ));
+
+    let scope = ReadScope::initial(&owner);
+    let view = rig.view();
+    let source = Source {
+        tenant: &common::mem::tenant(),
+        view: view.as_ref(),
+        log: rig.log.as_ref(),
+        scope: &scope,
+    };
+    let ChangesResult::Served { changes, .. } = wait(changes(
+        &source,
+        Asked {
+            since: None,
+            prefix: None,
+            limit: Some(100),
+        },
+    ))
+    .unwrap();
+    let told: Vec<(ChangedKind, ChangeVerb)> = changes
+        .iter()
+        .map(|change| (change.kind, change.change))
+        .collect();
+    assert_eq!(
+        told,
+        [
+            (ChangedKind::Grant, ChangeVerb::Created),
+            (ChangedKind::Grant, ChangeVerb::Deleted)
+        ]
+    );
 }
