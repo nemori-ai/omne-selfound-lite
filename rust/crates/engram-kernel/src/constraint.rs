@@ -131,6 +131,10 @@ pub struct Bounds {
 /// write it searches for.
 pub const SEARCH_BOUND: usize = 10_000;
 
+/// How many edges the search for a cycle may read before it refuses the
+/// write it searches for: a few nodes can hold many edges.
+pub const SEARCH_EDGE_BOUND: usize = 100_000;
+
 /// The rule an edge that gives its start a second edge is refused under.
 pub const FUNCTIONAL: &str = "topology.functional";
 /// The rule an edge that gives its end a second edge is refused under.
@@ -591,6 +595,17 @@ impl Covenant {
         crate::shape::standing(&shapes, decl, edges)
     }
 
+    /// Every guard on `decl` refusing a value it cannot be asked about,
+    /// because the value's fields, or those of an edge's end, do not read:
+    /// each under `guard.error`, as an error.
+    pub fn unread(&self, decl: &TypeDecl, reason: &str) -> Vec<Violation> {
+        self.guards
+            .iter()
+            .filter(|guard| guard.on_type == decl.name)
+            .map(|guard| violated(guard, GUARD_ERROR, Severity::Error, reason.to_owned()))
+            .collect()
+    }
+
     /// The violations of the guards on `decl` by a value with these
     /// fields, and for an edge the fields of its ends, in the order the
     /// guards were declared. Each comes at the guard's severity, except
@@ -612,17 +627,7 @@ impl Covenant {
         }
         let this = match fields_of(decl, fields) {
             Ok(this) => this,
-            Err(error) => {
-                for guard in guarded {
-                    found.push(violated(
-                        guard,
-                        GUARD_ERROR,
-                        Severity::Error,
-                        error.to_string(),
-                    ));
-                }
-                return found;
-            }
+            Err(error) => return self.unread(decl, &error.to_string()),
         };
         for guard in guarded {
             let mut variables = vec![("self", &this)];

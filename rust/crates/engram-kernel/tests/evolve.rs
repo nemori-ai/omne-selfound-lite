@@ -17,6 +17,7 @@
 
 use engram_kernel::constraint::ConstraintDecl;
 use engram_kernel::evolution::{Class, Definition, admits, classify};
+use engram_kernel::policy::Policy;
 use engram_kernel::{FieldDecl, FieldType, FieldValue, TypeDecl, TypeKind};
 use serde_json::{Value, json};
 
@@ -83,10 +84,12 @@ fn class_of(
         &Definition {
             types: old.0,
             constraints: old.1,
+            policy: &Policy::default(),
         },
         &Definition {
             types: new.0,
             constraints: new.1,
+            policy: &Policy::default(),
         },
     );
     (
@@ -400,10 +403,12 @@ fn a_change_classified_relaxing_admits_every_instance_the_old_one_admits() {
             &Definition {
                 types: &old_types,
                 constraints: &old_constraints,
+                policy: &Policy::default(),
             },
             &Definition {
                 types: &new_types,
                 constraints: &new_constraints,
+                policy: &Policy::default(),
             },
         )
         .class;

@@ -10,6 +10,9 @@
 //! only warns refuses nothing and does not count. The class of a whole
 //! change is the join of its elements' classes. Whether one guard entails
 //! another is not decided: a guard whose program changed is incomparable.
+//! A policy says how values are kept, not which states are admitted, and
+//! policies are not ordered here: a change of the policy is incomparable,
+//! so it waits for its activation.
 
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -17,6 +20,7 @@ use engram_contract::ErrorCode;
 
 use crate::constraint::{Bounds, ConstraintDecl, Severity};
 use crate::kinds::{self, Read};
+use crate::policy::Policy;
 use crate::schema::{Change, Evolving, FieldDecl, FieldType, Schema, TypeDecl, declare};
 use crate::{Envelope, FieldValue, Violation};
 
@@ -67,12 +71,13 @@ pub struct Classification {
     pub causes: Vec<Cause>,
 }
 
-/// A domain's definition as far as admission goes: its types and the
-/// constraints of its covenant.
+/// A domain's definition as a change compares it: its types, the
+/// constraints of its covenant, and its policy.
 #[derive(Clone, Copy, Debug)]
 pub struct Definition<'a> {
     pub types: &'a [TypeDecl],
     pub constraints: &'a [ConstraintDecl],
+    pub policy: &'a Policy,
 }
 
 /// Classify the change from `old` to `new`.
@@ -81,10 +86,26 @@ pub fn classify(old: &Definition<'_>, new: &Definition<'_>) -> Classification {
     types(old.types, new.types, &mut causes);
     guards(old.constraints, new.constraints, &mut causes);
     shapes(old.constraints, new.constraints, &mut causes);
+    policies(old.policy, new.policy, &mut causes);
     let class = causes
         .iter()
         .fold(Class::Equivalent, |class, cause| class.join(cause.class));
     Classification { class, causes }
+}
+
+/// The class of the policy: none when its rules are the same in any order,
+/// incomparable when they differ.
+fn policies(old: &Policy, new: &Policy, causes: &mut Vec<Cause>) {
+    let within =
+        |one: &Policy, other: &Policy| one.rules.iter().all(|rule| other.rules.contains(rule));
+    if !(within(old, new) && within(new, old)) {
+        cause(
+            causes,
+            "policy".to_owned(),
+            Class::Incomparable,
+            "the policy changed; policies are not ordered, so it waits for its activation",
+        );
+    }
 }
 
 fn cause(causes: &mut Vec<Cause>, element: String, class: Class, change: &str) {

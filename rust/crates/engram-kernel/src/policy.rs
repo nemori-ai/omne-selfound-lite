@@ -193,6 +193,10 @@ pub struct Refusal {
     pub message: String,
 }
 
+/// A type name no rule can name, since a type rule names a declared type:
+/// what holds for a type declared later.
+const UNNAMED_TYPE: &str = "\0";
+
 fn refusal(code: ErrorCode, message: String) -> Refusal {
     Refusal { code, message }
 }
@@ -299,6 +303,42 @@ impl Policy {
         }
     }
 
+    /// Full lineage follows the versions of its sources, so it cannot meet
+    /// a latest history: on each type a rule could hold for, on one that no
+    /// rule names, and at each prefix a rule is placed at.
+    fn lineage_keeps_history(
+        &self,
+        types: &[&str],
+        placed: &[(Layer, &Rule)],
+    ) -> Result<(), Refusal> {
+        let mut kinds: Vec<Option<&str>> = vec![Some("text"), Some("media"), None];
+        kinds.extend(types.iter().copied().map(Some));
+        let mut paths: Vec<Option<&str>> = vec![None];
+        paths.extend(placed.iter().filter_map(|(on, _)| match on {
+            Layer::Prefix(prefix) => Some(Some(prefix.as_str())),
+            Layer::Domain | Layer::Type(_) => None,
+        }));
+        for kind in &kinds {
+            for path in &paths {
+                let held = self.effective(kind.unwrap_or(UNNAMED_TYPE), *path);
+                if held.lineage.0 == Lineage::Full && held.history.0 == History::Latest {
+                    let at = path.map_or(String::new(), |prefix| format!(" under `{prefix}`"));
+                    let of = kind.map_or("a type no rule names".to_owned(), |name| {
+                        format!("type `{name}`")
+                    });
+                    return Err(refusal(
+                        ErrorCode::LineageNeedsHistory,
+                        format!(
+                            "{of}{at}: full lineage follows the versions of its sources, and the \
+                         history there is latest"
+                        ),
+                    ));
+                }
+            }
+        }
+        Ok(())
+    }
+
     /// Whether this deployment can keep the policy's promises, its types
     /// being `types` with `text` and `media`. The checks go in the order of
     /// the model governance page; the first that fails is the answer.
@@ -337,19 +377,7 @@ impl Policy {
                 }
             }
         }
-        // Full lineage follows the versions of its sources.
-        for (on, rule) in &placed {
-            if rule.lineage == Some(Lineage::Full) && self.at(on).history.0 == History::Latest {
-                return Err(refusal(
-                    ErrorCode::LineageNeedsHistory,
-                    format!(
-                        "{}: full lineage follows the versions of its sources, and the history \
-                         there is latest",
-                        named(on)
-                    ),
-                ));
-            }
-        }
+        self.lineage_keeps_history(types, &placed)?;
         // A window no longer than what is kept.
         for (on, rule) in &placed {
             if let Some(AsOf::Window { days }) = rule.as_of

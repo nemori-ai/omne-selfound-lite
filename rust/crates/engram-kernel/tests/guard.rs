@@ -450,3 +450,53 @@ fn a_guard_on_an_edge_reads_the_fields_of_its_ends() {
         Verdict::Accept { .. }
     ));
 }
+
+/// An end whose fields a guard cannot read refuses the edge under
+/// `guard.error`, as a value of its own that cannot be read does: the guard
+/// is not asked about an end with no fields. A time the first layer admits
+/// that the guard's clock cannot hold is such a field. Judging the edge as
+/// if its end had no fields turns this red.
+#[test]
+fn an_end_a_guard_cannot_read_refuses_the_edge() {
+    let (covenant, _) = compiled(&[guard(
+        "done_in_time",
+        "depends_on",
+        "!has(from.done_at) || from.done_at < timestamp('2030-01-01T00:00:00Z')",
+    )]);
+    let mut nodes = standing(&[("b", "later")]);
+    nodes.insert(
+        "a".to_owned(),
+        ItemView {
+            item_id: id("node-a"),
+            path: None,
+            version: Version::from(NonZeroU64::MIN),
+            value: ItemValue::Node {
+                type_number: 3,
+                key: "a".to_owned(),
+                fields: vec![(4, time("0000-01-01T00:00:00Z"))],
+                derivations: Vec::new(),
+            },
+        },
+    );
+    let key = |key: &str| Ref::Key {
+        node_type: "task".to_owned(),
+        key: key.to_owned(),
+    };
+    let edge = envelope(
+        "edge_put",
+        Target::Ends {
+            edge_type: "depends_on".to_owned(),
+            from: key("a"),
+            to: key("b"),
+            item_id: id("edge-a-b"),
+        },
+        json!({"form": "edge", "fields": []}),
+    );
+    match decide(covenant, &nodes, vec![edge]) {
+        Verdict::Reject { violations } => {
+            let (rule, severity, _, _) = rule_of(&violations[0]);
+            assert_eq!((rule, severity), ("guard.error", Severity::Error));
+        }
+        other @ Verdict::Accept { .. } => panic!("an end that does not read: {other:?}"),
+    }
+}

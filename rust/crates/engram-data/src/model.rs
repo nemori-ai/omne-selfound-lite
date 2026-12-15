@@ -11,7 +11,7 @@
 //! so the schema and the covenant read in any view are those one
 //! activation left.
 
-use std::collections::HashMap;
+use std::collections::{BTreeSet, HashMap};
 
 use engram_access::{Decision, Scope, Target as AccessTarget, Verb, Wanted, decide};
 use engram_contract::{ErrorCode, ItemId, Position, TenantId, Version, Violation};
@@ -760,14 +760,27 @@ impl Governing<'_> {
             ),
             decls(&draft.constraints),
         );
+        let policy_of = |value: &Map<String, Value>| {
+            Policy::parse(value).map_err(|refusal| Refused::new(refusal.code, refusal.message))
+        };
+        let was_policy = match &kept {
+            Some(kept) => policy_of(&kept.policy)?,
+            None => Policy::default(),
+        };
+        let policy = match policy_of(&draft.policy) {
+            Ok(policy) => policy,
+            Err(refused) => return Ok(Err(refused)),
+        };
         let classification = evolution::classify(
             &evolution::Definition {
                 types: &domain_types(&standing),
                 constraints: &was,
+                policy: &was_policy,
             },
             &evolution::Definition {
                 types: &domain_types(&schema),
                 constraints: &stands,
+                policy: &policy,
             },
         );
         Ok(Ok(Assessed {
@@ -798,6 +811,12 @@ impl Governing<'_> {
             covenant,
         } = self.assess(view, &found.draft).await??;
         let relaxes = relaxes(&classification);
+        let renewed = renewed(
+            &covenant_of(view, self.domain)
+                .await
+                .map_err(|error| Refused::unreadable(&error))?,
+            &found.draft.constraints,
+        );
         let found_now = if relaxes {
             Found::default()
         } else {
@@ -807,6 +826,7 @@ impl Governing<'_> {
                 &standing,
                 &schema,
                 &covenant,
+                &renewed,
                 Some(DRY_RUN_LIMIT),
             )
             .await
@@ -822,8 +842,8 @@ impl Governing<'_> {
                         .types
                         .iter()
                         .any(|known| known.number == decl.number && known != decl)
-                        || covenant.guards(&decl.name)
-                        || covenant.shaped(&decl.name)
+                        || ((covenant.guards(&decl.name) || covenant.shaped(&decl.name))
+                            && renewed.contains(&decl.name))
                 })
                 .map(|decl| decl.name)
                 .collect()
@@ -1372,13 +1392,44 @@ pub async fn conformance(
             )]);
         }
     };
-    Ok(judged(view, domain, &standing, &schema, &covenant, None)
+    let was = covenant_of(view, domain).await?;
+    let renewed = renewed(&was, &constraints);
+    Ok(
+        judged(view, domain, &standing, &schema, &covenant, &renewed, None)
+            .await?
+            .violations,
+    )
+}
+
+/// The constraints that stand in `domain`: none before its first
+/// activation.
+async fn covenant_of(view: &dyn StateView, domain: &str) -> Result<Vec<Value>, StateError> {
+    Ok(covenant(view, domain)
         .await?
-        .violations)
+        .map_or_else(Vec::new, |kept| kept.constraints))
+}
+
+/// The types that constraints in `stands` and not in `was` are drawn on:
+/// a guard's type and a shape's edge type. What stands kept every other
+/// constraint already, so only these need judging again.
+fn renewed(was: &[Value], stands: &[Value]) -> BTreeSet<String> {
+    stands
+        .iter()
+        .filter(|value| !was.contains(value))
+        .filter_map(|value| {
+            value
+                .get("on_type")
+                .or_else(|| value.get("edge_type"))
+                .and_then(Value::as_str)
+                .map(str::to_owned)
+        })
+        .collect()
 }
 
 /// What `schema` and `covenant` find in what stands in `domain`, which
-/// stood under `standing`, judging at most `limit` values.
+/// stood under `standing`, judging at most `limit` values. A type is judged
+/// when its declaration changed or a constraint on it is in `renewed`;
+/// what stands kept the rest already.
 ///
 /// # Errors
 /// The view cannot be read.
@@ -1388,19 +1439,24 @@ pub async fn judged(
     standing: &Schema,
     schema: &Schema,
     covenant: &constraint::Covenant,
+    renewed: &BTreeSet<String>,
     limit: Option<u64>,
 ) -> Result<Found, StateError> {
     let mut found = Found::default();
+    let retyped = |decl: &engram_kernel::TypeDecl| {
+        standing
+            .types
+            .iter()
+            .any(|known| known.number == decl.number && known != decl)
+    };
+    let again = |decl: &engram_kernel::TypeDecl| retyped(decl) || renewed.contains(&decl.name);
     for decl in schema
         .types
         .iter()
         .filter(|decl| !engram_kernel::reserved_name(&decl.name))
     {
-        let retyped = standing
-            .types
-            .iter()
-            .any(|known| known.number == decl.number && known != decl);
-        let guarded = covenant.guards(&decl.name);
+        let retyped = retyped(decl);
+        let guarded = covenant.guards(&decl.name) && again(decl);
         if !(retyped || guarded) {
             continue;
         }
@@ -1426,15 +1482,19 @@ pub async fn judged(
                 }
             }
             if guarded {
-                let ends = match (&entry.from, &entry.to) {
-                    (Some(from), Some(to)) => Some((
+                let judged = match (&entry.from, &entry.to) {
+                    (Some(from), Some(to)) => match (
                         end_fields(view, schema, from).await?,
                         end_fields(view, schema, to).await?,
-                    )),
-                    _ => None,
+                    ) {
+                        (Ok(from), Ok(to)) => covenant.judge(decl, &fields, Some((&from, &to))),
+                        (Err(reason), _) | (_, Err(reason)) => {
+                            covenant.unread(decl, &format!("an end does not read: {reason}"))
+                        }
+                    },
+                    _ => covenant.judge(decl, &fields, None),
                 };
-                let ends = ends.as_ref().map(|(from, to)| (from, to));
-                for broken in covenant.judge(decl, &fields, ends) {
+                for broken in judged {
                     found.keep(broken, &item_id, entry.key.as_ref());
                 }
             }
@@ -1443,7 +1503,7 @@ pub async fn judged(
     for decl in schema
         .types
         .iter()
-        .filter(|decl| covenant.shaped(&decl.name))
+        .filter(|decl| covenant.shaped(&decl.name) && again(decl))
     {
         let mut edges = Vec::new();
         for (_, value) in state::scan_all(view, keys::edges_of_type(domain, decl.number)).await? {
@@ -1475,22 +1535,28 @@ pub async fn judged(
     Ok(found)
 }
 
-/// The fields of a stored node as a guard on an edge reads its end.
+/// The fields of a stored node as a guard on an edge reads its end; inside,
+/// why they do not read when a guard cannot hold one of them.
+///
+/// # Errors
+/// The view cannot be read.
 async fn end_fields(
     view: &dyn StateView,
     schema: &Schema,
     item_id: &ItemId,
-) -> Result<constraint::Fields, StateError> {
+) -> Result<Result<constraint::Fields, String>, StateError> {
     let Some(entry) = structure::entry(view, item_id).await? else {
-        return Ok(constraint::Fields::new());
+        return Ok(Ok(constraint::Fields::new()));
     };
     let Some(decl) = schema
         .types
         .iter()
         .find(|decl| decl.number == entry.type_number)
     else {
-        return Ok(constraint::Fields::new());
+        return Ok(Ok(constraint::Fields::new()));
     };
-    constraint::fields_of(decl, &structure::kernel_fields(&entry.fields))
-        .map_err(|error| StateError::Corrupt(format!("a kept field does not read: {error}")))
+    Ok(
+        constraint::fields_of(decl, &structure::kernel_fields(&entry.fields))
+            .map_err(|error| error.to_string()),
+    )
 }

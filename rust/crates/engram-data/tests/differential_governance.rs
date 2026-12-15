@@ -380,9 +380,11 @@ fn intended(at: usize, answer: &Value) -> bool {
             .as_array()
             .is_some_and(|warnings| warnings.len() == 1),
         9 => answer["rejected"][0][0] == "immutable_value",
+        // Only `busy` moved, from a warning to an error: the trial judges
+        // the three `depends_on` edges and not the tasks, whose guard held.
         12 => {
             answer[0]["class"] == "tightening"
-                && answer[1] == "Ok(Object {\"checked\": Number(6), \"refused\": Number(1)})"
+                && answer[1] == "Ok(Object {\"checked\": Number(3), \"refused\": Number(1)})"
                 && answer[2]["rejected"].is_string()
         }
         13 | 16 => answer

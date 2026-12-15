@@ -334,3 +334,61 @@ fn under_an_immutable_prefix_a_text_is_appended_to_and_nothing_else() {
         "without the rule"
     );
 }
+
+/// Full lineage over a latest history is refused wherever the two meet,
+/// not only where the lineage rule is placed: a latest history under a
+/// prefix or on a type, beneath full lineage of the domain or of the type,
+/// is the same promise. Each pair placed apart, and kept apart, decides.
+/// Judging only the lineage rule's own target turns this red.
+#[test]
+fn full_lineage_over_a_latest_history_is_refused_wherever_they_meet() {
+    for (case, rules) in [
+        (
+            "domain lineage, prefix history",
+            json!([
+                {"layer": "domain", "lineage": "full"},
+                {"layer": "prefix", "target": "raw/", "history": "latest"},
+            ]),
+        ),
+        (
+            "domain lineage, type history",
+            json!([
+                {"layer": "domain", "lineage": "full"},
+                {"layer": "type", "target": "task", "history": "latest"},
+            ]),
+        ),
+        (
+            "media lineage, prefix history",
+            json!([
+                {"layer": "type", "target": "media", "lineage": "full"},
+                {"layer": "prefix", "target": "raw/", "history": "latest"},
+            ]),
+        ),
+    ] {
+        assert_eq!(
+            checked(&rules),
+            Err(ErrorCode::LineageNeedsHistory),
+            "{case}"
+        );
+    }
+    // Every type a rule names is versioned, and a type no rule names, one
+    // declared later, still keeps the latest only under full lineage.
+    assert_eq!(
+        checked(&json!([
+            {"layer": "domain", "lineage": "full", "history": "latest"},
+            {"layer": "prefix", "target": "raw/", "history": "versioned"},
+            {"layer": "type", "target": "text", "history": "versioned"},
+            {"layer": "type", "target": "media", "history": "versioned"},
+            {"layer": "type", "target": "task", "history": "versioned"},
+        ])),
+        Err(ErrorCode::LineageNeedsHistory),
+        "a type no rule names"
+    );
+    assert_eq!(
+        checked(&json!([
+            {"layer": "domain", "lineage": "full"},
+            {"layer": "prefix", "target": "raw/", "history": "immutable"},
+        ])),
+        Ok(())
+    );
+}

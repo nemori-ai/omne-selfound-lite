@@ -32,11 +32,17 @@ use std::sync::Arc;
 use std::sync::atomic::Ordering;
 use std::time::Duration;
 
-use common::mem::{Driver, MemLog, MemStates, Rig, applied, path, poll_once, version, wait};
+use common::mem::{
+    Driver, MemLog, MemStates, Rig, applied, attribution, path, poll_once, tenant, version, wait,
+};
 use engram_conformance::writes::{CitationClaim, DerivationClaim, MutationKind, Payload};
-use engram_contract::{ErrorCode, ItemId, OperationId, Receipt, SubmitResult};
+use engram_contract::{ErrorCode, ItemId, OperationId, Receipt, SubmitResult, TenantId};
+use engram_data::Answer;
+use engram_data::authorize::Caller;
+use engram_data::model::{Apply, Changed, Draft, Governing, LIFETIME_SECONDS};
 use engram_data::{RecordedEffect, RecordedValue, Stores, WriterLimits};
-use engram_kernel::{Batch, Envelope, RangeUnit, SourceRange};
+use engram_kernel::{Batch, Envelope, RangeUnit, SourceRange, Target};
+use serde_json::{Map, json};
 
 fn appends(rig: &Rig) -> u64 {
     rig.log.appends.load(Ordering::SeqCst)
@@ -977,3 +983,149 @@ fn owner() -> engram_data::authorize::Caller {
 }
 
 static OWNER: std::sync::LazyLock<engram_data::authorize::Caller> = std::sync::LazyLock::new(owner);
+
+// --- the covenant a writer compiled ---------------------------------------------
+
+/// A draft with a `task` type of two times and `guard` on it.
+fn guarded(guard: Option<(&str, &str)>) -> Draft {
+    Draft {
+        types: vec![json!({"kind": "node", "name": "task", "fields": [
+            {"name": "started_at", "value": "time"},
+            {"name": "done_at", "value": "time"},
+        ]})],
+        constraints: guard
+            .map(|(name, program)| {
+                json!({"kind": "guard", "name": name, "on_type": "task", "program": program})
+            })
+            .into_iter()
+            .collect(),
+        policy: Map::new(),
+    }
+}
+
+/// The owner changing the default domain's definition through `rig`.
+fn governing<'a>(rig: &'a Rig, tenant: &'a TenantId, owner: &'a Caller) -> Governing<'a> {
+    Governing {
+        tenant,
+        writer: &rig.writer,
+        states: rig.states.as_ref(),
+        log: rig.log.as_ref(),
+        domain: "default",
+        caller: owner,
+        attribution: attribution("owner", "tool:model_change"),
+        now: 1_000,
+    }
+}
+
+/// A `task` that was done an hour after it started.
+fn done_late(rig: &Rig, key: &str) -> Batch {
+    Batch {
+        envelopes: vec![Envelope {
+            kind: "node_put".to_owned(),
+            target: Target::Key {
+                node_type: "task".to_owned(),
+                key: key.to_owned(),
+                item_id: ItemId::try_from(rig.writer.mint_item_id()).unwrap(),
+            },
+            payload: json!({"form": "node", "fields": [
+                {"name": "started_at", "type": "time", "value": "2026-12-14T09:00:00Z"},
+                {"name": "done_at", "type": "time", "value": "2026-12-14T10:00:00Z"},
+            ]}),
+            based_on: None,
+            attribution: attribution("owner", "tool:graph_write"),
+        }],
+    }
+}
+
+/// A covenant compiled from a group that did not land is not kept. A writer
+/// whose tenant was taken over decides an activation and a write after it
+/// in one group, and the append is refused. The other process activates
+/// another covenant at the same version and gives the tenant back; the
+/// first writer, the tenant's again, judges its next write by the covenant
+/// that landed. Keeping what the refused group compiled turns this red.
+#[test]
+fn a_covenant_from_a_group_that_did_not_land_is_not_kept() {
+    let first = rig_with(quick());
+    let tenant = tenant();
+    let owner = Caller::owner(tenant.clone());
+    let proposed = |rig: &Rig, draft: Draft| match wait(governing(rig, &tenant, &owner).propose(
+        None,
+        draft,
+        LIFETIME_SECONDS,
+        Apply::OnActivation,
+    )) {
+        Ok(Changed::Proposed { changeset, .. }) => changeset,
+        other => panic!("expected an open changeset, got {other:?}"),
+    };
+    let activated = |rig: &Rig, changeset: &str| {
+        let changed = wait(governing(rig, &tenant, &owner).activate(changeset));
+        assert!(
+            matches!(changed, Ok(Changed::Activated { .. })),
+            "{changed:?}"
+        );
+    };
+    let plain = proposed(&first, guarded(None));
+    activated(&first, &plain);
+    let after_start = proposed(
+        &first,
+        guarded(Some((
+            "after_start",
+            "!has(self.done_at) || self.done_at >= self.started_at",
+        ))),
+    );
+
+    let second = Rig::over(
+        Arc::clone(&first.log),
+        Arc::new(MemStates::default()),
+        1024,
+        quick(),
+    );
+    first.log.cut_the_holder_off();
+    until("the other process takes the tenant over", || {
+        second.writer.holds_lease()
+    });
+    let following = done_late(&first, "following");
+    wait(async {
+        let first_governing = governing(&first, &tenant, &owner);
+        let mut activating = Box::pin(first_governing.activate(&after_start));
+        assert!(poll_once(&mut activating).await.is_none());
+        let mut writing = Box::pin(first.writer.settle_in("default", None, &following, &owner));
+        assert!(poll_once(&mut writing).await.is_none());
+        let refused = activating.await.unwrap_err();
+        assert_eq!(refused.code, ErrorCode::NotWriter, "{refused:?}");
+        let written = writing.await;
+        assert!(
+            matches!(
+                &written,
+                Answer::NotServable {
+                    code: ErrorCode::NotWriter,
+                    ..
+                }
+            ),
+            "{written:?}"
+        );
+    });
+
+    let before_start = proposed(
+        &second,
+        guarded(Some((
+            "before_start",
+            "!has(self.done_at) || self.done_at <= self.started_at",
+        ))),
+    );
+    activated(&second, &before_start);
+    wait(second.writer.shutdown());
+    first.log.reconnect();
+
+    match wait(
+        first
+            .writer
+            .settle_in("default", None, &done_late(&first, "t1"), &owner),
+    ) {
+        Answer::Rejected { violations } => assert_eq!(
+            violations[0].rule.as_ref().map(|rule| rule.as_str()),
+            Some("before_start")
+        ),
+        other => panic!("the guard that landed refuses this: {other:?}"),
+    }
+}

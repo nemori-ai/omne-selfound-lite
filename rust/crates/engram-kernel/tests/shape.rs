@@ -933,3 +933,43 @@ fn a_refusal_names_the_shape_and_the_ends() {
         Verdict::Accept { .. } => panic!("refused"),
     }
 }
+
+/// The search for a cycle is bounded by the edges it reads as well as by
+/// the nodes it visits: a dense graph where few nodes hold many edges is
+/// refused by name before the search has read them all. Counting nodes
+/// alone turns this red.
+#[test]
+fn the_search_for_a_cycle_stops_at_its_bound_on_edges_too() {
+    let dag = covenant(&[shape("no_loops", "depends_on", &json!({"acyclic": true}))]);
+    let mut world = World::default();
+    let width = 400;
+    world.put_node(TASK, "z");
+    world.put_node(TASK, "s");
+    for at in 0..width {
+        world.put_node(TASK, &format!("a{at}"));
+        world.put_node(TASK, &format!("b{at}"));
+    }
+    let link = |world: &mut World, from: &str, to: &str| {
+        let value = ItemValue::Edge {
+            type_number: DEPENDS_ON,
+            from: id(&format!("n-{from}")),
+            to: id(&format!("n-{to}")),
+            fields: Vec::new(),
+            derivations: Vec::new(),
+        };
+        world.put(&id(&format!("e-{from}-{to}")), &version(1), &value);
+    };
+    for at in 0..width {
+        link(&mut world, "s", &format!("a{at}"));
+        for to in 0..width {
+            link(&mut world, &format!("a{at}"), &format!("b{to}"));
+        }
+    }
+    let verdict = world.judge(&dag, vec![edge(DEPENDS_ON, "z", "s")]);
+    assert_eq!(rules(&verdict), ["topology.search_bound"]);
+    assert!(
+        world.asked < 2 * width + 2,
+        "it stopped on the edges it read, not on the nodes it visited: {}",
+        world.asked
+    );
+}

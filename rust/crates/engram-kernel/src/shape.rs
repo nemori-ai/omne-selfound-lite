@@ -16,7 +16,7 @@ use engram_contract::{ErrorCode, ItemId};
 
 use crate::constraint::{
     ACYCLIC, Bounds, CENTER, FUNCTIONAL, IN_DEGREE, INVERSE_FUNCTIONAL, Layer, OUT_DEGREE, Rule,
-    SEARCH_BOUND, SEARCH_BOUND_RULE, Shape,
+    SEARCH_BOUND, SEARCH_BOUND_RULE, SEARCH_EDGE_BOUND, Shape,
 };
 use crate::decide::{Session, Wanted};
 use crate::schema::TypeDecl;
@@ -39,6 +39,8 @@ pub(crate) enum Reach {
 pub(crate) struct Search {
     queue: VecDeque<ItemId>,
     seen: BTreeSet<ItemId>,
+    /// How many edges the search has read.
+    read: usize,
     outcome: Option<Reach>,
 }
 
@@ -47,6 +49,7 @@ impl From<ItemId> for Search {
         Self {
             queue: VecDeque::from([start.clone()]),
             seen: BTreeSet::from([start]),
+            read: 0,
             outcome: None,
         }
     }
@@ -73,6 +76,11 @@ impl Search {
             }
             let next = edges(item)?;
             self.queue.pop_front();
+            self.read = self.read.saturating_add(next.len());
+            if self.read > SEARCH_EDGE_BOUND {
+                self.outcome = Some(Reach::Bounded);
+                continue;
+            }
             for adjacent in next {
                 if self.seen.insert(adjacent.peer.clone()) {
                     if self.seen.len() > SEARCH_BOUND {
@@ -182,8 +190,9 @@ pub(crate) fn on_put(
                     shape,
                     SEARCH_BOUND_RULE,
                     format!(
-                        "`{name}`: more than {SEARCH_BOUND} nodes are reachable from the end of \
-                         this `{}`, so whether it closes a cycle is not decided and it is refused",
+                        "`{name}`: more than {SEARCH_BOUND} nodes or {SEARCH_EDGE_BOUND} edges are \
+                         reachable from the end of this `{}`, so whether it closes a cycle is not \
+                         decided and it is refused",
                         decl.name
                     ),
                 )),

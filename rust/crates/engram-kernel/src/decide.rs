@@ -1012,19 +1012,52 @@ pub(crate) fn delete_item(session: &Session, read: &Read) -> Attempt {
     }))
 }
 
-/// The refusal of a write that would replace, move or delete a value its
-/// domain's policy keeps immutable where it stands; `None` when the
-/// policy lets it change.
+/// The refusal of a write that would replace, move or delete a text or a
+/// media item its domain's policy keeps immutable where it stands; `None`
+/// when the policy lets it change.
 pub(crate) fn kept_as_is(session: &Session, view: &ItemView, path: &Path) -> Option<Violation> {
     let type_name = match view.value {
         ItemValue::Text { .. } => "text",
         ItemValue::Media { .. } => "media",
         ItemValue::Node { .. } | ItemValue::Edge { .. } => return None,
     };
+    kept(session, type_name, Some(path)).map(|from| Violation {
+        index: 0,
+        code: ErrorCode::ImmutableValue,
+        path: Some(path.clone()),
+        message: format!(
+            "the policy keeps values {from} immutable: it is not replaced, moved or deleted; \
+             append a correction with text_append"
+        ),
+        details: Vec::new(),
+        rule: None,
+    })
+}
+
+/// The refusal of a write that would replace or delete a node or an edge
+/// of `type_name` its domain's policy keeps immutable; `None` when the
+/// policy lets it change.
+pub(crate) fn kept_unchanged(session: &Session, type_name: &str) -> Option<Violation> {
+    kept(session, type_name, None).map(|from| Violation {
+        index: 0,
+        code: ErrorCode::ImmutableValue,
+        path: None,
+        message: format!(
+            "the policy keeps values {from} immutable: a node or an edge is written once and \
+             is not replaced or deleted"
+        ),
+        details: Vec::new(),
+        rule: None,
+    })
+}
+
+/// Where the policy that keeps values of `type_name` at `path` immutable
+/// comes from, said for a refusal; `None` when it lets them change.
+fn kept(session: &Session, type_name: &str, path: Option<&Path>) -> Option<String> {
     let (history, source) = session
         .model
         .policy
-        .effective(type_name, Some(path.as_str()))
+        .effective(type_name, path.map(|path| path.as_str()))
         .history;
     if history != policy::History::Immutable {
         return None;
@@ -1036,17 +1069,7 @@ pub(crate) fn kept_as_is(session: &Session, view: &ItemView, path: &Path) -> Opt
             "in this domain".to_owned()
         }
     };
-    Some(Violation {
-        index: 0,
-        code: ErrorCode::ImmutableValue,
-        path: Some(path.clone()),
-        message: format!(
-            "the policy keeps values {from} immutable: it is not replaced, moved or deleted; \
-             append a correction with text_append"
-        ),
-        details: Vec::new(),
-        rule: None,
-    })
+    Some(from)
 }
 
 /// The refusal of a deletion of an item that current edges still end at.

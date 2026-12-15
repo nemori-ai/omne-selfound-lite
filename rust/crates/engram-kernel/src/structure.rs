@@ -382,6 +382,11 @@ pub(crate) fn put_node(session: &Session, read: &Read) -> Attempt {
         fields,
         derivations,
     };
+    if current.is_some_and(|view| view.value != value)
+        && let Some(kept) = crate::decide::kept_unchanged(session, &decl.name)
+    {
+        return Ok(Err(kept));
+    }
     Ok(Ok(written(
         current,
         value,
@@ -457,21 +462,27 @@ fn end(
 
 /// The fields of an edge's end as a guard reads them: a node's by name;
 /// a text or a media item has none a guard can read.
-fn end_fields(schema: &Schema, value: &ItemValue) -> constraint::Fields {
+///
+/// # Errors
+/// A field of the node that a guard cannot hold, such as a time before the
+/// first year its clock knows.
+fn end_fields(schema: &Schema, value: &ItemValue) -> Result<constraint::Fields, String> {
     let ItemValue::Node {
         type_number,
         fields,
         ..
     } = value
     else {
-        return constraint::Fields::new();
+        return Ok(constraint::Fields::new());
     };
     schema
         .types
         .iter()
         .find(|decl| decl.number == *type_number)
-        .and_then(|decl| constraint::fields_of(decl, fields).ok())
-        .unwrap_or_default()
+        .map_or_else(
+            || Ok(constraint::Fields::new()),
+            |decl| constraint::fields_of(decl, fields).map_err(|error| error.to_string()),
+        )
 }
 
 /// Write the edge of a declared type between two ends.
@@ -524,9 +535,14 @@ pub(crate) fn put_edge(session: &Session, read: &Read) -> Attempt {
     let current = session.known_ends(decl.number, &from, &to)?;
     let covenant = session.covenant();
     let mut findings = if covenant.guards(&decl.name) {
-        let from_fields = end_fields(schema, &from_value);
-        let to_fields = end_fields(schema, &to_value);
-        covenant.judge(decl, &fields, Some((&from_fields, &to_fields)))
+        match end_fields(schema, &from_value)
+            .and_then(|from_fields| Ok((from_fields, end_fields(schema, &to_value)?)))
+        {
+            Ok((from_fields, to_fields)) => {
+                covenant.judge(decl, &fields, Some((&from_fields, &to_fields)))
+            }
+            Err(error) => covenant.unread(decl, &format!("an end does not read: {error}")),
+        }
     } else {
         Vec::new()
     };
@@ -542,6 +558,11 @@ pub(crate) fn put_edge(session: &Session, read: &Read) -> Attempt {
         fields,
         derivations,
     };
+    if current.is_some_and(|view| view.value != value)
+        && let Some(kept) = crate::decide::kept_unchanged(session, &decl.name)
+    {
+        return Ok(Err(kept));
+    }
     Ok(Ok(written(
         current,
         value,
@@ -580,6 +601,16 @@ pub(crate) fn drop_item(session: &Session, read: &Read) -> Attempt {
             ),
         )));
     }
+    let type_number = match &view.value {
+        ItemValue::Node { type_number, .. } | ItemValue::Edge { type_number, .. } => *type_number,
+        ItemValue::Text { .. } | ItemValue::Media { .. } => 0,
+    };
+    let schema = session.schema()?;
+    if let Some(decl) = schema.types.iter().find(|decl| decl.number == type_number)
+        && let Some(kept) = crate::decide::kept_unchanged(session, &decl.name)
+    {
+        return Ok(Err(kept));
+    }
     let findings = match &view.value {
         ItemValue::Node {
             type_number, key, ..
@@ -595,13 +626,10 @@ pub(crate) fn drop_item(session: &Session, read: &Read) -> Attempt {
             from,
             to,
             ..
-        } => {
-            let schema = session.schema()?;
-            match schema.types.iter().find(|decl| decl.number == *type_number) {
-                Some(decl) => shape::on_drop_edge(session, decl, &view.item_id, from, to)?,
-                None => Vec::new(),
-            }
-        }
+        } => match schema.types.iter().find(|decl| decl.number == *type_number) {
+            Some(decl) => shape::on_drop_edge(session, decl, &view.item_id, from, to)?,
+            None => Vec::new(),
+        },
         ItemValue::Text { .. } | ItemValue::Media { .. } => Vec::new(),
     };
     Ok(Ok(Settles::DropStruct {

@@ -70,6 +70,14 @@ impl Fixture {
     }
 
     fn put(&self, key: &str, fields: &Value) -> Answer {
+        wait(
+            self.rig
+                .writer
+                .settle_in(DOMAIN, None, &self.node_put(key, fields), &self.owner),
+        )
+    }
+
+    fn node_put(&self, key: &str, fields: &Value) -> Batch {
         let envelope = Envelope {
             kind: "node_put".to_owned(),
             target: Target::Key {
@@ -81,14 +89,9 @@ impl Fixture {
             based_on: None,
             attribution: attribution("owner", "tool:graph_write"),
         };
-        wait(self.rig.writer.settle_in(
-            DOMAIN,
-            None,
-            &Batch {
-                envelopes: vec![envelope],
-            },
-            &self.owner,
-        ))
+        Batch {
+            envelopes: vec![envelope],
+        }
     }
 }
 
@@ -249,4 +252,236 @@ fn a_guard_past_its_budget_is_answered_and_the_writer_goes_on() {
     }
     activated(&fixture.change(draft(Vec::new())));
     applied(&fixture.put("t1", &late()));
+}
+
+/// A covenant is judged against the schema that stands now. Declaring an
+/// edge type again with one more end relaxes the schema and leaves the
+/// covenant as it was; the star drawn on that edge type then holds at the
+/// new end too, here as in a process that starts afresh. Keeping the
+/// covenant compiled against the schema it was first read with turns this
+/// red.
+#[test]
+fn a_covenant_is_judged_against_the_schema_that_stands() {
+    let fixture = Fixture::new();
+    let node = |name: &str| json!({"kind": "node", "name": name, "fields": []});
+    activated(&fixture.change(Draft {
+        types: vec![
+            node("task"),
+            node("team"),
+            node("org"),
+            json!({"kind": "edge", "name": "owned_by", "from": ["task"], "to": ["team"], "fields": []}),
+        ],
+        constraints: vec![json!({"kind": "shape", "name": "star", "edge_type": "owned_by", "center": "hub"})],
+        policy: Map::new(),
+    }));
+    let settle = |envelope: Envelope| {
+        wait(fixture.rig.writer.settle_in(
+            DOMAIN,
+            None,
+            &Batch {
+                envelopes: vec![envelope],
+            },
+            &fixture.owner,
+        ))
+    };
+    let hub = ItemId::try_from(fixture.rig.writer.mint_item_id()).unwrap();
+    applied(&settle(Envelope {
+        kind: "node_put".to_owned(),
+        target: Target::Key {
+            node_type: "org".to_owned(),
+            key: "hub".to_owned(),
+            item_id: hub.clone(),
+        },
+        payload: json!({"form": "node", "fields": []}),
+        based_on: None,
+        attribution: attribution("owner", "tool:graph_write"),
+    }));
+    // `org` is not an end of `owned_by` yet: its `hub` is no center.
+    applied(&settle(Envelope {
+        kind: "type_declare".to_owned(),
+        target: Target::Type {
+            name: "owned_by".to_owned(),
+        },
+        payload: json!({"form": "type", "kind": "edge", "fields": [], "from": ["task"], "to": ["org"]}),
+        based_on: None,
+        attribution: attribution("owner", "tool:type_define"),
+    }));
+    match settle(Envelope {
+        kind: "item_delete".to_owned(),
+        target: Target::Item { item_id: hub },
+        payload: json!({"form": "delete"}),
+        based_on: None,
+        attribution: attribution("owner", "tool:graph_write"),
+    }) {
+        Answer::Rejected { violations } => assert!(
+            violations
+                .iter()
+                .any(|violation| violation.message.contains("center")),
+            "{violations:?}"
+        ),
+        other => panic!("`hub` of `org` is now the center of the star: {other:?}"),
+    }
+}
+
+/// An edge that stands with an end a guard cannot read is a violation of
+/// the edge guard being activated, not a store that does not read: the
+/// activation is refused under `guard.error` and names the edge, and the
+/// domain's next activation goes on as ever. Answering the activation as
+/// maintenance turns this red.
+#[test]
+fn an_end_a_guard_cannot_read_refuses_the_activation_by_name() {
+    let fixture = Fixture::new();
+    let mut types = vec![task_type()];
+    types.push(json!({"kind": "edge", "name": "depends_on", "from": ["task"], "to": ["task"], "fields": []}));
+    let with = |constraints: Vec<Value>| Draft {
+        types: types.clone(),
+        constraints,
+        policy: Map::new(),
+    };
+    activated(&fixture.change(with(Vec::new())));
+    applied(&fixture.put(
+        "ancient",
+        &json!([{"name": "done_at", "type": "time", "value": "0000-01-01T00:00:00Z"}]),
+    ));
+    applied(&fixture.put("recent", &late()));
+    let key = |key: &str| engram_kernel::Ref::Key {
+        node_type: "task".to_owned(),
+        key: key.to_owned(),
+    };
+    applied(&wait(fixture.rig.writer.settle_in(
+        DOMAIN,
+        None,
+        &Batch {
+            envelopes: vec![Envelope {
+                kind: "edge_put".to_owned(),
+                target: Target::Ends {
+                    edge_type: "depends_on".to_owned(),
+                    from: key("ancient"),
+                    to: key("recent"),
+                    item_id: ItemId::try_from(fixture.rig.writer.mint_item_id()).unwrap(),
+                },
+                payload: json!({"form": "edge", "fields": []}),
+                based_on: None,
+                attribution: attribution("owner", "tool:graph_write"),
+            }],
+        },
+        &fixture.owner,
+    )));
+    let edge_guard = json!({"kind": "guard", "name": "in_time", "on_type": "depends_on",
+        "program": "!has(from.done_at) || from.done_at < timestamp('2030-01-01T00:00:00Z')"});
+    match fixture.change(with(vec![edge_guard])) {
+        Ok(Changed::Rejected { violations, .. }) => {
+            assert_eq!(
+                violations[0].rule.as_ref().map(|rule| rule.as_str()),
+                Some("guard.error"),
+                "{violations:?}"
+            );
+        }
+        other => panic!("an end that does not read is the guard's violation: {other:?}"),
+    }
+    activated(&fixture.change(with(Vec::new())));
+}
+
+/// A policy that keeps a node type's values immutable is kept: a node of
+/// that type is written once, written again the same, and neither replaced
+/// nor deleted; an edge of a type the policy names likewise. A node of a
+/// type no rule names changes as ever. Accepting the rule and letting the
+/// writes through turns this red.
+#[test]
+fn an_immutable_node_or_edge_is_neither_replaced_nor_deleted() {
+    let fixture = Fixture::new();
+    let node = |name: &str| json!({"kind": "node", "name": name, "fields": [{"name": "title", "value": "text"}]});
+    let types = vec![
+        node("task"),
+        node("note"),
+        json!({"kind": "edge", "name": "cites", "from": ["note"], "to": ["note"], "fields": [{"name": "why", "value": "text"}]}),
+    ];
+    let mut policy = Map::new();
+    policy.insert(
+        "rules".to_owned(),
+        json!([
+            {"layer": "type", "target": "task", "history": "immutable"},
+            {"layer": "type", "target": "cites", "history": "immutable"},
+        ]),
+    );
+    activated(&fixture.change(Draft {
+        types,
+        constraints: Vec::new(),
+        policy,
+    }));
+    let settle = |envelope: Envelope| {
+        wait(fixture.rig.writer.settle_in(
+            DOMAIN,
+            None,
+            &Batch {
+                envelopes: vec![envelope],
+            },
+            &fixture.owner,
+        ))
+    };
+    let put = |node_type: &str, key: &str, title: &str| Envelope {
+        kind: "node_put".to_owned(),
+        target: Target::Key {
+            node_type: node_type.to_owned(),
+            key: key.to_owned(),
+            item_id: ItemId::try_from(fixture.rig.writer.mint_item_id()).unwrap(),
+        },
+        payload: json!({"form": "node", "fields": [{"name": "title", "type": "text", "value": title}]}),
+        based_on: None,
+        attribution: attribution("owner", "tool:graph_write"),
+    };
+    let delete = |item_id: ItemId| Envelope {
+        kind: "item_delete".to_owned(),
+        target: Target::Item { item_id },
+        payload: json!({"form": "delete"}),
+        based_on: None,
+        attribution: attribution("owner", "tool:graph_write"),
+    };
+    let refused_as_immutable = |answer: Answer, case: &str| match answer {
+        Answer::Rejected { violations } => {
+            assert_eq!(
+                violations[0].code,
+                ErrorCode::ImmutableValue,
+                "{case}: {violations:?}"
+            );
+        }
+        other => panic!("{case}: an immutable value stays as it is: {other:?}"),
+    };
+    let item = |answer: Answer| match answer {
+        Answer::Applied { receipt, .. } => match &receipt.settled[0] {
+            engram_data::record::RecordedSettled::Item { item_id, .. } => item_id.clone(),
+            other @ engram_data::record::RecordedSettled::Type { .. } => panic!("{other:?}"),
+        },
+        other => panic!("{other:?}"),
+    };
+
+    let task = item(settle(put("task", "t1", "first")));
+    assert!(
+        matches!(settle(put("task", "t1", "first")), Answer::Unchanged { .. }),
+        "the same value again"
+    );
+    refused_as_immutable(settle(put("task", "t1", "second")), "replace a node");
+    refused_as_immutable(settle(delete(task)), "delete a node");
+    settle(put("note", "n1", "first"));
+    applied(&settle(put("note", "n1", "second")));
+    settle(put("note", "n2", "other"));
+    let key = |key: &str| engram_kernel::Ref::Key {
+        node_type: "note".to_owned(),
+        key: key.to_owned(),
+    };
+    let cite = |why: &str| Envelope {
+        kind: "edge_put".to_owned(),
+        target: Target::Ends {
+            edge_type: "cites".to_owned(),
+            from: key("n1"),
+            to: key("n2"),
+            item_id: ItemId::try_from(fixture.rig.writer.mint_item_id()).unwrap(),
+        },
+        payload: json!({"form": "edge", "fields": [{"name": "why", "type": "text", "value": why}]}),
+        based_on: None,
+        attribution: attribution("owner", "tool:graph_write"),
+    };
+    let edge = item(settle(cite("first")));
+    refused_as_immutable(settle(cite("second")), "replace an edge");
+    refused_as_immutable(settle(delete(edge)), "delete an edge");
 }

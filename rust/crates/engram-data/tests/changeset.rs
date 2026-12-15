@@ -634,3 +634,81 @@ fn only_a_change_of_the_definition_writes_it_and_it_needs_define() {
     );
     refused(wait(as_writer.activate(&id)), ErrorCode::NoGrant);
 }
+
+/// A change of the policy alone is not equivalent: a draft that only makes
+/// a prefix's history immutable, asked to apply if it relaxes, stays open
+/// and names the policy, and the policy that stands is the old one until
+/// the changeset is activated. Leaving the policy out of the
+/// classification turns this red.
+#[test]
+fn a_draft_that_changes_only_the_policy_waits_for_its_activation() {
+    let fixture = Fixture::new();
+    assert!(matches!(
+        fixture.activate(&proposed(fixture.propose(None, task(&["title"])))),
+        Ok(Changed::Activated { .. })
+    ));
+    let mut immutable = task(&["title"]);
+    immutable.policy.insert(
+        "rules".to_owned(),
+        json!([{"layer": "prefix", "target": "law/", "history": "immutable"}]),
+    );
+    let held = wait(
+        fixture
+            .at(NOW)
+            .propose(None, immutable, LIFETIME_SECONDS, Apply::IfRelaxing),
+    );
+    let Ok(Changed::Rejected {
+        changeset,
+        violations,
+        ..
+    }) = held
+    else {
+        panic!("a change of the policy is not applied at once: {held:?}")
+    };
+    assert!(
+        violations
+            .iter()
+            .any(|violation| violation.message.contains("policy")),
+        "{violations:?}"
+    );
+    assert_eq!(fixture.changeset(&changeset).status, Status::Open);
+    let standing = wait(model::covenant(fixture.rig.view().as_ref(), "default"))
+        .unwrap()
+        .unwrap();
+    assert!(standing.policy.is_empty(), "{:?}", standing.policy);
+    assert!(matches!(
+        fixture.activate(&changeset),
+        Ok(Changed::Activated { .. })
+    ));
+}
+
+/// What stands is judged again only where the definition moved: a draft
+/// that keeps a guard on `task` and adds one on `note` judges the notes
+/// and not the tasks, and one that changes nothing judges nothing. Judging
+/// every guarded type at every activation turns this red.
+#[test]
+fn a_dry_run_judges_only_what_the_draft_changes() {
+    let fixture = Fixture::new();
+    let guard = |on: &str| {
+        json!({"kind": "guard", "name": format!("{on}_titled"), "on_type": on,
+            "program": "has(self.title)", "severity": "error"})
+    };
+    let draft = |constraints: Vec<Value>| Draft {
+        types: vec![
+            json!({"kind": "node", "name": "task", "fields": [{"name": "title", "value": "text"}]}),
+            json!({"kind": "node", "name": "note", "fields": [{"name": "title", "value": "text"}]}),
+        ],
+        constraints,
+        policy: Map::new(),
+    };
+    assert!(matches!(
+        fixture.activate(&proposed(fixture.propose(None, draft(vec![guard("task")])))),
+        Ok(Changed::Activated { .. })
+    ));
+    let both = proposed(fixture.propose(None, draft(vec![guard("task"), guard("note")])));
+    let report = fixture.dry_run(&both).unwrap();
+    assert_eq!(report.judged, ["note"], "{report:?}");
+    let same = proposed(fixture.propose(None, draft(vec![guard("task")])));
+    let report = fixture.dry_run(&same).unwrap();
+    assert!(report.judged.is_empty(), "{report:?}");
+}

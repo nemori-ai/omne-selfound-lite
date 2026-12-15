@@ -17,8 +17,8 @@
 //! as `not_writer`. Whether a writer still is the writer is never decided
 //! by its own clock: the log checks the lease in the append itself.
 
-use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, PoisonError};
 use std::time::Duration;
 
 use engram_contract::{
@@ -294,7 +294,7 @@ impl Writer {
     /// covenant and changesets. With `based`, it is answered `stale` unless
     /// the domain's schema and covenant versions are still those at its
     /// place in the commit order.
-    pub async fn govern_in(
+    pub(crate) async fn govern_in(
         &self,
         domain: &str,
         based: Option<Based>,
@@ -393,9 +393,21 @@ struct Task {
     /// Where the last committed group ends, for [`Writer::landed`].
     landed: watch::Sender<u64>,
     stopped: bool,
-    /// Each domain's covenant as last compiled, by its version: compiled
-    /// again only when an activation moved it.
-    covenants: std::sync::Mutex<std::collections::HashMap<String, (u64, Covenant, Policy)>>,
+    /// Each domain's covenant as last compiled, by what compiling read:
+    /// the covenant's version and the schema version it was compiled
+    /// against. Every entry comes from records that landed, so a version
+    /// names one covenant and one schema.
+    covenants: std::sync::Mutex<std::collections::HashMap<String, CompiledCovenant>>,
+}
+
+/// A domain's covenant compiled against its schema, with its policy, and
+/// the two versions it was compiled from.
+#[derive(Clone)]
+struct CompiledCovenant {
+    covenant_version: u64,
+    schema_version: u64,
+    covenant: Covenant,
+    policy: Policy,
 }
 
 /// One batch of a group, settled and waiting for the group to land.
@@ -532,6 +544,12 @@ impl Task {
         crate::crash::pause_at("before_append").await;
 
         if let Err(refusal) = self.append(&lease, &head, &group.records).await {
+            // A covenant compiled from this group's view may name versions
+            // that another group goes on to write with other contents.
+            self.covenants
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .clear();
             return Ok(group.lost(&refusal));
         }
 
@@ -716,33 +734,42 @@ impl Task {
         })
     }
 
-    /// The covenant that stands in `domain` in `state`, compiled once per
-    /// version, with its policy.
+    /// The covenant that stands in `domain` in `state`, with its policy,
+    /// compiled again whenever the covenant or the schema moved.
     async fn covenant_in(
         &self,
         state: &dyn StateView,
         domain: &str,
     ) -> Result<(Covenant, Policy), StateError> {
-        let version = model::covenant(state, domain)
-            .await?
-            .map_or(0, |covenant| covenant.version);
+        let Based {
+            schema: schema_version,
+            covenant: covenant_version,
+        } = model::based(state, domain).await?;
         let cached = self
             .covenants
             .lock()
-            .ok()
-            .and_then(|cache| cache.get(domain).cloned());
-        if let Some((kept, covenant, policy)) = cached
-            && kept == version
+            .unwrap_or_else(PoisonError::into_inner)
+            .get(domain)
+            .cloned();
+        if let Some(compiled) = cached
+            && compiled.covenant_version == covenant_version
+            && compiled.schema_version == schema_version
         {
-            return Ok((covenant, policy));
+            return Ok((compiled.covenant, compiled.policy));
         }
-        let (version, covenant, policy) = model::standing(state, domain).await?;
-        if let Ok(mut cache) = self.covenants.lock() {
-            cache.insert(
+        let (covenant_version, covenant, policy) = model::standing(state, domain).await?;
+        self.covenants
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .insert(
                 domain.to_owned(),
-                (version, covenant.clone(), policy.clone()),
+                CompiledCovenant {
+                    covenant_version,
+                    schema_version,
+                    covenant: covenant.clone(),
+                    policy: policy.clone(),
+                },
             );
-        }
         Ok((covenant, policy))
     }
 
