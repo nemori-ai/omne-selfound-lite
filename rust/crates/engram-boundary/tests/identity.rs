@@ -167,6 +167,56 @@ fn a_changed_file_is_read_again_and_a_broken_one_leaves_the_last_good() {
 }
 
 #[test]
+fn a_party_acted_for_with_an_empty_name_is_refused() {
+    let refused = |text: &str| IdentityTable::from_json(text).unwrap_err();
+    // Empty where no name is: the principal, and any group of it. One bad
+    // name refuses the file whether or not the other names are good.
+    assert!(refused(
+        r#"{"identities": [{"name": "a", "secret": "x", "tenant": "t", "principal": "p", "kind": "agent",
+                            "on_behalf_of": {"principal": ""}}]}"#
+    )
+    .contains("on_behalf_of"));
+    assert!(refused(
+        r#"{"identities": [{"name": "a", "secret": "x", "tenant": "t", "principal": "p", "kind": "agent",
+                            "on_behalf_of": {"principal": "ann", "groups": [""]}}]}"#
+    )
+    .contains("on_behalf_of"));
+    assert!(refused(
+        r#"{"identities": [{"name": "a", "secret": "x", "tenant": "t", "principal": "p", "kind": "agent",
+                            "on_behalf_of": {"principal": "", "groups": [""]}}]}"#
+    )
+    .contains("on_behalf_of"));
+    // Both names good: the file stands.
+    IdentityTable::from_json(
+        r#"{"identities": [{"name": "a", "secret": "x", "tenant": "t", "principal": "p", "kind": "agent",
+                            "on_behalf_of": {"principal": "ann", "groups": ["team"]}}]}"#,
+    )
+    .expect("a party with names is well formed");
+}
+
+#[test]
+fn a_file_is_read_again_no_more_often_than_its_recheck() {
+    let directory = tempfile::tempdir().unwrap();
+    let path = directory.path().join("tokens.json");
+    let first = r#"{"identities": [{"name": "a", "secret": "s-a", "tenant": "t", "principal": "ann", "kind": "human"}]}"#;
+    std::fs::write(&path, first).unwrap();
+    let tokens = Tokens::from_file(path.clone(), first).unwrap();
+
+    // Written over at once: the table just read stands until the recheck
+    // interval passes, so the new secret is not known yet.
+    std::fs::write(
+        &path,
+        r#"{"identities": [{"name": "b", "secret": "s-b", "tenant": "t", "principal": "bob", "kind": "human"}]}"#,
+    )
+    .unwrap();
+    assert!(
+        tokens.authenticate(&bearer("s-b")).is_err(),
+        "read again before its interval"
+    );
+    assert!(tokens.authenticate(&bearer("s-a")).is_ok());
+}
+
+#[test]
 fn two_credentials_of_one_principal_keep_their_own_grants() {
     let tokens = Tokens::from_json(
         r#"{"tokens": {"rw": {"tenant": "t", "subject": "ann", "verbs": ["read", "write"]},
