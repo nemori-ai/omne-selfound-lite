@@ -361,9 +361,16 @@ def earlier_runs(host: pathlib.Path | None, with_agent: bool) -> tuple[bool, str
         for name, verdict in re.findall(r"^(C\d+)\s+(PASS|FAIL|NOT RUN)", earlier.stdout, re.M)
     )
     held = untouched and earlier.returncode == 0 and said == NINTH_PASSES
+    # A wrapper that keeps only the verdict words loses why a nested
+    # criterion failed; carry the lines that did not pass.
+    failing = [
+        line[:400]
+        for line in earlier.stdout.splitlines()
+        if re.match(r"^C\d+\s+(FAIL|NOT RUN)", line)
+    ]
     return held, (
         f"the ninth run's script, as that run left it but for the tool count ({untouched}), "
-        f"exits {earlier.returncode} with: {said}"
+        f"exits {earlier.returncode} with: {said}" + "".join(f" | {line}" for line in failing)
     )
 
 
