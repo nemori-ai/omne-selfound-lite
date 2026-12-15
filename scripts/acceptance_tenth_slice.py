@@ -87,7 +87,7 @@ CASE_FILES = [
 BY_CASES = ("C13", "C14", "C15", "C16", "C17", "C18", "C20", "C21")
 # The commit the ninth run's script is compared with: where that run ended.
 # It may differ from it only in how many tools it expects.
-NINTH_HEAD = "362112a"
+NINTH_HEAD = "dd6183e"
 TOOL_COUNT_LINE = re.compile(r"held = len\(TOOLS\) == \d+ and")
 # What that script prints when every criterion holds: C11 prints once per
 # composition.
