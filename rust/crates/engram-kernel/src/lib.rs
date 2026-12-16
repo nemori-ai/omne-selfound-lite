@@ -327,6 +327,29 @@ pub enum Need {
         item_id: ItemId,
         after: Version,
     },
+    /// Every current edge of a type that stands at an item one way, with
+    /// the item at its other end.
+    Adjacent {
+        item_id: ItemId,
+        way: Way,
+        type_number: u64,
+    },
+}
+
+/// Which way an edge stands at an item.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub enum Way {
+    /// The edge leaves the item.
+    Out,
+    /// The edge arrives at the item.
+    In,
+}
+
+/// One edge at an item, and the item at its other end.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Adjacent {
+    pub edge: ItemId,
+    pub peer: ItemId,
 }
 
 /// What the host answers for a need.
@@ -340,6 +363,8 @@ pub enum Supplied {
     /// What the versions asked about changed; `None` when the host no
     /// longer keeps the changes that far back.
     Steps(Option<Vec<edit::Step>>),
+    /// The edges asked about, in any order.
+    Adjacent(Vec<Adjacent>),
     /// The host could not produce the answer. The session refuses rather
     /// than guessing.
     Missing,
@@ -440,6 +465,9 @@ pub struct Violation {
     /// What a caller needs to put the request right, such as the names
     /// that would have been accepted.
     pub details: Vec<(String, String)>,
+    /// The covenant's rule it violates, for a violation of a guard or a
+    /// shape; `None` for what the schema and the kinds refuse.
+    pub rule: Option<Box<constraint::Rule>>,
 }
 
 /// A type as a declaration left it, and the schema version it stands at.
@@ -522,40 +550,36 @@ pub struct Limits {
     pub sources_per_item: u64,
 }
 
-/// The only history policy this slice implements.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum History {
-    Versioned,
-}
-
-#[derive(Clone, Debug)]
-pub struct Policy {
-    pub text_history: History,
-    pub media_bytes_immutable: bool,
-}
-
 /// The declared model a session decides against.
 #[derive(Clone, Debug)]
 pub struct ActiveModel {
     pub domain: DomainId,
     pub limits: Limits,
-    pub policy: Policy,
+    /// The domain's knowledge policy as its covenant declares it.
+    pub policy: policy::Policy,
+    /// The domain's covenant as it stands, compiled.
+    pub covenant: constraint::Covenant,
 }
 
 /// The receipt a host will return for an accepted batch. The kernel does not
 /// mint it; this type documents the shape the host must fill.
 pub type AcceptedReceipt = Receipt;
 
+pub mod aggregate;
+pub mod constraint;
 pub mod decide;
 pub mod edit;
+pub mod evolution;
 mod kinds;
+pub mod policy;
 mod revise;
 mod schema;
+mod shape;
 mod structure;
-pub use decide::{Session, start};
+pub use decide::{Session, start, start_governed};
 pub use kinds::{ContentNeed, canonical_request, content_needs, kind_names};
 pub use schema::{
-    BOUNDARY_TYPE, BUILT_IN, FIELDS_PER_TYPE, FieldDecl, FieldType, GRANT_TYPE, SYSTEM_DOMAIN,
-    Schema, TypeDecl, TypeKind, reserved_name,
+    BOUNDARY_TYPE, BUILT_IN, CHANGESET_TYPE, COVENANT_TYPE, DOMAIN_TYPE, Evolving, FIELDS_PER_TYPE,
+    FieldDecl, FieldType, GRANT_TYPE, SYSTEM_DOMAIN, Schema, TypeDecl, TypeKind, reserved_name,
 };
 pub use structure::KEY_BYTES;

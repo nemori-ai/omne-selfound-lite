@@ -13,23 +13,38 @@
 //! session keeps those answers in a table of their own that the batch's
 //! effects never touch: a version this batch produced is not citable.
 
-use std::collections::BTreeMap;
+use std::cell::RefCell;
+use std::collections::{BTreeMap, BTreeSet};
 use std::num::NonZeroU64;
 
-use engram_contract::{ErrorCode, ItemId, Path, Version};
+use engram_contract::{ErrorCode, ItemId, Path, Version, Warning, WarningCode};
 
+use crate::aggregate::{BucketKey, aggregate};
+use crate::constraint::{Covenant, Severity};
 use crate::edit;
 use crate::kinds::{self, Kind, Read};
-use crate::schema::{Change, declare};
+use crate::policy;
+use crate::schema::{Change, Evolving, declare};
+use crate::shape::{Reach, Search};
 use crate::{
-    ActiveModel, AtomicOp, Batch, ByteSpan, Citation, CitationClaim, Derivation, DerivationClaim,
-    ItemValue, ItemView, MutationKind, Need, Node, NodeValue, Payload, RangeUnit, Resolved, Schema,
-    Settled, SourceRange, Step, Supplied, TypeDecl, TypeStanding, Verdict, Violation,
+    ActiveModel, Adjacent, AtomicOp, Batch, ByteSpan, Citation, CitationClaim, Derivation,
+    DerivationClaim, ItemValue, ItemView, MutationKind, Need, Node, NodeValue, Payload, RangeUnit,
+    Resolved, Schema, Settled, SourceRange, Step, Supplied, TypeDecl, TypeStanding, Verdict,
+    Violation, Way,
 };
 
 /// Open a decision session over a batch.
 pub fn start(model: &ActiveModel, batch: &Batch) -> Session {
     begin(model, batch.envelopes.iter().map(kinds::resolve).collect())
+}
+
+/// Open a decision session over the batch that activates a changeset. Its
+/// declarations may tighten a type: the host checks the values that stand
+/// against what the batch leaves before it commits.
+pub fn start_governed(model: &ActiveModel, batch: &Batch) -> Session {
+    let mut session = start(model, batch);
+    session.evolving = Evolving::MayTighten;
+    session
 }
 
 /// An envelope as its kind read it, with the entry that judges it.
@@ -49,6 +64,10 @@ fn begin(model: &ActiveModel, envelopes: Vec<Result<Readable, Violation>>) -> Se
         by_id: BTreeMap::new(),
         edge_counts: BTreeMap::new(),
         edge_moves: BTreeMap::new(),
+        adjacency: BTreeMap::new(),
+        added: BTreeMap::new(),
+        removed: BTreeSet::new(),
+        searches: RefCell::new(BTreeMap::new()),
         steps: BTreeMap::new(),
         made: BTreeMap::new(),
         // The system domain's types are fixed; the host is not asked.
@@ -57,6 +76,8 @@ fn begin(model: &ActiveModel, envelopes: Vec<Result<Readable, Violation>>) -> Se
         settled: Vec::new(),
         declared: Vec::new(),
         violations: Vec::new(),
+        warned: Vec::new(),
+        evolving: Evolving::RelaxOnly,
     }
 }
 
@@ -87,6 +108,18 @@ pub struct Session {
     /// Kept apart so that it holds whether the host is asked before or
     /// after the batch writes the edge.
     edge_moves: BTreeMap<ItemId, i64>,
+    /// The current edges of a type at an item one way, as the host answered
+    /// from committed state.
+    adjacency: BTreeMap<(ItemId, Way, u64), Vec<Adjacent>>,
+    /// The edges this batch has added so far, at each of their ends.
+    added: BTreeMap<(ItemId, Way, u64), Vec<Adjacent>>,
+    /// The committed edges this batch has taken away so far.
+    removed: BTreeSet<ItemId>,
+    /// Each search for a cycle that is under way, by the envelope it is for,
+    /// the edge type, where it starts and what it looks for. It keeps its
+    /// place between the host's answers, so each answer moves it one node
+    /// on instead of starting it again.
+    searches: RefCell<BTreeMap<(usize, u64, ItemId, ItemId), Search>>,
     /// What each committed version of a text after one of its versions
     /// changed, as the host answered: `None` when it no longer keeps them.
     steps: BTreeMap<(ItemId, u64), Option<Vec<edit::Step>>>,
@@ -100,6 +133,12 @@ pub struct Session {
     settled: Vec<Settled>,
     declared: Vec<TypeStanding>,
     violations: Vec<Violation>,
+    /// What the covenant noted of the batch without refusing it, one by one;
+    /// the verdict tells them by rule.
+    warned: Vec<Violation>,
+    /// What a declaration may do to a type: tighten it only in the batch
+    /// that activates a changeset.
+    evolving: Evolving,
 }
 
 /// What one admissible envelope comes to.
@@ -121,18 +160,22 @@ pub(crate) enum Settles {
     },
     /// A declaration that found everything it asks for already standing.
     Standing(TypeDecl),
-    /// Write a whole node or edge.
+    /// Write a whole node or edge. `findings` are what the covenant's
+    /// guards say of the value: an error among them rejects the batch, a
+    /// warning or a note goes on the receipt.
     PutStruct {
         item_id: ItemId,
         version: Version,
         schema_version: u64,
         value: ItemValue,
+        findings: Vec<Violation>,
     },
     /// Delete a node or an edge; `value` is what it held.
     DropStruct {
         item_id: ItemId,
         version: Version,
         value: ItemValue,
+        findings: Vec<Violation>,
     },
     /// Replace parts of a text: the edits as placed on the current body,
     /// where each edit of the request landed, and what they leave.
@@ -158,6 +201,7 @@ pub(crate) enum Wanted {
     Id(ItemId),
     Count(ItemId),
     Steps(ItemId, Version),
+    Adjacent(ItemId, Way, u64),
 }
 
 impl Wanted {
@@ -195,8 +239,57 @@ impl Wanted {
                 item_id: item_id.clone(),
                 after: after.clone(),
             },
+            Self::Adjacent(item_id, way, type_number) => Need::Adjacent {
+                item_id: item_id.clone(),
+                way: *way,
+                type_number: *type_number,
+            },
         }
     }
+}
+
+/// What the covenant noted without refusing, one warning per rule and
+/// target: how many writes it noted, and the first.
+fn told(warned: &[Violation]) -> Vec<Warning> {
+    let key_of = |violation: &Violation| match &violation.rule {
+        Some(rule) => BucketKey {
+            severity: rule.severity,
+            rule: rule.name.clone(),
+            layer: rule.layer.number(),
+            aggregation_key: rule.aggregation_key.clone(),
+        },
+        None => BucketKey {
+            severity: Severity::Error,
+            rule: violation.code.to_string(),
+            layer: 1,
+            aggregation_key: violation.code.to_string(),
+        },
+    };
+    aggregate(warned, key_of, 1, usize::MAX)
+        .buckets
+        .into_iter()
+        .map(|bucket| {
+            let key = &bucket.key;
+            let first = bucket
+                .samples
+                .first()
+                .map_or("", |sample| sample.message.as_str());
+            let said = if bucket.count == 1 {
+                first.to_owned()
+            } else {
+                format!("{} writes; the first: {first}", bucket.count)
+            };
+            Warning {
+                code: WarningCode::try_from("constraint").expect("the code is non-empty"),
+                message: format!(
+                    "{} ({}, {}): {said}",
+                    key.rule,
+                    key.severity.as_str(),
+                    key.aggregation_key
+                ),
+            }
+        })
+        .collect()
 }
 
 /// Deciding an envelope either settles, is refused, or first needs one
@@ -240,19 +333,25 @@ impl Session {
                     self.steps.insert((item_id, after.get()), steps);
                     None
                 }
+                (Supplied::Adjacent(edges), Wanted::Adjacent(item_id, way, type_number)) => {
+                    self.adjacency.insert((item_id, way, type_number), edges);
+                    None
+                }
                 (
                     Supplied::Missing
                     | Supplied::Schema(_)
                     | Supplied::Count(_)
-                    | Supplied::Steps(_),
+                    | Supplied::Steps(_)
+                    | Supplied::Adjacent(_),
                     _,
                 )
-                | (Supplied::Item(_), Wanted::Schema | Wanted::Count(_) | Wanted::Steps(..)) => {
-                    Some((
-                        ErrorCode::Internal,
-                        "the host could not supply what this write depends on".to_owned(),
-                    ))
-                }
+                | (
+                    Supplied::Item(_),
+                    Wanted::Schema | Wanted::Count(_) | Wanted::Steps(..) | Wanted::Adjacent(..),
+                ) => Some((
+                    ErrorCode::Internal,
+                    "the host could not supply what this write depends on".to_owned(),
+                )),
                 (Supplied::Unreadable(reason), _) => Some((
                     ErrorCode::Maintenance,
                     format!("the store could not read what this write depends on: {reason}"),
@@ -277,6 +376,7 @@ impl Session {
                     path,
                     message,
                     details: Vec::new(),
+                    rule: None,
                 });
                 self.index += 1;
             }
@@ -307,7 +407,7 @@ impl Session {
         if self.violations.is_empty() {
             Step::Done(Verdict::Accept {
                 effects: std::mem::take(&mut self.effects),
-                warnings: Vec::new(),
+                warnings: told(&self.warned),
                 settled: std::mem::take(&mut self.settled),
                 declared: std::mem::take(&mut self.declared),
             })
@@ -454,6 +554,72 @@ impl Session {
         Ok(committed.saturating_add_signed(moved))
     }
 
+    /// The current edges of a type at an item one way, as this batch sees
+    /// them: the committed ones the host answered, less those the batch took
+    /// away, and those it added. Or the need for the committed ones.
+    pub(crate) fn adjacent(
+        &self,
+        item_id: &ItemId,
+        way: Way,
+        type_number: u64,
+    ) -> Result<Vec<Adjacent>, Wanted> {
+        let key = (item_id.clone(), way, type_number);
+        let committed = self
+            .adjacency
+            .get(&key)
+            .ok_or_else(|| Wanted::Adjacent(item_id.clone(), way, type_number))?;
+        Ok(committed
+            .iter()
+            .filter(|adjacent| !self.removed.contains(&adjacent.edge))
+            .chain(self.added.get(&key).into_iter().flatten())
+            .cloned()
+            .collect())
+    }
+
+    /// Whether `target` can be reached from `start` along edges of a type,
+    /// as this batch sees them, visiting at most the search bound of nodes;
+    /// or the need for the next node's edges. The search keeps its place
+    /// between the host's answers.
+    pub(crate) fn reach(
+        &self,
+        type_number: u64,
+        start: &ItemId,
+        target: &ItemId,
+    ) -> Result<Reach, Wanted> {
+        let key = (self.index, type_number, start.clone(), target.clone());
+        let mut searches = self.searches.borrow_mut();
+        let search = searches
+            .entry(key.clone())
+            .or_insert_with(|| Search::from(start.clone()));
+        let reached = search.run(target, |item| self.adjacent(item, Way::Out, type_number));
+        // A search that came out is not asked again: what it visited goes.
+        if reached.is_ok() {
+            searches.remove(&key);
+        }
+        reached
+    }
+
+    /// Show this batch's added or removed edge at both of its ends.
+    fn redraw(&mut self, edge: &ItemId, type_number: u64, from: &ItemId, to: &ItemId, turn: Edges) {
+        let ends = [
+            ((from.clone(), Way::Out, type_number), to),
+            ((to.clone(), Way::In, type_number), from),
+        ];
+        for (key, peer) in ends {
+            let added = self.added.entry(key).or_default();
+            match turn {
+                Edges::Gained => added.push(Adjacent {
+                    edge: edge.clone(),
+                    peer: peer.clone(),
+                }),
+                Edges::Lost => added.retain(|adjacent| adjacent.edge != *edge),
+            }
+        }
+        if turn == Edges::Lost {
+            self.removed.insert(edge.clone());
+        }
+    }
+
     /// Count one edge more or one fewer at an end, as this batch's doing.
     fn recount(&mut self, end: &ItemId, edges: Edges) {
         let moved = self.edge_moves.entry(end.clone()).or_insert(0);
@@ -495,6 +661,7 @@ impl Session {
                     if to != from {
                         self.recount(to, turn);
                     }
+                    self.redraw(item_id, *type_number, from, to, turn);
                 }
             }
             ItemValue::Text { .. } | ItemValue::Media { .. } => {}
@@ -617,6 +784,63 @@ impl Session {
         });
     }
 
+    /// Take what the covenant found of the current envelope: errors are
+    /// the batch's violations, the rest its warnings.
+    /// Whether the envelope stands: an envelope the covenant refuses leaves
+    /// the batch's view as it was, as any refused envelope does.
+    fn found(&mut self, findings: Vec<Violation>) -> bool {
+        let mut stands = true;
+        for mut finding in findings {
+            finding.index = self.index;
+            let severity = finding
+                .rule
+                .as_ref()
+                .map_or(Severity::Error, |rule| rule.severity);
+            if severity == Severity::Error {
+                self.violations.push(finding);
+                stands = false;
+            } else {
+                self.warned.push(finding);
+            }
+        }
+        stands
+    }
+
+    /// Write a whole node or edge.
+    fn put_struct(
+        &mut self,
+        item_id: ItemId,
+        version: Version,
+        schema_version: u64,
+        value: ItemValue,
+    ) {
+        let view = ItemView {
+            item_id: item_id.clone(),
+            path: None,
+            version: version.clone(),
+            value: value.clone(),
+        };
+        // Versions run from 1 and a deleted item is never written again, so
+        // the first version is the one that creates.
+        let turn = (version.get() == 1).then_some(Edges::Gained);
+        self.place(&item_id, &value, Some(view), turn);
+        self.settled.push(Settled {
+            item_id: item_id.clone(),
+            version: version.clone(),
+        });
+        self.effects.push(AtomicOp::PutStruct {
+            item_id,
+            version,
+            schema_version,
+            value,
+        });
+    }
+
+    /// The covenant writes are judged by.
+    pub(crate) fn covenant(&self) -> &Covenant {
+        &self.model.covenant
+    }
+
     fn settle(&mut self, settles: Settles) {
         match settles {
             Settles::Put { node, vacates } => {
@@ -676,27 +900,11 @@ impl Session {
                 version,
                 schema_version,
                 value,
+                findings,
             } => {
-                let view = ItemView {
-                    item_id: item_id.clone(),
-                    path: None,
-                    version: version.clone(),
-                    value: value.clone(),
-                };
-                // Versions run from 1 and a deleted item is never written
-                // again, so the first version is the one that creates.
-                let turn = (version.get() == 1).then_some(Edges::Gained);
-                self.place(&item_id, &value, Some(view), turn);
-                self.settled.push(Settled {
-                    item_id: item_id.clone(),
-                    version: version.clone(),
-                });
-                self.effects.push(AtomicOp::PutStruct {
-                    item_id,
-                    version,
-                    schema_version,
-                    value,
-                });
+                if self.found(findings) {
+                    self.put_struct(item_id, version, schema_version, value);
+                }
             }
             Settles::Edit {
                 item_id,
@@ -711,7 +919,11 @@ impl Session {
                 item_id,
                 version,
                 value,
+                findings,
             } => {
+                if !self.found(findings) {
+                    return;
+                }
                 self.place(&item_id, &value, None, Some(Edges::Lost));
                 self.settled.push(Settled {
                     item_id: item_id.clone(),
@@ -733,7 +945,7 @@ pub(crate) fn declare_type(session: &Session, read: &Read) -> Attempt {
     let Some(schema) = session.schema.as_ref() else {
         return Err(Wanted::Schema);
     };
-    Ok(match declare(schema, asked) {
+    Ok(match declare(schema, asked, session.evolving) {
         Ok(Change::Unchanged(decl)) => Ok(Settles::Standing(decl)),
         Ok(Change::Declared {
             decl,
@@ -750,12 +962,13 @@ pub(crate) fn declare_type(session: &Session, read: &Read) -> Attempt {
             path: None,
             message: refused.message,
             details: refused.details,
+            rule: None,
         }),
     })
 }
 
 /// Which way a count of edges moves.
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, PartialEq, Eq)]
 enum Edges {
     Gained,
     Lost,
@@ -770,6 +983,7 @@ pub(crate) fn misread() -> Violation {
         path: None,
         message: "an envelope was read as another kind's".to_owned(),
         details: Vec::new(),
+        rule: None,
     }
 }
 
@@ -788,6 +1002,9 @@ pub(crate) fn delete_item(session: &Session, read: &Read) -> Attempt {
     if let Err(conflict) = check_base(envelope, &view.item_id, &view.version) {
         return Ok(Err(conflict));
     }
+    if let Some(kept) = kept_as_is(session, view, &envelope.path) {
+        return Ok(Err(kept));
+    }
     // A text or a media item can be an end of an edge; while it is, it stays.
     let edges = session.edge_count(&view.item_id)?;
     if edges > 0 {
@@ -800,6 +1017,66 @@ pub(crate) fn delete_item(session: &Session, read: &Read) -> Attempt {
     }))
 }
 
+/// The refusal of a write that would replace, move or delete a text or a
+/// media item its domain's policy keeps immutable where it stands; `None`
+/// when the policy lets it change.
+pub(crate) fn kept_as_is(session: &Session, view: &ItemView, path: &Path) -> Option<Violation> {
+    let type_name = match view.value {
+        ItemValue::Text { .. } => "text",
+        ItemValue::Media { .. } => "media",
+        ItemValue::Node { .. } | ItemValue::Edge { .. } => return None,
+    };
+    kept(session, type_name, Some(path)).map(|from| Violation {
+        index: 0,
+        code: ErrorCode::ImmutableValue,
+        path: Some(path.clone()),
+        message: format!(
+            "the policy keeps values {from} immutable: it is not replaced, moved or deleted; \
+             append a correction with text_append"
+        ),
+        details: Vec::new(),
+        rule: None,
+    })
+}
+
+/// The refusal of a write that would replace or delete a node or an edge
+/// of `type_name` its domain's policy keeps immutable; `None` when the
+/// policy lets it change.
+pub(crate) fn kept_unchanged(session: &Session, type_name: &str) -> Option<Violation> {
+    kept(session, type_name, None).map(|from| Violation {
+        index: 0,
+        code: ErrorCode::ImmutableValue,
+        path: None,
+        message: format!(
+            "the policy keeps values {from} immutable: a node or an edge is written once and \
+             is not replaced or deleted"
+        ),
+        details: Vec::new(),
+        rule: None,
+    })
+}
+
+/// Where the policy that keeps values of `type_name` at `path` immutable
+/// comes from, said for a refusal; `None` when it lets them change.
+fn kept(session: &Session, type_name: &str, path: Option<&Path>) -> Option<String> {
+    let (history, source) = session
+        .model
+        .policy
+        .effective(type_name, path.map(|path| path.as_str()))
+        .history;
+    if history != policy::History::Immutable {
+        return None;
+    }
+    let from = match source {
+        policy::Source::Rule(policy::Layer::Prefix(prefix)) => format!("under `{prefix}`"),
+        policy::Source::Rule(policy::Layer::Type(name)) => format!("for `{name}`"),
+        policy::Source::Rule(policy::Layer::Domain) | policy::Source::Default => {
+            "in this domain".to_owned()
+        }
+    };
+    Some(from)
+}
+
 /// The refusal of a deletion of an item that current edges still end at.
 pub(crate) fn held_by_edges(path: Option<&Path>, edges: u64) -> Violation {
     Violation {
@@ -810,6 +1087,7 @@ pub(crate) fn held_by_edges(path: Option<&Path>, edges: u64) -> Violation {
             "{edges} current edge(s) end at this item; delete them first, then the item"
         ),
         details: vec![("edges".to_owned(), edges.to_string())],
+        rule: None,
     }
 }
 
@@ -831,6 +1109,11 @@ pub(crate) fn move_item(session: &Session, read: &Read) -> Attempt {
     };
     if let Err(conflict) = check_base(envelope, &view.item_id, &view.version) {
         return Ok(Err(conflict));
+    }
+    if to != &envelope.path
+        && let Some(kept) = kept_as_is(session, view, &envelope.path)
+    {
+        return Ok(Err(kept));
     }
     if to == &envelope.path {
         return Ok(Ok(Settles::Unchanged {
@@ -866,6 +1149,13 @@ pub(crate) fn put_value(session: &Session, read: &Read) -> Attempt {
         return Ok(Err(misread()));
     };
     let current = session.known(&envelope.path)?;
+    if let (Some(view), false) = (
+        current,
+        matches!(envelope.payload, Payload::TextAppend { .. }),
+    ) && let Some(kept) = kept_as_is(session, view, &envelope.path)
+    {
+        return Ok(Err(kept));
+    }
     let node = match decide_one(&session.model, envelope, current.cloned()) {
         Ok(node) => node,
         Err(refused) => return Ok(Err(refused)),
@@ -1010,6 +1300,7 @@ fn violation(envelope: &Resolved, code: ErrorCode, message: impl Into<String>) -
         path: Some(envelope.path.clone()),
         message: message.into(),
         details: Vec::new(),
+        rule: None,
     }
 }
 
@@ -1253,9 +1544,7 @@ mod tests {
     use engram_contract::{Digest, ItemId};
 
     use super::*;
-    use crate::{
-        Attribution, History, ItemValue, Limits, MutationKind, Payload, Policy, Supplied, Verdict,
-    };
+    use crate::{Attribution, ItemValue, Limits, MutationKind, Payload, Supplied, Verdict};
 
     fn model(text_bytes: u64) -> ActiveModel {
         ActiveModel {
@@ -1265,10 +1554,8 @@ mod tests {
                 media_bytes: 1024,
                 sources_per_item: 1024,
             },
-            policy: Policy {
-                text_history: History::Versioned,
-                media_bytes_immutable: true,
-            },
+            policy: crate::policy::Policy::default(),
+            covenant: crate::constraint::Covenant::default(),
         }
     }
 

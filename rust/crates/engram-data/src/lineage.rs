@@ -216,7 +216,7 @@ async fn find(
     if let Address::Path(path) = address {
         source.scope.admit_path(path)?;
     }
-    let found = locate_for(source.view, address).await?;
+    let found = locate_for(source.view, source.scope.domain(), address).await?;
     let item_id = match &found {
         Found::Absent => None,
         Found::Tombstone(tombstone) => Some(&tombstone.item_id),
@@ -281,15 +281,19 @@ enum Found {
     Version(Target),
 }
 
-async fn locate_for(view: &dyn StateView, address: &Address) -> Result<Found, ReadError> {
+async fn locate_for(
+    view: &dyn StateView,
+    domain: &str,
+    address: &Address,
+) -> Result<Found, ReadError> {
     let cited = match address {
         Address::Item { version, .. } => version.as_ref().map(|version| version.get()),
         Address::Path(_) => None,
     };
-    Ok(match locate(view, address).await? {
+    Ok(match locate(view, domain, address).await? {
         Located::Absent => match address {
             Address::Item { item_id, version } => {
-                locate_structure(view, item_id, version.as_ref(), cited).await?
+                locate_structure(view, domain, item_id, version.as_ref(), cited).await?
             }
             Address::Path(_) => Found::Absent,
         },
@@ -324,11 +328,15 @@ async fn locate_for(view: &dyn StateView, address: &Address) -> Result<Found, Re
 /// version can be a tombstone.
 async fn locate_structure(
     view: &dyn StateView,
+    domain: &str,
     item_id: &ItemId,
     version: Option<&Version>,
     cited: Option<u64>,
 ) -> Result<Found, ReadError> {
-    let Some(entry) = structure::entry(view, item_id).await? else {
+    let Some(entry) = structure::entry(view, item_id)
+        .await?
+        .filter(|entry| entry.domain == domain)
+    else {
         return Ok(Found::Absent);
     };
     let wanted = version.unwrap_or(&entry.version).clone();
@@ -642,7 +650,7 @@ async fn derived_rows(
             if !scope.sees(view, &item_id).await? {
                 continue;
             }
-            let citer = citer(view, &mut schema, &item_id).await?;
+            let citer = citer(view, scope.domain(), &mut schema, &item_id).await?;
             for (index, record) in citer.derivations.iter().enumerate() {
                 if let Some(row) = derived_row(view, located, &citer, record).await? {
                     rows.push((Place::Derived(item_id.clone(), offset::wire(index)), row));
@@ -670,6 +678,7 @@ struct Citer {
 /// holds only current items, so anything else means the state is damaged.
 async fn citer(
     view: &dyn StateView,
+    domain: &str,
     schema: &mut Option<Schema>,
     item_id: &ItemId,
 ) -> Result<Citer, ReadError> {
@@ -698,7 +707,7 @@ async fn citer(
         .ok_or_else(|| damaged("is not current"))?;
     let types = match schema {
         Some(types) => types,
-        None => schema.insert(state::schema(view).await?),
+        None => schema.insert(state::schema(view, domain).await?),
     };
     let key = entry
         .key

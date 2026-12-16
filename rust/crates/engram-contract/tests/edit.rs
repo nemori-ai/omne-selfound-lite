@@ -197,6 +197,7 @@ fn a_changes_request_is_all_optional_and_closed() {
 fn a_change_carries_its_address_and_no_body() {
     let edited = json!({
         "position": 12,
+        "domain": "default",
         "kind": "text",
         "change": "edited",
         "item_id": "t1",
@@ -210,6 +211,7 @@ fn a_change_carries_its_address_and_no_body() {
     });
     let edge = json!({
         "position": 13,
+        "domain": "default",
         "kind": "edge",
         "change": "deleted",
         "item_id": "e1",
@@ -225,6 +227,7 @@ fn a_change_carries_its_address_and_no_body() {
     });
     let declared = json!({
         "position": 14,
+        "domain": "default",
         "kind": "type",
         "change": "declared",
         "type": "person",
@@ -246,7 +249,15 @@ fn a_change_carries_its_address_and_no_body() {
         refused::<Change>(&with_body),
         "a change with a body is accepted"
     );
-    for dropped in ["position", "kind", "change", "by", "ranges", "ranges_total"] {
+    for dropped in [
+        "position",
+        "domain",
+        "kind",
+        "change",
+        "by",
+        "ranges",
+        "ranges_total",
+    ] {
         let mut case = edited.clone();
         case.as_object_mut().unwrap().remove(dropped);
         assert!(

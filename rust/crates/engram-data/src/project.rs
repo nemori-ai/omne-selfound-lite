@@ -21,7 +21,7 @@ use crate::seal::read_opened;
 
 /// The prefix of the fingerprint the projector writes; the analysis id comes
 /// from the backend.
-const PASSAGE_RULE: &str = "passages-v2";
+const PASSAGE_RULE: &str = "passages-v3";
 /// How many log records one index commit covers.
 pub const PROJECT_BATCH: usize = 256;
 
@@ -188,6 +188,7 @@ async fn collect_ops(
         let passages = passages(body)
             .into_iter()
             .map(|passage| PassageDoc {
+                domain: record.domain.clone(),
                 path: path.clone(),
                 version: version.clone(),
                 start: passage.start,

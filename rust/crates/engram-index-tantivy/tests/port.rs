@@ -39,6 +39,7 @@ fn index_mark(watermark: u64) -> IndexMark {
 
 fn passage(path: &str, text: &str, start: u64, end: u64) -> PassageDoc {
     PassageDoc {
+        domain: "default".to_owned(),
         path: Path::try_from(path).unwrap(),
         version: Version::from(std::num::NonZeroU64::new(1).unwrap()),
         start,
@@ -111,6 +112,7 @@ fn a_read_only_directory_is_an_error_not_a_panic() {
 /// How many passages match `word`, as this handle sees the index.
 fn matches(index: &TantivyIndex, word: &str) -> u64 {
     let query = KeywordQuery {
+        domain: "default".to_owned(),
         text: word.to_owned(),
         all_terms: true,
         prefix: None,

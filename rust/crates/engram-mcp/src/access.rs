@@ -21,7 +21,7 @@ use engram_data::authorize::{
 };
 use engram_data::keys::DEFAULT_DOMAIN;
 use engram_data::scope::ReadScope;
-use engram_data::{Answer, StateView, state, structure};
+use engram_data::{Answer, StateView, domain, state, structure};
 use engram_kernel::{BOUNDARY_TYPE, BUILT_IN, Batch, Envelope, GRANT_TYPE, SYSTEM_DOMAIN, Schema};
 use serde_json::{Value, json};
 
@@ -89,30 +89,33 @@ fn wire_holder(holder: &Holder) -> Result<AccessHolder, BoundaryError> {
 }
 
 /// A wire scope as the decision reads it. Every member a kind does not
-/// take must be absent; the domain must exist and a type be declared.
-fn scope_of(scope: &AccessScope, schema: &Schema) -> Result<Scope, BoundaryError> {
+/// take must be absent; a domain it names must be one the caller reads in,
+/// and a type a declared type of that domain.
+async fn scope_of(
+    scope: &AccessScope,
+    view: &dyn StateView,
+    caller: &Caller,
+) -> Result<Scope, BoundaryError> {
     let domain = scope.domain.clone().map(String::from);
     let prefix = scope.prefix.clone().map(String::from);
     let type_ = scope.type_.clone().map(String::from);
-    let exists = |domain: String| {
-        if domain == DEFAULT_DOMAIN {
-            Ok(domain)
-        } else {
-            Err(invalid(format!("domain `{domain}` does not exist")))
-        }
-    };
     match (scope.kind, domain, prefix, type_) {
         (AccessScopeKind::Tenant, None, None, None) => Ok(Scope::Tenant),
-        (AccessScopeKind::Domain, Some(domain), None, None) => Ok(Scope::Domain(exists(domain)?)),
+        (AccessScopeKind::Domain, Some(domain), None, None) => {
+            Ok(Scope::Domain(known(view, caller, domain).await?))
+        }
         (AccessScopeKind::Prefix, Some(domain), Some(prefix), None) => Ok(Scope::Prefix {
-            domain: exists(domain)?,
+            domain: known(view, caller, domain).await?,
             prefix,
         }),
         (AccessScopeKind::Type, Some(domain), None, Some(name)) => {
-            let domain = exists(domain)?;
-            let known = BUILT_IN.iter().any(|(built_in, _)| *built_in == name)
+            let domain = known(view, caller, domain).await?;
+            let schema = state::schema(view, &domain)
+                .await
+                .map_err(|error| unreadable(&error))?;
+            let declared = BUILT_IN.iter().any(|(built_in, _)| *built_in == name)
                 || schema.find(&name).is_some();
-            if !known {
+            if !declared {
                 return Err(BoundaryError::Named(
                     ErrorCode::TypeNotFound,
                     format!("`{name}` is not a declared type of `{domain}`"),
@@ -125,6 +128,36 @@ fn scope_of(scope: &AccessScope, schema: &Schema) -> Result<Scope, BoundaryError
              takes domain and prefix; a type scope takes domain and type",
         )),
     }
+}
+
+/// A domain a scope names, when it exists and the caller reads in it; any
+/// other is answered as one that does not exist.
+async fn known(
+    view: &dyn StateView,
+    caller: &Caller,
+    name: String,
+) -> Result<String, BoundaryError> {
+    let exists = domain::exists(view, &name)
+        .await
+        .map_err(|error| unreadable(&error))?;
+    let reads = ReadScope::of(view, caller, &name)
+        .await
+        .map_err(|error| unreadable(&error))?
+        .reads_in_domain();
+    if exists && reads {
+        Ok(name)
+    } else {
+        Err(domain_not_found(&name))
+    }
+}
+
+/// The answer for a domain the tenant does not have, or that the caller
+/// reads nothing in: the same for both.
+pub(crate) fn domain_not_found(name: &str) -> BoundaryError {
+    BoundaryError::Named(
+        ErrorCode::DomainNotFound,
+        format!("there is no domain `{name}`"),
+    )
 }
 
 /// A kept text as a constrained wire string; a kept scope's texts are never
@@ -155,13 +188,6 @@ fn act(verb: Verb, scope: &Scope) -> Wanted {
         verb,
         at: Target::Scope(scope.clone()),
     }
-}
-
-/// The schema of the domain this program serves, as of `view`.
-async fn schema(view: &dyn StateView) -> Result<Schema, BoundaryError> {
-    state::schema(view)
-        .await
-        .map_err(|error| unreadable(&error))
 }
 
 /// The node of a system type a key names, if one is current.
@@ -314,7 +340,7 @@ async fn framed(
 ) -> Result<Framed, BoundaryError> {
     let view = open_view(runtime, &principal.tenant).await?;
     let view = view.as_ref();
-    let scope = scope_of(&request.scope, &schema(view).await?)?;
+    let scope = scope_of(&request.scope, view, caller).await?;
     let removing = matches!(
         request.action,
         AccessGrantRequestAction::Revoke | AccessGrantRequestAction::BoundaryRemove
@@ -463,12 +489,14 @@ pub(crate) async fn list(
             }
         }
         Some(scope) => {
-            let scope = scope_of(scope, &schema(view).await?)?;
+            let scope = scope_of(scope, view, &caller).await?;
             let judged = judged_by(view, &caller, Boundaries::Apply).await?;
             may(&caller, &[act(Verb::Share, &scope)], &judged)?;
             // Listed as the change feed tells them: under the scope asked
-            // for, and shown to the caller by the same read scope.
-            let shown = ReadScope::of(view, &caller)
+            // for, and shown to the caller by the same read scope. Whom a
+            // grant or a boundary is shown to does not depend on the read's
+            // domain: each names its own.
+            let shown = ReadScope::of(view, &caller, DEFAULT_DOMAIN)
                 .await
                 .map_err(|error| unreadable(&error))?;
             for (item_id, grant) in all_kept_grants(view)

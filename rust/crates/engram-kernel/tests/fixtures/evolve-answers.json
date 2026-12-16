@@ -1,0 +1,2182 @@
+{
+ "fields": [
+  {
+   "old_required": false,
+   "new_required": false,
+   "class": "EQUIVALENT"
+  },
+  {
+   "old_required": false,
+   "new_required": true,
+   "class": "NARROWING"
+  },
+  {
+   "old_required": true,
+   "new_required": false,
+   "class": "WIDENING"
+  },
+  {
+   "old_required": true,
+   "new_required": true,
+   "class": "EQUIVALENT"
+  }
+ ],
+ "degrees": [
+  {
+   "old": {
+    "min": 0,
+    "max": null
+   },
+   "new": {
+    "min": 0,
+    "max": null
+   },
+   "class": "EQUIVALENT"
+  },
+  {
+   "old": {
+    "min": 0,
+    "max": null
+   },
+   "new": {
+    "min": 0,
+    "max": 0
+   },
+   "class": "NARROWING"
+  },
+  {
+   "old": {
+    "min": 0,
+    "max": null
+   },
+   "new": {
+    "min": 0,
+    "max": 1
+   },
+   "class": "NARROWING"
+  },
+  {
+   "old": {
+    "min": 0,
+    "max": null
+   },
+   "new": {
+    "min": 0,
+    "max": 2
+   },
+   "class": "NARROWING"
+  },
+  {
+   "old": {
+    "min": 0,
+    "max": null
+   },
+   "new": {
+    "min": 0,
+    "max": 3
+   },
+   "class": "NARROWING"
+  },
+  {
+   "old": {
+    "min": 0,
+    "max": null
+   },
+   "new": {
+    "min": 1,
+    "max": null
+   },
+   "class": "NARROWING"
+  },
+  {
+   "old": {
+    "min": 0,
+    "max": null
+   },
+   "new": {
+    "min": 1,
+    "max": 1
+   },
+   "class": "NARROWING"
+  },
+  {
+   "old": {
+    "min": 0,
+    "max": null
+   },
+   "new": {
+    "min": 1,
+    "max": 2
+   },
+   "class": "NARROWING"
+  },
+  {
+   "old": {
+    "min": 0,
+    "max": null
+   },
+   "new": {
+    "min": 1,
+    "max": 3
+   },
+   "class": "NARROWING"
+  },
+  {
+   "old": {
+    "min": 0,
+    "max": null
+   },
+   "new": {
+    "min": 2,
+    "max": null
+   },
+   "class": "NARROWING"
+  },
+  {
+   "old": {
+    "min": 0,
+    "max": null
+   },
+   "new": {
+    "min": 2,
+    "max": 2
+   },
+   "class": "NARROWING"
+  },
+  {
+   "old": {
+    "min": 0,
+    "max": null
+   },
+   "new": {
+    "min": 2,
+    "max": 3
+   },
+   "class": "NARROWING"
+  },
+  {
+   "old": {
+    "min": 0,
+    "max": null
+   },
+   "new": {
+    "min": 3,
+    "max": null
+   },
+   "class": "NARROWING"
+  },
+  {
+   "old": {
+    "min": 0,
+    "max": null
+   },
+   "new": {
+    "min": 3,
+    "max": 3
+   },
+   "class": "NARROWING"
+  },
+  {
+   "old": {
+    "min": 0,
+    "max": 0
+   },
+   "new": {
+    "min": 0,
+    "max": null
+   },
+   "class": "WIDENING"
+  },
+  {
+   "old": {
+    "min": 0,
+    "max": 0
+   },
+   "new": {
+    "min": 0,
+    "max": 0
+   },
+   "class": "EQUIVALENT"
+  },
+  {
+   "old": {
+    "min": 0,
+    "max": 0
+   },
+   "new": {
+    "min": 0,
+    "max": 1
+   },
+   "class": "WIDENING"
+  },
+  {
+   "old": {
+    "min": 0,
+    "max": 0
+   },
+   "new": {
+    "min": 0,
+    "max": 2
+   },
+   "class": "WIDENING"
+  },
+  {
+   "old": {
+    "min": 0,
+    "max": 0
+   },
+   "new": {
+    "min": 0,
+    "max": 3
+   },
+   "class": "WIDENING"
+  },
+  {
+   "old": {
+    "min": 0,
+    "max": 0
+   },
+   "new": {
+    "min": 1,
+    "max": null
+   },
+   "class": "INCOMPARABLE"
+  },
+  {
+   "old": {
+    "min": 0,
+    "max": 0
+   },
+   "new": {
+    "min": 1,
+    "max": 1
+   },
+   "class": "INCOMPARABLE"
+  },
+  {
+   "old": {
+    "min": 0,
+    "max": 0
+   },
+   "new": {
+    "min": 1,
+    "max": 2
+   },
+   "class": "INCOMPARABLE"
+  },
+  {
+   "old": {
+    "min": 0,
+    "max": 0
+   },
+   "new": {
+    "min": 1,
+    "max": 3
+   },
+   "class": "INCOMPARABLE"
+  },
+  {
+   "old": {
+    "min": 0,
+    "max": 0
+   },
+   "new": {
+    "min": 2,
+    "max": null
+   },
+   "class": "INCOMPARABLE"
+  },
+  {
+   "old": {
+    "min": 0,
+    "max": 0
+   },
+   "new": {
+    "min": 2,
+    "max": 2
+   },
+   "class": "INCOMPARABLE"
+  },
+  {
+   "old": {
+    "min": 0,
+    "max": 0
+   },
+   "new": {
+    "min": 2,
+    "max": 3
+   },
+   "class": "INCOMPARABLE"
+  },
+  {
+   "old": {
+    "min": 0,
+    "max": 0
+   },
+   "new": {
+    "min": 3,
+    "max": null
+   },
+   "class": "INCOMPARABLE"
+  },
+  {
+   "old": {
+    "min": 0,
+    "max": 0
+   },
+   "new": {
+    "min": 3,
+    "max": 3
+   },
+   "class": "INCOMPARABLE"
+  },
+  {
+   "old": {
+    "min": 0,
+    "max": 1
+   },
+   "new": {
+    "min": 0,
+    "max": null
+   },
+   "class": "WIDENING"
+  },
+  {
+   "old": {
+    "min": 0,
+    "max": 1
+   },
+   "new": {
+    "min": 0,
+    "max": 0
+   },
+   "class": "NARROWING"
+  },
+  {
+   "old": {
+    "min": 0,
+    "max": 1
+   },
+   "new": {
+    "min": 0,
+    "max": 1
+   },
+   "class": "EQUIVALENT"
+  },
+  {
+   "old": {
+    "min": 0,
+    "max": 1
+   },
+   "new": {
+    "min": 0,
+    "max": 2
+   },
+   "class": "WIDENING"
+  },
+  {
+   "old": {
+    "min": 0,
+    "max": 1
+   },
+   "new": {
+    "min": 0,
+    "max": 3
+   },
+   "class": "WIDENING"
+  },
+  {
+   "old": {
+    "min": 0,
+    "max": 1
+   },
+   "new": {
+    "min": 1,
+    "max": null
+   },
+   "class": "INCOMPARABLE"
+  },
+  {
+   "old": {
+    "min": 0,
+    "max": 1
+   },
+   "new": {
+    "min": 1,
+    "max": 1
+   },
+   "class": "NARROWING"
+  },
+  {
+   "old": {
+    "min": 0,
+    "max": 1
+   },
+   "new": {
+    "min": 1,
+    "max": 2
+   },
+   "class": "INCOMPARABLE"
+  },
+  {
+   "old": {
+    "min": 0,
+    "max": 1
+   },
+   "new": {
+    "min": 1,
+    "max": 3
+   },
+   "class": "INCOMPARABLE"
+  },
+  {
+   "old": {
+    "min": 0,
+    "max": 1
+   },
+   "new": {
+    "min": 2,
+    "max": null
+   },
+   "class": "INCOMPARABLE"
+  },
+  {
+   "old": {
+    "min": 0,
+    "max": 1
+   },
+   "new": {
+    "min": 2,
+    "max": 2
+   },
+   "class": "INCOMPARABLE"
+  },
+  {
+   "old": {
+    "min": 0,
+    "max": 1
+   },
+   "new": {
+    "min": 2,
+    "max": 3
+   },
+   "class": "INCOMPARABLE"
+  },
+  {
+   "old": {
+    "min": 0,
+    "max": 1
+   },
+   "new": {
+    "min": 3,
+    "max": null
+   },
+   "class": "INCOMPARABLE"
+  },
+  {
+   "old": {
+    "min": 0,
+    "max": 1
+   },
+   "new": {
+    "min": 3,
+    "max": 3
+   },
+   "class": "INCOMPARABLE"
+  },
+  {
+   "old": {
+    "min": 0,
+    "max": 2
+   },
+   "new": {
+    "min": 0,
+    "max": null
+   },
+   "class": "WIDENING"
+  },
+  {
+   "old": {
+    "min": 0,
+    "max": 2
+   },
+   "new": {
+    "min": 0,
+    "max": 0
+   },
+   "class": "NARROWING"
+  },
+  {
+   "old": {
+    "min": 0,
+    "max": 2
+   },
+   "new": {
+    "min": 0,
+    "max": 1
+   },
+   "class": "NARROWING"
+  },
+  {
+   "old": {
+    "min": 0,
+    "max": 2
+   },
+   "new": {
+    "min": 0,
+    "max": 2
+   },
+   "class": "EQUIVALENT"
+  },
+  {
+   "old": {
+    "min": 0,
+    "max": 2
+   },
+   "new": {
+    "min": 0,
+    "max": 3
+   },
+   "class": "WIDENING"
+  },
+  {
+   "old": {
+    "min": 0,
+    "max": 2
+   },
+   "new": {
+    "min": 1,
+    "max": null
+   },
+   "class": "INCOMPARABLE"
+  },
+  {
+   "old": {
+    "min": 0,
+    "max": 2
+   },
+   "new": {
+    "min": 1,
+    "max": 1
+   },
+   "class": "NARROWING"
+  },
+  {
+   "old": {
+    "min": 0,
+    "max": 2
+   },
+   "new": {
+    "min": 1,
+    "max": 2
+   },
+   "class": "NARROWING"
+  },
+  {
+   "old": {
+    "min": 0,
+    "max": 2
+   },
+   "new": {
+    "min": 1,
+    "max": 3
+   },
+   "class": "INCOMPARABLE"
+  },
+  {
+   "old": {
+    "min": 0,
+    "max": 2
+   },
+   "new": {
+    "min": 2,
+    "max": null
+   },
+   "class": "INCOMPARABLE"
+  },
+  {
+   "old": {
+    "min": 0,
+    "max": 2
+   },
+   "new": {
+    "min": 2,
+    "max": 2
+   },
+   "class": "NARROWING"
+  },
+  {
+   "old": {
+    "min": 0,
+    "max": 2
+   },
+   "new": {
+    "min": 2,
+    "max": 3
+   },
+   "class": "INCOMPARABLE"
+  },
+  {
+   "old": {
+    "min": 0,
+    "max": 2
+   },
+   "new": {
+    "min": 3,
+    "max": null
+   },
+   "class": "INCOMPARABLE"
+  },
+  {
+   "old": {
+    "min": 0,
+    "max": 2
+   },
+   "new": {
+    "min": 3,
+    "max": 3
+   },
+   "class": "INCOMPARABLE"
+  },
+  {
+   "old": {
+    "min": 0,
+    "max": 3
+   },
+   "new": {
+    "min": 0,
+    "max": null
+   },
+   "class": "WIDENING"
+  },
+  {
+   "old": {
+    "min": 0,
+    "max": 3
+   },
+   "new": {
+    "min": 0,
+    "max": 0
+   },
+   "class": "NARROWING"
+  },
+  {
+   "old": {
+    "min": 0,
+    "max": 3
+   },
+   "new": {
+    "min": 0,
+    "max": 1
+   },
+   "class": "NARROWING"
+  },
+  {
+   "old": {
+    "min": 0,
+    "max": 3
+   },
+   "new": {
+    "min": 0,
+    "max": 2
+   },
+   "class": "NARROWING"
+  },
+  {
+   "old": {
+    "min": 0,
+    "max": 3
+   },
+   "new": {
+    "min": 0,
+    "max": 3
+   },
+   "class": "EQUIVALENT"
+  },
+  {
+   "old": {
+    "min": 0,
+    "max": 3
+   },
+   "new": {
+    "min": 1,
+    "max": null
+   },
+   "class": "INCOMPARABLE"
+  },
+  {
+   "old": {
+    "min": 0,
+    "max": 3
+   },
+   "new": {
+    "min": 1,
+    "max": 1
+   },
+   "class": "NARROWING"
+  },
+  {
+   "old": {
+    "min": 0,
+    "max": 3
+   },
+   "new": {
+    "min": 1,
+    "max": 2
+   },
+   "class": "NARROWING"
+  },
+  {
+   "old": {
+    "min": 0,
+    "max": 3
+   },
+   "new": {
+    "min": 1,
+    "max": 3
+   },
+   "class": "NARROWING"
+  },
+  {
+   "old": {
+    "min": 0,
+    "max": 3
+   },
+   "new": {
+    "min": 2,
+    "max": null
+   },
+   "class": "INCOMPARABLE"
+  },
+  {
+   "old": {
+    "min": 0,
+    "max": 3
+   },
+   "new": {
+    "min": 2,
+    "max": 2
+   },
+   "class": "NARROWING"
+  },
+  {
+   "old": {
+    "min": 0,
+    "max": 3
+   },
+   "new": {
+    "min": 2,
+    "max": 3
+   },
+   "class": "NARROWING"
+  },
+  {
+   "old": {
+    "min": 0,
+    "max": 3
+   },
+   "new": {
+    "min": 3,
+    "max": null
+   },
+   "class": "INCOMPARABLE"
+  },
+  {
+   "old": {
+    "min": 0,
+    "max": 3
+   },
+   "new": {
+    "min": 3,
+    "max": 3
+   },
+   "class": "NARROWING"
+  },
+  {
+   "old": {
+    "min": 1,
+    "max": null
+   },
+   "new": {
+    "min": 0,
+    "max": null
+   },
+   "class": "WIDENING"
+  },
+  {
+   "old": {
+    "min": 1,
+    "max": null
+   },
+   "new": {
+    "min": 0,
+    "max": 0
+   },
+   "class": "INCOMPARABLE"
+  },
+  {
+   "old": {
+    "min": 1,
+    "max": null
+   },
+   "new": {
+    "min": 0,
+    "max": 1
+   },
+   "class": "INCOMPARABLE"
+  },
+  {
+   "old": {
+    "min": 1,
+    "max": null
+   },
+   "new": {
+    "min": 0,
+    "max": 2
+   },
+   "class": "INCOMPARABLE"
+  },
+  {
+   "old": {
+    "min": 1,
+    "max": null
+   },
+   "new": {
+    "min": 0,
+    "max": 3
+   },
+   "class": "INCOMPARABLE"
+  },
+  {
+   "old": {
+    "min": 1,
+    "max": null
+   },
+   "new": {
+    "min": 1,
+    "max": null
+   },
+   "class": "EQUIVALENT"
+  },
+  {
+   "old": {
+    "min": 1,
+    "max": null
+   },
+   "new": {
+    "min": 1,
+    "max": 1
+   },
+   "class": "NARROWING"
+  },
+  {
+   "old": {
+    "min": 1,
+    "max": null
+   },
+   "new": {
+    "min": 1,
+    "max": 2
+   },
+   "class": "NARROWING"
+  },
+  {
+   "old": {
+    "min": 1,
+    "max": null
+   },
+   "new": {
+    "min": 1,
+    "max": 3
+   },
+   "class": "NARROWING"
+  },
+  {
+   "old": {
+    "min": 1,
+    "max": null
+   },
+   "new": {
+    "min": 2,
+    "max": null
+   },
+   "class": "NARROWING"
+  },
+  {
+   "old": {
+    "min": 1,
+    "max": null
+   },
+   "new": {
+    "min": 2,
+    "max": 2
+   },
+   "class": "NARROWING"
+  },
+  {
+   "old": {
+    "min": 1,
+    "max": null
+   },
+   "new": {
+    "min": 2,
+    "max": 3
+   },
+   "class": "NARROWING"
+  },
+  {
+   "old": {
+    "min": 1,
+    "max": null
+   },
+   "new": {
+    "min": 3,
+    "max": null
+   },
+   "class": "NARROWING"
+  },
+  {
+   "old": {
+    "min": 1,
+    "max": null
+   },
+   "new": {
+    "min": 3,
+    "max": 3
+   },
+   "class": "NARROWING"
+  },
+  {
+   "old": {
+    "min": 1,
+    "max": 1
+   },
+   "new": {
+    "min": 0,
+    "max": null
+   },
+   "class": "WIDENING"
+  },
+  {
+   "old": {
+    "min": 1,
+    "max": 1
+   },
+   "new": {
+    "min": 0,
+    "max": 0
+   },
+   "class": "INCOMPARABLE"
+  },
+  {
+   "old": {
+    "min": 1,
+    "max": 1
+   },
+   "new": {
+    "min": 0,
+    "max": 1
+   },
+   "class": "WIDENING"
+  },
+  {
+   "old": {
+    "min": 1,
+    "max": 1
+   },
+   "new": {
+    "min": 0,
+    "max": 2
+   },
+   "class": "WIDENING"
+  },
+  {
+   "old": {
+    "min": 1,
+    "max": 1
+   },
+   "new": {
+    "min": 0,
+    "max": 3
+   },
+   "class": "WIDENING"
+  },
+  {
+   "old": {
+    "min": 1,
+    "max": 1
+   },
+   "new": {
+    "min": 1,
+    "max": null
+   },
+   "class": "WIDENING"
+  },
+  {
+   "old": {
+    "min": 1,
+    "max": 1
+   },
+   "new": {
+    "min": 1,
+    "max": 1
+   },
+   "class": "EQUIVALENT"
+  },
+  {
+   "old": {
+    "min": 1,
+    "max": 1
+   },
+   "new": {
+    "min": 1,
+    "max": 2
+   },
+   "class": "WIDENING"
+  },
+  {
+   "old": {
+    "min": 1,
+    "max": 1
+   },
+   "new": {
+    "min": 1,
+    "max": 3
+   },
+   "class": "WIDENING"
+  },
+  {
+   "old": {
+    "min": 1,
+    "max": 1
+   },
+   "new": {
+    "min": 2,
+    "max": null
+   },
+   "class": "INCOMPARABLE"
+  },
+  {
+   "old": {
+    "min": 1,
+    "max": 1
+   },
+   "new": {
+    "min": 2,
+    "max": 2
+   },
+   "class": "INCOMPARABLE"
+  },
+  {
+   "old": {
+    "min": 1,
+    "max": 1
+   },
+   "new": {
+    "min": 2,
+    "max": 3
+   },
+   "class": "INCOMPARABLE"
+  },
+  {
+   "old": {
+    "min": 1,
+    "max": 1
+   },
+   "new": {
+    "min": 3,
+    "max": null
+   },
+   "class": "INCOMPARABLE"
+  },
+  {
+   "old": {
+    "min": 1,
+    "max": 1
+   },
+   "new": {
+    "min": 3,
+    "max": 3
+   },
+   "class": "INCOMPARABLE"
+  },
+  {
+   "old": {
+    "min": 1,
+    "max": 2
+   },
+   "new": {
+    "min": 0,
+    "max": null
+   },
+   "class": "WIDENING"
+  },
+  {
+   "old": {
+    "min": 1,
+    "max": 2
+   },
+   "new": {
+    "min": 0,
+    "max": 0
+   },
+   "class": "INCOMPARABLE"
+  },
+  {
+   "old": {
+    "min": 1,
+    "max": 2
+   },
+   "new": {
+    "min": 0,
+    "max": 1
+   },
+   "class": "INCOMPARABLE"
+  },
+  {
+   "old": {
+    "min": 1,
+    "max": 2
+   },
+   "new": {
+    "min": 0,
+    "max": 2
+   },
+   "class": "WIDENING"
+  },
+  {
+   "old": {
+    "min": 1,
+    "max": 2
+   },
+   "new": {
+    "min": 0,
+    "max": 3
+   },
+   "class": "WIDENING"
+  },
+  {
+   "old": {
+    "min": 1,
+    "max": 2
+   },
+   "new": {
+    "min": 1,
+    "max": null
+   },
+   "class": "WIDENING"
+  },
+  {
+   "old": {
+    "min": 1,
+    "max": 2
+   },
+   "new": {
+    "min": 1,
+    "max": 1
+   },
+   "class": "NARROWING"
+  },
+  {
+   "old": {
+    "min": 1,
+    "max": 2
+   },
+   "new": {
+    "min": 1,
+    "max": 2
+   },
+   "class": "EQUIVALENT"
+  },
+  {
+   "old": {
+    "min": 1,
+    "max": 2
+   },
+   "new": {
+    "min": 1,
+    "max": 3
+   },
+   "class": "WIDENING"
+  },
+  {
+   "old": {
+    "min": 1,
+    "max": 2
+   },
+   "new": {
+    "min": 2,
+    "max": null
+   },
+   "class": "INCOMPARABLE"
+  },
+  {
+   "old": {
+    "min": 1,
+    "max": 2
+   },
+   "new": {
+    "min": 2,
+    "max": 2
+   },
+   "class": "NARROWING"
+  },
+  {
+   "old": {
+    "min": 1,
+    "max": 2
+   },
+   "new": {
+    "min": 2,
+    "max": 3
+   },
+   "class": "INCOMPARABLE"
+  },
+  {
+   "old": {
+    "min": 1,
+    "max": 2
+   },
+   "new": {
+    "min": 3,
+    "max": null
+   },
+   "class": "INCOMPARABLE"
+  },
+  {
+   "old": {
+    "min": 1,
+    "max": 2
+   },
+   "new": {
+    "min": 3,
+    "max": 3
+   },
+   "class": "INCOMPARABLE"
+  },
+  {
+   "old": {
+    "min": 1,
+    "max": 3
+   },
+   "new": {
+    "min": 0,
+    "max": null
+   },
+   "class": "WIDENING"
+  },
+  {
+   "old": {
+    "min": 1,
+    "max": 3
+   },
+   "new": {
+    "min": 0,
+    "max": 0
+   },
+   "class": "INCOMPARABLE"
+  },
+  {
+   "old": {
+    "min": 1,
+    "max": 3
+   },
+   "new": {
+    "min": 0,
+    "max": 1
+   },
+   "class": "INCOMPARABLE"
+  },
+  {
+   "old": {
+    "min": 1,
+    "max": 3
+   },
+   "new": {
+    "min": 0,
+    "max": 2
+   },
+   "class": "INCOMPARABLE"
+  },
+  {
+   "old": {
+    "min": 1,
+    "max": 3
+   },
+   "new": {
+    "min": 0,
+    "max": 3
+   },
+   "class": "WIDENING"
+  },
+  {
+   "old": {
+    "min": 1,
+    "max": 3
+   },
+   "new": {
+    "min": 1,
+    "max": null
+   },
+   "class": "WIDENING"
+  },
+  {
+   "old": {
+    "min": 1,
+    "max": 3
+   },
+   "new": {
+    "min": 1,
+    "max": 1
+   },
+   "class": "NARROWING"
+  },
+  {
+   "old": {
+    "min": 1,
+    "max": 3
+   },
+   "new": {
+    "min": 1,
+    "max": 2
+   },
+   "class": "NARROWING"
+  },
+  {
+   "old": {
+    "min": 1,
+    "max": 3
+   },
+   "new": {
+    "min": 1,
+    "max": 3
+   },
+   "class": "EQUIVALENT"
+  },
+  {
+   "old": {
+    "min": 1,
+    "max": 3
+   },
+   "new": {
+    "min": 2,
+    "max": null
+   },
+   "class": "INCOMPARABLE"
+  },
+  {
+   "old": {
+    "min": 1,
+    "max": 3
+   },
+   "new": {
+    "min": 2,
+    "max": 2
+   },
+   "class": "NARROWING"
+  },
+  {
+   "old": {
+    "min": 1,
+    "max": 3
+   },
+   "new": {
+    "min": 2,
+    "max": 3
+   },
+   "class": "NARROWING"
+  },
+  {
+   "old": {
+    "min": 1,
+    "max": 3
+   },
+   "new": {
+    "min": 3,
+    "max": null
+   },
+   "class": "INCOMPARABLE"
+  },
+  {
+   "old": {
+    "min": 1,
+    "max": 3
+   },
+   "new": {
+    "min": 3,
+    "max": 3
+   },
+   "class": "NARROWING"
+  },
+  {
+   "old": {
+    "min": 2,
+    "max": null
+   },
+   "new": {
+    "min": 0,
+    "max": null
+   },
+   "class": "WIDENING"
+  },
+  {
+   "old": {
+    "min": 2,
+    "max": null
+   },
+   "new": {
+    "min": 0,
+    "max": 0
+   },
+   "class": "INCOMPARABLE"
+  },
+  {
+   "old": {
+    "min": 2,
+    "max": null
+   },
+   "new": {
+    "min": 0,
+    "max": 1
+   },
+   "class": "INCOMPARABLE"
+  },
+  {
+   "old": {
+    "min": 2,
+    "max": null
+   },
+   "new": {
+    "min": 0,
+    "max": 2
+   },
+   "class": "INCOMPARABLE"
+  },
+  {
+   "old": {
+    "min": 2,
+    "max": null
+   },
+   "new": {
+    "min": 0,
+    "max": 3
+   },
+   "class": "INCOMPARABLE"
+  },
+  {
+   "old": {
+    "min": 2,
+    "max": null
+   },
+   "new": {
+    "min": 1,
+    "max": null
+   },
+   "class": "WIDENING"
+  },
+  {
+   "old": {
+    "min": 2,
+    "max": null
+   },
+   "new": {
+    "min": 1,
+    "max": 1
+   },
+   "class": "INCOMPARABLE"
+  },
+  {
+   "old": {
+    "min": 2,
+    "max": null
+   },
+   "new": {
+    "min": 1,
+    "max": 2
+   },
+   "class": "INCOMPARABLE"
+  },
+  {
+   "old": {
+    "min": 2,
+    "max": null
+   },
+   "new": {
+    "min": 1,
+    "max": 3
+   },
+   "class": "INCOMPARABLE"
+  },
+  {
+   "old": {
+    "min": 2,
+    "max": null
+   },
+   "new": {
+    "min": 2,
+    "max": null
+   },
+   "class": "EQUIVALENT"
+  },
+  {
+   "old": {
+    "min": 2,
+    "max": null
+   },
+   "new": {
+    "min": 2,
+    "max": 2
+   },
+   "class": "NARROWING"
+  },
+  {
+   "old": {
+    "min": 2,
+    "max": null
+   },
+   "new": {
+    "min": 2,
+    "max": 3
+   },
+   "class": "NARROWING"
+  },
+  {
+   "old": {
+    "min": 2,
+    "max": null
+   },
+   "new": {
+    "min": 3,
+    "max": null
+   },
+   "class": "NARROWING"
+  },
+  {
+   "old": {
+    "min": 2,
+    "max": null
+   },
+   "new": {
+    "min": 3,
+    "max": 3
+   },
+   "class": "NARROWING"
+  },
+  {
+   "old": {
+    "min": 2,
+    "max": 2
+   },
+   "new": {
+    "min": 0,
+    "max": null
+   },
+   "class": "WIDENING"
+  },
+  {
+   "old": {
+    "min": 2,
+    "max": 2
+   },
+   "new": {
+    "min": 0,
+    "max": 0
+   },
+   "class": "INCOMPARABLE"
+  },
+  {
+   "old": {
+    "min": 2,
+    "max": 2
+   },
+   "new": {
+    "min": 0,
+    "max": 1
+   },
+   "class": "INCOMPARABLE"
+  },
+  {
+   "old": {
+    "min": 2,
+    "max": 2
+   },
+   "new": {
+    "min": 0,
+    "max": 2
+   },
+   "class": "WIDENING"
+  },
+  {
+   "old": {
+    "min": 2,
+    "max": 2
+   },
+   "new": {
+    "min": 0,
+    "max": 3
+   },
+   "class": "WIDENING"
+  },
+  {
+   "old": {
+    "min": 2,
+    "max": 2
+   },
+   "new": {
+    "min": 1,
+    "max": null
+   },
+   "class": "WIDENING"
+  },
+  {
+   "old": {
+    "min": 2,
+    "max": 2
+   },
+   "new": {
+    "min": 1,
+    "max": 1
+   },
+   "class": "INCOMPARABLE"
+  },
+  {
+   "old": {
+    "min": 2,
+    "max": 2
+   },
+   "new": {
+    "min": 1,
+    "max": 2
+   },
+   "class": "WIDENING"
+  },
+  {
+   "old": {
+    "min": 2,
+    "max": 2
+   },
+   "new": {
+    "min": 1,
+    "max": 3
+   },
+   "class": "WIDENING"
+  },
+  {
+   "old": {
+    "min": 2,
+    "max": 2
+   },
+   "new": {
+    "min": 2,
+    "max": null
+   },
+   "class": "WIDENING"
+  },
+  {
+   "old": {
+    "min": 2,
+    "max": 2
+   },
+   "new": {
+    "min": 2,
+    "max": 2
+   },
+   "class": "EQUIVALENT"
+  },
+  {
+   "old": {
+    "min": 2,
+    "max": 2
+   },
+   "new": {
+    "min": 2,
+    "max": 3
+   },
+   "class": "WIDENING"
+  },
+  {
+   "old": {
+    "min": 2,
+    "max": 2
+   },
+   "new": {
+    "min": 3,
+    "max": null
+   },
+   "class": "INCOMPARABLE"
+  },
+  {
+   "old": {
+    "min": 2,
+    "max": 2
+   },
+   "new": {
+    "min": 3,
+    "max": 3
+   },
+   "class": "INCOMPARABLE"
+  },
+  {
+   "old": {
+    "min": 2,
+    "max": 3
+   },
+   "new": {
+    "min": 0,
+    "max": null
+   },
+   "class": "WIDENING"
+  },
+  {
+   "old": {
+    "min": 2,
+    "max": 3
+   },
+   "new": {
+    "min": 0,
+    "max": 0
+   },
+   "class": "INCOMPARABLE"
+  },
+  {
+   "old": {
+    "min": 2,
+    "max": 3
+   },
+   "new": {
+    "min": 0,
+    "max": 1
+   },
+   "class": "INCOMPARABLE"
+  },
+  {
+   "old": {
+    "min": 2,
+    "max": 3
+   },
+   "new": {
+    "min": 0,
+    "max": 2
+   },
+   "class": "INCOMPARABLE"
+  },
+  {
+   "old": {
+    "min": 2,
+    "max": 3
+   },
+   "new": {
+    "min": 0,
+    "max": 3
+   },
+   "class": "WIDENING"
+  },
+  {
+   "old": {
+    "min": 2,
+    "max": 3
+   },
+   "new": {
+    "min": 1,
+    "max": null
+   },
+   "class": "WIDENING"
+  },
+  {
+   "old": {
+    "min": 2,
+    "max": 3
+   },
+   "new": {
+    "min": 1,
+    "max": 1
+   },
+   "class": "INCOMPARABLE"
+  },
+  {
+   "old": {
+    "min": 2,
+    "max": 3
+   },
+   "new": {
+    "min": 1,
+    "max": 2
+   },
+   "class": "INCOMPARABLE"
+  },
+  {
+   "old": {
+    "min": 2,
+    "max": 3
+   },
+   "new": {
+    "min": 1,
+    "max": 3
+   },
+   "class": "WIDENING"
+  },
+  {
+   "old": {
+    "min": 2,
+    "max": 3
+   },
+   "new": {
+    "min": 2,
+    "max": null
+   },
+   "class": "WIDENING"
+  },
+  {
+   "old": {
+    "min": 2,
+    "max": 3
+   },
+   "new": {
+    "min": 2,
+    "max": 2
+   },
+   "class": "NARROWING"
+  },
+  {
+   "old": {
+    "min": 2,
+    "max": 3
+   },
+   "new": {
+    "min": 2,
+    "max": 3
+   },
+   "class": "EQUIVALENT"
+  },
+  {
+   "old": {
+    "min": 2,
+    "max": 3
+   },
+   "new": {
+    "min": 3,
+    "max": null
+   },
+   "class": "INCOMPARABLE"
+  },
+  {
+   "old": {
+    "min": 2,
+    "max": 3
+   },
+   "new": {
+    "min": 3,
+    "max": 3
+   },
+   "class": "NARROWING"
+  },
+  {
+   "old": {
+    "min": 3,
+    "max": null
+   },
+   "new": {
+    "min": 0,
+    "max": null
+   },
+   "class": "WIDENING"
+  },
+  {
+   "old": {
+    "min": 3,
+    "max": null
+   },
+   "new": {
+    "min": 0,
+    "max": 0
+   },
+   "class": "INCOMPARABLE"
+  },
+  {
+   "old": {
+    "min": 3,
+    "max": null
+   },
+   "new": {
+    "min": 0,
+    "max": 1
+   },
+   "class": "INCOMPARABLE"
+  },
+  {
+   "old": {
+    "min": 3,
+    "max": null
+   },
+   "new": {
+    "min": 0,
+    "max": 2
+   },
+   "class": "INCOMPARABLE"
+  },
+  {
+   "old": {
+    "min": 3,
+    "max": null
+   },
+   "new": {
+    "min": 0,
+    "max": 3
+   },
+   "class": "INCOMPARABLE"
+  },
+  {
+   "old": {
+    "min": 3,
+    "max": null
+   },
+   "new": {
+    "min": 1,
+    "max": null
+   },
+   "class": "WIDENING"
+  },
+  {
+   "old": {
+    "min": 3,
+    "max": null
+   },
+   "new": {
+    "min": 1,
+    "max": 1
+   },
+   "class": "INCOMPARABLE"
+  },
+  {
+   "old": {
+    "min": 3,
+    "max": null
+   },
+   "new": {
+    "min": 1,
+    "max": 2
+   },
+   "class": "INCOMPARABLE"
+  },
+  {
+   "old": {
+    "min": 3,
+    "max": null
+   },
+   "new": {
+    "min": 1,
+    "max": 3
+   },
+   "class": "INCOMPARABLE"
+  },
+  {
+   "old": {
+    "min": 3,
+    "max": null
+   },
+   "new": {
+    "min": 2,
+    "max": null
+   },
+   "class": "WIDENING"
+  },
+  {
+   "old": {
+    "min": 3,
+    "max": null
+   },
+   "new": {
+    "min": 2,
+    "max": 2
+   },
+   "class": "INCOMPARABLE"
+  },
+  {
+   "old": {
+    "min": 3,
+    "max": null
+   },
+   "new": {
+    "min": 2,
+    "max": 3
+   },
+   "class": "INCOMPARABLE"
+  },
+  {
+   "old": {
+    "min": 3,
+    "max": null
+   },
+   "new": {
+    "min": 3,
+    "max": null
+   },
+   "class": "EQUIVALENT"
+  },
+  {
+   "old": {
+    "min": 3,
+    "max": null
+   },
+   "new": {
+    "min": 3,
+    "max": 3
+   },
+   "class": "NARROWING"
+  },
+  {
+   "old": {
+    "min": 3,
+    "max": 3
+   },
+   "new": {
+    "min": 0,
+    "max": null
+   },
+   "class": "WIDENING"
+  },
+  {
+   "old": {
+    "min": 3,
+    "max": 3
+   },
+   "new": {
+    "min": 0,
+    "max": 0
+   },
+   "class": "INCOMPARABLE"
+  },
+  {
+   "old": {
+    "min": 3,
+    "max": 3
+   },
+   "new": {
+    "min": 0,
+    "max": 1
+   },
+   "class": "INCOMPARABLE"
+  },
+  {
+   "old": {
+    "min": 3,
+    "max": 3
+   },
+   "new": {
+    "min": 0,
+    "max": 2
+   },
+   "class": "INCOMPARABLE"
+  },
+  {
+   "old": {
+    "min": 3,
+    "max": 3
+   },
+   "new": {
+    "min": 0,
+    "max": 3
+   },
+   "class": "WIDENING"
+  },
+  {
+   "old": {
+    "min": 3,
+    "max": 3
+   },
+   "new": {
+    "min": 1,
+    "max": null
+   },
+   "class": "WIDENING"
+  },
+  {
+   "old": {
+    "min": 3,
+    "max": 3
+   },
+   "new": {
+    "min": 1,
+    "max": 1
+   },
+   "class": "INCOMPARABLE"
+  },
+  {
+   "old": {
+    "min": 3,
+    "max": 3
+   },
+   "new": {
+    "min": 1,
+    "max": 2
+   },
+   "class": "INCOMPARABLE"
+  },
+  {
+   "old": {
+    "min": 3,
+    "max": 3
+   },
+   "new": {
+    "min": 1,
+    "max": 3
+   },
+   "class": "WIDENING"
+  },
+  {
+   "old": {
+    "min": 3,
+    "max": 3
+   },
+   "new": {
+    "min": 2,
+    "max": null
+   },
+   "class": "WIDENING"
+  },
+  {
+   "old": {
+    "min": 3,
+    "max": 3
+   },
+   "new": {
+    "min": 2,
+    "max": 2
+   },
+   "class": "INCOMPARABLE"
+  },
+  {
+   "old": {
+    "min": 3,
+    "max": 3
+   },
+   "new": {
+    "min": 2,
+    "max": 3
+   },
+   "class": "WIDENING"
+  },
+  {
+   "old": {
+    "min": 3,
+    "max": 3
+   },
+   "new": {
+    "min": 3,
+    "max": null
+   },
+   "class": "WIDENING"
+  },
+  {
+   "old": {
+    "min": 3,
+    "max": 3
+   },
+   "new": {
+    "min": 3,
+    "max": 3
+   },
+   "class": "EQUIVALENT"
+  }
+ ]
+}

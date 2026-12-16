@@ -95,6 +95,19 @@ impl Composition {
             Box::new(dir),
         )
     }
+
+    /// The log in a file directory and current state in SQLite: the roles
+    /// of a composition are given apart, so they need not share a backend.
+    pub(crate) fn mixed() -> Self {
+        let dir = tempfile::tempdir().unwrap();
+        let database = Database::open(dir.path().join("engram.db")).unwrap();
+        Self::start(
+            "mixed",
+            Arc::new(FileLog::new(dir.path())),
+            Arc::new(SqliteState::new(database)),
+            Box::new(dir),
+        )
+    }
 }
 
 /// An answer in a form two compositions can be compared in.

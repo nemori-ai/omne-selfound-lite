@@ -23,8 +23,8 @@ use engram_contract::{Digest, ErrorCode, ItemId, Path, Version};
 use engram_kernel::decide::start;
 use engram_kernel::edit::{Edit, Hunk, Span, Step as Changed, trim};
 use engram_kernel::{
-    ActiveModel, AtomicOp, Attribution, Batch, ByteSpan, Citation, Derivation, Envelope, History,
-    ItemValue, ItemView, Limits, Need, Policy, Settled, Step, Supplied, Target, Verdict, Violation,
+    ActiveModel, AtomicOp, Attribution, Batch, ByteSpan, Citation, Derivation, Envelope, ItemValue,
+    ItemView, Limits, Need, Settled, Step, Supplied, Target, Verdict, Violation,
 };
 use serde_json::{Value, json};
 
@@ -165,10 +165,8 @@ impl World {
         ActiveModel {
             domain: "default".to_owned(),
             limits: self.limits.clone(),
-            policy: Policy {
-                text_history: History::Versioned,
-                media_bytes_immutable: true,
-            },
+            policy: engram_kernel::policy::Policy::default(),
+            covenant: engram_kernel::constraint::Covenant::default(),
         }
     }
 

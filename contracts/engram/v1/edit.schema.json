@@ -74,6 +74,7 @@
       "description": "Change parts of a text item. The item is named by item_id, never by path, and every edit is read against the version based_on names; the server places the edits on the current version. Edits of one request do not overlap, and at most one inserts at any point.",
       "type": "object",
       "properties": {
+        "domain": { "$ref": "common.schema.json#/$defs/Domain" },
         "item_id": {
           "$ref": "common.schema.json#/$defs/ItemId"
         },
@@ -253,6 +254,16 @@
               "items": {
                 "$ref": "common.schema.json#/$defs/Violation"
               }
+            },
+            "buckets": {
+              "type": "array",
+              "items": {
+                "$ref": "common.schema.json#/$defs/ViolationBucket"
+              }
+            },
+            "violations_total": {
+              "type": "integer",
+              "minimum": 0
             }
           },
           "required": [
@@ -313,6 +324,7 @@
       "description": "Read what changed after a log position. An absent since means 0, the empty log; a since past the log head is refused. prefix keeps only text and media items whose path starts with it. An absent limit means 100, and more is refused. wait_ms asks the read to wait up to that long for a change when there is none yet; more than 30000 is refused.",
       "type": "object",
       "properties": {
+        "domain": { "$ref": "common.schema.json#/$defs/Domain" },
         "since": {
           "$ref": "common.schema.json#/$defs/Position"
         },
@@ -392,6 +404,10 @@
         "position": {
           "$ref": "common.schema.json#/$defs/Position"
         },
+        "domain": {
+          "description": "The domain the change happened in; _system for a grant or a boundary.",
+          "type": "string"
+        },
         "kind": {
           "$ref": "#/$defs/ChangedKind"
         },
@@ -442,6 +458,7 @@
       },
       "required": [
         "position",
+        "domain",
         "kind",
         "change",
         "by",
@@ -492,6 +509,7 @@
       "description": "Ask where a byte range of one version of a text is in another version. range lies in version; an absent to_version means the current one.",
       "type": "object",
       "properties": {
+        "domain": { "$ref": "common.schema.json#/$defs/Domain" },
         "item_id": {
           "$ref": "common.schema.json#/$defs/ItemId"
         },

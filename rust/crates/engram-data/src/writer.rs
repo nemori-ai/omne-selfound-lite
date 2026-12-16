@@ -17,13 +17,15 @@
 //! as `not_writer`. Whether a writer still is the writer is never decided
 //! by its own clock: the log checks the lease in the append itself.
 
-use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, PoisonError};
 use std::time::Duration;
 
 use engram_contract::{
     ErrorCode, OperationId, Position, SubmitResult, TenantId, Warning, WarningCode,
 };
+use engram_kernel::constraint::Covenant;
+use engram_kernel::policy::Policy;
 use engram_kernel::{ActiveModel, Batch, SYSTEM_DOMAIN};
 use tokio::sync::mpsc::error::TrySendError;
 use tokio::sync::{mpsc, oneshot, watch};
@@ -31,7 +33,9 @@ use tokio::time::Instant;
 
 use crate::authorize::Caller;
 use crate::commit::{Answer, Asked, Deciding, IdSource, Landed, Settled};
+use crate::domain;
 use crate::fold::catch_up;
+use crate::model::{self, Based};
 use crate::offset;
 use crate::overlay::Overlay;
 use crate::ports::{
@@ -117,12 +121,30 @@ enum Message {
     Stop(oneshot::Sender<()>),
 }
 
-/// The domain a batch is judged in: the one this writer serves, or the
-/// system domain, where grants and inheritance boundaries are kept.
-#[derive(Clone, Copy)]
+/// The domain a batch is judged in: a domain of the tenant, by name, or
+/// the system domain, where grants, inheritance boundaries and the
+/// tenant's domains are kept.
+#[derive(Clone)]
 enum JudgedIn {
-    Served,
+    /// A domain of the tenant. A governing batch changes the domain's
+    /// definition: it alone may write the domain's covenant and changesets,
+    /// and, when it says what it was based on, is answered `stale` unless
+    /// the definition still stands there.
+    Domain {
+        name: String,
+        writes: Writes,
+    },
     System,
+}
+
+/// What a batch judged in a domain writes.
+#[derive(Clone, Copy)]
+enum Writes {
+    /// Items, nodes, edges and declarations of types.
+    Content,
+    /// The domain's definition, judged against the one it was based on when
+    /// it says.
+    Definition(Option<Based>),
 }
 
 struct Job {
@@ -167,6 +189,7 @@ impl Writer {
             holds_lease: Arc::new(AtomicBool::new(false)),
             landed,
             stopped: false,
+            covenants: std::sync::Mutex::new(std::collections::HashMap::new()),
         };
         let holds_lease = Arc::clone(&task.holds_lease);
         match task.acquire().await {
@@ -229,8 +252,65 @@ impl Writer {
         batch: &Batch,
         caller: &Caller,
     ) -> Answer {
-        self.enqueue(operation, batch, caller, JudgedIn::Served)
-            .await
+        let name = self.model.domain.clone();
+        self.enqueue(
+            operation,
+            batch,
+            caller,
+            JudgedIn::Domain {
+                name,
+                writes: Writes::Content,
+            },
+        )
+        .await
+    }
+
+    /// Commit one batch in the domain `domain` for `caller`, as [`settle`]
+    /// does in the default one. A domain the tenant does not have is
+    /// answered `domain_not_found`.
+    ///
+    /// [`settle`]: Self::settle
+    pub async fn settle_in(
+        &self,
+        domain: &str,
+        operation: Option<OperationId>,
+        batch: &Batch,
+        caller: &Caller,
+    ) -> Answer {
+        self.enqueue(
+            operation,
+            batch,
+            caller,
+            JudgedIn::Domain {
+                name: domain.to_owned(),
+                writes: Writes::Content,
+            },
+        )
+        .await
+    }
+
+    /// Commit one batch that changes the definition of the domain `domain`
+    /// for `caller`: the only kind of batch that writes the domain's
+    /// covenant and changesets. With `based`, it is answered `stale` unless
+    /// the domain's schema and covenant versions are still those at its
+    /// place in the commit order.
+    pub(crate) async fn govern_in(
+        &self,
+        domain: &str,
+        based: Option<Based>,
+        batch: &Batch,
+        caller: &Caller,
+    ) -> Answer {
+        self.enqueue(
+            None,
+            batch,
+            caller,
+            JudgedIn::Domain {
+                name: domain.to_owned(),
+                writes: Writes::Definition(based),
+            },
+        )
+        .await
     }
 
     /// Commit one batch of the system domain for `caller`: grants and
@@ -313,6 +393,21 @@ struct Task {
     /// Where the last committed group ends, for [`Writer::landed`].
     landed: watch::Sender<u64>,
     stopped: bool,
+    /// Each domain's covenant as last compiled, by what compiling read:
+    /// the covenant's version and the schema version it was compiled
+    /// against. Every entry comes from records that landed, so a version
+    /// names one covenant and one schema.
+    covenants: std::sync::Mutex<std::collections::HashMap<String, CompiledCovenant>>,
+}
+
+/// A domain's covenant compiled against its schema, with its policy, and
+/// the two versions it was compiled from.
+#[derive(Clone)]
+struct CompiledCovenant {
+    covenant_version: u64,
+    schema_version: u64,
+    covenant: Covenant,
+    policy: Policy,
 }
 
 /// One batch of a group, settled and waiting for the group to land.
@@ -449,6 +544,12 @@ impl Task {
         crate::crash::pause_at("before_append").await;
 
         if let Err(refusal) = self.append(&lease, &head, &group.records).await {
+            // A covenant compiled from this group's view may name versions
+            // that another group goes on to write with other contents.
+            self.covenants
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .clear();
             return Ok(group.lost(&refusal));
         }
 
@@ -533,25 +634,34 @@ impl Task {
             domain: SYSTEM_DOMAIN.to_owned(),
             ..self.model.clone()
         };
-        let deciding = |model| Deciding {
-            tenant: &self.tenant,
-            log: self.stores.log.as_ref(),
-            content: self.stores.content.as_deref(),
-            model,
-        };
         let mut state = Overlay::new(view);
         let mut group = Group::default();
         for job in jobs {
-            let model = match job.judged_in {
-                JudgedIn::Served => &self.model,
-                JudgedIn::System => &system,
+            let (model, governing) = match &job.judged_in {
+                JudgedIn::Domain { name, writes } => {
+                    match self.model_in(&state, name, *writes).await {
+                        Ok(model) => (model, matches!(writes, Writes::Definition(_))),
+                        Err(answer) => {
+                            group.outcomes.push(Outcome::Answered(answer));
+                            continue;
+                        }
+                    }
+                }
+                JudgedIn::System => (system.clone(), false),
             };
             let asked = Asked {
                 operation: job.operation.clone(),
                 batch: &job.batch,
                 caller: &job.caller,
             };
-            let settled = deciding(model).settle(&asked, &state, &group.records).await;
+            let deciding = Deciding {
+                tenant: &self.tenant,
+                log: self.stores.log.as_ref(),
+                content: self.stores.content.as_deref(),
+                model: &model,
+                governing,
+            };
+            let settled = deciding.settle(&asked, &state, &group.records).await;
             group.outcomes.push(match settled {
                 Settled::Answered(answer) => Outcome::Answered(answer),
                 Settled::Decided(answer) => Outcome::Decided(answer),
@@ -564,6 +674,103 @@ impl Task {
             });
         }
         group
+    }
+
+    /// The model a batch judged in the domain `name` is decided under, or
+    /// what it is answered without being decided: the domain is not there,
+    /// or the definition the batch was based on no longer stands at its
+    /// place in the commit order.
+    async fn model_in(
+        &self,
+        state: &dyn StateView,
+        name: &str,
+        writes: Writes,
+    ) -> Result<ActiveModel, Answer> {
+        match domain::exists(state, name).await {
+            Ok(true) => {}
+            Ok(false) => {
+                return Err(not_servable(
+                    ErrorCode::DomainNotFound,
+                    format!("there is no domain `{name}`"),
+                ));
+            }
+            Err(error) => {
+                return Err(not_servable(
+                    ErrorCode::Maintenance,
+                    format!("cannot read the tenant's domains: {error:?}"),
+                ));
+            }
+        }
+        if let Writes::Definition(Some(based)) = writes {
+            let now = model::based(state, name).await.map_err(|error| {
+                not_servable(
+                    ErrorCode::Maintenance,
+                    format!("cannot read the domain's definition: {error:?}"),
+                )
+            })?;
+            if now != based {
+                return Err(Answer::Conflict {
+                    code: ErrorCode::Stale,
+                    message: format!(
+                        "the change was based on schema version {} and covenant version {}; \
+                         `{name}` now stands at {} and {}",
+                        based.schema, based.covenant, now.schema, now.covenant
+                    ),
+                    details: std::collections::HashMap::new(),
+                });
+            }
+        }
+        let (covenant, policy) = self.covenant_in(state, name).await.map_err(|error| {
+            not_servable(
+                ErrorCode::Maintenance,
+                format!("cannot read the domain's covenant: {error:?}"),
+            )
+        })?;
+        Ok(ActiveModel {
+            domain: name.to_owned(),
+            covenant,
+            policy,
+            ..self.model.clone()
+        })
+    }
+
+    /// The covenant that stands in `domain` in `state`, with its policy,
+    /// compiled again whenever the covenant or the schema moved.
+    async fn covenant_in(
+        &self,
+        state: &dyn StateView,
+        domain: &str,
+    ) -> Result<(Covenant, Policy), StateError> {
+        let Based {
+            schema: schema_version,
+            covenant: covenant_version,
+        } = model::based(state, domain).await?;
+        let cached = self
+            .covenants
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .get(domain)
+            .cloned();
+        if let Some(compiled) = cached
+            && compiled.covenant_version == covenant_version
+            && compiled.schema_version == schema_version
+        {
+            return Ok((compiled.covenant, compiled.policy));
+        }
+        let (covenant_version, covenant, policy) = model::standing(state, domain).await?;
+        self.covenants
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .insert(
+                domain.to_owned(),
+                CompiledCovenant {
+                    covenant_version,
+                    schema_version,
+                    covenant: covenant.clone(),
+                    policy: policy.clone(),
+                },
+            );
+        Ok((covenant, policy))
     }
 
     /// The lease this writer commits under, asked for when it has none.

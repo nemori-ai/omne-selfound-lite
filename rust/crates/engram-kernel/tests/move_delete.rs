@@ -19,9 +19,8 @@ use std::num::NonZeroU64;
 
 use engram_contract::{Digest, ErrorCode, ItemId, Path, Version};
 use engram_kernel::{
-    ActiveModel, AtomicOp, Attribution, Batch, Envelope, History, ItemValue, ItemView, Limits,
-    Need, NodeValue, Policy, Settled, Step, Supplied, Target, Verdict, Violation,
-    canonical_request, start,
+    ActiveModel, AtomicOp, Attribution, Batch, Envelope, ItemValue, ItemView, Limits, Need,
+    NodeValue, Settled, Step, Supplied, Target, Verdict, Violation, canonical_request, start,
 };
 use serde_json::{Value, json};
 
@@ -33,10 +32,8 @@ fn model() -> ActiveModel {
             media_bytes: 1024,
             sources_per_item: 1024,
         },
-        policy: Policy {
-            text_history: History::Versioned,
-            media_bytes_immutable: true,
-        },
+        policy: engram_kernel::policy::Policy::default(),
+        covenant: engram_kernel::constraint::Covenant::default(),
     }
 }
 

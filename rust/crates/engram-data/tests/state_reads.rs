@@ -119,7 +119,7 @@ fn compare(view: &dyn StateView, model: &Model, ids: &[String], context: &str) {
 
     // By path.
     for at in PATHS {
-        let found = wait(state::at_path(view, &path(at)))
+        let found = wait(state::at_path(view, "default", &path(at)))
             .unwrap()
             .map(|entry| (entry.item_id.to_string(), entry.version.get()));
         let expected = model

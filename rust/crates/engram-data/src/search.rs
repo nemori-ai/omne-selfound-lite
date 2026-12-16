@@ -122,7 +122,7 @@ pub async fn search_literal(
     for reached in scope.scan(&prefix) {
         let mut scanned: Option<Path> = None;
         loop {
-            let page = state::path_page(view, &reached, scanned.as_ref()).await?;
+            let page = state::path_page(view, scope.domain(), &reached, scanned.as_ref()).await?;
             let last = page.len() < SCAN_PAGE;
             for (path, reference) in page {
                 scanned = Some(path.clone());
@@ -380,6 +380,7 @@ pub async fn search_keyword(
             .search(
                 tenant,
                 &KeywordQuery {
+                    domain: scope.domain().to_owned(),
                     text: query.text.clone(),
                     all_terms: query.all_terms,
                     prefix: query.prefix.clone(),

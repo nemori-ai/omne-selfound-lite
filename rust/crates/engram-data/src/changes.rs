@@ -18,7 +18,9 @@ use engram_contract::{
 use engram_kernel::{SYSTEM_DOMAIN, Schema};
 
 use crate::authorize::{boundary_kept, grant_kept};
+use crate::domain;
 use crate::graph::type_name_of;
+use crate::keys::DEFAULT_DOMAIN;
 use crate::offset;
 use crate::read::{ReadError, Source, past_structure};
 use crate::record::{
@@ -115,8 +117,16 @@ pub async fn changes(source: &Source<'_>, asked: Asked<'_>) -> Result<ChangesRes
             // A grant or a boundary is told only to a caller who may share
             // where it reaches; a record with nothing the caller sees moves
             // the feed on all the same.
+            // A feed tells the changes of its domain; grants and boundaries
+            // are told in the default domain's.
             let found = if record.domain == SYSTEM_DOMAIN {
-                governance_changes(source, record, asked.prefix).await?
+                if source.scope.domain() == DEFAULT_DOMAIN {
+                    governance_changes(source, record, asked.prefix).await?
+                } else {
+                    Vec::new()
+                }
+            } else if record.domain != source.scope.domain() {
+                Vec::new()
             } else {
                 changes_of(source, record, asked.prefix, &mut schema).await?
             };
@@ -227,7 +237,7 @@ async fn named(
 ) -> Result<TypeName, ReadError> {
     let schema = match schema {
         Some(read) => read,
-        None => schema.insert(state::schema(source.view).await?),
+        None => schema.insert(state::schema(source.view, source.scope.domain()).await?),
     };
     type_name_of(schema, number)
 }
@@ -304,7 +314,7 @@ async fn found_in(
             item_id, version, ..
         }
         | RecordedEffect::DeleteStructure { item_id, version } => {
-            let entry = match structure::entry_of(effect) {
+            let entry = match structure::entry_of(effect, &record.domain) {
                 Some((_, entry)) => entry,
                 None => structure::entry(source.view, item_id)
                     .await?
@@ -392,6 +402,7 @@ async fn changes_of(
         };
         all.push(Change {
             position: Position::from(record.position),
+            domain: record.domain.clone(),
             kind: found.kind,
             change,
             item_id: about.item_id,
@@ -454,6 +465,10 @@ async fn governance_changes(
     let mut all = Vec::new();
     for (index, effect) in record.effects.iter().enumerate() {
         let (item_id, version, fields, deleted) = match effect {
+            // A created domain is not a change any feed tells.
+            RecordedEffect::PutKeyedNode { type_, .. } if *type_ == domain::domain_type() => {
+                continue;
+            }
             RecordedEffect::PutKeyedNode {
                 item_id,
                 version,
@@ -500,6 +515,7 @@ async fn governance_changes(
             .or_else(|| record.attribution.last());
         all.push(Change {
             position: Position::from(record.position),
+            domain: record.domain.clone(),
             kind,
             change: if deleted {
                 ChangeVerb::Deleted

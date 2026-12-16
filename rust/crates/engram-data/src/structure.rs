@@ -11,7 +11,7 @@
 use std::collections::BTreeSet;
 
 use engram_contract::{ItemId, Position, Version};
-use engram_kernel::{FieldValue, ItemValue, ItemView};
+use engram_kernel::{FieldValue, ItemValue, ItemView, SYSTEM_DOMAIN, Schema};
 use serde::{Deserialize, Serialize};
 
 use crate::keys::{self, DEFAULT_DOMAIN, Way};
@@ -34,6 +34,11 @@ pub enum StructKind {
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct StructEntry {
     pub kind: StructKind,
+    /// The domain the node or edge is in. An entry kept before domains
+    /// were kept has none: it is read as the system domain's when its type
+    /// is a system type, and as the default domain's otherwise.
+    #[serde(default)]
+    pub domain: String,
     #[serde(rename = "type")]
     pub type_number: u64,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -85,7 +90,7 @@ fn decode<T: serde::de::DeserializeOwned>(family: &str, bytes: &[u8]) -> Result<
         .map_err(|error| StateError::Corrupt(format!("a stored {family} does not decode: {error}")))
 }
 
-fn stored_id(family: &str, bytes: Vec<u8>) -> Result<ItemId, StateError> {
+pub(crate) fn stored_id(family: &str, bytes: Vec<u8>) -> Result<ItemId, StateError> {
     String::from_utf8(bytes)
         .ok()
         .and_then(|text| ItemId::try_from(text).ok())
@@ -98,7 +103,21 @@ pub async fn entry(
     item_id: &ItemId,
 ) -> Result<Option<StructEntry>, StateError> {
     match view.get(&keys::structure(item_id)).await? {
-        Some(bytes) => decode("node or edge", &bytes).map(Some),
+        Some(bytes) => {
+            let mut entry: StructEntry = decode("node or edge", &bytes)?;
+            if entry.domain.is_empty() {
+                let system = Schema::system()
+                    .types
+                    .iter()
+                    .any(|decl| decl.number == entry.type_number);
+                if system {
+                    SYSTEM_DOMAIN.clone_into(&mut entry.domain);
+                } else {
+                    DEFAULT_DOMAIN.clone_into(&mut entry.domain);
+                }
+            }
+            Ok(Some(entry))
+        }
         None => Ok(None),
     }
 }
@@ -134,15 +153,6 @@ pub async fn rows_before(
     .collect()
 }
 
-/// The current node a type and a key name.
-pub async fn node_at(
-    view: &dyn StateView,
-    type_number: u64,
-    key: &str,
-) -> Result<Option<ItemId>, StateError> {
-    node_in(view, DEFAULT_DOMAIN, type_number, key).await
-}
-
 /// The current node a type and a key name in one domain.
 pub async fn node_in(
     view: &dyn StateView,
@@ -156,19 +166,9 @@ pub async fn node_in(
     }
 }
 
-/// One page of a type's current nodes in key order: the keys that start
-/// with `prefix`, after the key `after`, at most `limit` of them.
-pub async fn node_page(
-    view: &dyn StateView,
-    type_number: u64,
-    prefix: &str,
-    after: Option<&str>,
-    limit: usize,
-) -> Result<Vec<(String, ItemId)>, StateError> {
-    node_page_in(view, DEFAULT_DOMAIN, type_number, prefix, after, limit).await
-}
-
-/// One page of a type's current nodes in one domain, as [`node_page`].
+/// One page of a type's current nodes in one domain, in key order: the
+/// keys that start with `prefix`, after the key `after`, at most `limit`
+/// of them.
 pub async fn node_page_in(
     view: &dyn StateView,
     domain: &str,
@@ -229,17 +229,15 @@ pub async fn edges_at(
     .collect()
 }
 
-/// The current edge of a type between two items.
+/// The current edge of a type of one domain between two items.
 pub async fn edge_at(
     view: &dyn StateView,
+    domain: &str,
     type_number: u64,
     from: &ItemId,
     to: &ItemId,
 ) -> Result<Option<ItemId>, StateError> {
-    match view
-        .get(&keys::ends(DEFAULT_DOMAIN, type_number, from, to))
-        .await?
-    {
+    match view.get(&keys::ends(domain, type_number, from, to)).await? {
         Some(bytes) => stored_id("edge by its ends", bytes).map(Some),
         None => Ok(None),
     }
@@ -341,9 +339,9 @@ pub fn view_of(item_id: &ItemId, entry: &StructEntry) -> Option<ItemView> {
     })
 }
 
-/// The node or the edge an effect writes, as current state keeps it;
-/// `None` for an effect that writes neither.
-pub fn entry_of(effect: &RecordedEffect) -> Option<(&ItemId, StructEntry)> {
+/// The node or the edge an effect of a record judged in `domain` writes,
+/// as current state keeps it; `None` for an effect that writes neither.
+pub fn entry_of<'a>(effect: &'a RecordedEffect, domain: &str) -> Option<(&'a ItemId, StructEntry)> {
     match effect {
         RecordedEffect::PutKeyedNode {
             item_id,
@@ -356,6 +354,7 @@ pub fn entry_of(effect: &RecordedEffect) -> Option<(&ItemId, StructEntry)> {
         } => Some((
             item_id,
             StructEntry {
+                domain: domain.to_owned(),
                 kind: StructKind::Node,
                 type_number: *type_,
                 key: Some(key.clone()),
@@ -380,6 +379,7 @@ pub fn entry_of(effect: &RecordedEffect) -> Option<(&ItemId, StructEntry)> {
         } => Some((
             item_id,
             StructEntry {
+                domain: domain.to_owned(),
                 kind: StructKind::Edge,
                 type_number: *type_,
                 key: None,
@@ -404,7 +404,7 @@ pub fn entry_in(record: &LogRecord, item_id: &ItemId, version: &Version) -> Opti
     record
         .effects
         .iter()
-        .filter_map(entry_of)
+        .filter_map(|effect| entry_of(effect, &record.domain))
         .find(|(id, entry)| *id == item_id && entry.version.get() == version.get())
         .map(|(_, entry)| entry)
 }

@@ -1,0 +1,326 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://omne-selfound.local/contracts/engram/v1/model.schema.json",
+  "$defs": {
+    "DomainCreateRequest": {
+      "description": "Create a domain of the tenant: a space of its own paths, types and rules, empty at first.",
+      "type": "object",
+      "properties": {
+        "name": { "$ref": "common.schema.json#/$defs/Domain" }
+      },
+      "required": ["name"],
+      "additionalProperties": false
+    },
+    "Severity": {
+      "description": "How a violated rule weighs: error rejects the write; warning and info let it through and are told on the receipt.",
+      "type": "string",
+      "enum": ["error", "warning", "info"]
+    },
+    "Guard": {
+      "description": "A layer-2 rule: a CEL program that must be true of every value of on_type that is written. It reads the value's fields by name as self; a guard on an edge type also reads its ends' fields as from and to. No clock, no randomness, at most 1,000 iterations per evaluation. A program that fails, runs out of iterations or is not a boolean rejects the write under guard.error or guard.budget.",
+      "type": "object",
+      "properties": {
+        "kind": { "type": "string", "enum": ["guard"] },
+        "name": { "type": "string", "minLength": 1, "maxLength": 64 },
+        "on_type": { "$ref": "graph.schema.json#/$defs/TypeName" },
+        "program": { "type": "string", "minLength": 1, "maxLength": 4096 },
+        "severity": { "$ref": "#/$defs/Severity" }
+      },
+      "required": ["kind", "name", "on_type", "program"],
+      "additionalProperties": false
+    },
+    "Constraint": {
+      "description": "One rule of a domain's covenant: a guard or a shape.",
+      "oneOf": [{ "$ref": "#/$defs/Guard" }, { "$ref": "#/$defs/Shape" }]
+    },
+    "Bounds": {
+      "description": "How many edges of a shape's type a node may have one way: at least min, at most max.",
+      "type": "object",
+      "properties": {
+        "min": { "type": "integer", "minimum": 0 },
+        "max": { "type": "integer", "minimum": 0 }
+      },
+      "additionalProperties": false
+    },
+    "Shape": {
+      "description": "A layer-3 rule: the shape of the graph the edges of edge_type draw. functional: a node starts at most one; inverse_functional: a node ends at most one; acyclic: they make no cycle; out and in: how many a node may start and end. A lower bound is judged when an edge goes, never when a node comes; center names the key of a node at one end that cannot be deleted. functional, inverse_functional, acyclic and center are errors; only degree bounds may be a warning or info. Each property is judged on the edges a write touches; the search for a cycle visits at most 10,000 nodes and past that refuses the write under topology.search_bound.",
+      "type": "object",
+      "properties": {
+        "kind": { "type": "string", "enum": ["shape"] },
+        "name": { "type": "string", "minLength": 1, "maxLength": 64 },
+        "edge_type": { "$ref": "graph.schema.json#/$defs/TypeName" },
+        "functional": { "type": "boolean" },
+        "inverse_functional": { "type": "boolean" },
+        "acyclic": { "type": "boolean" },
+        "out": { "$ref": "#/$defs/Bounds" },
+        "in": { "$ref": "#/$defs/Bounds" },
+        "center": { "$ref": "graph.schema.json#/$defs/NodeKey" },
+        "severity": { "$ref": "#/$defs/Severity" }
+      },
+      "required": ["kind", "name", "edge_type"],
+      "additionalProperties": false
+    },
+    "GuardCheck": {
+      "description": "What registration can tell of a guard: always_accepts or always_rejects when it reads no field and so holds for every value or for none; undecided otherwise.",
+      "type": "object",
+      "properties": {
+        "guard": { "type": "string" },
+        "liveness": { "type": "string", "enum": ["always_accepts", "always_rejects", "undecided"] }
+      },
+      "required": ["guard", "liveness"],
+      "additionalProperties": false
+    },
+    "TypeDraft": {
+      "description": "One type as a draft would have it: the same shape type_define takes. A type the draft does not name keeps what it has.",
+      "type": "object",
+      "properties": {
+        "kind": { "$ref": "graph.schema.json#/$defs/TypeKind" },
+        "name": { "$ref": "graph.schema.json#/$defs/TypeName" },
+        "fields": {
+          "type": "array",
+          "items": { "$ref": "graph.schema.json#/$defs/FieldDeclaration" },
+          "maxItems": 64
+        },
+        "from": {
+          "type": "array",
+          "items": { "$ref": "graph.schema.json#/$defs/TypeName" },
+          "minItems": 1,
+          "maxItems": 64
+        },
+        "to": {
+          "type": "array",
+          "items": { "$ref": "graph.schema.json#/$defs/TypeName" },
+          "minItems": 1,
+          "maxItems": 64
+        }
+      },
+      "required": ["kind", "name"],
+      "additionalProperties": false
+    },
+    "ModelChangeRequest": {
+      "description": "Change a domain's definition through a changeset. propose opens one with a draft, or replaces the draft of an open one named by changeset; dry_run reports, writing nothing, what activating an open changeset would do: how the draft changes the definition and what of what stands the new definition refuses; activate makes an open changeset's draft the definition when the definition it was based on still stands, else stale, and a draft that tightens only once what stands conforms to it; abandon closes it. apply if_relaxing activates a new draft at once when it only relaxes; a draft that does not stays open. A changeset not touched before its lifetime ends is abandoned at the next touch. query, ownership and lifecycle are not declarable here.",
+      "type": "object",
+      "properties": {
+        "domain": { "$ref": "common.schema.json#/$defs/Domain" },
+        "action": { "type": "string", "enum": ["propose", "dry_run", "activate", "abandon"] },
+        "changeset": { "type": "string", "minLength": 1 },
+        "types": { "type": "array", "items": { "$ref": "#/$defs/TypeDraft" }, "maxItems": 256 },
+        "constraints": { "type": "array", "items": { "$ref": "#/$defs/Constraint" }, "maxItems": 256 },
+        "policy": { "$ref": "#/$defs/Policy" },
+        "query": {},
+        "ownership": {},
+        "lifecycle": {},
+        "apply": { "type": "string", "enum": ["if_relaxing"] },
+        "lifetime_seconds": { "type": "integer", "minimum": 1 }
+      },
+      "additionalProperties": false
+    },
+    "Classification": {
+      "description": "How a change of a definition relates the states it admits: relaxing when everything the old definition admits the new one admits too, tightening the other way round, equivalent both ways, incomparable neither. causes names each element the change touched. Whether one guard entails another is not decided: a guard whose program changed is incomparable. What only warns does not count.",
+      "type": "object",
+      "properties": {
+        "class": { "type": "string", "enum": ["equivalent", "relaxing", "tightening", "incomparable"] },
+        "causes": {
+          "type": "array",
+          "items": {
+            "type": "object",
+            "properties": {
+              "element": { "type": "string" },
+              "class": { "type": "string", "enum": ["equivalent", "relaxing", "tightening", "incomparable"] },
+              "change": { "type": "string" }
+            },
+            "required": ["element", "class", "change"],
+            "additionalProperties": false
+          }
+        }
+      },
+      "required": ["class", "causes"],
+      "additionalProperties": false
+    },
+    "DryRunReport": {
+      "description": "What the new definition finds in what stands: how many values it judged, of which types, how many it refuses with buckets of the violations and the first 50 of them, the projections that would have to be rebuilt, and partial when it stopped at 10,000 values before judging them all. Nothing is judged for a change that only relaxes.",
+      "type": "object",
+      "properties": {
+        "checked": { "type": "integer", "minimum": 0 },
+        "judged": { "type": "array", "items": { "type": "string" } },
+        "nonconforming": { "type": "integer", "minimum": 0 },
+        "violations": { "type": "array", "items": { "$ref": "common.schema.json#/$defs/Violation" } },
+        "buckets": { "type": "array", "items": { "$ref": "common.schema.json#/$defs/ViolationBucket" } },
+        "rebuild": { "type": "array", "items": { "type": "string" } },
+        "partial": { "type": "boolean" }
+      },
+      "required": ["checked", "judged", "nonconforming", "violations", "buckets", "rebuild", "partial"],
+      "additionalProperties": false
+    },
+    "Policy": {
+      "description": "A domain's knowledge policy: rules, each at one layer (the domain, a type, or a path prefix as target) naming some of five facets. For each facet the most specific rule holds: the longest prefix a path starts with, then the type, then the domain, then the defaults (history versioned, attributes with_value, lineage none, retention forever, as_of unsupported). Two rules for one target that give a facet two values are policy_conflict. history immutable refuses replacing, editing, moving and deleting a value, and lets it be appended to. A promise this deployment cannot keep is refused when proposed: lineage full where history is latest (lineage_needs_history), an as_of window longer than a retention period (as_of_exceeds_retention), retention on_request (erasure_unsupported), and attributes latest_only, a retention period or an as_of window (unsupported).",
+      "type": "object",
+      "properties": {
+        "rules": {
+          "type": "array",
+          "maxItems": 256,
+          "items": {
+            "type": "object",
+            "properties": {
+              "layer": { "type": "string", "enum": ["domain", "type", "prefix"] },
+              "target": { "type": "string", "minLength": 1 },
+              "history": { "type": "string", "enum": ["latest", "versioned", "immutable"] },
+              "attributes": { "type": "string", "enum": ["with_value", "latest_only"] },
+              "lineage": { "type": "string", "enum": ["none", "audit", "full"] },
+              "retention": { "$ref": "#/$defs/Retention" },
+              "as_of": { "$ref": "#/$defs/AsOf" }
+            },
+            "required": ["layer"],
+            "additionalProperties": false
+          }
+        }
+      },
+      "additionalProperties": false
+    },
+    "Retention": {
+      "type": "object",
+      "properties": {
+        "kind": { "type": "string", "enum": ["forever", "period", "legal_hold", "on_request"] },
+        "days": { "type": "integer", "minimum": 1 }
+      },
+      "required": ["kind"],
+      "additionalProperties": false
+    },
+    "AsOf": {
+      "type": "object",
+      "properties": {
+        "kind": { "type": "string", "enum": ["unsupported", "window"] },
+        "days": { "type": "integer", "minimum": 1 }
+      },
+      "required": ["kind"],
+      "additionalProperties": false
+    },
+    "PolicySource": {
+      "description": "Where a facet's value comes from: default when no rule names it, else the layer of the rule and its target.",
+      "type": "object",
+      "properties": {
+        "layer": { "type": "string", "enum": ["default", "domain", "type", "prefix"] },
+        "target": { "type": "string" }
+      },
+      "required": ["layer"],
+      "additionalProperties": false
+    },
+    "EffectivePolicy": {
+      "description": "The policy that holds at one address: each facet's value and the layer it comes from.",
+      "type": "object",
+      "properties": {
+        "history": { "type": "string", "enum": ["latest", "versioned", "immutable"] },
+        "history_from": { "$ref": "#/$defs/PolicySource" },
+        "attributes": { "type": "string", "enum": ["with_value", "latest_only"] },
+        "attributes_from": { "$ref": "#/$defs/PolicySource" },
+        "lineage": { "type": "string", "enum": ["none", "audit", "full"] },
+        "lineage_from": { "$ref": "#/$defs/PolicySource" },
+        "retention": { "$ref": "#/$defs/Retention" },
+        "retention_from": { "$ref": "#/$defs/PolicySource" },
+        "as_of": { "$ref": "#/$defs/AsOf" },
+        "as_of_from": { "$ref": "#/$defs/PolicySource" }
+      },
+      "required": [
+        "history",
+        "history_from",
+        "attributes",
+        "attributes_from",
+        "lineage",
+        "lineage_from",
+        "retention",
+        "retention_from",
+        "as_of",
+        "as_of_from"
+      ],
+      "additionalProperties": false
+    },
+    "ChangesetStatus": {
+      "type": "string",
+      "enum": ["open", "committed", "abandoned"]
+    },
+    "ModelChangeResult": {
+      "description": "Where the changeset stands after the call. proposed: it is open with this draft, and classification says how activating it would change the definition. dry_run: what activating it would do, and report what of what stands the new definition refuses. activated: its draft is the definition from position on, at schema_version and covenant_version; activating it again returns the same. abandoned: it is closed. rejected: the draft was not activated, violations say why, and the changeset stays open. stale and changeset_closed are errors.",
+      "type": "object",
+      "properties": {
+        "outcome": { "type": "string", "enum": ["proposed", "dry_run", "activated", "abandoned", "rejected"] },
+        "changeset": { "type": "string" },
+        "status": { "$ref": "#/$defs/ChangesetStatus" },
+        "position": { "$ref": "common.schema.json#/$defs/Position" },
+        "covenant_version": { "type": "integer", "minimum": 0 },
+        "schema_version": { "type": "integer", "minimum": 0 },
+        "violations": { "type": "array", "items": { "$ref": "common.schema.json#/$defs/Violation" } },
+        "buckets": { "type": "array", "items": { "$ref": "common.schema.json#/$defs/ViolationBucket" } },
+        "violations_total": { "type": "integer", "minimum": 0 },
+        "checks": { "type": "array", "items": { "$ref": "#/$defs/GuardCheck" } },
+        "classification": { "$ref": "#/$defs/Classification" },
+        "report": { "$ref": "#/$defs/DryRunReport" }
+      },
+      "required": ["outcome", "changeset", "status", "position"],
+      "additionalProperties": false
+    },
+    "ModelReadRequest": {
+      "description": "A domain's definition as it stands: its types, constraints and policy, and the versions they are at; with effective, also the policy that holds at that address and the layer each facet comes from; with changeset, that changeset's draft and status instead.",
+      "type": "object",
+      "properties": {
+        "domain": { "$ref": "common.schema.json#/$defs/Domain" },
+        "changeset": { "type": "string", "minLength": 1 },
+        "at_least": { "$ref": "common.schema.json#/$defs/Position" },
+        "effective": {
+          "description": "An address to give the policy that holds at: a type, and for a text or media item its path.",
+          "type": "object",
+          "properties": {
+            "type": { "type": "string", "minLength": 1 },
+            "path": { "$ref": "common.schema.json#/$defs/Path" }
+          },
+          "required": ["type"],
+          "additionalProperties": false
+        }
+      },
+      "additionalProperties": false
+    },
+    "ChangesetDraft": {
+      "type": "object",
+      "properties": {
+        "changeset": { "type": "string" },
+        "status": { "$ref": "#/$defs/ChangesetStatus" },
+        "base_schema": { "type": "integer", "minimum": 0 },
+        "base_covenant": { "type": "integer", "minimum": 0 },
+        "types": { "type": "array", "items": { "$ref": "#/$defs/TypeDraft" } },
+        "constraints": { "type": "array", "items": { "$ref": "#/$defs/Constraint" }, "maxItems": 256 },
+        "policy": { "type": "object" },
+        "expires_at": { "type": "string" }
+      },
+      "required": ["changeset", "status", "base_schema", "base_covenant", "types", "constraints", "policy", "expires_at"],
+      "additionalProperties": false
+    },
+    "ModelReadResult": {
+      "description": "served: the definition at position. A changeset that does not exist is not_found.",
+      "type": "object",
+      "properties": {
+        "outcome": { "type": "string", "enum": ["served", "not_found"] },
+        "domain": { "$ref": "common.schema.json#/$defs/Domain" },
+        "position": { "$ref": "common.schema.json#/$defs/Position" },
+        "schema_version": { "type": "integer", "minimum": 0 },
+        "covenant_version": { "type": "integer", "minimum": 0 },
+        "types": { "type": "array", "items": { "$ref": "graph.schema.json#/$defs/TypeDeclaration" } },
+        "constraints": { "type": "array", "items": { "$ref": "#/$defs/Constraint" }, "maxItems": 256 },
+        "policy": { "type": "object" },
+        "effective": { "$ref": "#/$defs/EffectivePolicy" },
+        "changeset": { "$ref": "#/$defs/ChangesetDraft" }
+      },
+      "required": ["outcome", "domain", "position"],
+      "additionalProperties": false
+    },
+    "DomainCreateResult": {
+      "description": "applied: the domain exists from position on. unchanged: it already did; position is where it was created, 0 for the default domain.",
+      "type": "object",
+      "properties": {
+        "outcome": { "type": "string", "enum": ["applied", "unchanged"] },
+        "domain": { "$ref": "common.schema.json#/$defs/Domain" },
+        "position": { "$ref": "common.schema.json#/$defs/Position" }
+      },
+      "required": ["outcome", "domain", "position"],
+      "additionalProperties": false
+    }
+  }
+}

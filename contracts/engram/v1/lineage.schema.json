@@ -228,6 +228,7 @@
       "description": "List where an item came from (direction sources) or what was derived from it (direction derived). Address the item by path (the current item there) or by item_id, optionally with version; supplying both path and item_id, or neither, or version without item_id, is refused with invalid_request. An absent limit means 50; more than 200 is refused with limit_too_large, never truncated.",
       "type": "object",
       "properties": {
+        "domain": { "$ref": "common.schema.json#/$defs/Domain" },
         "path": {
           "$ref": "common.schema.json#/$defs/Path"
         },

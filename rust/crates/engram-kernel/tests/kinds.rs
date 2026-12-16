@@ -18,8 +18,8 @@ use std::num::NonZeroU64;
 
 use engram_contract::{ErrorCode, ItemId, Path, Version};
 use engram_kernel::{
-    ActiveModel, Attribution, Batch, ContentNeed, Envelope, History, Limits, Policy, Step,
-    Supplied, Target, Verdict, canonical_request, content_needs, kind_names, start,
+    ActiveModel, Attribution, Batch, ContentNeed, Envelope, Limits, Step, Supplied, Target,
+    Verdict, canonical_request, content_needs, kind_names, start,
 };
 use serde_json::{Value, json};
 
@@ -51,10 +51,8 @@ fn model() -> ActiveModel {
             media_bytes: 1024,
             sources_per_item: 16,
         },
-        policy: Policy {
-            text_history: History::Versioned,
-            media_bytes_immutable: true,
-        },
+        policy: engram_kernel::policy::Policy::default(),
+        covenant: engram_kernel::constraint::Covenant::default(),
     }
 }
 

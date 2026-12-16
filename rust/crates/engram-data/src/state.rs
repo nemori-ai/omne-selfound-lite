@@ -7,7 +7,7 @@
 //! [`crate::fold`], and by nothing else.
 
 use engram_contract::{ItemId, Path, Position, Version};
-use engram_kernel::Schema;
+use engram_kernel::{SYSTEM_DOMAIN, Schema};
 use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
 
@@ -50,6 +50,10 @@ pub enum Change {
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ItemEntry {
     pub kind: ItemKind,
+    /// The domain the item is in. An entry kept before domains were kept
+    /// has none and is read as the default domain's.
+    #[serde(default)]
+    pub domain: String,
     /// The item's path, or the path it had when it was deleted.
     pub path: Path,
     /// The item's latest version. Versions run from 1 to this without a gap.
@@ -159,7 +163,7 @@ fn decode<T: DeserializeOwned>(family: &str, bytes: &[u8]) -> Result<T, StateErr
 
 pub async fn item(view: &dyn StateView, item_id: &ItemId) -> Result<Option<ItemEntry>, StateError> {
     match view.get(&keys::item(item_id)).await? {
-        Some(bytes) => decode("item entry", &bytes).map(Some),
+        Some(bytes) => item_entry(&bytes).map(Some),
         None => Ok(None),
     }
 }
@@ -182,21 +186,18 @@ pub struct SchemaMark {
     pub next_field: u64,
 }
 
-/// The schema version current state stands at: 0 before any declaration.
-pub async fn schema_version(view: &dyn StateView) -> Result<u64, StateError> {
-    match view.get(&keys::schema(DEFAULT_DOMAIN)).await? {
+/// The schema version a domain's current state stands at: 0 before any
+/// declaration.
+pub async fn schema_version(view: &dyn StateView, domain: &str) -> Result<u64, StateError> {
+    match view.get(&keys::schema(domain)).await? {
         Some(bytes) => decode::<SchemaMark>("schema mark", &bytes).map(|mark| mark.version),
         None => Ok(0),
     }
 }
 
-/// How many current items have a declared type: 0 until one is written.
-pub async fn type_count(view: &dyn StateView, number: u64) -> Result<u64, StateError> {
-    type_count_in(view, DEFAULT_DOMAIN, number).await
-}
-
-/// How many current items a type of one domain has.
-pub async fn type_count_in(
+/// How many current items a type of one domain has: 0 until one is
+/// written.
+pub async fn type_count(
     view: &dyn StateView,
     domain: &str,
     number: u64,
@@ -207,25 +208,34 @@ pub async fn type_count_in(
     }
 }
 
-/// The declared types of the domain as they stand, in name order, with the
-/// schema version and the counters.
-pub async fn schema(view: &dyn StateView) -> Result<Schema, StateError> {
+/// The types of a domain as they stand, with the schema version and the
+/// counters: in a domain other than the system's, its covenant and
+/// changeset types first, then the declared ones in name order.
+pub async fn schema(view: &dyn StateView, domain: &str) -> Result<Schema, StateError> {
     let mut schema = Schema::empty();
-    if let Some(bytes) = view.get(&keys::schema(DEFAULT_DOMAIN)).await? {
+    if domain != SYSTEM_DOMAIN {
+        schema.types = Schema::domain_types();
+    }
+    if let Some(bytes) = view.get(&keys::schema(domain)).await? {
         let mark: SchemaMark = decode("schema mark", &bytes)?;
         schema.version = mark.version;
         schema.next_type = mark.next_type;
         schema.next_field = mark.next_field;
     }
-    for (_, value) in scan_all(view, keys::types(DEFAULT_DOMAIN)).await? {
+    for (_, value) in scan_all(view, keys::types(domain)).await? {
         let kept: RecordedType = decode("declared type", &value)?;
         schema.types.push(kernel_type(&kept));
     }
     Ok(schema)
 }
 
-pub async fn at_path(view: &dyn StateView, path: &Path) -> Result<Option<PathEntry>, StateError> {
-    match view.get(&keys::path(DEFAULT_DOMAIN, path)).await? {
+/// What is at `path` in a domain now.
+pub async fn at_path(
+    view: &dyn StateView,
+    domain: &str,
+    path: &Path,
+) -> Result<Option<PathEntry>, StateError> {
+    match view.get(&keys::path(domain, path)).await? {
         Some(bytes) => decode("path entry", &bytes).map(Some),
         None => Ok(None),
     }
@@ -282,18 +292,19 @@ pub async fn versions_before(
 /// A page shorter than [`SCAN_PAGE`] is the last one.
 pub(crate) async fn path_page(
     view: &dyn StateView,
+    domain: &str,
     prefix: &str,
     after: Option<&Path>,
 ) -> Result<Vec<(Path, PathEntry)>, StateError> {
     view.scan(
-        &keys::paths(DEFAULT_DOMAIN, prefix, after),
+        &keys::paths(domain, prefix, after),
         Direction::Ascending,
         SCAN_PAGE,
     )
     .await?
     .iter()
     .map(|(key, bytes)| {
-        let path = keys::path_of(DEFAULT_DOMAIN, key)
+        let path = keys::path_of(domain, key)
             .ok_or_else(|| StateError::Corrupt("a path key does not parse".to_owned()))?;
         Ok((path, decode("path entry", bytes)?))
     })
@@ -346,7 +357,12 @@ pub async fn scan_all(
 
 /// A scanned item entry, decoded. For the same folds as [`scan_all`].
 pub fn item_entry(bytes: &[u8]) -> Result<ItemEntry, StateError> {
-    decode("item entry", bytes)
+    let mut entry: ItemEntry = decode("item entry", bytes)?;
+    if entry.domain.is_empty() {
+        // Before there were domains, every item was in the default one.
+        DEFAULT_DOMAIN.clone_into(&mut entry.domain);
+    }
+    Ok(entry)
 }
 
 /// A scanned version row, decoded.

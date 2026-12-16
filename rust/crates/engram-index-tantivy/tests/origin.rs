@@ -44,6 +44,7 @@ fn op(item: &str, text: &str, origin: Origin) -> IndexOp {
     IndexOp::ReplaceItem {
         item_id: ItemId::try_from(item).unwrap(),
         passages: vec![PassageDoc {
+            domain: "default".to_owned(),
             path: Path::try_from(format!("notes/{item}.md")).unwrap(),
             version: Version::from(std::num::NonZeroU64::new(1).unwrap()),
             start: 0,
@@ -56,6 +57,7 @@ fn op(item: &str, text: &str, origin: Origin) -> IndexOp {
 
 fn query(text: &str, origin: Option<Origin>, limit: u64) -> KeywordQuery {
     KeywordQuery {
+        domain: "default".to_owned(),
         text: text.to_owned(),
         all_terms: true,
         prefix: None,

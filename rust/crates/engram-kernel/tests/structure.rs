@@ -17,8 +17,8 @@ use std::num::NonZeroU64;
 
 use engram_contract::{ErrorCode, ItemId, Path, Version};
 use engram_kernel::{
-    ActiveModel, AtomicOp, Attribution, Batch, Envelope, FieldValue, History, ItemValue, ItemView,
-    Limits, Need, Policy, Ref, Schema, Settled, Step, Supplied, Target, Verdict, Violation, start,
+    ActiveModel, AtomicOp, Attribution, Batch, Envelope, FieldValue, ItemValue, ItemView, Limits,
+    Need, Ref, Schema, Settled, Step, Supplied, Target, Verdict, Violation, start,
 };
 use serde_json::{Value, json};
 
@@ -30,10 +30,8 @@ fn model() -> ActiveModel {
             media_bytes: 1024,
             sources_per_item: 2,
         },
-        policy: Policy {
-            text_history: History::Versioned,
-            media_bytes_immutable: true,
-        },
+        policy: engram_kernel::policy::Policy::default(),
+        covenant: engram_kernel::constraint::Covenant::default(),
     }
 }
 
@@ -87,6 +85,13 @@ fn node(node_type: &str, key: &str, fields: Value, minted: &str) -> Envelope {
         },
         payload,
     )
+}
+
+/// A node write worked out from a version the writer read.
+fn node_based_on(node_type: &str, key: &str, fields: Value, minted: &str, base: u64) -> Envelope {
+    let mut written = node(node_type, key, fields, minted);
+    written.based_on = Some(version(base));
+    written
 }
 
 fn keyed(node_type: &str, key: &str) -> Ref {
@@ -212,6 +217,7 @@ impl World {
                         }
                         Need::EdgeCount { item_id } => Supplied::Count(self.edges_at(item_id)),
                         Need::Steps { .. } => panic!("these tests edit no text"),
+                        Need::Adjacent { .. } => panic!("these tests declare no shapes"),
                         Need::ItemByPath { path, .. } => Supplied::Item(
                             self.paths
                                 .get(path.as_str())
@@ -728,6 +734,73 @@ fn an_address_that_holds_the_same_value_is_already_in_the_target_state() {
         }
         Verdict::Reject { violations } => panic!("{violations:?}"),
     }
+}
+
+#[test]
+fn a_keyed_write_based_on_a_version_refuses_anything_but_that_version() {
+    let mut world = populated();
+    // Ada stands at version 1.
+    let ahead = world.refused(vec![node_based_on(
+        "person",
+        "ada",
+        display("Ada L."),
+        "n-other",
+        2,
+    )]);
+    assert_eq!(ahead.code, ErrorCode::VersionConflict);
+    assert!(
+        ahead.message.contains("based on version 2"),
+        "{}",
+        ahead.message
+    );
+    assert!(
+        ahead.message.contains("the current version is 1"),
+        "{}",
+        ahead.message
+    );
+    let (_, settled) = world.accept(vec![node_based_on(
+        "person",
+        "ada",
+        display("Ada L."),
+        "n-other",
+        1,
+    )]);
+    assert_eq!(
+        settled,
+        [Settled {
+            item_id: id("n-ada"),
+            version: version(2)
+        }]
+    );
+    // The version it was written from has moved on, so the next one from 1
+    // is stale and one from 2 lands.
+    let behind = world.refused(vec![node_based_on(
+        "person",
+        "ada",
+        display("Ada M."),
+        "n-other",
+        1,
+    )]);
+    assert_eq!(behind.code, ErrorCode::VersionConflict);
+    assert!(
+        behind.message.contains("the current version is 2"),
+        "{}",
+        behind.message
+    );
+    // A key no node stands at has no version to be based on.
+    let absent = world.refused(vec![node_based_on(
+        "person",
+        "zed",
+        display("Zed"),
+        "n-zed",
+        1,
+    )]);
+    assert_eq!(absent.code, ErrorCode::VersionConflict);
+    assert!(
+        absent.message.contains("no current node has this key"),
+        "{}",
+        absent.message
+    );
 }
 
 #[test]

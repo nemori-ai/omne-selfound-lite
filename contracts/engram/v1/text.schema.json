@@ -18,6 +18,7 @@
       "description": "Replace or create the text at a path. Omitting based_on overwrites blindly; supplying it makes a stale base a version conflict. item_id names the item the writer read at the path: the write is refused when the path holds another item, or none.",
       "type": "object",
       "properties": {
+        "domain": { "$ref": "common.schema.json#/$defs/Domain" },
         "path": { "$ref": "common.schema.json#/$defs/Path" },
         "body": { "type": "string" },
         "based_on": { "$ref": "common.schema.json#/$defs/Version" },
@@ -32,6 +33,7 @@
       "description": "Append to the text at a path. The new body is computed in the decision, never by the caller.",
       "type": "object",
       "properties": {
+        "domain": { "$ref": "common.schema.json#/$defs/Domain" },
         "path": { "$ref": "common.schema.json#/$defs/Path" },
         "addition": { "type": "string" },
         "operation_id": { "$ref": "common.schema.json#/$defs/OperationId" },
@@ -44,6 +46,7 @@
       "description": "Read text by address: either path (the current item there) or item_id, optionally with version (any version the item ever had; version requires item_id). Supplying both path and item_id, or neither, is refused with invalid_request. Read the text at the address, optionally narrowing to a byte-closed range and optionally demanding at least a given log position. Both range ends are inclusive and must lie on character boundaries; start after end, an end at or past the body size, or an end inside a character is refused with range_invalid.",
       "type": "object",
       "properties": {
+        "domain": { "$ref": "common.schema.json#/$defs/Domain" },
         "path": { "$ref": "common.schema.json#/$defs/Path" },
         "item_id": { "$ref": "common.schema.json#/$defs/ItemId" },
         "version": { "$ref": "common.schema.json#/$defs/Version" },

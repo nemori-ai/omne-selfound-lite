@@ -18,7 +18,7 @@ import subprocess
 import time
 
 import pytest
-from support import BINARY, Mcp, build_binary
+from support import BINARY, TOOLS, Mcp, build_binary
 
 HANDSHAKE = {
     "jsonrpc": "2.0",
@@ -124,7 +124,7 @@ def test_every_request_needs_a_credential(home_daemon):
         )
         assert status == 401
     client = Mcp(home_daemon.address, owner)
-    assert len(client.tools()) == 24
+    assert len(client.tools()) == len(TOOLS)
     assert client.call("text_read", {"path": "none.md"})["outcome"] == "not_found"
 
 

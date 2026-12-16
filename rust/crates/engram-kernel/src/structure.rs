@@ -14,9 +14,11 @@
 
 use engram_contract::{ErrorCode, ItemId, Version};
 
+use crate::constraint;
 use crate::decide::{Attempt, Session, Settles, Wanted, bump, held_by_edges, misread};
 use crate::kinds::Read;
-use crate::schema::BUILT_IN;
+use crate::schema::{BUILT_IN, reserved_name};
+use crate::shape;
 use crate::{
     Citation, Derivation, DerivationClaim, FieldType, FieldValue, ItemValue, ItemView, Ref, Schema,
     TypeDecl, TypeKind, Violation,
@@ -34,6 +36,9 @@ pub(crate) struct NodeWrite {
     pub minted: ItemId,
     pub fields: Vec<(String, FieldValue)>,
     pub claim: Option<DerivationClaim>,
+    /// The version of the node this write was worked out against, when it
+    /// says: the write is refused unless that version is current.
+    pub based_on: Option<Version>,
 }
 
 /// An edge write as its kind read it.
@@ -62,6 +67,7 @@ fn refuse(code: ErrorCode, message: String) -> Violation {
         path: None,
         message,
         details: Vec::new(),
+        rule: None,
     }
 }
 
@@ -84,7 +90,7 @@ fn declared<'a>(schema: &'a Schema, name: &str, kind: TypeKind) -> Result<&'a Ty
             let mut names: Vec<&str> = schema
                 .types
                 .iter()
-                .filter(|decl| decl.kind == kind)
+                .filter(|decl| decl.kind == kind && !reserved_name(&decl.name))
                 .map(|decl| decl.name.as_str())
                 .collect();
             names.sort_unstable();
@@ -101,7 +107,7 @@ fn declared<'a>(schema: &'a Schema, name: &str, kind: TypeKind) -> Result<&'a Ty
 
 /// Whether a text is an RFC 3339 timestamp: a date, `T`, a time with
 /// optional fractions of a second, and `Z` or an offset.
-fn is_timestamp(text: &str) -> bool {
+pub(crate) fn is_timestamp(text: &str) -> bool {
     fn number(bytes: &[u8]) -> Option<u32> {
         bytes.iter().try_fold(0u32, |value, byte| {
             byte.is_ascii_digit()
@@ -307,6 +313,7 @@ fn written(
     value: ItemValue,
     minted: &ItemId,
     schema_version: u64,
+    findings: Vec<Violation>,
 ) -> Settles {
     match current {
         Some(view) if view.value == value => Settles::Unchanged {
@@ -318,12 +325,14 @@ fn written(
             version: bump(&view.version),
             schema_version,
             value,
+            findings,
         },
         None => Settles::PutStruct {
             item_id: minted.clone(),
             version: Version::from(std::num::NonZeroU64::MIN),
             schema_version,
             value,
+            findings,
         },
     }
 }
@@ -353,13 +362,38 @@ pub(crate) fn put_node(session: &Session, read: &Read) -> Attempt {
         Err(refused) => return Ok(Err(refused)),
     };
     let current = session.known_key(decl.number, &write.key)?;
+    if let Some(base) = &write.based_on {
+        let standing = current.map(|view| view.version.get());
+        if standing != Some(base.get()) {
+            let now = standing.map_or_else(
+                || "no current node has this key".to_owned(),
+                |version| format!("the current version is {version}"),
+            );
+            return Ok(Err(refuse(
+                ErrorCode::VersionConflict,
+                format!("based on version {}; {now}", base.get()),
+            )));
+        }
+    }
+    let findings = session.covenant().judge(decl, &fields, None);
     let value = ItemValue::Node {
         type_number: decl.number,
         key: write.key.clone(),
         fields,
         derivations,
     };
-    Ok(Ok(written(current, value, &write.minted, schema.version)))
+    if current.is_some_and(|view| view.value != value)
+        && let Some(kept) = crate::decide::kept_unchanged(session, &decl.name)
+    {
+        return Ok(Err(kept));
+    }
+    Ok(Ok(written(
+        current,
+        value,
+        &write.minted,
+        schema.version,
+        findings,
+    )))
 }
 
 /// The name of the node type a number stands for, for a refusal.
@@ -386,7 +420,7 @@ fn end(
     schema: &Schema,
     named: &Ref,
     which: &str,
-) -> Result<Result<(ItemId, u64), Violation>, Wanted> {
+) -> Result<Result<(ItemId, u64, ItemValue), Violation>, Wanted> {
     let nothing = || {
         with(
             refuse(
@@ -408,6 +442,7 @@ fn end(
                     ItemValue::Node { type_number, .. } => *type_number,
                     ItemValue::Edge { .. } => 0,
                 },
+                view.value.clone(),
             )),
         },
         Ref::Key { node_type, key } => {
@@ -419,10 +454,35 @@ fn end(
             };
             match session.known_key(decl.number, key)? {
                 None => Err(nothing()),
-                Some(view) => Ok((view.item_id.clone(), decl.number)),
+                Some(view) => Ok((view.item_id.clone(), decl.number, view.value.clone())),
             }
         }
     })
+}
+
+/// The fields of an edge's end as a guard reads them: a node's by name;
+/// a text or a media item has none a guard can read.
+///
+/// # Errors
+/// A field of the node that a guard cannot hold, such as a time before the
+/// first year its clock knows.
+fn end_fields(schema: &Schema, value: &ItemValue) -> Result<constraint::Fields, String> {
+    let ItemValue::Node {
+        type_number,
+        fields,
+        ..
+    } = value
+    else {
+        return Ok(constraint::Fields::new());
+    };
+    schema
+        .types
+        .iter()
+        .find(|decl| decl.number == *type_number)
+        .map_or_else(
+            || Ok(constraint::Fields::new()),
+            |decl| constraint::fields_of(decl, fields).map_err(|error| error.to_string()),
+        )
 }
 
 /// Write the edge of a declared type between two ends.
@@ -439,11 +499,11 @@ pub(crate) fn put_edge(session: &Session, read: &Read) -> Attempt {
         Ok(fields) => fields,
         Err(refused) => return Ok(Err(refused)),
     };
-    let (from, from_type) = match end(session, schema, &write.from, "from")? {
+    let (from, from_type, from_value) = match end(session, schema, &write.from, "from")? {
         Ok(found) => found,
         Err(refused) => return Ok(Err(refused)),
     };
-    let (to, to_type) = match end(session, schema, &write.to, "to")? {
+    let (to, to_type, to_value) = match end(session, schema, &write.to, "to")? {
         Ok(found) => found,
         Err(refused) => return Ok(Err(refused)),
     };
@@ -473,6 +533,24 @@ pub(crate) fn put_edge(session: &Session, read: &Read) -> Attempt {
         Err(refused) => return Ok(Err(refused)),
     };
     let current = session.known_ends(decl.number, &from, &to)?;
+    let covenant = session.covenant();
+    let mut findings = if covenant.guards(&decl.name) {
+        match end_fields(schema, &from_value)
+            .and_then(|from_fields| Ok((from_fields, end_fields(schema, &to_value)?)))
+        {
+            Ok((from_fields, to_fields)) => {
+                covenant.judge(decl, &fields, Some((&from_fields, &to_fields)))
+            }
+            Err(error) => covenant.unread(decl, &format!("an end does not read: {error}")),
+        }
+    } else {
+        Vec::new()
+    };
+    // Another version of an edge that stands leaves the graph's shape as
+    // it was; only a new edge is judged by it.
+    if current.is_none() {
+        findings.extend(shape::on_put(session, decl, &from, &to)?);
+    }
     let value = ItemValue::Edge {
         type_number: decl.number,
         from,
@@ -480,7 +558,18 @@ pub(crate) fn put_edge(session: &Session, read: &Read) -> Attempt {
         fields,
         derivations,
     };
-    Ok(Ok(written(current, value, &write.minted, schema.version)))
+    if current.is_some_and(|view| view.value != value)
+        && let Some(kept) = crate::decide::kept_unchanged(session, &decl.name)
+    {
+        return Ok(Err(kept));
+    }
+    Ok(Ok(written(
+        current,
+        value,
+        &write.minted,
+        schema.version,
+        findings,
+    )))
 }
 
 /// Delete the node or the edge an identifier names, leaving its tombstone.
@@ -512,16 +601,42 @@ pub(crate) fn drop_item(session: &Session, read: &Read) -> Attempt {
             ),
         )));
     }
-    if matches!(view.value, ItemValue::Node { .. }) {
-        let edges = session.edge_count(&view.item_id)?;
-        if edges > 0 {
-            return Ok(Err(held_by_edges(None, edges)));
-        }
+    let type_number = match &view.value {
+        ItemValue::Node { type_number, .. } | ItemValue::Edge { type_number, .. } => *type_number,
+        ItemValue::Text { .. } | ItemValue::Media { .. } => 0,
+    };
+    let schema = session.schema()?;
+    if let Some(decl) = schema.types.iter().find(|decl| decl.number == type_number)
+        && let Some(kept) = crate::decide::kept_unchanged(session, &decl.name)
+    {
+        return Ok(Err(kept));
     }
+    let findings = match &view.value {
+        ItemValue::Node {
+            type_number, key, ..
+        } => {
+            let edges = session.edge_count(&view.item_id)?;
+            if edges > 0 {
+                return Ok(Err(held_by_edges(None, edges)));
+            }
+            shape::on_drop_node(session, *type_number, key)
+        }
+        ItemValue::Edge {
+            type_number,
+            from,
+            to,
+            ..
+        } => match schema.types.iter().find(|decl| decl.number == *type_number) {
+            Some(decl) => shape::on_drop_edge(session, decl, &view.item_id, from, to)?,
+            None => Vec::new(),
+        },
+        ItemValue::Text { .. } | ItemValue::Media { .. } => Vec::new(),
+    };
     Ok(Ok(Settles::DropStruct {
         item_id: view.item_id.clone(),
         version: bump(&view.version),
         value: view.value.clone(),
+        findings,
     }))
 }
 

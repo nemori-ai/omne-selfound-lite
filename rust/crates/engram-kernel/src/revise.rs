@@ -54,6 +54,7 @@ fn refuse(path: Option<&Path>, code: ErrorCode, message: String) -> Violation {
         path: path.cloned(),
         message,
         details: Vec::new(),
+        rule: None,
     }
 }
 
@@ -353,6 +354,9 @@ fn ground<'a>(
             "the host gave a text without its path".to_owned(),
         )));
     };
+    if let Some(kept) = crate::decide::kept_as_is(session, current, path) {
+        return Ok(Err(kept));
+    }
     if based_on.get() > current.version.get() {
         return Ok(Err(refuse(
             Some(path),

@@ -71,7 +71,7 @@ fn agree(result: &SubmitResult, expected: &Outcome, ids: &mut Vec<String>, conte
         (SubmitResult::Unchanged { item_id, .. }, Outcome::Unchanged { item, .. }) => {
             assert_eq!(item_id.to_string(), ids[*item], "{context}");
         }
-        (SubmitResult::Rejected { violations }, Outcome::Rejected(code)) => {
+        (SubmitResult::Rejected { violations, .. }, Outcome::Rejected(code)) => {
             assert_eq!(violations.len(), 1, "{context}");
             assert_eq!(violations[0].code.to_string(), *code, "{context}");
         }
@@ -276,7 +276,7 @@ fn a_cited_past_version_whose_record_fails_its_checksum_is_refused_as_maintenanc
         }],
     };
     match rig.write_claimed("d.md", "derived", None, Some(claim)) {
-        SubmitResult::Rejected { violations } => {
+        SubmitResult::Rejected { violations, .. } => {
             assert_eq!(violations[0].code, engram_contract::ErrorCode::Maintenance);
             assert!(violations[0].message.contains("checksum"), "{violations:?}");
         }

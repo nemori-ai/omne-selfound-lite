@@ -413,8 +413,11 @@ fn structure_answers(composition: &Composition, minted: &[String]) -> Vec<(Strin
 fn node_held(reference: &Composition, key: &str) -> Option<ItemId> {
     let view = wait(reference.states.view(&tenant())).unwrap();
     let view = view.as_ref();
-    let person = wait(state::schema(view)).unwrap().find("person")?.number;
-    wait(structure::node_at(view, person, key)).unwrap()
+    let person = wait(state::schema(view, "default"))
+        .unwrap()
+        .find("person")?
+        .number;
+    wait(structure::node_in(view, "default", person, key)).unwrap()
 }
 
 /// The `knows` edge the reference composition holds between two keys now.
@@ -422,8 +425,11 @@ fn edge_held(reference: &Composition, first: &str, second: &str) -> Option<ItemI
     let (from, to) = (node_held(reference, first)?, node_held(reference, second)?);
     let view = wait(reference.states.view(&tenant())).unwrap();
     let view = view.as_ref();
-    let knows = wait(state::schema(view)).unwrap().find("knows")?.number;
-    wait(structure::edge_at(view, knows, &from, &to)).unwrap()
+    let knows = wait(state::schema(view, "default"))
+        .unwrap()
+        .find("knows")?
+        .number;
+    wait(structure::edge_at(view, "default", knows, &from, &to)).unwrap()
 }
 
 /// One envelope of the structure history. `pick` draws the next number

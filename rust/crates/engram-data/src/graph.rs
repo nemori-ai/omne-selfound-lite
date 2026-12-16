@@ -13,7 +13,7 @@ use engram_contract::{
     GraphItemKind, ItemId, NodeKey, NodeListResult, NodeReadResult, NodeRef, NodeSummary, Position,
     Timestamp, TypeDeclaration, TypeKind as WireTypeKind, TypeListResult, TypeName, Version,
 };
-use engram_kernel::{BUILT_IN, FieldType, Schema, TypeDecl, TypeKind};
+use engram_kernel::{BUILT_IN, FieldType, Schema, TypeDecl, TypeKind, reserved_name};
 
 use crate::lineage;
 use crate::offset;
@@ -116,10 +116,11 @@ fn built_in(name: &str, count: u64) -> Result<TypeDeclaration, ReadError> {
 /// types by the names current state has for them, and its current count.
 pub async fn type_as_it_stands(
     view: &dyn StateView,
+    domain: &str,
     kept: &RecordedType,
 ) -> Result<TypeDeclaration, ReadError> {
-    let schema = state::schema(view).await?;
-    let count = state::type_count(view, kept.number).await?;
+    let schema = state::schema(view, domain).await?;
+    let count = state::type_count(view, domain, kept.number).await?;
     described(&schema, &kernel_type(kept), count)
 }
 
@@ -129,7 +130,7 @@ async fn built_in_counts(view: &dyn StateView, scope: &ReadScope) -> Result<(u64
     let (mut texts, mut media) = (0u64, 0u64);
     let mut after = None;
     loop {
-        let page = state::path_page(view, "", after.as_ref()).await?;
+        let page = state::path_page(view, scope.domain(), "", after.as_ref()).await?;
         let last = page.len() < state::SCAN_PAGE;
         for (path, reference) in page {
             if scope.sees_item(reference.kind, &path) {
@@ -162,7 +163,7 @@ pub async fn list_types(
             watermark: position,
         });
     }
-    let schema = state::schema(view).await?;
+    let schema = state::schema(view, scope.domain()).await?;
     let (texts, media) = built_in_counts(view, scope).await?;
     let mut types = vec![built_in("text", texts)?, built_in("media", media)?];
     for decl in schema
@@ -170,7 +171,7 @@ pub async fn list_types(
         .iter()
         .filter(|decl| scope.sees_type(&decl.name))
     {
-        let count = state::type_count(view, decl.number).await?;
+        let count = state::type_count(view, scope.domain(), decl.number).await?;
         types.push(described(&schema, decl, count)?);
     }
     Ok(TypeListResult::Served {
@@ -189,7 +190,7 @@ pub(crate) fn declared<'a>(
 ) -> Result<&'a TypeDecl, ReadError> {
     schema
         .find(name)
-        .filter(|decl| decl.kind == kind)
+        .filter(|decl| decl.kind == kind && !reserved_name(&decl.name))
         .ok_or_else(|| {
             let what = match kind {
                 TypeKind::Node => "node",
@@ -198,7 +199,7 @@ pub(crate) fn declared<'a>(
             let mut names: Vec<&str> = schema
                 .types
                 .iter()
-                .filter(|decl| decl.kind == kind)
+                .filter(|decl| decl.kind == kind && !reserved_name(&decl.name))
                 .map(|decl| decl.name.as_str())
                 .collect();
             names.sort_unstable();
@@ -324,7 +325,7 @@ pub async fn read_node(
             watermark: position,
         });
     }
-    let schema = state::schema(view).await?;
+    let schema = state::schema(view, source.scope.domain()).await?;
     let not_found = || NodeReadResult::NotFound { node: node.clone() };
     let (item_id, entry, standing) = match node {
         NodeRef::KeyRef(by_key) => {
@@ -336,7 +337,9 @@ pub async fn read_node(
             }
             source.scope.admit_type(&by_key.type_)?;
             let decl = declared(&schema, &by_key.type_, TypeKind::Node)?;
-            let Some(item_id) = structure::node_at(view, decl.number, &by_key.key).await? else {
+            let Some(item_id) =
+                structure::node_in(view, source.scope.domain(), decl.number, &by_key.key).await?
+            else {
                 return Ok(not_found());
             };
             let entry = structure::entry(view, &item_id)
@@ -418,13 +421,14 @@ pub async fn list_nodes(
         ));
     }
     scope.admit_type(type_name)?;
-    let schema = state::schema(view).await?;
+    let schema = state::schema(view, scope.domain()).await?;
     let decl = declared(&schema, type_name, TypeKind::Node)?;
 
     // One row more than the page shows whether more nodes remain.
     let page = offset::bound(limit);
-    let mut rows = structure::node_page(
+    let mut rows = structure::node_page_in(
         view,
+        scope.domain(),
         decl.number,
         prefix.unwrap_or(""),
         cursor,
@@ -450,7 +454,7 @@ pub async fn list_nodes(
         .flatten();
     Ok(NodeListResult::Served {
         nodes,
-        total: state::type_count(view, decl.number).await?,
+        total: state::type_count(view, scope.domain(), decl.number).await?,
         partial,
         next,
         position,

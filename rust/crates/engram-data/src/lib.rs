@@ -4,17 +4,20 @@
 //! The kernel decides; this crate owns order and durability.
 
 pub mod authorize;
+pub mod bucket;
 pub mod changes;
 pub mod commit;
 pub mod composition;
 #[cfg(debug_assertions)]
 mod crash;
 pub mod describe;
+pub mod domain;
 pub mod fold;
 pub mod graph;
 pub mod keys;
 pub mod lineage;
 pub mod locate;
+pub mod model;
 pub mod offset;
 pub mod overlay;
 pub mod passage;

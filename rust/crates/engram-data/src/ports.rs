@@ -396,6 +396,8 @@ pub trait StateView: Send + Sync {
 /// own slice, so the index never needs a second copy of the text.
 #[derive(Clone, Debug)]
 pub struct PassageDoc {
+    /// The domain the item is in.
+    pub domain: String,
     pub path: Path,
     pub version: engram_contract::Version,
     pub start: u64,
@@ -438,6 +440,8 @@ pub enum Seen {
 /// A keyword search, already admitted by the read face.
 #[derive(Clone, Debug)]
 pub struct KeywordQuery {
+    /// Only passages of this domain match and are counted.
+    pub domain: String,
     pub text: String,
     pub all_terms: bool,
     pub prefix: Option<engram_contract::Path>,

@@ -27,7 +27,7 @@ use engram_boundary::{Tokens, content::ContentState, content_router};
 use engram_data::composition::Composition;
 use engram_data::ports::{ContentStore, UploadLimits};
 use engram_data::{Projector, Stores, UuidIds, Writer, WriterLimits, catch_up};
-use engram_kernel::{ActiveModel, History, Limits, Policy};
+use engram_kernel::{ActiveModel, Limits};
 use engram_mcp::{ContentFace, EngramMcp, Runtime, TenantRuntime};
 use engramd::assemble::{self, Assembled};
 use engramd::commands::{self, FilesWork};
@@ -227,10 +227,8 @@ impl Settings {
                     media_bytes,
                     sources_per_item: env_u64("ENGRAM_SOURCES_PER_ITEM", DEFAULT_SOURCES_PER_ITEM)?,
                 },
-                policy: Policy {
-                    text_history: History::Versioned,
-                    media_bytes_immutable: true,
-                },
+                policy: engram_kernel::policy::Policy::default(),
+                covenant: engram_kernel::constraint::Covenant::default(),
             },
             // One PUT never carries more than an object may hold.
             media_put_bytes: env_u64("ENGRAM_MEDIA_PUT_BYTES", DEFAULT_MEDIA_PUT_BYTES)?

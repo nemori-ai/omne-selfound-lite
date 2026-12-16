@@ -45,10 +45,16 @@ pub enum Located {
     Absent,
 }
 
-pub async fn locate(view: &dyn StateView, address: &Address) -> Result<Located, StateError> {
+/// What `address` names in `domain` now. An item of another domain is
+/// absent from this one.
+pub async fn locate(
+    view: &dyn StateView,
+    domain: &str,
+    address: &Address,
+) -> Result<Located, StateError> {
     match address {
         Address::Path(path) => {
-            let Some(reference) = state::at_path(view, path).await? else {
+            let Some(reference) = state::at_path(view, domain, path).await? else {
                 return Ok(Located::Absent);
             };
             Ok(match state::item(view, &reference.item_id).await? {
@@ -60,7 +66,10 @@ pub async fn locate(view: &dyn StateView, address: &Address) -> Result<Located, 
             })
         }
         Address::Item { item_id, version } => {
-            let Some(entry) = state::item(view, item_id).await? else {
+            let Some(entry) = state::item(view, item_id)
+                .await?
+                .filter(|entry| entry.domain == domain)
+            else {
                 return Ok(Located::Absent);
             };
             let wanted = version.as_ref().unwrap_or(&entry.version);

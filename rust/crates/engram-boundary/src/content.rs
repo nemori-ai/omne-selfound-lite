@@ -16,6 +16,7 @@ use axum::response::{IntoResponse, Response};
 use axum::routing::put;
 use engram_contract::{Digest, Error, ErrorCode};
 use engram_data::authorize::{Caller, may_write_media};
+use engram_data::keys::DEFAULT_DOMAIN;
 use engram_data::ports::{ContentError, ContentStore, StateStore};
 use engram_data::scope::ReadScope;
 
@@ -123,7 +124,8 @@ async fn may_fetch(
         .view(&principal.tenant)
         .await
         .map_err(|error| unreadable(&error))?;
-    let scope = ReadScope::of(view.as_ref(), &caller(principal))
+    // Bytes belong to no one domain: the scope looks at each holder in its own.
+    let scope = ReadScope::of(view.as_ref(), &caller(principal), DEFAULT_DOMAIN)
         .await
         .map_err(|error| unreadable(&error))?;
     scope

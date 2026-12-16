@@ -61,6 +61,7 @@ fn judged(cited: u64, changes: &[Change]) -> Option<CitationState> {
         .unwrap();
     let source = ItemEntry {
         kind: ItemKind::Text,
+        domain: "default".to_owned(),
         path: path("a.md"),
         version: last.version.clone(),
         deleted: last.change == Change::Deleted,

@@ -169,6 +169,27 @@
       "input_schema": {
         "$ref": "access.schema.json#/$defs/AccessListRequest"
       }
+    },
+    {
+      "name": "domain_create",
+      "description": "Create a domain: a space of its own paths, types and rules, empty at first. Every other tool takes an optional domain; without one it works in the default domain. Needs define on the tenant or on that domain. Creating one that exists returns unchanged with where it was created.",
+      "input_schema": {
+        "$ref": "model.schema.json#/$defs/DomainCreateRequest"
+      }
+    },
+    {
+      "name": "model_read",
+      "description": "Read a domain's definition as it stands: its types, constraints and policy, with the schema and covenant versions; or, with changeset, that changeset's draft and status. Needs read in that domain.",
+      "input_schema": {
+        "$ref": "model.schema.json#/$defs/ModelReadRequest"
+      }
+    },
+    {
+      "name": "model_change",
+      "description": "Change a domain's definition through a changeset: propose a draft of types, constraints and policy, then activate it, or abandon it. A proposal says whether the draft relaxes or tightens; dry_run reports, without writing, what of what stands the draft would refuse. Activation applies the whole draft at once, only while the definition it was based on still stands (otherwise stale), and a tightening only once what stands conforms. With apply if_relaxing a draft that only relaxes is activated at once. Needs define in that domain.",
+      "input_schema": {
+        "$ref": "model.schema.json#/$defs/ModelChangeRequest"
+      }
     }
   ]
 }

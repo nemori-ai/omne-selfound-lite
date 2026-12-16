@@ -109,6 +109,12 @@
             ],
             "type": "object"
           },
+          "domain": {
+            "description": "A domain of the tenant: its own paths, types and rules. A request without one is in the default domain, named default. A name is lowercase letters, digits and hyphens, and starts with a letter or a digit.",
+            "maxLength": 63,
+            "minLength": 1,
+            "type": "string"
+          },
           "item_id": {
             "description": "Opaque identifier the server mints for an item.",
             "maxLength": 64,
@@ -240,6 +246,12 @@
             ],
             "type": "object"
           },
+          "domain": {
+            "description": "A domain of the tenant: its own paths, types and rules. A request without one is in the default domain, named default. A name is lowercase letters, digits and hyphens, and starts with a letter or a digit.",
+            "maxLength": 63,
+            "minLength": 1,
+            "type": "string"
+          },
           "operation_id": {
             "description": "Caller-supplied identifier that makes a retried write return its original receipt.",
             "maxLength": 128,
@@ -271,6 +283,12 @@
             "description": "Log position. 0 is the empty log; every accepted write appends one record.",
             "minimum": 0,
             "type": "integer"
+          },
+          "domain": {
+            "description": "A domain of the tenant: its own paths, types and rules. A request without one is in the default domain, named default. A name is lowercase letters, digits and hyphens, and starts with a letter or a digit.",
+            "maxLength": 63,
+            "minLength": 1,
+            "type": "string"
           },
           "end": {
             "minimum": 0,
@@ -319,6 +337,12 @@
             "minLength": 1,
             "type": "string"
           },
+          "domain": {
+            "description": "A domain of the tenant: its own paths, types and rules. A request without one is in the default domain, named default. A name is lowercase letters, digits and hyphens, and starts with a letter or a digit.",
+            "maxLength": 63,
+            "minLength": 1,
+            "type": "string"
+          },
           "kind": {
             "enum": [
               "text",
@@ -354,6 +378,12 @@
             "description": "Content digest written as sha256:<64 lowercase hex characters>.",
             "maxLength": 71,
             "minLength": 71,
+            "type": "string"
+          },
+          "domain": {
+            "description": "A domain of the tenant: its own paths, types and rules. A request without one is in the default domain, named default. A name is lowercase letters, digits and hyphens, and starts with a letter or a digit.",
+            "maxLength": 63,
+            "minLength": 1,
             "type": "string"
           },
           "media_type": {
@@ -402,6 +432,12 @@
             "minimum": 0,
             "type": "integer"
           },
+          "domain": {
+            "description": "A domain of the tenant: its own paths, types and rules. A request without one is in the default domain, named default. A name is lowercase letters, digits and hyphens, and starts with a letter or a digit.",
+            "maxLength": 63,
+            "minLength": 1,
+            "type": "string"
+          },
           "item_id": {
             "description": "Opaque identifier the server mints for an item.",
             "maxLength": 64,
@@ -434,6 +470,12 @@
             "description": "Log position. 0 is the empty log; every accepted write appends one record.",
             "minimum": 0,
             "type": "integer"
+          },
+          "domain": {
+            "description": "A domain of the tenant: its own paths, types and rules. A request without one is in the default domain, named default. A name is lowercase letters, digits and hyphens, and starts with a letter or a digit.",
+            "maxLength": 63,
+            "minLength": 1,
+            "type": "string"
           },
           "end": {
             "minimum": 0,
@@ -481,6 +523,12 @@
             "type": "integer"
           },
           "cursor": {
+            "type": "string"
+          },
+          "domain": {
+            "description": "A domain of the tenant: its own paths, types and rules. A request without one is in the default domain, named default. A name is lowercase letters, digits and hyphens, and starts with a letter or a digit.",
+            "maxLength": 63,
+            "minLength": 1,
             "type": "string"
           },
           "limit": {
@@ -539,6 +587,12 @@
             "minimum": 1,
             "type": "integer"
           },
+          "domain": {
+            "description": "A domain of the tenant: its own paths, types and rules. A request without one is in the default domain, named default. A name is lowercase letters, digits and hyphens, and starts with a letter or a digit.",
+            "maxLength": 63,
+            "minLength": 1,
+            "type": "string"
+          },
           "from": {
             "description": "Item path. Text and media share one path space; one path holds at most one current item.",
             "maxLength": 1024,
@@ -583,6 +637,12 @@
             "minimum": 1,
             "type": "integer"
           },
+          "domain": {
+            "description": "A domain of the tenant: its own paths, types and rules. A request without one is in the default domain, named default. A name is lowercase letters, digits and hyphens, and starts with a letter or a digit.",
+            "maxLength": 63,
+            "minLength": 1,
+            "type": "string"
+          },
           "item_id": {
             "description": "Opaque identifier the server mints for an item.",
             "maxLength": 64,
@@ -621,6 +681,12 @@
             "description": "Per-item version. A new item starts at 1 and each accepted mutation increments it.",
             "minimum": 1,
             "type": "integer"
+          },
+          "domain": {
+            "description": "A domain of the tenant: its own paths, types and rules. A request without one is in the default domain, named default. A name is lowercase letters, digits and hyphens, and starts with a letter or a digit.",
+            "maxLength": 63,
+            "minLength": 1,
+            "type": "string"
           },
           "item_id": {
             "description": "Opaque identifier the server mints for an item.",
@@ -665,6 +731,12 @@
             ],
             "type": "string"
           },
+          "domain": {
+            "description": "A domain of the tenant: its own paths, types and rules. A request without one is in the default domain, named default. A name is lowercase letters, digits and hyphens, and starts with a letter or a digit.",
+            "maxLength": 63,
+            "minLength": 1,
+            "type": "string"
+          },
           "item_id": {
             "description": "Opaque identifier the server mints for an item.",
             "maxLength": 64,
@@ -700,6 +772,12 @@
         "additionalProperties": false,
         "description": "Declare a node type or an edge type, or add to one already declared. An edge type names the types its two ends may have. Declaring again what is already declared changes nothing. Only relaxing changes are accepted for an existing type: a new optional field, a required field made optional, a further end type.",
         "properties": {
+          "domain": {
+            "description": "A domain of the tenant: its own paths, types and rules. A request without one is in the default domain, named default. A name is lowercase letters, digits and hyphens, and starts with a letter or a digit.",
+            "maxLength": 63,
+            "minLength": 1,
+            "type": "string"
+          },
           "fields": {
             "items": {
               "additionalProperties": false,
@@ -796,6 +874,12 @@
             "description": "Log position. 0 is the empty log; every accepted write appends one record.",
             "minimum": 0,
             "type": "integer"
+          },
+          "domain": {
+            "description": "A domain of the tenant: its own paths, types and rules. A request without one is in the default domain, named default. A name is lowercase letters, digits and hyphens, and starts with a letter or a digit.",
+            "maxLength": 63,
+            "minLength": 1,
+            "type": "string"
           }
         },
         "type": "object"
@@ -808,6 +892,12 @@
         "additionalProperties": false,
         "description": "Write nodes and edges in one call: all of them are accepted or none is. Nodes are judged before edges, each list in the order given. At most 200 elements in all.",
         "properties": {
+          "domain": {
+            "description": "A domain of the tenant: its own paths, types and rules. A request without one is in the default domain, named default. A name is lowercase letters, digits and hyphens, and starts with a letter or a digit.",
+            "maxLength": 63,
+            "minLength": 1,
+            "type": "string"
+          },
           "edges": {
             "items": {
               "additionalProperties": false,
@@ -1411,6 +1501,12 @@
             "minimum": 0,
             "type": "integer"
           },
+          "domain": {
+            "description": "A domain of the tenant: its own paths, types and rules. A request without one is in the default domain, named default. A name is lowercase letters, digits and hyphens, and starts with a letter or a digit.",
+            "maxLength": 63,
+            "minLength": 1,
+            "type": "string"
+          },
           "node": {
             "description": "How a call names a node or an edge end: by identifier, which reaches any current item (a node, an edge, a text or a media item), or by type and key, which reaches a node of a declared type.",
             "oneOf": [
@@ -1485,6 +1581,12 @@
             "minLength": 1,
             "type": "string"
           },
+          "domain": {
+            "description": "A domain of the tenant: its own paths, types and rules. A request without one is in the default domain, named default. A name is lowercase letters, digits and hyphens, and starts with a letter or a digit.",
+            "maxLength": 63,
+            "minLength": 1,
+            "type": "string"
+          },
           "key_prefix": {
             "maxLength": 256,
             "type": "string"
@@ -1529,6 +1631,12 @@
               "in",
               "both"
             ],
+            "type": "string"
+          },
+          "domain": {
+            "description": "A domain of the tenant: its own paths, types and rules. A request without one is in the default domain, named default. A name is lowercase letters, digits and hyphens, and starts with a letter or a digit.",
+            "maxLength": 63,
+            "minLength": 1,
             "type": "string"
           },
           "edge_types": {
@@ -1704,6 +1812,12 @@
             ],
             "type": "object"
           },
+          "domain": {
+            "description": "A domain of the tenant: its own paths, types and rules. A request without one is in the default domain, named default. A name is lowercase letters, digits and hyphens, and starts with a letter or a digit.",
+            "maxLength": 63,
+            "minLength": 1,
+            "type": "string"
+          },
           "edits": {
             "items": {
               "description": "One replacement, named in one of three ways: by the text it replaces, by a byte range, or by an insert point.",
@@ -1812,6 +1926,12 @@
         "additionalProperties": false,
         "description": "Read what changed after a log position. An absent since means 0, the empty log; a since past the log head is refused. prefix keeps only text and media items whose path starts with it. An absent limit means 100, and more is refused. wait_ms asks the read to wait up to that long for a change when there is none yet; more than 30000 is refused.",
         "properties": {
+          "domain": {
+            "description": "A domain of the tenant: its own paths, types and rules. A request without one is in the default domain, named default. A name is lowercase letters, digits and hyphens, and starts with a letter or a digit.",
+            "maxLength": 63,
+            "minLength": 1,
+            "type": "string"
+          },
           "limit": {
             "minimum": 1,
             "type": "integer"
@@ -1845,6 +1965,12 @@
             "description": "Log position. 0 is the empty log; every accepted write appends one record.",
             "minimum": 0,
             "type": "integer"
+          },
+          "domain": {
+            "description": "A domain of the tenant: its own paths, types and rules. A request without one is in the default domain, named default. A name is lowercase letters, digits and hyphens, and starts with a letter or a digit.",
+            "maxLength": 63,
+            "minLength": 1,
+            "type": "string"
           },
           "item_id": {
             "description": "Opaque identifier the server mints for an item.",
@@ -1901,6 +2027,12 @@
             "description": "Log position. 0 is the empty log; every accepted write appends one record.",
             "minimum": 0,
             "type": "integer"
+          },
+          "domain": {
+            "description": "A domain of the tenant: its own paths, types and rules. A request without one is in the default domain, named default. A name is lowercase letters, digits and hyphens, and starts with a letter or a digit.",
+            "maxLength": 63,
+            "minLength": 1,
+            "type": "string"
           }
         },
         "type": "object"
@@ -2047,6 +2179,434 @@
         "type": "object"
       },
       "name": "access_list"
+    },
+    {
+      "description": "Create a domain: a space of its own paths, types and rules, empty at first. Every other tool takes an optional domain; without one it works in the default domain. Needs define on the tenant or on that domain. Creating one that exists returns unchanged with where it was created.",
+      "input_schema": {
+        "additionalProperties": false,
+        "description": "Create a domain of the tenant: a space of its own paths, types and rules, empty at first.",
+        "properties": {
+          "name": {
+            "description": "A domain of the tenant: its own paths, types and rules. A request without one is in the default domain, named default. A name is lowercase letters, digits and hyphens, and starts with a letter or a digit.",
+            "maxLength": 63,
+            "minLength": 1,
+            "type": "string"
+          }
+        },
+        "required": [
+          "name"
+        ],
+        "type": "object"
+      },
+      "name": "domain_create"
+    },
+    {
+      "description": "Read a domain's definition as it stands: its types, constraints and policy, with the schema and covenant versions; or, with changeset, that changeset's draft and status. Needs read in that domain.",
+      "input_schema": {
+        "additionalProperties": false,
+        "description": "A domain's definition as it stands: its types, constraints and policy, and the versions they are at; with effective, also the policy that holds at that address and the layer each facet comes from; with changeset, that changeset's draft and status instead.",
+        "properties": {
+          "at_least": {
+            "description": "Log position. 0 is the empty log; every accepted write appends one record.",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "changeset": {
+            "minLength": 1,
+            "type": "string"
+          },
+          "domain": {
+            "description": "A domain of the tenant: its own paths, types and rules. A request without one is in the default domain, named default. A name is lowercase letters, digits and hyphens, and starts with a letter or a digit.",
+            "maxLength": 63,
+            "minLength": 1,
+            "type": "string"
+          },
+          "effective": {
+            "additionalProperties": false,
+            "description": "An address to give the policy that holds at: a type, and for a text or media item its path.",
+            "properties": {
+              "path": {
+                "description": "Item path. Text and media share one path space; one path holds at most one current item.",
+                "maxLength": 1024,
+                "minLength": 1,
+                "type": "string"
+              },
+              "type": {
+                "minLength": 1,
+                "type": "string"
+              }
+            },
+            "required": [
+              "type"
+            ],
+            "type": "object"
+          }
+        },
+        "type": "object"
+      },
+      "name": "model_read"
+    },
+    {
+      "description": "Change a domain's definition through a changeset: propose a draft of types, constraints and policy, then activate it, or abandon it. A proposal says whether the draft relaxes or tightens; dry_run reports, without writing, what of what stands the draft would refuse. Activation applies the whole draft at once, only while the definition it was based on still stands (otherwise stale), and a tightening only once what stands conforms. With apply if_relaxing a draft that only relaxes is activated at once. Needs define in that domain.",
+      "input_schema": {
+        "additionalProperties": false,
+        "description": "Change a domain's definition through a changeset. propose opens one with a draft, or replaces the draft of an open one named by changeset; dry_run reports, writing nothing, what activating an open changeset would do: how the draft changes the definition and what of what stands the new definition refuses; activate makes an open changeset's draft the definition when the definition it was based on still stands, else stale, and a draft that tightens only once what stands conforms to it; abandon closes it. apply if_relaxing activates a new draft at once when it only relaxes; a draft that does not stays open. A changeset not touched before its lifetime ends is abandoned at the next touch. query, ownership and lifecycle are not declarable here.",
+        "properties": {
+          "action": {
+            "enum": [
+              "propose",
+              "dry_run",
+              "activate",
+              "abandon"
+            ],
+            "type": "string"
+          },
+          "apply": {
+            "enum": [
+              "if_relaxing"
+            ],
+            "type": "string"
+          },
+          "changeset": {
+            "minLength": 1,
+            "type": "string"
+          },
+          "constraints": {
+            "items": {
+              "description": "One rule of a domain's covenant: a guard or a shape.",
+              "oneOf": [
+                {
+                  "additionalProperties": false,
+                  "description": "A layer-2 rule: a CEL program that must be true of every value of on_type that is written. It reads the value's fields by name as self; a guard on an edge type also reads its ends' fields as from and to. No clock, no randomness, at most 1,000 iterations per evaluation. A program that fails, runs out of iterations or is not a boolean rejects the write under guard.error or guard.budget.",
+                  "properties": {
+                    "kind": {
+                      "enum": [
+                        "guard"
+                      ],
+                      "type": "string"
+                    },
+                    "name": {
+                      "maxLength": 64,
+                      "minLength": 1,
+                      "type": "string"
+                    },
+                    "on_type": {
+                      "description": "The name of a node type or an edge type in this space. `text` and `media` are the two built-in node types and cannot be declared.",
+                      "maxLength": 128,
+                      "minLength": 1,
+                      "type": "string"
+                    },
+                    "program": {
+                      "maxLength": 4096,
+                      "minLength": 1,
+                      "type": "string"
+                    },
+                    "severity": {
+                      "description": "How a violated rule weighs: error rejects the write; warning and info let it through and are told on the receipt.",
+                      "enum": [
+                        "error",
+                        "warning",
+                        "info"
+                      ],
+                      "type": "string"
+                    }
+                  },
+                  "required": [
+                    "kind",
+                    "name",
+                    "on_type",
+                    "program"
+                  ],
+                  "type": "object"
+                },
+                {
+                  "additionalProperties": false,
+                  "description": "A layer-3 rule: the shape of the graph the edges of edge_type draw. functional: a node starts at most one; inverse_functional: a node ends at most one; acyclic: they make no cycle; out and in: how many a node may start and end. A lower bound is judged when an edge goes, never when a node comes; center names the key of a node at one end that cannot be deleted. functional, inverse_functional, acyclic and center are errors; only degree bounds may be a warning or info. Each property is judged on the edges a write touches; the search for a cycle visits at most 10,000 nodes and past that refuses the write under topology.search_bound.",
+                  "properties": {
+                    "acyclic": {
+                      "type": "boolean"
+                    },
+                    "center": {
+                      "description": "The caller's own name for a node of a declared type. A type and a key together address at most one current node, the way a path addresses at most one current text or media item. At most 256 bytes of UTF-8.",
+                      "maxLength": 256,
+                      "minLength": 1,
+                      "type": "string"
+                    },
+                    "edge_type": {
+                      "description": "The name of a node type or an edge type in this space. `text` and `media` are the two built-in node types and cannot be declared.",
+                      "maxLength": 128,
+                      "minLength": 1,
+                      "type": "string"
+                    },
+                    "functional": {
+                      "type": "boolean"
+                    },
+                    "in": {
+                      "additionalProperties": false,
+                      "description": "How many edges of a shape's type a node may have one way: at least min, at most max.",
+                      "properties": {
+                        "max": {
+                          "minimum": 0,
+                          "type": "integer"
+                        },
+                        "min": {
+                          "minimum": 0,
+                          "type": "integer"
+                        }
+                      },
+                      "type": "object"
+                    },
+                    "inverse_functional": {
+                      "type": "boolean"
+                    },
+                    "kind": {
+                      "enum": [
+                        "shape"
+                      ],
+                      "type": "string"
+                    },
+                    "name": {
+                      "maxLength": 64,
+                      "minLength": 1,
+                      "type": "string"
+                    },
+                    "out": {
+                      "additionalProperties": false,
+                      "description": "How many edges of a shape's type a node may have one way: at least min, at most max.",
+                      "properties": {
+                        "max": {
+                          "minimum": 0,
+                          "type": "integer"
+                        },
+                        "min": {
+                          "minimum": 0,
+                          "type": "integer"
+                        }
+                      },
+                      "type": "object"
+                    },
+                    "severity": {
+                      "description": "How a violated rule weighs: error rejects the write; warning and info let it through and are told on the receipt.",
+                      "enum": [
+                        "error",
+                        "warning",
+                        "info"
+                      ],
+                      "type": "string"
+                    }
+                  },
+                  "required": [
+                    "kind",
+                    "name",
+                    "edge_type"
+                  ],
+                  "type": "object"
+                }
+              ]
+            },
+            "maxItems": 256,
+            "type": "array"
+          },
+          "domain": {
+            "description": "A domain of the tenant: its own paths, types and rules. A request without one is in the default domain, named default. A name is lowercase letters, digits and hyphens, and starts with a letter or a digit.",
+            "maxLength": 63,
+            "minLength": 1,
+            "type": "string"
+          },
+          "lifecycle": {},
+          "lifetime_seconds": {
+            "minimum": 1,
+            "type": "integer"
+          },
+          "ownership": {},
+          "policy": {
+            "additionalProperties": false,
+            "description": "A domain's knowledge policy: rules, each at one layer (the domain, a type, or a path prefix as target) naming some of five facets. For each facet the most specific rule holds: the longest prefix a path starts with, then the type, then the domain, then the defaults (history versioned, attributes with_value, lineage none, retention forever, as_of unsupported). Two rules for one target that give a facet two values are policy_conflict. history immutable refuses replacing, editing, moving and deleting a value, and lets it be appended to. A promise this deployment cannot keep is refused when proposed: lineage full where history is latest (lineage_needs_history), an as_of window longer than a retention period (as_of_exceeds_retention), retention on_request (erasure_unsupported), and attributes latest_only, a retention period or an as_of window (unsupported).",
+            "properties": {
+              "rules": {
+                "items": {
+                  "additionalProperties": false,
+                  "properties": {
+                    "as_of": {
+                      "additionalProperties": false,
+                      "properties": {
+                        "days": {
+                          "minimum": 1,
+                          "type": "integer"
+                        },
+                        "kind": {
+                          "enum": [
+                            "unsupported",
+                            "window"
+                          ],
+                          "type": "string"
+                        }
+                      },
+                      "required": [
+                        "kind"
+                      ],
+                      "type": "object"
+                    },
+                    "attributes": {
+                      "enum": [
+                        "with_value",
+                        "latest_only"
+                      ],
+                      "type": "string"
+                    },
+                    "history": {
+                      "enum": [
+                        "latest",
+                        "versioned",
+                        "immutable"
+                      ],
+                      "type": "string"
+                    },
+                    "layer": {
+                      "enum": [
+                        "domain",
+                        "type",
+                        "prefix"
+                      ],
+                      "type": "string"
+                    },
+                    "lineage": {
+                      "enum": [
+                        "none",
+                        "audit",
+                        "full"
+                      ],
+                      "type": "string"
+                    },
+                    "retention": {
+                      "additionalProperties": false,
+                      "properties": {
+                        "days": {
+                          "minimum": 1,
+                          "type": "integer"
+                        },
+                        "kind": {
+                          "enum": [
+                            "forever",
+                            "period",
+                            "legal_hold",
+                            "on_request"
+                          ],
+                          "type": "string"
+                        }
+                      },
+                      "required": [
+                        "kind"
+                      ],
+                      "type": "object"
+                    },
+                    "target": {
+                      "minLength": 1,
+                      "type": "string"
+                    }
+                  },
+                  "required": [
+                    "layer"
+                  ],
+                  "type": "object"
+                },
+                "maxItems": 256,
+                "type": "array"
+              }
+            },
+            "type": "object"
+          },
+          "query": {},
+          "types": {
+            "items": {
+              "additionalProperties": false,
+              "description": "One type as a draft would have it: the same shape type_define takes. A type the draft does not name keeps what it has.",
+              "properties": {
+                "fields": {
+                  "items": {
+                    "additionalProperties": false,
+                    "description": "One field of a type: its name, its value type and whether every node or edge of the type must carry it. An absent required means optional.",
+                    "properties": {
+                      "name": {
+                        "description": "The name of a declared field of a type.",
+                        "maxLength": 128,
+                        "minLength": 1,
+                        "type": "string"
+                      },
+                      "required": {
+                        "type": "boolean"
+                      },
+                      "value": {
+                        "description": "The value type of a declared field. time is an RFC 3339 timestamp.",
+                        "enum": [
+                          "text",
+                          "integer",
+                          "number",
+                          "boolean",
+                          "time"
+                        ],
+                        "type": "string"
+                      }
+                    },
+                    "required": [
+                      "name",
+                      "value"
+                    ],
+                    "type": "object"
+                  },
+                  "maxItems": 64,
+                  "type": "array"
+                },
+                "from": {
+                  "items": {
+                    "description": "The name of a node type or an edge type in this space. `text` and `media` are the two built-in node types and cannot be declared.",
+                    "maxLength": 128,
+                    "minLength": 1,
+                    "type": "string"
+                  },
+                  "maxItems": 64,
+                  "minItems": 1,
+                  "type": "array"
+                },
+                "kind": {
+                  "description": "Whether a declared type is a node type or an edge type.",
+                  "enum": [
+                    "node",
+                    "edge"
+                  ],
+                  "type": "string"
+                },
+                "name": {
+                  "description": "The name of a node type or an edge type in this space. `text` and `media` are the two built-in node types and cannot be declared.",
+                  "maxLength": 128,
+                  "minLength": 1,
+                  "type": "string"
+                },
+                "to": {
+                  "items": {
+                    "description": "The name of a node type or an edge type in this space. `text` and `media` are the two built-in node types and cannot be declared.",
+                    "maxLength": 128,
+                    "minLength": 1,
+                    "type": "string"
+                  },
+                  "maxItems": 64,
+                  "minItems": 1,
+                  "type": "array"
+                }
+              },
+              "required": [
+                "kind",
+                "name"
+              ],
+              "type": "object"
+            },
+            "maxItems": 256,
+            "type": "array"
+          }
+        },
+        "type": "object"
+      },
+      "name": "model_change"
     }
   ]
 }

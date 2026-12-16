@@ -12,15 +12,19 @@ use std::collections::HashMap;
 use engram_access::Kind;
 use engram_contract::{
     ElementRef, ElementRefList, ErrorCode, ItemId, OperationId, Path, Position, Receipt,
-    SubmitResult, TenantId, Version, Violation as WireViolation,
+    SubmitResult, TenantId, Version, Violation as WireViolation, ViolationAggregationKey,
+    ViolationRule, ViolationSeverity,
 };
+use engram_kernel::constraint::Severity;
 use engram_kernel::{
     ActiveModel, AtomicOp, Batch, ContentNeed, ItemValue, ItemView, Need, NodeValue, SYSTEM_DOMAIN,
-    Schema, Step, Supplied, TypeStanding, Verdict, content_needs, start,
+    Schema, Step, Supplied, TypeStanding, Verdict, content_needs, start, start_governed,
 };
 
 use crate::authorize::{self, Caller};
+use crate::bucket::Rejection;
 use crate::fold::fold;
+use crate::model;
 use crate::offset;
 use crate::ports::{ContentError, ContentStore, LogError, LogStore, StateError, StateView, Write};
 use crate::read::{ReadError, current_value, past_structure, past_value_among};
@@ -56,6 +60,9 @@ pub(crate) struct Deciding<'a> {
     /// The content role, when the composition has one.
     pub content: Option<&'a dyn ContentStore>,
     pub model: &'a ActiveModel,
+    /// Whether the batch changes the definition of the model's domain: the
+    /// only kind of batch that writes the domain's covenant and changesets.
+    pub governing: bool,
 }
 
 /// One batch to settle: who asks for it, under which operation id.
@@ -150,7 +157,14 @@ impl From<Answer> for SubmitResult {
                     position,
                 })
             }
-            Answer::Rejected { violations } => Self::Rejected { violations },
+            Answer::Rejected { violations } => {
+                let rejection = Rejection::from(violations);
+                Self::Rejected {
+                    violations: rejection.violations,
+                    buckets: rejection.buckets,
+                    violations_total: Some(rejection.total),
+                }
+            }
             Answer::Conflict {
                 code,
                 message,
@@ -210,7 +224,7 @@ impl Deciding<'_> {
         // What the batch names is judged before anything is said about it:
         // an earlier answer under its operation id, the bytes it registers,
         // the kernel's refusal. The effects are judged again once known.
-        if let Err(refusal) = authorize::targets(state, &self.model.domain, caller, batch).await {
+        if let Err(refusal) = authorize::targets(state, self.judged(), caller, batch).await {
             return Settled::Decided(refusal);
         }
         let request = match self
@@ -221,13 +235,13 @@ impl Deciding<'_> {
             Err(answered) => return *answered,
         };
 
-        let (effects, settled) = match self.decide(batch, state, pending).await {
+        let (effects, settled, warnings) = match self.decide(batch, state, pending).await {
             Verdict::Accept {
                 effects,
                 settled,
                 declared,
-                ..
-            } => (effects, came_to(settled, declared)),
+                warnings,
+            } => (effects, came_to(settled, declared), warnings),
             Verdict::Reject { violations } => {
                 return Settled::Decided(Answer::Rejected {
                     violations: violations
@@ -248,6 +262,9 @@ impl Deciding<'_> {
         if let Err(refusal) = self.allowed(asked, state, &effects, &settled).await {
             return Settled::Decided(refusal);
         }
+        if let Some(refused) = self.unkept(state, batch, &effects).await {
+            return refused;
+        }
         // Where the state this batch was decided against stands.
         let stands_at = state.watermark().0 + offset::wire(pending.len());
         if effects.is_empty() {
@@ -262,7 +279,7 @@ impl Deciding<'_> {
             position: Position::from(stands_at + 1),
             operation_id: operation,
             settled,
-            warnings: Vec::new(),
+            warnings,
         };
         let schema_version = match self.schema_version(state).await {
             Ok(version) => version,
@@ -315,10 +332,9 @@ impl Deciding<'_> {
         settled: &[RecordedSettled],
     ) -> Result<(), Answer> {
         let unchanged = unchanged_items(settled, effects);
-        let domain = &self.model.domain;
         authorize::allowed(
             state,
-            domain,
+            self.judged(),
             asked.caller,
             asked.batch,
             effects,
@@ -363,13 +379,47 @@ impl Deciding<'_> {
         Ok(request)
     }
 
+    /// What a governing batch is refused with when what already stands
+    /// does not keep the covenant it puts.
+    async fn unkept(
+        &self,
+        state: &dyn StateView,
+        batch: &Batch,
+        effects: &[AtomicOp],
+    ) -> Option<Settled> {
+        if !self.governing {
+            return None;
+        }
+        match model::conformance(state, &self.model.domain, effects).await {
+            Ok(broken) if broken.is_empty() => None,
+            Ok(broken) => Some(Settled::Decided(Answer::Rejected {
+                violations: broken
+                    .into_iter()
+                    .map(|violation| on_the_wire(violation, batch))
+                    .collect(),
+            })),
+            Err(error) => Some(Settled::Answered(Answer::NotServable {
+                code: ErrorCode::Maintenance,
+                message: format!("cannot check what stands against the covenant: {error:?}"),
+            })),
+        }
+    }
+
+    /// Where the batch is judged.
+    fn judged(&self) -> authorize::Judged<'_> {
+        authorize::Judged {
+            domain: &self.model.domain,
+            governing: self.governing,
+        }
+    }
+
     /// The schema version a batch is judged against: the system domain's
     /// types are fixed and never versioned.
     async fn schema_version(&self, state: &dyn StateView) -> Result<u64, StateError> {
         if self.model.domain == SYSTEM_DOMAIN {
             return Ok(Schema::system().version);
         }
-        state::schema_version(state).await
+        state::schema_version(state, &self.model.domain).await
     }
 
     /// The kernel's verdict on a batch, every need answered from committed
@@ -377,11 +427,18 @@ impl Deciding<'_> {
     async fn decide(&self, batch: &Batch, state: &dyn StateView, pending: &[LogRecord]) -> Verdict {
         let committed = Committed {
             view: state,
+            domain: &self.model.domain,
             log: self.log,
             tenant: self.tenant,
             pending,
         };
-        let mut session = start(self.model, batch);
+        // Only the batch that activates a changeset may tighten a type; what
+        // stands is checked against what it leaves before it commits.
+        let mut session = if self.governing {
+            start_governed(self.model, batch)
+        } else {
+            start(self.model, batch)
+        };
         let mut reply = session.step(Supplied::Missing);
         loop {
             match reply {
@@ -391,10 +448,12 @@ impl Deciding<'_> {
                         Some(Need::ItemVersion { item_id, version }) => {
                             committed.at_version(item_id, version).await
                         }
-                        Some(Need::Schema { .. }) => match state::schema(state).await {
-                            Ok(schema) => Supplied::Schema(schema),
-                            Err(error) => Supplied::Unreadable(format!("{error:?}")),
-                        },
+                        Some(Need::Schema { .. }) => {
+                            match state::schema(state, &self.model.domain).await {
+                                Ok(schema) => Supplied::Schema(schema),
+                                Err(error) => Supplied::Unreadable(format!("{error:?}")),
+                            }
+                        }
                         Some(Need::NodeByKey {
                             domain,
                             type_number,
@@ -416,6 +475,11 @@ impl Deciding<'_> {
                         Some(Need::Steps { item_id, after }) => {
                             committed.steps(item_id, after).await
                         }
+                        Some(Need::Adjacent {
+                            item_id,
+                            way,
+                            type_number,
+                        }) => committed.adjacent(item_id, *way, *type_number).await,
                         None => Supplied::Missing,
                     };
                     reply = session.step(supplied);
@@ -615,14 +679,40 @@ fn element_of(batch: &Batch, index: usize) -> Option<ElementRef> {
 }
 
 /// A kernel violation in the shape a caller receives.
+/// A violation the kernel found without a batch, such as one of a value
+/// that stands, in the shape the tools give.
+pub fn on_the_wire_alone(violation: engram_kernel::Violation) -> WireViolation {
+    on_the_wire(
+        violation,
+        &Batch {
+            envelopes: Vec::new(),
+        },
+    )
+}
+
 pub(crate) fn on_the_wire(violation: engram_kernel::Violation, batch: &Batch) -> WireViolation {
-    WireViolation {
+    let mut wire = WireViolation {
         code: violation.code,
         message: violation.message,
         path: violation.path,
         element: element_of(batch, violation.index),
         details: violation.details.into_iter().collect(),
+        layer: None,
+        rule: None,
+        severity: None,
+        aggregation_key: None,
+    };
+    if let Some(rule) = violation.rule {
+        wire.layer = std::num::NonZeroU64::new(rule.layer.number());
+        wire.rule = ViolationRule::try_from(rule.name).ok();
+        wire.severity = Some(match rule.severity {
+            Severity::Error => ViolationSeverity::Error,
+            Severity::Warning => ViolationSeverity::Warning,
+            Severity::Info => ViolationSeverity::Info,
+        });
+        wire.aggregation_key = ViolationAggregationKey::try_from(rule.aggregation_key).ok();
     }
+    wire
 }
 
 fn io_violation(envelope: &engram_kernel::Envelope, error: &ContentError) -> WireViolation {
@@ -645,6 +735,10 @@ fn violation_at(
         path: path.cloned(),
         element: None,
         details: HashMap::new(),
+        layer: None,
+        rule: None,
+        severity: None,
+        aggregation_key: None,
     }
 }
 
@@ -670,15 +764,43 @@ fn same_or_conflict(operation: &OperationId, request: &str, record: &LogRecord) 
 /// record that wrote them, among the group's pending records or in the log.
 struct Committed<'a> {
     view: &'a dyn StateView,
+    /// The domain the batch is judged in: where its paths and edges are.
+    domain: &'a str,
     log: &'a dyn LogStore,
     tenant: &'a TenantId,
     pending: &'a [LogRecord],
 }
 
 impl Committed<'_> {
+    /// Every current edge of a type at an item one way. The state the batch
+    /// is judged on already carries the group's pending records.
+    async fn adjacent(
+        &self,
+        item_id: &ItemId,
+        way: engram_kernel::Way,
+        type_number: u64,
+    ) -> Supplied {
+        let way = match way {
+            engram_kernel::Way::Out => crate::keys::Way::Out,
+            engram_kernel::Way::In => crate::keys::Way::In,
+        };
+        match structure::edges_at(self.view, item_id, way, Some(type_number), usize::MAX).await {
+            Ok(edges) => Supplied::Adjacent(
+                edges
+                    .into_iter()
+                    .map(|adjacent| engram_kernel::Adjacent {
+                        edge: adjacent.edge,
+                        peer: adjacent.peer,
+                    })
+                    .collect(),
+            ),
+            Err(error) => unreadable(&error),
+        }
+    }
+
     /// The current item at a path.
     async fn at_path(&self, path: &Path) -> Supplied {
-        let reference = match state::at_path(self.view, path).await {
+        let reference = match state::at_path(self.view, self.domain, path).await {
             Ok(Some(reference)) => reference,
             Ok(None) => return Supplied::Item(None),
             Err(error) => return unreadable(&error),
@@ -773,7 +895,7 @@ impl Committed<'_> {
 
     /// The current edge of a type between two items.
     async fn edge(&self, type_number: u64, from: &ItemId, to: &ItemId) -> Supplied {
-        match structure::edge_at(self.view, type_number, from, to).await {
+        match structure::edge_at(self.view, self.domain, type_number, from, to).await {
             Ok(Some(item_id)) => match self.structure(&item_id).await {
                 Ok(view) => Supplied::Item(view),
                 Err(reason) => Supplied::Unreadable(reason),

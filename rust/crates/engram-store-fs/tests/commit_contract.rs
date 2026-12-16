@@ -23,9 +23,7 @@ use engram_data::seal::{SealedRecord, read_opened};
 use engram_data::{
     Address, ItemKind, Source, Stores, UuidIds, Writer, WriterLimits, catch_up, read_text,
 };
-use engram_kernel::{
-    ActiveModel, Attribution, Batch, Envelope, History, Limits, Policy, RangeUnit, SourceRange,
-};
+use engram_kernel::{ActiveModel, Attribution, Batch, Envelope, Limits, RangeUnit, SourceRange};
 use engram_store_fs::{FileContent, FileLog, FileState};
 use tempfile::TempDir;
 
@@ -63,10 +61,8 @@ fn model(text_bytes: u64) -> ActiveModel {
             media_bytes: 1024,
             sources_per_item: 1024,
         },
-        policy: Policy {
-            text_history: History::Versioned,
-            media_bytes_immutable: true,
-        },
+        policy: engram_kernel::policy::Policy::default(),
+        covenant: engram_kernel::constraint::Covenant::default(),
     }
 }
 
@@ -311,7 +307,7 @@ fn a_stale_base_is_refused_and_the_item_is_unchanged() {
     put(&harness, "notes/a.md", "two", Some(1));
     let stale = put(&harness, "notes/a.md", "three", Some(1));
     match stale {
-        SubmitResult::Rejected { violations } => {
+        SubmitResult::Rejected { violations, .. } => {
             assert_eq!(violations[0].code, ErrorCode::VersionConflict);
         }
         other => panic!("expected rejected, got {other:?}"),
@@ -335,7 +331,7 @@ fn append_keeps_the_previous_body() {
 fn append_to_a_missing_path_is_refused() {
     let harness = harness();
     match append(&harness, "notes/none.md", "x") {
-        SubmitResult::Rejected { violations } => {
+        SubmitResult::Rejected { violations, .. } => {
             assert_eq!(violations[0].code, ErrorCode::NotFound);
         }
         other => panic!("expected rejected, got {other:?}"),
@@ -694,7 +690,7 @@ fn two_tenants_cannot_see_or_overwrite_each_other() {
 fn a_body_over_the_limit_is_named_and_nothing_lands() {
     let harness = harness_with(4);
     match put(&harness, "notes/a.md", "12345", None) {
-        SubmitResult::Rejected { violations } => {
+        SubmitResult::Rejected { violations, .. } => {
             assert_eq!(violations[0].code, ErrorCode::BodyTooLarge);
         }
         other => panic!("expected rejected, got {other:?}"),
@@ -989,7 +985,7 @@ fn a_claim_citing_a_past_version_is_grounded_in_the_log() {
         None,
     );
     match current {
-        SubmitResult::Rejected { violations } => {
+        SubmitResult::Rejected { violations, .. } => {
             assert_eq!(violations[0].code, ErrorCode::RangeInvalid);
         }
         other => panic!("expected a refusal, got {other:?}"),
@@ -1092,7 +1088,7 @@ fn a_damaged_log_refuses_a_claimed_write_as_maintenance() {
         None,
     );
     let code = match refused {
-        SubmitResult::Rejected { violations } => violations[0].code,
+        SubmitResult::Rejected { violations, .. } => violations[0].code,
         SubmitResult::NotServable { code, .. } => code,
         other => panic!("expected a maintenance refusal, got {other:?}"),
     };
@@ -1116,9 +1112,12 @@ fn owner() -> engram_data::authorize::Caller {
 fn everything() -> &'static engram_data::scope::ReadScope {
     static EVERYTHING: std::sync::LazyLock<engram_data::scope::ReadScope> =
         std::sync::LazyLock::new(|| {
-            engram_data::scope::ReadScope::initial(&engram_data::authorize::Caller::owner(
-                engram_contract::TenantId::try_from("owner").expect("a tenant id"),
-            ))
+            engram_data::scope::ReadScope::initial(
+                &engram_data::authorize::Caller::owner(
+                    engram_contract::TenantId::try_from("owner").expect("a tenant id"),
+                ),
+                "default",
+            )
         });
     &EVERYTHING
 }

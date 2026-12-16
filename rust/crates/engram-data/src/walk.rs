@@ -84,21 +84,24 @@ fn followed_types(schema: &Schema, names: &[TypeName]) -> Result<Option<Vec<u64>
 /// start: no edge ends at an edge.
 async fn start_of(
     view: &dyn StateView,
+    domain: &str,
     schema: &Schema,
     from: &NodeRef,
 ) -> Result<Option<ItemId>, ReadError> {
     match from {
         NodeRef::KeyRef(by_key) => {
             let decl = declared(schema, &by_key.type_, TypeKind::Node)?;
-            Ok(structure::node_at(view, decl.number, &by_key.key).await?)
+            Ok(structure::node_in(view, domain, decl.number, &by_key.key).await?)
         }
         NodeRef::ItemRef(by_id) => {
             let node = structure::entry(view, &by_id.id)
                 .await?
-                .is_some_and(|entry| !entry.deleted && entry.kind == StructKind::Node);
+                .is_some_and(|entry| {
+                    !entry.deleted && entry.kind == StructKind::Node && entry.domain == domain
+                });
             let item = state::item(view, &by_id.id)
                 .await?
-                .is_some_and(|entry| !entry.deleted);
+                .is_some_and(|entry| !entry.deleted && entry.domain == domain);
             Ok((node || item).then(|| by_id.id.clone()))
         }
     }
@@ -254,7 +257,7 @@ pub async fn walk(
     }
     let depth = bounded(asked.depth, DEFAULT_DEPTH, MAX_DEPTH, "depth")?;
     let limit = offset::bound(bounded(asked.limit, DEFAULT_LIMIT, MAX_LIMIT, "limit")?);
-    let schema = state::schema(view).await?;
+    let schema = state::schema(view, scope.domain()).await?;
     let types: Vec<Option<u64>> = match followed_types(&schema, asked.edge_types)? {
         Some(numbers) => numbers.into_iter().map(Some).collect(),
         None => vec![None],
@@ -276,7 +279,7 @@ pub async fn walk(
     if let NodeRef::KeyRef(by_key) = asked.from {
         scope.admit_type(&by_key.type_)?;
     }
-    let start = match start_of(view, &schema, asked.from).await? {
+    let start = match start_of(view, scope.domain(), &schema, asked.from).await? {
         // A start the caller does not see is not there.
         Some(start) if scope.sees(view, &start).await? => start,
         Some(_) | None => {

@@ -16,7 +16,7 @@ use engram_contract::{
 };
 use serde_json::{Value, json};
 
-const ERROR_CODES: [&str; 39] = [
+const ERROR_CODES: [&str; 48] = [
     "invalid_request",
     "no_grant",
     "not_found",
@@ -56,6 +56,15 @@ const ERROR_CODES: [&str; 39] = [
     "base_too_old",
     "text_not_found",
     "text_ambiguous",
+    "domain_not_found",
+    "stale",
+    "changeset_closed",
+    "constraint_violated",
+    "immutable_value",
+    "policy_conflict",
+    "lineage_needs_history",
+    "as_of_exceeds_retention",
+    "erasure_unsupported",
 ];
 
 const COMMON_SCHEMA: &str = include_str!("../../../../contracts/engram/v1/common.schema.json");
@@ -231,7 +240,10 @@ fn every_tool_carries_a_fully_inlined_schema() {
             "item_locate",
             "describe",
             "access_grant",
-            "access_list"
+            "access_list",
+            "domain_create",
+            "model_read",
+            "model_change"
         ]
     );
     for (name, schema) in &tools {
@@ -289,6 +301,21 @@ fn tool_schemas_agree_with_their_request_types() {
             json!({"action": "grant", "scope": {"kind": "tenant"}}),
         ),
         ("access_list", json!({})),
+        ("domain_create", json!({"name": "research"})),
+        (
+            "model_read",
+            json!({"domain": "research", "changeset": "c1"}),
+        ),
+        (
+            "model_change",
+            json!({
+                "domain": "research",
+                "types": [{"kind": "node", "name": "task", "fields": [{"name": "title", "value": "text"}]}],
+                "constraints": [{"kind": "guard", "name": "titled", "on_type": "task", "program": "has(self.title)", "severity": "warning"}],
+                "apply": "if_relaxing",
+                "lifetime_seconds": 60
+            }),
+        ),
         (
             "text_edit",
             json!({"item_id": "i1", "based_on": 1, "edits": [{"before": 0, "new_text": "x"}]}),
@@ -373,6 +400,15 @@ fn parses_as_its_request(name: &str, sample: Value) {
         }
         "access_list" => {
             serde_json::from_value::<engram_contract::AccessListRequest>(sample).unwrap();
+        }
+        "domain_create" => {
+            serde_json::from_value::<engram_contract::DomainCreateRequest>(sample).unwrap();
+        }
+        "model_read" => {
+            serde_json::from_value::<engram_contract::ModelReadRequest>(sample).unwrap();
+        }
+        "model_change" => {
+            serde_json::from_value::<engram_contract::ModelChangeRequest>(sample).unwrap();
         }
         other => panic!("unexpected tool {other}"),
     }

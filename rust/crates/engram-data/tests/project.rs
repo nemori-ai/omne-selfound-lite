@@ -197,15 +197,15 @@ fn a_failed_advance_is_a_warning_and_three_in_a_row_are_degraded() {
     );
 }
 
-/// An index the third run built is under `passages-v1`, whose passages
-/// carry no origin. Even caught up to the head it is reset and rebuilt.
-/// Keeping the rule at v1 turns this red.
+/// An index built before domains is under `passages-v2`, whose passages
+/// carry no domain. Even caught up to the head it is reset and rebuilt.
+/// Keeping the rule at v2 turns this red.
 #[test]
 fn an_index_under_the_previous_passage_rule_is_rebuilt() {
     let index = Arc::new(FakeIndex::default());
     *index.mark.lock().unwrap() = Some(IndexMark {
         watermark: Position::from(2u64),
-        fingerprint: "passages-v1:fake".to_owned(),
+        fingerprint: "passages-v2:fake".to_owned(),
     });
     let projector = Projector::new(Arc::<FakeIndex>::clone(&index));
     let log = FakeLog {
@@ -216,7 +216,7 @@ fn an_index_under_the_previous_passage_rule_is_rebuilt() {
     let mark = index.mark.lock().unwrap().clone().unwrap();
     assert_eq!(
         (mark.watermark.0, mark.fingerprint.as_str()),
-        (2, "passages-v2:fake")
+        (2, "passages-v3:fake")
     );
 }
 
@@ -250,7 +250,7 @@ fn an_index_ahead_of_the_log_is_reset_rather_than_trusted() {
     let index = Arc::new(FakeIndex::default());
     *index.mark.lock().unwrap() = Some(IndexMark {
         watermark: Position::from(9u64),
-        fingerprint: "passages-v2:fake".to_owned(),
+        fingerprint: "passages-v3:fake".to_owned(),
     });
     let projector = Projector::new(Arc::<FakeIndex>::clone(&index));
     let log = FakeLog {
@@ -263,7 +263,7 @@ fn an_index_ahead_of_the_log_is_reset_rather_than_trusted() {
 #[test]
 fn the_fingerprint_names_the_passage_rule_and_analysis() {
     let projector = Projector::new(Arc::new(FakeIndex::default()));
-    assert_eq!(projector.fingerprint(), "passages-v2:fake");
+    assert_eq!(projector.fingerprint(), "passages-v3:fake");
 }
 
 #[test]
@@ -273,7 +273,7 @@ fn reset_leaves_the_projector_fingerprint_at_zero() {
     wait(projector.reset(&tenant())).unwrap();
     let mark = index.mark.lock().unwrap().clone().unwrap();
     assert_eq!(mark.watermark.0, 0);
-    assert_eq!(mark.fingerprint, "passages-v2:fake");
+    assert_eq!(mark.fingerprint, "passages-v3:fake");
 }
 
 #[test]
@@ -321,7 +321,7 @@ fn readiness_is_stale_exactly_when_the_mark_lags_or_a_strike_stands() {
     );
     *index.mark.lock().unwrap() = Some(IndexMark {
         watermark: Position::from(3u64),
-        fingerprint: "passages-v2:fake".to_owned(),
+        fingerprint: "passages-v3:fake".to_owned(),
     });
     assert_eq!(
         wait(readiness(&projector, &state, &tenant())).unwrap(),
@@ -329,7 +329,7 @@ fn readiness_is_stale_exactly_when_the_mark_lags_or_a_strike_stands() {
     );
     *index.mark.lock().unwrap() = Some(IndexMark {
         watermark: Position::from(1u64),
-        fingerprint: "passages-v2:fake".to_owned(),
+        fingerprint: "passages-v3:fake".to_owned(),
     });
     assert_eq!(
         wait(readiness(&projector, &state, &tenant())).unwrap(),
@@ -338,7 +338,7 @@ fn readiness_is_stale_exactly_when_the_mark_lags_or_a_strike_stands() {
     );
     *index.mark.lock().unwrap() = Some(IndexMark {
         watermark: Position::from(3u64),
-        fingerprint: "passages-v2:fake".to_owned(),
+        fingerprint: "passages-v3:fake".to_owned(),
     });
     *index.failing.lock().unwrap() = true;
     wait(projector.after_commit(

@@ -76,7 +76,7 @@ fn kept_as_patches(rig: &Rig, item: &ItemId) -> Vec<bool> {
 
 fn rejection(result: &SubmitResult) -> (ErrorCode, std::collections::HashMap<String, String>) {
     match result {
-        SubmitResult::Rejected { violations } => {
+        SubmitResult::Rejected { violations, .. } => {
             (violations[0].code, violations[0].details.clone())
         }
         other => panic!("expected a rejection, got {other:?}"),

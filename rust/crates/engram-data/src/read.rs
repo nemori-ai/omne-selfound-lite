@@ -183,7 +183,7 @@ async fn admit(
     if let Address::Path(path) = address {
         source.scope.admit_path(path)?;
     }
-    let located = locate(source.view, address).await?;
+    let located = locate(source.view, source.scope.domain(), address).await?;
     if let Some((kind, path)) = seen_at(source.view, &located).await?
         && !source.scope.sees_item(kind, &path)
     {
@@ -562,7 +562,7 @@ pub async fn list_items(
     for scanned in scope.scan(prefix) {
         let mut after: Option<Path> = None;
         loop {
-            let page = state::path_page(view, &scanned, after.as_ref()).await?;
+            let page = state::path_page(view, scope.domain(), &scanned, after.as_ref()).await?;
             let last = page.len() < SCAN_PAGE;
             for (path, reference) in page {
                 after = Some(path.clone());
@@ -845,7 +845,7 @@ pub async fn list_versions(
     let item_id = match address {
         Address::Path(path) => {
             scope.admit_path(path)?;
-            let found = state::at_path(view, path).await?;
+            let found = state::at_path(view, scope.domain(), path).await?;
             if let Some(reference) = &found {
                 scope.admit_item(reference.kind, path)?;
             }

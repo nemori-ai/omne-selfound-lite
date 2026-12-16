@@ -31,6 +31,15 @@ const SYSTEM_BASE: u64 = 1 << 62;
 pub const GRANT_TYPE: &str = "_grant";
 /// The node type of an inheritance boundary: a prefix of a domain.
 pub const BOUNDARY_TYPE: &str = "_boundary";
+/// The node type of a domain the tenant created: its key is the domain's
+/// name, and its being there is all it says.
+pub const DOMAIN_TYPE: &str = "_domain";
+/// The node type, in every domain, of the domain's covenant: one node, keyed
+/// `current`, whose versions are the covenant's versions.
+pub const COVENANT_TYPE: &str = "_covenant";
+/// The node type, in every domain, of a changeset: a draft of the domain's
+/// definition, keyed by its identifier.
+pub const CHANGESET_TYPE: &str = "_changeset";
 
 /// Fields of a system type, numbered from `first`: each by its name and
 /// whether it is required. Every field holds text.
@@ -76,12 +85,65 @@ impl Schema {
             from: Vec::new(),
             to: Vec::new(),
         };
+        let domain = TypeDecl {
+            number: SYSTEM_BASE + 2,
+            kind: TypeKind::Node,
+            name: DOMAIN_TYPE.to_owned(),
+            fields: Vec::new(),
+            from: Vec::new(),
+            to: Vec::new(),
+        };
         Self {
             version: 0,
-            next_type: SYSTEM_BASE + 2,
+            next_type: SYSTEM_BASE + 3,
             next_field: SYSTEM_BASE + 8,
-            types: vec![grant, boundary],
+            types: vec![grant, boundary, domain],
         }
+    }
+}
+
+impl Schema {
+    /// The fixed types every domain other than the system's has besides
+    /// those it declares: its covenant and its changesets. They are not
+    /// declared and cannot be, and are written only by changing the domain's
+    /// definition.
+    pub fn domain_types() -> Vec<TypeDecl> {
+        let covenant = TypeDecl {
+            number: SYSTEM_BASE + 3,
+            kind: TypeKind::Node,
+            name: COVENANT_TYPE.to_owned(),
+            fields: system_fields(
+                8,
+                &[
+                    ("constraints", true),
+                    ("policy", true),
+                    ("changeset", false),
+                ],
+            ),
+            from: Vec::new(),
+            to: Vec::new(),
+        };
+        let changeset = TypeDecl {
+            number: SYSTEM_BASE + 4,
+            kind: TypeKind::Node,
+            name: CHANGESET_TYPE.to_owned(),
+            fields: system_fields(
+                11,
+                &[
+                    ("status", true),
+                    ("base_schema", true),
+                    ("base_covenant", true),
+                    ("types", true),
+                    ("constraints", true),
+                    ("policy", true),
+                    ("expires_at", true),
+                    ("covenant_version", false),
+                ],
+            ),
+            from: Vec::new(),
+            to: Vec::new(),
+        };
+        vec![covenant, changeset]
     }
 }
 
@@ -118,7 +180,8 @@ impl Schema {
         self.types.iter().find(|decl| decl.name == name)
     }
 
-    /// The number a node type of this name has: a built-in or a declared one.
+    /// The number a node type of this name has: a built-in or a declared
+    /// one. No edge ends at a node of a system type.
     fn node_type(&self, name: &str) -> Option<u64> {
         BUILT_IN
             .iter()
@@ -126,7 +189,7 @@ impl Schema {
             .map(|(_, number)| *number)
             .or_else(|| {
                 self.find(name)
-                    .filter(|decl| decl.kind == TypeKind::Node)
+                    .filter(|decl| decl.kind == TypeKind::Node && !reserved_name(&decl.name))
                     .map(|decl| decl.number)
             })
     }
@@ -139,7 +202,7 @@ impl Schema {
             .chain(
                 self.types
                     .iter()
-                    .filter(|decl| decl.kind == TypeKind::Node)
+                    .filter(|decl| decl.kind == TypeKind::Node && !reserved_name(&decl.name))
                     .map(|decl| decl.name.as_str()),
             )
             .collect();
@@ -226,9 +289,23 @@ fn refuse(code: ErrorCode, message: String) -> Refused {
     }
 }
 
+/// What a declaration may do to a type that stands.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Evolving {
+    /// Only relax it: a declaration made on its own.
+    RelaxOnly,
+    /// Also make a field required: a declaration of the batch that
+    /// activates a changeset, whose host checks what stands.
+    MayTighten,
+}
+
 /// Judge one declaration against the schema as it stands. At most one
 /// refusal, in the order of the rows of the totalization table.
-pub(crate) fn declare(schema: &Schema, asked: &Declaration) -> Result<Change, Refused> {
+pub(crate) fn declare(
+    schema: &Schema,
+    asked: &Declaration,
+    evolving: Evolving,
+) -> Result<Change, Refused> {
     well_formed(asked)?;
     if reserved_name(&asked.name) {
         return Err(refuse(
@@ -261,7 +338,7 @@ pub(crate) fn declare(schema: &Schema, asked: &Declaration) -> Result<Change, Re
             ),
         ));
     }
-    relaxed(schema, known, asked)
+    evolved(schema, known, asked, evolving)
 }
 
 /// What can be told from the declaration alone.
@@ -345,13 +422,23 @@ fn fresh(schema: &Schema, asked: &Declaration) -> Result<Change, Refused> {
     })
 }
 
-/// A name the schema has, of the same kind: only relaxations are taken.
-fn relaxed(schema: &Schema, known: &TypeDecl, asked: &Declaration) -> Result<Change, Refused> {
+/// A name the schema has, of the same kind. Fields and ends are added to
+/// what stands; a field keeps its value type. A field declared optional
+/// becomes optional; one declared required becomes required only when the
+/// declaration may tighten.
+fn evolved(
+    schema: &Schema,
+    known: &TypeDecl,
+    asked: &Declaration,
+    evolving: Evolving,
+) -> Result<Change, Refused> {
+    let tightening = evolving == Evolving::MayTighten;
     let not_relaxing = |message: String| refuse(ErrorCode::EvolutionNotRelaxing, message);
     let standing = |name: &str| known.fields.iter().find(|field| field.name == name);
     // A required field that is new, or was optional.
     for (name, _, required) in &asked.fields {
         match standing(name) {
+            _ if tightening => {}
             None if *required => {
                 return Err(not_relaxing(format!(
                     "`{name}` is a new required field; a field can only be added as optional"
@@ -379,13 +466,17 @@ fn relaxed(schema: &Schema, known: &TypeDecl, asked: &Declaration) -> Result<Cha
     let mut next_field = schema.next_field;
     for (name, value, required) in &asked.fields {
         if let Some(field) = decl.fields.iter_mut().find(|field| &field.name == name) {
-            field.required = field.required && *required;
+            field.required = if tightening {
+                *required
+            } else {
+                field.required && *required
+            };
         } else {
             decl.fields.push(FieldDecl {
                 number: next_field,
                 name: name.clone(),
                 value: *value,
-                required: false,
+                required: tightening && *required,
             });
             next_field += 1;
         }

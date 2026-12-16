@@ -71,14 +71,17 @@ fn seeded() -> Rig {
 #[test]
 fn declared_types_are_read_back_as_the_schema_they_left() {
     let rig = seeded();
-    let schema = wait(state::schema(rig.view().as_ref())).unwrap();
+    let schema = wait(state::schema(rig.view().as_ref(), "default")).unwrap();
     assert_eq!(
         (schema.version, schema.next_type, schema.next_field),
         (3, 6, 3)
     );
+    // Every domain's covenant and changeset types come first; they are not
+    // declared and take no number from the counter.
+    let (fixed, declared) = schema.types.split_at(2);
+    assert_eq!(fixed, engram_kernel::Schema::domain_types().as_slice());
     assert_eq!(
-        schema
-            .types
+        declared
             .iter()
             .map(|decl| (decl.name.as_str(), decl.number, decl.kind))
             .collect::<Vec<_>>(),
@@ -108,7 +111,10 @@ fn declared_types_are_read_back_as_the_schema_they_left() {
     );
     let owns = schema.find("owns").unwrap();
     assert_eq!((owns.from.clone(), owns.to.clone()), (vec![3], vec![4, 1]));
-    assert_eq!(wait(state::schema_version(rig.view().as_ref())).unwrap(), 3);
+    assert_eq!(
+        wait(state::schema_version(rig.view().as_ref(), "default")).unwrap(),
+        3
+    );
 }
 
 /// The fold of a declaration takes nothing from outside its record: a
@@ -241,7 +247,10 @@ fn a_later_declaration_of_a_batch_sees_an_earlier_one() {
         other => panic!("{other:?}"),
     }
     assert_eq!(rig.log.len(), 1, "one batch, one record");
-    assert_eq!(wait(state::schema_version(rig.view().as_ref())).unwrap(), 2);
+    assert_eq!(
+        wait(state::schema_version(rig.view().as_ref(), "default")).unwrap(),
+        2
+    );
 }
 
 /// The listing a caller reads: the two built-in types with the count of
@@ -312,7 +321,7 @@ fn the_listing_names_types_fields_and_ends_and_counts_current_items() {
         [RecordedSettled::Type { type_, .. }] => type_.clone(),
         other => panic!("{other:?}"),
     };
-    let owns = wait(type_as_it_stands(view.as_ref(), &kept)).unwrap();
+    let owns = wait(type_as_it_stands(view.as_ref(), "default", &kept)).unwrap();
     assert_eq!(serde_json::to_value(&owns).unwrap(), seen[3]);
 
     match wait(list_types(

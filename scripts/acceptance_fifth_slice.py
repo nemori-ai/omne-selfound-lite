@@ -71,6 +71,8 @@ ACCESS_PATHS = [
     "changes",
     "range_location",
     "grants",
+    "domains",
+    "model",
 ]
 COMMAND_SECONDS = 120
 # `engramd token` and a refused start answer at once; a process still running
@@ -375,7 +377,7 @@ def face_criteria(root: pathlib.Path) -> None:
             violation = appended["violations"][0]
             held = (
                 listed == TOOLS
-                and len(listed) == 24
+                and len(listed) == 27
                 and listed[21] == "describe"
                 and generated.returncode == 0
                 and violation["code"] == "not_found"
@@ -654,7 +656,7 @@ def host_criterion(checkout: pathlib.Path) -> None:
             before == "none"
             and after == "ready"
             and host_names == face_names
-            and len(host_names) == 24
+            and len(host_names) == 27
             and authorized
             and not leaked
         )

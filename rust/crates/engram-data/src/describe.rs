@@ -24,7 +24,7 @@ demand and one of them is not loaded in your session, look it up by its bare nam
 search; that search reaches every tool listed here.";
 
 /// The access paths, in the contract's order.
-const ACCESS_PATHS: [AccessPathName; 16] = [
+const ACCESS_PATHS: [AccessPathName; 18] = [
     AccessPathName::ByPath,
     AccessPathName::ByVersion,
     AccessPathName::History,
@@ -41,6 +41,8 @@ const ACCESS_PATHS: [AccessPathName; 16] = [
     AccessPathName::Changes,
     AccessPathName::RangeLocation,
     AccessPathName::Grants,
+    AccessPathName::Domains,
+    AccessPathName::Model,
 ];
 
 /// What the running service assembled, as the face knows it.
@@ -128,7 +130,9 @@ async fn access_path(
         | AccessPathName::Adjacency
         | AccessPathName::Types
         | AccessPathName::RangeLocation
-        | AccessPathName::Grants => served_by(&plan.state, answered(name, AccessPathStatus::Ready)),
+        | AccessPathName::Grants
+        | AccessPathName::Domains
+        | AccessPathName::Model => served_by(&plan.state, answered(name, AccessPathStatus::Ready)),
         // The value of a past version is in the log, and so is the order
         // things changed in.
         AccessPathName::ByVersion | AccessPathName::Changes => {

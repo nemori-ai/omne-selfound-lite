@@ -7,8 +7,6 @@ description = "Generated wire types for the engram v1 contract. Do not edit by h
 
 [dependencies]
 serde.workspace = true
-
-[dev-dependencies]
 serde_json.workspace = true
 
 [lints]
