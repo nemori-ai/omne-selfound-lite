@@ -8,7 +8,7 @@
 
 | 不变式 | 守它的东西 | 件 |
 | --- | --- | --- |
-| I-3、I-9、I-14、I-24 | TLA+ 规格，在有限规模内检查协议次序 | [`protocols/`](verification/protocols/formal-mapping.md) |
+| I-3、I-9、I-14、I-24、I-53 | TLA+ 规格，在有限规模内检查协议次序 | [`protocols/`](verification/protocols/formal-mapping.md) |
 | I-4、I-5、I-7、I-8、I-10、I-11、I-13、I-15、I-17、I-18、I-19、I-20、I-27、I-28、I-29、I-30、I-31、I-34、I-38、I-39、I-40 | Lean 定理，对任意规模成立 | [`algebra/`](verification/algebra/formal-mapping.md) |
 | I-12 | 形状图的自校验 | [`metamodel/`](verification/metamodel/formal-mapping.md) |
 | I-20、I-27、I-29 | 派生、文本与路径的形状，以及一个零声明域的合法样例 | [`metamodel/`](verification/metamodel/formal-mapping.md) |
@@ -21,6 +21,7 @@
 | I-21、I-25、I-26、I-35、I-36、I-37、I-41 | 规格，写在各自领域页；清除与策略的传播由契约测试核对 | [`product-shell`](../domains/product-shell/README.md)、[`commit-and-ledger`](../domains/commit-and-ledger/README.md)、[`access-boundary`](../domains/access-boundary/README.md) |
 | I-42、I-43、I-44、I-45、I-46、I-47、I-48、I-49 | 规格，写在各自领域页；区间编辑与区间换算由性质测试核对，其余由契约测试与端口符合性用例核对 | [`semantic-kernel`](../domains/semantic-kernel/README.md)、[`commit-and-ledger`](../domains/commit-and-ledger/README.md)、[`projection-and-read`](../domains/projection-and-read/README.md)、[`access-boundary`](../domains/access-boundary/README.md)、[`storage-backends`](../domains/storage-backends/README.md)、[`product-shell`](../domains/product-shell/README.md) |
 | I-50、I-51、I-52 | 规格，写在各自领域页；结构的地址与边由性质测试核对，状态视图与记录的原样存取由端口符合性用例核对，旧格式的记录由逐版读回的比对核对 | [`semantic-kernel`](../domains/semantic-kernel/README.md)、[`projection-and-read`](../domains/projection-and-read/README.md)、[`commit-and-ledger`](../domains/commit-and-ledger/README.md)、[`storage-backends`](../domains/storage-backends/README.md) |
+| I-54、I-55、I-56 | 规格，写在各自领域页；密钥的三种答复由端口符合性用例核对，权威副本里没有明文由对写下的字节的扫描核对，清除对重放封闭由增量折叠与从头折叠的差分性质测试核对 | [`storage-backends`](../domains/storage-backends/README.md)、[`commit-and-ledger`](../domains/commit-and-ledger/README.md) |
 
 Alloy 的结构模型与 SHACL 形状补充其中几条：有界的反例实例见 [`structures/`](verification/structures/formal-mapping.md)，演化分类与约束合取的判定见 [`evolution/`](verification/evolution/formal-mapping.md)。
 
@@ -63,7 +64,7 @@ T2 先于 T3。一条检查必须先在坏输入上红过，它在好输入上�
 
 ## 有效范围
 
-- TLA+ 与 Alloy 的结论只在给定规模内成立：两到三个事务、两到三条日志、两个工作者、五到六个节点。它们用来找反例和排除协议层面的设计错误，不是无界证明。无界的部分由 Lean 承担。
+- TLA+ 与 Alloy 的结论只在给定规模内成立：两到三个事务、两到三条日志、两个工作者、一次回收与至多三次崩溃、五到六个节点。它们用来找反例和排除协议层面的设计错误，不是无界证明。无界的部分由 Lean 承担。
 - Lean 的定理是关于抽象定义的。它们说应然的设计满足什么，不说代码满足什么。
 - 提交协议里先写后查的对照配置，依据对该协议的静态阅读，没有做故障注入。它说明的是这个抽象协议有缺口。
 - SHACL 的 S7 用的是比规格更严的全称读法：到每个可达原始证据的每条路径上的节点都要有效。精确的存在式读法需要递归，SHACL 加 SPARQL 属性路径表达不了。S7a 刻画的是「直接来源必须是原始证据」，不是深度一依据规则。深度一规则由 Lean 的 `DepthOne` 与 Alloy 的 `depthOneActive` 刻画。
@@ -76,10 +77,10 @@ T2 先于 T3。一条检查必须先在坏输入上红过，它在好输入上�
 - CEL 表达式的语义没有被形式化。第二层约束在模型里只被当作一个谓词。
 - 区间编辑的重定位与区间换算没有被形式化，成组提交与写者租约也没有。前者的结论来自对任意输入的性质测试，后者来自契约测试与端口符合性用例。
 - 哈希与内容摘要的抗碰撞性是假设。字节的持久性、备份与复制不由模型回答，由内容角色的端口符合性用例与恢复演练回答。
-- 加密与密钥销毁没有被形式化。清除的彻底性由契约测试与后端的清除能力回答。
+- 加密与密钥销毁没有被形式化。密文在没有密钥时不可读是所用算法的假设。清除的彻底性由契约测试、对后端文件的扫描与后端的清除能力回答；文件系统与介质上的残留不在回答之内。
 - 抽取处理器对媒体的语义没有被形式化。模型只说抽取产物的依据形状，不说 OCR 或转写是否正确。
 - 媒体格式、编解码与浏览器呈现不在模型范围内。
-- 回收协议没有建模。它的规则只有规格；快照与截断的正确性由恢复演练回答。
+- 回收协议的次序有模型：写基线、追加回收记录、删前缀三步在崩溃与并发的备份下的次序。基线的内容对不对不由模型回答，由「基线加它之后的记录折叠出同一个现行状态」的比对回答。备份能不能恢复由恢复演练回答。
 - 日志角色的迁移协议没有建模。它的规则只有规格。
 - 一种后端的声明是否如实，不由模型回答，由端口符合性用例回答。模型只说声明如实时规划满足什么。
 - 两张面语义相同不由模型回答，靠构造：plugin 不带代码，只声明同一个接入点；文本走样由 T1 守。

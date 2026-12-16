@@ -104,6 +104,21 @@ CASES = [
     Case("Activation", "nonatomic", {"Changeset": "{c1, c2}", "AtomicFlip": "FALSE", "CheckBase": "TRUE"},
          invariants=("ActiveConformant",), violates="ActiveConformant",
          guards="两个指针分两步翻：半激活的一对对读者可见"),
+    Case("Reclaim", "baseline_first", {"Order": '"baseline_record_delete"', "Durable": "TRUE", "Hold": "TRUE", "MaxCrash": "3"},
+         invariants=("TypeOK", "SourceAlways", "BackupWhole"), properties=("Finishes",),
+         guards="先落盘基线，再追加回收记录，最后删前缀：任何一步崩溃都有完整的来源，回收做得完"),
+    Case("Reclaim", "record_first", {"Order": '"record_baseline_delete"', "Durable": "TRUE", "Hold": "TRUE", "MaxCrash": "3"},
+         invariants=("SourceAlways",), violates="SourceAlways",
+         guards="先追加回收记录：记录指着一份还不存在的基线"),
+    Case("Reclaim", "delete_first", {"Order": '"baseline_delete_record"', "Durable": "TRUE", "Hold": "TRUE", "MaxCrash": "3"},
+         invariants=("SourceAlways",), violates="SourceAlways",
+         guards="先删前缀：崩溃后前缀缺了一段，而日志里没有回收记录"),
+    Case("Reclaim", "baseline_not_synced", {"Order": '"baseline_record_delete"', "Durable": "FALSE", "Hold": "TRUE", "MaxCrash": "3"},
+         invariants=("SourceAlways",), violates="SourceAlways",
+         guards="基线没落盘就追加记录：崩溃带走基线，记录还在"),
+    Case("Reclaim", "no_backup_hold", {"Order": '"baseline_record_delete"', "Durable": "TRUE", "Hold": "FALSE", "MaxCrash": "3"},
+         invariants=("BackupWhole",), violates="BackupWhole",
+         guards="删前缀不看备份：正在读前缀的备份拷到缺了一段的日志"),
 ]
 
 
