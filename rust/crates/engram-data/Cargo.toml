@@ -3,6 +3,7 @@ name = "engram-data"
 version = "0.1.0"
 edition.workspace = true
 rust-version.workspace = true
+publish.workspace = true
 description = "Commit coordination, current state and the read face for engram."
 
 [dependencies]

@@ -3,6 +3,7 @@ name = "engram-boundary"
 version = "0.1.0"
 edition.workspace = true
 rust-version.workspace = true
+publish.workspace = true
 description = "Credential, principal and grant checks at the agent-facing boundary."
 
 [dependencies]

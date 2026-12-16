@@ -130,6 +130,20 @@ def steps() -> list[Step]:
                     "--check",
                 ],
             ),
+            Step(
+                "t1",
+                "rust-dependencies",
+                [
+                    "cargo",
+                    "deny",
+                    "--manifest-path",
+                    "rust/Cargo.toml",
+                    "check",
+                    "advisories",
+                    "licenses",
+                    "sources",
+                ],
+            ),
             Step("t1", "rust-conformance", [sys.executable, "scripts/check_conformance.py"]),
             Step("t1", "rust-access", [sys.executable, "scripts/check_access.py"]),
         ]
@@ -159,6 +173,7 @@ def steps() -> list[Step]:
                         "--manifest-path",
                         "rust/Cargo.toml",
                         "--workspace",
+                        "--locked",
                         "--lib",
                     ],
                 )
@@ -178,6 +193,7 @@ def steps() -> list[Step]:
                         "--manifest-path",
                         "rust/Cargo.toml",
                         "--workspace",
+                        "--locked",
                         "--tests",
                     ],
                 )
