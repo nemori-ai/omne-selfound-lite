@@ -239,9 +239,6 @@ impl Keyring {
         let mut wanted: BTreeMap<String, KeySubject> = BTreeMap::new();
         for subject in subjects {
             let name = subject.name();
-            if found.contains_key(&name) || wanted.contains_key(&name) {
-                continue;
-            }
             match self.cached(tenant, subject) {
                 Some(key) => {
                     found.insert(name, key);

@@ -213,7 +213,7 @@ pub(super) fn pieces(record: &Value) -> Result<BTreeMap<String, Piece>, String> 
             Some(list) => array(record.get(list)),
         };
         for (index, entry) in entries.iter().enumerate() {
-            if !present(record, entry, sealed.present) {
+            if !sealed.present.has(record, entry) {
                 continue;
             }
             let mut steps: Vec<String> = Vec::new();
@@ -290,20 +290,22 @@ pub(super) fn owners(record: &Value) -> Result<Vec<KeySubject>, String> {
         .collect())
 }
 
-/// Whether `entry` of `record` has a member that `present` describes.
-fn present(record: &Value, entry: &Value, present: Present) -> bool {
-    match present {
-        Present::Always => true,
-        Present::WithOperation => record.get("operation_id").is_some_and(|id| !id.is_null()),
-        Present::By(by) => text(entry.get("target"), "by") == Some(by),
-        Present::EndByKey(end) => entry.get("target").is_some_and(|target| {
-            text(Some(target), "by") == Some("ends")
-                && target
-                    .get(end.name())
-                    .is_some_and(|named| named.get("id").is_none())
-        }),
-        Present::Op(ops) | Present::OpUnlessEmpty(ops) => {
-            text(Some(entry), "op").is_some_and(|op| ops.contains(&op))
+impl Present {
+    /// Whether `entry` of `record` has the member.
+    fn has(self, record: &Value, entry: &Value) -> bool {
+        match self {
+            Present::Always => true,
+            Present::WithOperation => record.get("operation_id").is_some_and(|id| !id.is_null()),
+            Present::By(by) => text(entry.get("target"), "by") == Some(by),
+            Present::EndByKey(end) => entry.get("target").is_some_and(|target| {
+                text(Some(target), "by") == Some("ends")
+                    && target
+                        .get(end.name())
+                        .is_some_and(|named| named.get("id").is_none())
+            }),
+            Present::Op(ops) | Present::OpUnlessEmpty(ops) => {
+                text(Some(entry), "op").is_some_and(|op| ops.contains(&op))
+            }
         }
     }
 }

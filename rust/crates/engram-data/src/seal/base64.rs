@@ -100,7 +100,7 @@ mod tests {
 
     #[test]
     fn what_is_not_base64_does_not_decode() {
-        for text in ["Z", "Zg=", "Zh", "Zm9v!", "Zm9vY"] {
+        for text in ["A", "Z", "Zg=", "Zh", "Zm9v!", "Zm9vA", "Zm9vY"] {
             assert_eq!(decode(text), None, "{text:?}");
         }
     }

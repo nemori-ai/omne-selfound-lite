@@ -594,8 +594,9 @@ fn a_request_gives_again_the_fingerprint_the_writer_took() {
 
 /// The key of an edge's end named by key is the key of the node at that
 /// end, so it is sealed under that node's key, even in a record that does
-/// not write the node. Destroying the node's key leaves the edge's record
-/// unreadable at that end and nowhere else.
+/// not write the node. Destroying the node's key leaves the edges' record
+/// unreadable at the ends that name it and nowhere else, whichever edge of
+/// the batch it is.
 #[test]
 fn the_key_of_an_edges_end_is_sealed_under_that_nodes_key() {
     let rig = Rig::new();
@@ -624,21 +625,27 @@ fn the_key_of_an_edges_end_is_sealed_under_that_nodes_key() {
         ],
     );
     let (wren, ash) = (nodes[0].0.clone(), nodes[1].0.clone());
-    let edge_item = accepted(
+    let edges = accepted(
         &rig,
-        vec![edge(
-            "guards",
-            keyed("keeper", "wren"),
-            keyed("keeper", "ash"),
-            "e-1",
-        )],
-    )[0]
-    .0
-    .clone();
+        vec![
+            edge(
+                "guards",
+                keyed("keeper", "wren"),
+                keyed("keeper", "ash"),
+                "e-1",
+            ),
+            edge(
+                "guards",
+                keyed("keeper", "ash"),
+                keyed("keeper", "wren"),
+                "e-2",
+            ),
+        ],
+    );
     let record = rig.log.records().pop().unwrap();
 
     let taken = owners(std::slice::from_ref(&record)).unwrap();
-    for owner in [&wren, &ash, &edge_item] {
+    for owner in [&wren, &ash, &edges[0].0, &edges[1].0] {
         assert!(
             taken.contains(&KeySubject::Item(owner.clone())),
             "{owner:?}"
@@ -652,12 +659,224 @@ fn the_key_of_an_edges_end_is_sealed_under_that_nodes_key() {
     wait(keys.destroy(&tenant(), &[KeySubject::Item(wren)], Position::from(at))).unwrap();
     let reader = engram_conformance::master::keyring(keys);
     let printed = wait(sealed.opened_line(&tenant(), &reader)).unwrap();
-    let target = &printed["record"]["batch"][0]["target"];
-    assert_eq!(target["from"]["key"], serde_json::json!({"erased": at}));
-    assert_eq!(target["to"]["key"], "ash");
-    assert_eq!(printed["record"]["batch"][0]["payload"]["form"], "edge");
-    assert!(matches!(
-        wait(sealed.open(&tenant(), &reader)),
-        Err(engram_data::seal::OpenError::Seal(SealError::Erased { .. }))
+    let erased = serde_json::json!({"erased": at});
+    let batch = &printed["record"]["batch"];
+    assert_eq!(batch[0]["target"]["from"]["key"], erased);
+    assert_eq!(batch[0]["target"]["to"]["key"], "ash");
+    assert_eq!(batch[1]["target"]["from"]["key"], "ash");
+    assert_eq!(batch[1]["target"]["to"]["key"], erased);
+    assert_eq!(batch[0]["payload"]["form"], "edge");
+    let refused = wait(sealed.open(&tenant(), &reader)).unwrap_err();
+    assert!(
+        matches!(
+            refused,
+            engram_data::seal::OpenError::Seal(SealError::Erased { .. })
+        ),
+        "{refused:?}"
+    );
+    assert!(
+        refused
+            .to_string()
+            .contains("destroyed by the erasure at position 99"),
+        "{refused}"
+    );
+}
+
+/// One way to change a record's bytes.
+type Damage = Box<dyn Fn(&mut serde_json::Value)>;
+
+/// A piece of a record of format 5 that is not what was sealed is a named
+/// corruption when it is opened, even under a checksum taken again over
+/// the changed bytes: a piece that is not base64, one shorter than its
+/// nonce, one with a byte of its ciphertext changed, a piece too few, and
+/// the skeleton changed so that the members it says it holds are others,
+/// fewer or as many.
+#[test]
+fn a_piece_that_is_not_what_was_sealed_does_not_open() {
+    let rig = Rig::new();
+    applied(rig.write("notes/gate.md", "The gate opens at dusk.", None));
+    let keyring = rig.log.keyring();
+    let written = rig.log.sealed.lock().unwrap()[0].clone();
+    let mut record: serde_json::Value = serde_json::from_slice(written.bytes()).unwrap();
+    let piece = record["sealed"][0].as_str().unwrap().to_owned();
+    let mut flipped = piece.clone().into_bytes();
+    let last = flipped.len() - 2;
+    flipped[last] = if flipped[last] == b'A' { b'B' } else { b'A' };
+
+    let damage: Vec<(&str, Damage)> = vec![
+        (
+            "is not base64",
+            Box::new(|record| record["sealed"][0] = "@@".into()),
+        ),
+        (
+            "is shorter than its nonce",
+            Box::new(|record| record["sealed"][0] = "AAAA".into()),
+        ),
+        (
+            "does not open under its key",
+            Box::new(move |record| {
+                record["sealed"][0] = String::from_utf8(flipped.clone()).unwrap().into();
+            }),
+        ),
+        (
+            "pieces where its owners take",
+            Box::new(|record| {
+                record["sealed"].as_array_mut().unwrap().pop();
+            }),
+        ),
+        (
+            "does not open under its key",
+            Box::new(|record| record["batch"][0]["target"]["by"] = "item".into()),
+        ),
+        (
+            "does not open under its key",
+            Box::new(|record| record["effects"][0]["op"] = "put_edge".into()),
+        ),
+    ];
+    for (why, change) in damage {
+        let mut changed = record.clone();
+        change(&mut changed);
+        let bytes = serde_json::to_vec(&changed).unwrap();
+        let checksum = Digest::try_from(format!("sha256:{}", sha256_hex(&bytes))).unwrap();
+        let resummed = SealedRecord::restore(
+            written.format(),
+            written.position().clone(),
+            written.operation().cloned(),
+            bytes,
+            checksum,
+        );
+        assert!(resummed.intact(), "{why}: the checks without a key pass");
+        match wait(resummed.open(&tenant(), &keyring)) {
+            Err(engram_data::seal::OpenError::Seal(SealError::Corrupt(message))) => {
+                assert!(message.contains(why), "{why}: {message}");
+            }
+            other => panic!("{why}: {other:?}"),
+        }
+    }
+    record["sealed"][0] = piece.into();
+    let bytes = serde_json::to_vec(&record).unwrap();
+    let checksum = Digest::try_from(format!("sha256:{}", sha256_hex(&bytes))).unwrap();
+    let same = SealedRecord::restore(5, written.position().clone(), None, bytes, checksum);
+    assert!(
+        wait(same.open(&tenant(), &keyring)).is_ok(),
+        "the record as it was opens"
+    );
+}
+
+/// A record a format 5 envelope disagrees with is refused by the checks
+/// that take no key: the record names another position, or another
+/// operation id, than the envelope it came in.
+#[test]
+fn a_sealed_record_that_disagrees_with_its_envelope_is_refused() {
+    let rig = Rig::new();
+    applied(rig.write("notes/gate.md", "The gate.", None));
+    let sealed = rig.log.sealed.lock().unwrap()[0].clone();
+    assert!(sealed.intact());
+    let position = sealed.position().0;
+    let moved = with(
+        &sealed,
+        WRITTEN_FORMAT,
+        position + 1,
+        None,
+        sealed.bytes().to_vec(),
+    );
+    assert!(matches!(moved.check(), Err(SealError::Corrupt(_))));
+    let renamed = with(
+        &sealed,
+        WRITTEN_FORMAT,
+        position,
+        Some(OperationId::try_from("another-operation").unwrap()),
+        sealed.bytes().to_vec(),
+    );
+    assert!(matches!(renamed.check(), Err(SealError::Corrupt(_))));
+}
+
+/// Every kind of record a writer writes seals and opens back to itself:
+/// texts written, appended to, edited, moved and deleted; types declared;
+/// nodes by key, one drawn from a text; two edges in one batch, by key and
+/// by identifier; and a write asked under an operation id.
+#[test]
+fn every_kind_of_record_seals_and_opens_to_itself() {
+    let rig = Rig::new();
+    let text = applied(rig.write("notes/gate.md", "The gate opens at dusk.", None)).item_id;
+    applied(rig.append("notes/gate.md", " Bring a lamp."));
+    applied(rig.edit(
+        &text,
+        2,
+        serde_json::json!([{"old_text": "dusk", "new_text": "dawn"}]),
     ));
+    for (name, payload) in [
+        (
+            "keeper",
+            serde_json::json!({"form": "type", "kind": "node", "fields": [
+                {"name": "display", "value": "text"}
+            ]}),
+        ),
+        (
+            "guards",
+            serde_json::json!({"form": "type", "kind": "edge", "from": ["keeper"], "to": ["keeper", "text"]}),
+        ),
+    ] {
+        assert!(matches!(
+            settle(&rig, vec![declaration(name, payload)]),
+            Answer::Applied { .. }
+        ));
+    }
+    let answer = settle_under(
+        &rig,
+        "op-graph",
+        vec![
+            common::graph::drawn_from(node("keeper", "wren", display("Wren"), "n-wren"), &text, 3),
+            node("keeper", "ash", display("Ash"), "n-ash"),
+            edge(
+                "guards",
+                keyed("keeper", "wren"),
+                keyed("keeper", "ash"),
+                "e-1",
+            ),
+            edge(
+                "guards",
+                keyed("keeper", "ash"),
+                engram_kernel::Ref::Item(text),
+                "e-2",
+            ),
+        ],
+    );
+    assert!(matches!(answer, Answer::Applied { .. }), "{answer:?}");
+    applied(rig.move_item("notes/gate.md", "notes/moved.md", None));
+    applied(rig.write("notes/scratch.md", "Gone soon.", None));
+    applied(rig.delete("notes/scratch.md", None));
+
+    let keyring = keyring();
+    let records = rig.log.records();
+    assert!(records.iter().any(|record| matches!(
+        record.effects.first(),
+        Some(engram_data::record::RecordedEffect::PutKeyedNode { derivations, .. }) if !derivations.is_empty()
+    )));
+    for record in records {
+        let sealed = sealed(&record, &keys_for(&keyring, &record));
+        assert_eq!(
+            serde_json::to_value(wait(sealed.open(&tenant(), &keyring)).unwrap()).unwrap(),
+            serde_json::to_value(&record).unwrap(),
+            "record {}",
+            record.position
+        );
+    }
+}
+
+/// A record asked under an operation id keeps the fingerprint a repeat of
+/// that id is compared with; one that has none is refused, not sealed as
+/// though it had.
+#[test]
+fn a_record_asked_under_an_operation_id_without_a_fingerprint_is_not_sealed() {
+    let rig = Rig::new();
+    applied(rig.write("notes/gate.md", "The gate.", None));
+    let mut record = rig.log.records().pop().unwrap();
+    record.operation_id = Some(OperationId::try_from("op-1").unwrap());
+    record.receipt.operation_id = record.operation_id.clone();
+    let keys = keys_for(&keyring(), &record);
+    match seal(&record, &tenant(), &keys) {
+        Err(SealError::Corrupt(message)) => assert!(message.contains("/fingerprint"), "{message}"),
+        other => panic!("{other:?}"),
+    }
 }

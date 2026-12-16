@@ -39,7 +39,7 @@ use engram_contract::{Digest, OperationId, Position, TenantId};
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
 
-use crate::cipher::NONCE_BYTES;
+use crate::cipher::{ContentKey, NONCE_BYTES};
 use crate::keyring::{Keyring, KeyringError, Keys};
 use crate::ports::{KeySubject, LogError, LogStore};
 use crate::record::{
@@ -486,15 +486,12 @@ pub fn seal(record: &LogRecord, tenant: &TenantId, keys: &Keys) -> Result<Sealed
         let key = keys.get(&piece.owner).ok_or_else(|| {
             SealError::Corrupt(format!("no key seals `{name}` of record {position}"))
         })?;
-        let mut plain = Vec::new();
+        let mut values = Vec::new();
         for slot in &piece.slots {
-            plain.push(members::take(&mut skeleton, slot).map_err(SealError::Corrupt)?);
+            values.push(members::take(&mut skeleton, slot).map_err(SealError::Corrupt)?);
         }
-        let plain = serde_json::to_vec(&plain).expect("a list of members is serializable");
-        let (nonce, data) = key.seal(&plain, &bound(tenant, &name, position, &piece.pointers()));
-        let mut line = nonce.to_vec();
-        line.extend_from_slice(&data);
-        sealed.push(Value::String(base64::encode(&line)));
+        let bound = bound(tenant, &name, position, &piece.pointers());
+        sealed.push(Value::String(seal_piece(key, &values, &bound)));
     }
     if let Value::Object(map) = &mut skeleton {
         map.insert("sealed".to_owned(), Value::Array(sealed));
@@ -554,6 +551,41 @@ fn attributions(record: &mut Map<String, Value>) -> impl Iterator<Item = &mut Ma
         .into_iter()
         .flatten()
         .filter_map(Value::as_object_mut)
+}
+
+/// One piece as format 5 writes it: the members' values as a JSON array,
+/// sealed under the owner's key, the nonce before the ciphertext, in base64.
+fn seal_piece(key: &ContentKey, values: &[Value], bound: &[u8]) -> String {
+    let plain = serde_json::to_vec(values).expect("a list of members is serializable");
+    let (nonce, data) = key.seal(&plain, bound);
+    let mut written = nonce.to_vec();
+    written.extend_from_slice(&data);
+    base64::encode(&written)
+}
+
+/// The `count` values a piece [`seal_piece`] wrote holds.
+///
+/// # Errors
+/// What is wrong with the piece, worded to follow its owner's name.
+fn open_piece(
+    key: &ContentKey,
+    written: &str,
+    bound: &[u8],
+    count: usize,
+) -> Result<Vec<Value>, String> {
+    let written = base64::decode(written).ok_or("is not base64")?;
+    let (nonce, data) = written
+        .split_first_chunk::<NONCE_BYTES>()
+        .ok_or("is shorter than its nonce")?;
+    let plain = key
+        .open(nonce, data, bound)
+        .map_err(|_| "does not open under its key".to_owned())?;
+    let values: Vec<Value> = serde_json::from_slice(&plain)
+        .map_err(|error| format!("is not a list of members: {error}"))?;
+    if values.len() != count {
+        return Err(format!("holds {} values for {count} members", values.len()));
+    }
+    Ok(values)
 }
 
 /// What a piece's associated data binds: the format, the tenant, whose
@@ -638,39 +670,9 @@ async fn open_pieces(
             }
             Err(error) => return Err(error.into()),
         };
-        let line = base64::decode(written).ok_or_else(|| {
-            SealError::Corrupt(format!("record {position} has a piece that is not base64"))
-        })?;
-        let Some((nonce, data)) = line.split_first_chunk::<NONCE_BYTES>() else {
-            return Err(SealError::Corrupt(format!(
-                "record {position} has a piece shorter than its nonce"
-            ))
-            .into());
-        };
-        let plain = key
-            .open(
-                nonce,
-                data,
-                &bound(tenant, &name, position, &piece.pointers()),
-            )
-            .map_err(|_| {
-                SealError::Corrupt(format!(
-                    "record {position} has a piece of `{name}` that does not open"
-                ))
-            })?;
-        let values: Vec<Value> = serde_json::from_slice(&plain).map_err(|error| {
-            SealError::Corrupt(format!(
-                "record {position} has a piece that is not a list of members: {error}"
-            ))
-        })?;
-        if values.len() != piece.slots.len() {
-            return Err(SealError::Corrupt(format!(
-                "record {position} has a piece of `{name}` of {} members holding {} values",
-                piece.slots.len(),
-                values.len()
-            ))
-            .into());
-        }
+        let bound = bound(tenant, &name, position, &piece.pointers());
+        let values = open_piece(&key, written, &bound, piece.slots.len())
+            .map_err(|why| SealError::Corrupt(format!("record {position}: `{name}` {why}")))?;
         for (slot, value) in piece.slots.iter().zip(values) {
             members::put_back(&mut record, slot, value).map_err(SealError::Corrupt)?;
         }
