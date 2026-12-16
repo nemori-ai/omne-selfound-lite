@@ -1101,7 +1101,7 @@ fn a_damaged_log_refuses_a_claimed_write_as_maintenance() {
     // A byte of a sealed piece changed: the line still parses, and only the
     // tag of the piece tells, when the write needs what it holds.
     let intact = std::fs::read_to_string(&log_path).unwrap();
-    let at = intact.find("\"data\":\"").expect("a sealed record") + "\"data\":\"".len();
+    let at = intact.find("\"sealed\":[\"").expect("a sealed record") + "\"sealed\":[\"".len();
     let damaged = format!(
         "{}{}{}",
         &intact[..at],

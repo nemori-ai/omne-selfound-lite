@@ -93,6 +93,15 @@ pub(crate) fn settle(rig: &Rig, envelopes: Vec<Envelope>) -> Answer {
     wait(rig.writer.settle(None, &Batch { envelopes }, &owner()))
 }
 
+/// A batch settled under an operation id.
+pub(crate) fn settle_under(rig: &Rig, operation: &str, envelopes: Vec<Envelope>) -> Answer {
+    let operation = engram_contract::OperationId::try_from(operation).expect("an operation id");
+    wait(
+        rig.writer
+            .settle(Some(operation), &Batch { envelopes }, &owner()),
+    )
+}
+
 /// The identifiers an accepted batch settled on, one per envelope.
 pub(crate) fn accepted(rig: &Rig, envelopes: Vec<Envelope>) -> Vec<(ItemId, u64)> {
     match settle(rig, envelopes) {

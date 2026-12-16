@@ -438,7 +438,7 @@ fn push(rig: &Rig, effect: engram_data::RecordedEffect, intent: &str) {
     let record = engram_data::LogRecord {
         position,
         operation_id: None,
-        fingerprint: format!("crafted-{position}"),
+        fingerprint: None,
         domain: "default".to_owned(),
         schema_version: 0,
         batch: Vec::new(),

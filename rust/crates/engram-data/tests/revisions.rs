@@ -420,9 +420,7 @@ fn reading_any_version_back_reads_no_more_records_than_declared() {
 /// A 40-byte change to a 100 KB text adds a record far smaller than the
 /// text, whether it is an append or an edit of a part. The bound leaves
 /// room for the header a backend's line puts around the record, so the line
-/// stays under 1.5 KiB: sealing adds a fixed amount to every record (for
-/// each owner a nonce, a tag and the list of members it holds), which does
-/// not grow with the text.
+/// stays under 1 KiB.
 #[test]
 fn a_small_change_to_a_large_text_adds_a_small_record() {
     // The header of a line, and what a real identifier and a real clock
@@ -447,7 +445,7 @@ fn a_small_change_to_a_large_text_adds_a_small_record() {
     assert!(sizes[0] > 200_000, "the first write keeps the text twice");
     for (index, size) in sizes.iter().enumerate().skip(1) {
         assert!(
-            size + LINE_HEADER <= 1536,
+            size + LINE_HEADER <= 1024,
             "record {} is {size} bytes",
             index + 1
         );
@@ -466,7 +464,7 @@ fn a_small_change_to_a_large_text_adds_a_small_record() {
     // What the three small records come to, so a change in them is seen.
     assert_eq!(
         &sizes[1..],
-        [1103, 1128, 1152],
+        [725, 773, 797],
         "the sizes of the three records"
     );
 }

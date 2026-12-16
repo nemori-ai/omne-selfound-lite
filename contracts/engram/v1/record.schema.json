@@ -10,7 +10,10 @@
         "operation_id": {
           "oneOf": [{ "$ref": "common.schema.json#/$defs/OperationId" }, { "type": "null" }]
         },
-        "fingerprint": { "type": "string" },
+        "fingerprint": {
+          "description": "The fingerprint of the request, which a repeat of its operation id is compared with. A record of format 5 keeps it only when the batch was asked under an operation id; earlier formats always kept it.",
+          "type": "string"
+        },
         "domain": { "type": "string" },
         "schema_version": { "type": "integer", "minimum": 0 },
         "batch": {
@@ -29,7 +32,6 @@
       },
       "required": [
         "position",
-        "fingerprint",
         "domain",
         "schema_version",
         "batch",
@@ -39,7 +41,7 @@
       ]
     },
     "SealedLogRecord": {
-      "description": "A log record of format 5 as it is written: a LogRecord from which every member that carries content has been taken out and sealed, item by item, into `sealed`. What stays in the clear is the position, the operation id, the domain, the schema version, what kind of change each envelope asks and of which item, the attribution but its intent, the kind, item, version and type number of each effect, an edge's two ends by item, declared types, and the receipt. Each piece of `sealed` holds the members of one item, or of the tenant, that it names by JSON pointer into the opened record, in the order they are listed. The checksum beside the record covers these bytes, so it is checked without a key.",
+      "description": "A log record of format 5 as it is written: a LogRecord from which every member that carries content has been taken out and sealed into `sealed`, one piece for each owner of such members: the tenant, or one item. What stays in the clear is the position, the operation id, the domain, the schema version, what kind of change each envelope asks and of which item, the attribution but its intent, the kind, item, version and type number of each effect, an edge's two ends by item, declared types, and the receipt. Which members were taken out, and whose each is, follow from what stays in the clear, so no piece names them. The checksum beside the record covers these bytes, so it is checked without a key.",
       "type": "object",
       "properties": {
         "position": { "type": "integer", "minimum": 0 },
@@ -54,7 +56,7 @@
           "items": { "type": "object" }
         },
         "attribution": {
-          "description": "Each attribution with its intent taken out.",
+          "description": "Each attribution with its intent taken out, and its parent transaction when it has none.",
           "type": "array",
           "items": { "type": "object" }
         },
@@ -63,10 +65,14 @@
           "type": "array",
           "items": { "type": "object" }
         },
-        "receipt": { "$ref": "#/$defs/RecordedReceipt" },
+        "receipt": {
+          "description": "The receipt without its position, which is the record's.",
+          "type": "object"
+        },
         "sealed": {
+          "description": "One piece for each owner, in the order of the owners' names: `item:` and the item id, or `tenant`. A piece is a 12-byte nonce followed by the AES-256-GCM ciphertext and tag, under that owner's key, of a JSON array of the owner's members in the order sealing walks them; in base64 with the standard alphabet and no padding. The associated data binds the format, the tenant, the owner, the record's position and the members, so a piece moved to another record, owner or tenant does not open.",
           "type": "array",
-          "items": { "$ref": "#/$defs/SealedPiece" }
+          "items": { "type": "string" }
         }
       },
       "required": [
@@ -79,20 +85,6 @@
         "receipt",
         "sealed"
       ]
-    },
-    "SealedPiece": {
-      "description": "The members of one item, or of the tenant, sealed with AES-256-GCM under that item's or the tenant's key. `for` is `tenant`, or `item:` and the item id. `members` are JSON pointers into the opened record; the plain text is a JSON array of their values in the same order. The associated data binds the format, the tenant, `for`, the record's position and `members`, so a piece moved to another record, item or tenant does not open. `nonce` is 12 bytes and `data` the ciphertext with its tag, both in base64 with the standard alphabet and no padding.",
-      "type": "object",
-      "properties": {
-        "for": { "type": "string" },
-        "members": {
-          "type": "array",
-          "items": { "type": "string" }
-        },
-        "nonce": { "type": "string" },
-        "data": { "type": "string" }
-      },
-      "required": ["for", "members", "nonce", "data"]
     },
     "CanonicalEnvelope": {
       "description": "One envelope of a batch as it was asked, without attribution: the kind by its registered name, what it addresses, the payload as the data it was, and the version it was based on.",

@@ -454,7 +454,7 @@ def test_one_changed_byte_in_the_log_stops_the_start_and_names_the_record(tmp_pa
     log = data / "tenant-a" / "log.jsonl"
     intact = log.read_bytes()
     lines = intact.decode().splitlines()
-    marker = '"intent":"'
+    marker = '"initiated_by":"'
     at = lines[1].index(marker) + len(marker)
     lines[1] = lines[1][:at] + "x" + lines[1][at + 1 :]
     log.write_text("\n".join(lines) + "\n")

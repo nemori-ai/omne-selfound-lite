@@ -303,10 +303,33 @@ def log_line(header: dict, record_text: str, *, resum: bool) -> str:
     return f'{opening},"record":{record_text}}}'
 
 
+def opened_records(
+    data: pathlib.Path, tenant: str = "tenant-a", extra_env: dict[str, str] | None = None
+) -> list[dict]:
+    """Every record of a tenant's log as `engramd records` prints it: one
+    entry per record, shaped as its line, with the record opened. The
+    content of a record is sealed in the log; this is where a test reads it.
+    """
+    env = os.environ.copy()
+    env.update({"ENGRAM_DATA_ROOT": str(data), "ENGRAM_TOKENS": json.dumps({"tokens": TOKENS})})
+    if "ENGRAM_COMPOSITION" not in (extra_env or {}):
+        env.update(composition_env(data, COMPOSITION))
+    env.update(extra_env or {})
+    ran = subprocess.run(
+        [str(BINARY), "records", "--tenant", tenant],
+        capture_output=True,
+        text=True,
+        env=env,
+        check=False,
+        timeout=60,
+    )
+    assert ran.returncode == 0, ran.stderr
+    return [json.loads(line) for line in ran.stdout.splitlines()]
+
+
 def last_log_record(data: pathlib.Path, tenant: str = "tenant-a") -> dict:
-    """The record the last line of a tenant's log file keeps."""
-    line = (data / tenant / "log.jsonl").read_text().splitlines()[-1]
-    return json.loads(split_log_line(line)[1])
+    """The last record of a tenant's log, opened."""
+    return opened_records(data, tenant)[-1]["record"]
 
 
 def without_address(reply: dict) -> dict:

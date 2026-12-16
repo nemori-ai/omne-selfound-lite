@@ -70,7 +70,7 @@ mod two_handles {
         let record = LogRecord {
             position,
             operation_id: None,
-            fingerprint: String::new(),
+            fingerprint: None,
             domain: "default".to_owned(),
             schema_version: 0,
             batch: Vec::new(),

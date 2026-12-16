@@ -21,14 +21,19 @@ mod common;
 
 use std::sync::Arc;
 
-use common::mem::{MemLog, tenant, wait};
-use engram_contract::{OperationId, Position};
+use common::graph::{
+    accepted, declaration, display, drop_item, edge, keyed, node, settle, settle_under,
+};
+use common::mem::{MemLog, MemStates, Rig, applied, tenant, wait};
+use common::picture::{Picture, picture};
+use engram_contract::{Digest, OperationId, Position};
 use engram_data::keyring::{Keyring, Keys};
-use engram_data::ports::{LogError, LogStore};
-use engram_data::record::LogRecord;
+use engram_data::ports::{KeyStore, KeySubject, LogError, LogStore, StateStore};
+use engram_data::record::{LogRecord, recorded_fingerprint, sha256_hex};
 use engram_data::seal::{
     Checked, SealError, SealedRecord, WRITTEN_FORMAT, owners, read_opened, seal,
 };
+use engram_data::{Answer, WriterLimits, catch_up};
 
 /// The fifth run's two tenant logs. Copies of the files under
 /// `tests/e2e/fixtures/fifth-slice-data/data/`, kept inside the crate because
@@ -111,8 +116,14 @@ fn every_old_line_opens_and_a_sealed_record_survives_its_line() {
         // Sealed again it is a record of the written format: the same
         // position, operation id and content, under a checksum of its new
         // bytes, and the line a backend keeps for it gives it back opened.
+        // A record asked under no operation id keeps no fingerprint.
         let keyring = keyring();
         let sealed = sealed(&record, &keys_for(&keyring, &record));
+        let written = record.fingerprint.clone().unwrap();
+        let mut record = record;
+        if record.operation_id.is_none() {
+            record.fingerprint = None;
+        }
         assert_eq!(sealed.format(), WRITTEN_FORMAT);
         assert_eq!(sealed.position().0, framed.position().0);
         assert_eq!(sealed.operation(), framed.operation());
@@ -125,6 +136,11 @@ fn every_old_line_opens_and_a_sealed_record_survives_its_line() {
             serde_json::to_value(wait(back.open(&tenant(), &keyring)).unwrap()).unwrap(),
             serde_json::to_value(&record).unwrap()
         );
+        // What `engramd records` prints of it has the fingerprint the
+        // earlier program took, given again from the request when the
+        // record keeps none.
+        let printed = wait(back.opened_line(&tenant(), &keyring)).unwrap();
+        assert_eq!(printed["record"]["fingerprint"], written.as_str());
     }
     assert!(with_operation > 0, "some lines carry an operation id");
 }
@@ -383,4 +399,265 @@ fn a_sum_under_another_name_does_not_vouch_for_a_line() {
     let framed = SealedRecord::headerless(renamed.into_bytes()).unwrap();
     assert!(!framed.intact(), "a sum under another name was taken");
     assert!(matches!(framed.check(), Err(SealError::Corrupt(_))));
+}
+
+/// The state a fresh process folds from `log` alone.
+fn folded(log: &MemLog) -> Picture {
+    let states = MemStates::default();
+    wait(catch_up(&tenant(), log, &states, &log.keyring())).unwrap();
+    let view = wait(states.view(&tenant())).unwrap();
+    wait(picture(view.as_ref()))
+}
+
+/// A log an earlier program wrote goes on under this one. The records it
+/// kept in the clear stay as they were and the new ones are sealed; the
+/// state folded from the mixed log is the state the program kept as it
+/// went, and the state folded from the same records all kept in the clear,
+/// as format 4 kept them.
+#[test]
+fn a_log_of_old_and_sealed_records_folds_as_the_same_records_in_the_clear() {
+    let (log, count) = old_log();
+    let rig = Rig::over(
+        Arc::new(log),
+        Arc::new(MemStates::default()),
+        1024,
+        WriterLimits::default(),
+    );
+    applied(rig.append("notes/alpha.md", " A line under the new format."));
+    let gamma = applied(rig.write("notes/gamma.md", "Gamma keeps the east gate.", None));
+    applied(rig.edit(
+        &gamma.item_id,
+        1,
+        serde_json::json!([{"old_text": "east", "new_text": "west"}]),
+    ));
+    applied(rig.move_item("notes/gamma.md", "archive/gamma.md", None));
+    for (name, payload) in [
+        (
+            "keeper",
+            serde_json::json!({"form": "type", "kind": "node", "fields": [
+                {"name": "display", "value": "text"}
+            ]}),
+        ),
+        (
+            "guards",
+            serde_json::json!({"form": "type", "kind": "edge", "from": ["keeper"], "to": ["keeper"]}),
+        ),
+    ] {
+        assert!(matches!(
+            settle(&rig, vec![declaration(name, payload)]),
+            Answer::Applied { .. }
+        ));
+    }
+    accepted(
+        &rig,
+        vec![
+            node("keeper", "wren", display("Wren of the gate"), "n-wren"),
+            node("keeper", "ash", display("Ash"), "n-ash"),
+            edge(
+                "guards",
+                keyed("keeper", "wren"),
+                keyed("keeper", "ash"),
+                "e-wren-ash",
+            ),
+        ],
+    );
+
+    let formats: Vec<u32> = {
+        let sealed = rig.log.sealed.lock().unwrap();
+        sealed.iter().map(SealedRecord::format).collect()
+    };
+    assert_eq!(formats.len(), count + 7);
+    assert!(formats[..count].iter().all(|format| *format == 1));
+    assert!(
+        formats[count..]
+            .iter()
+            .all(|format| *format == WRITTEN_FORMAT)
+    );
+
+    let mixed = folded(&rig.log);
+    assert!(
+        mixed.raw == rig.snapshot().raw,
+        "the fold from the first record differs from the state kept as it went"
+    );
+
+    // The same records, every one kept in the clear as format 4 kept it.
+    let clear = MemLog::default();
+    for record in rig.log.records() {
+        let bytes = serde_json::to_vec(&record).unwrap();
+        let checksum = Digest::try_from(format!("sha256:{}", sha256_hex(&bytes))).unwrap();
+        let kept = SealedRecord::restore(
+            4,
+            Position::from(record.position),
+            record.operation_id,
+            bytes,
+            checksum,
+        );
+        assert!(matches!(kept.check(), Ok(Checked::Opened(_))));
+        clear.sealed.lock().unwrap().push(kept);
+    }
+    assert!(
+        folded(&clear).raw == mixed.raw,
+        "a log of old and sealed records folds to another state than the same records in the clear"
+    );
+}
+
+/// The fingerprint a record of format 5 keeps only under an operation id
+/// is the one its request gives again: `engramd records` prints that one
+/// for a record that keeps none. Each way an envelope names what it is
+/// about -- a path, a type, a node's key, an edge's ends by key and by
+/// identifier, an item -- is asked under an operation id, and the
+/// fingerprint the writer took is the one the record's batch gives.
+#[test]
+fn a_request_gives_again_the_fingerprint_the_writer_took() {
+    let rig = Rig::new();
+    let answers = [
+        settle_under(
+            &rig,
+            "op-type",
+            vec![declaration(
+                "keeper",
+                serde_json::json!({"form": "type", "kind": "node", "fields": [
+                    {"name": "display", "value": "text"}
+                ]}),
+            )],
+        ),
+        settle_under(
+            &rig,
+            "op-edge-type",
+            vec![declaration(
+                "guards",
+                serde_json::json!({"form": "type", "kind": "edge", "from": ["keeper"], "to": ["keeper", "text"]}),
+            )],
+        ),
+        settle_under(
+            &rig,
+            "op-nodes",
+            vec![
+                node("keeper", "wren", display("Wren"), "n-wren"),
+                node("keeper", "ash", display("Ash"), "n-ash"),
+                edge(
+                    "guards",
+                    keyed("keeper", "wren"),
+                    keyed("keeper", "ash"),
+                    "e-1",
+                ),
+            ],
+        ),
+    ];
+    for answer in &answers {
+        assert!(matches!(answer, Answer::Applied { .. }), "{answer:?}");
+    }
+    let text = applied(rig.write("notes/gate.md", "The gate.", None)).item_id;
+    let guard = rig.log.records()[2].receipt.settled[2].clone();
+    let engram_data::record::RecordedSettled::Item { item_id: guard, .. } = guard else {
+        panic!("an edge settles on an item");
+    };
+    for answer in [
+        settle_under(
+            &rig,
+            "op-by-id",
+            vec![edge(
+                "guards",
+                keyed("keeper", "wren"),
+                engram_kernel::Ref::Item(text),
+                "e-2",
+            )],
+        ),
+        settle_under(&rig, "op-drop", vec![drop_item(&guard)]),
+    ] {
+        assert!(matches!(answer, Answer::Applied { .. }), "{answer:?}");
+    }
+
+    let records = rig.log.records();
+    let kept: Vec<&LogRecord> = records
+        .iter()
+        .filter(|record| record.operation_id.is_some())
+        .collect();
+    assert_eq!(kept.len(), 5);
+    for record in kept {
+        assert_eq!(
+            Some(recorded_fingerprint(&record.batch).unwrap()),
+            record.fingerprint,
+            "record {}",
+            record.position
+        );
+    }
+    let unkept = records
+        .iter()
+        .find(|record| record.operation_id.is_none())
+        .unwrap();
+    assert_eq!(
+        unkept.fingerprint, None,
+        "a write under no operation id keeps none"
+    );
+}
+
+/// The key of an edge's end named by key is the key of the node at that
+/// end, so it is sealed under that node's key, even in a record that does
+/// not write the node. Destroying the node's key leaves the edge's record
+/// unreadable at that end and nowhere else.
+#[test]
+fn the_key_of_an_edges_end_is_sealed_under_that_nodes_key() {
+    let rig = Rig::new();
+    for (name, payload) in [
+        (
+            "keeper",
+            serde_json::json!({"form": "type", "kind": "node", "fields": [
+                {"name": "display", "value": "text"}
+            ]}),
+        ),
+        (
+            "guards",
+            serde_json::json!({"form": "type", "kind": "edge", "from": ["keeper"], "to": ["keeper"]}),
+        ),
+    ] {
+        assert!(matches!(
+            settle(&rig, vec![declaration(name, payload)]),
+            Answer::Applied { .. }
+        ));
+    }
+    let nodes = accepted(
+        &rig,
+        vec![
+            node("keeper", "wren", display("Wren"), "n-wren"),
+            node("keeper", "ash", display("Ash"), "n-ash"),
+        ],
+    );
+    let (wren, ash) = (nodes[0].0.clone(), nodes[1].0.clone());
+    let edge_item = accepted(
+        &rig,
+        vec![edge(
+            "guards",
+            keyed("keeper", "wren"),
+            keyed("keeper", "ash"),
+            "e-1",
+        )],
+    )[0]
+    .0
+    .clone();
+    let record = rig.log.records().pop().unwrap();
+
+    let taken = owners(std::slice::from_ref(&record)).unwrap();
+    for owner in [&wren, &ash, &edge_item] {
+        assert!(
+            taken.contains(&KeySubject::Item(owner.clone())),
+            "{owner:?}"
+        );
+    }
+
+    let keys = Arc::new(common::keys::MemKeys::default());
+    let writer = engram_conformance::master::keyring(Arc::<common::keys::MemKeys>::clone(&keys));
+    let sealed = sealed(&record, &keys_for(&writer, &record));
+    let at = 99_u64;
+    wait(keys.destroy(&tenant(), &[KeySubject::Item(wren)], Position::from(at))).unwrap();
+    let reader = engram_conformance::master::keyring(keys);
+    let printed = wait(sealed.opened_line(&tenant(), &reader)).unwrap();
+    let target = &printed["record"]["batch"][0]["target"];
+    assert_eq!(target["from"]["key"], serde_json::json!({"erased": at}));
+    assert_eq!(target["to"]["key"], "ash");
+    assert_eq!(printed["record"]["batch"][0]["payload"]["form"], "edge");
+    assert!(matches!(
+        wait(sealed.open(&tenant(), &reader)),
+        Err(engram_data::seal::OpenError::Seal(SealError::Erased { .. }))
+    ));
 }

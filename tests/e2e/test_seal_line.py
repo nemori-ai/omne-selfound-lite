@@ -19,8 +19,19 @@ import os
 import pathlib
 import sqlite3
 import subprocess
+import threading
 
-from support import BINARY, COMPOSITION, TOKENS, Daemon, Mcp, build_binary, split_log_line
+import processes
+from support import (
+    BINARY,
+    COMPOSITION,
+    TOKENS,
+    Daemon,
+    Mcp,
+    build_binary,
+    composition_env,
+    split_log_line,
+)
 
 BODY = "the vault opens at moonrise 7319"
 ADDITION = "bring the brass lantern 4402"
@@ -178,3 +189,86 @@ def test_the_log_keeps_no_content_and_records_prints_it_opened(tmp_path):
     assert first["batch"][0]["target"]["path"] == FIRST_PATH
     assert first["attribution"][0]["intent"] == INTENT
     assert first["effects"][0]["value"]["body"] == BODY
+
+
+def test_an_import_carries_sealed_records_and_their_keys_without_the_master_key(tmp_path):
+    """C5: `engramd import` checks and carries sealed records without a key.
+
+    What was written on the file composition is imported into SQLite with
+    the master key file moved away: every record passes the checks that take
+    no key, and the wrapped keys go across as they are. With the key file
+    back, the daemon on SQLite reads what was written.
+    """
+    build_binary()
+    data = tmp_path / "data"
+    files = tmp_path / "files.composition.json"
+    files.write_text(json.dumps(processes.FILE_COMPOSITION), encoding="utf-8")
+    first = Daemon(data, {"ENGRAM_COMPOSITION": str(files)})
+    try:
+        client = Mcp(first.address)
+        write_everything(client)
+        written = client.call("text_read", {"path": MOVED_PATH})["item"]["body"]
+    finally:
+        first.stop()
+
+    key_file = data.parent / f"{data.name}.keys"
+    away = tmp_path / "away.keys"
+    key_file.rename(away)
+    sqlite = composition_env(data, "sqlite")
+    code, out, err = processes.engramd_once(data, sqlite, "import")
+    assert code == 0, err
+    assert "keys carried" in out, out
+    assert not key_file.exists(), "the import made no master key"
+
+    away.rename(key_file)
+    second = Daemon(data, sqlite)
+    try:
+        read = Mcp(second.address).call("text_read", {"path": MOVED_PATH})
+        assert read["item"]["body"] == written, read
+    finally:
+        second.stop()
+
+
+def test_records_reads_a_log_that_is_being_written(tmp_path):
+    """C5: `engramd records` run again and again while the daemon writes.
+
+    Each run exits cleanly, every line it prints parses, the positions run
+    from 1 without a gap, and each record's checksum was checked as it was
+    opened: a record caught half written would fail one of these.
+    """
+    build_binary()
+    data_root = tmp_path / "data"
+    daemon = Daemon(data_root)
+    env = {name: value for name, value in os.environ.items() if name == "ENGRAM_COMPOSITION"}
+    composition = data_root.parent / f"{data_root.name}.composition.json"
+    if composition.exists():
+        env["ENGRAM_COMPOSITION"] = str(composition)
+    done = threading.Event()
+    failures: list[object] = []
+
+    def keep_writing() -> None:
+        client = Mcp(daemon.address)
+        try:
+            applied(client.call("text_write", {"path": "notes/stream.md", "body": BODY}))
+            addition = {"path": "notes/stream.md", "addition": " " + ADDITION}
+            while not done.is_set():
+                applied(client.call("text_append", addition))
+        except Exception as error:  # reported by the main thread
+            failures.append(error)
+
+    writer = threading.Thread(target=keep_writing)
+    writer.start()
+    seen = []
+    try:
+        for _ in range(12):
+            opened = records(data_root, env)
+            positions = [entry["position"] for entry in opened]
+            assert positions == list(range(1, len(positions) + 1)), positions
+            assert all(entry["format"] == 5 and entry["checksum"] for entry in opened)
+            seen.append(len(opened))
+    finally:
+        done.set()
+        writer.join(timeout=60)
+        daemon.stop()
+    assert not failures, failures
+    assert seen[-1] > seen[0], f"the log grew while it was read: {seen}"

@@ -41,7 +41,7 @@ fn record(position: u64, operation_id: Option<&str>, padding: usize) -> SealedRe
     let record = LogRecord {
         position,
         operation_id: operation_id.map(operation),
-        fingerprint: "x".repeat(padding),
+        fingerprint: operation_id.map(|_| "x".repeat(padding)),
         domain: "default".to_owned(),
         schema_version: 0,
         batch: Vec::new(),

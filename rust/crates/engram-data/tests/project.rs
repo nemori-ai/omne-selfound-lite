@@ -157,7 +157,7 @@ fn record(position: u64) -> LogRecord {
     LogRecord {
         position,
         operation_id: None,
-        fingerprint: format!("f{position}"),
+        fingerprint: None,
         domain: "default".to_owned(),
         schema_version: 0,
         batch: Vec::new(),

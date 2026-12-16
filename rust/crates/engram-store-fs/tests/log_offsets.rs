@@ -61,7 +61,7 @@ fn record(position: u64, padding: usize) -> LogRecord {
         operation_id: Some(
             engram_contract::OperationId::try_from(format!("op-{position}")).unwrap(),
         ),
-        fingerprint: "x".repeat(padding),
+        fingerprint: Some("x".repeat(padding)),
         domain: "default".to_owned(),
         schema_version: 0,
         batch: Vec::new(),

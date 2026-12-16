@@ -100,7 +100,7 @@ fn an_old_request_keeps_its_fingerprint() {
         let record = plain(&sealed(line)).unwrap();
         let request: Vec<Envelope> = record.batch.iter().map(envelope).collect();
         assert_eq!(
-            fingerprint(&request).unwrap(),
+            Some(fingerprint(&request).unwrap()),
             record.fingerprint,
             "record {} would no longer replay",
             record.position

@@ -18,7 +18,12 @@
 //! written with -- a path, a payload, a value, a node's key, what an effect
 //! put there -- is moved into a piece sealed under that item's key (see
 //! [`members`]), and the record that stays in the clear keeps the positions,
-//! the identifiers, the kinds and the receipt. The checksum still covers
+//! the identifiers, the kinds and the receipt. A piece is one string: the
+//! nonce and the ciphertext. Whose it is and which members it holds follow
+//! from what stays in the clear, so it names neither. Format 5 also leaves
+//! out what a record says on its own -- the receipt's position, a parent
+//! transaction there was none of -- and the fingerprint of a batch asked
+//! under no operation id, which nothing compares. The checksum still covers
 //! only the bytes that were written, so it is checked without a key; the
 //! content is read only by [`open`], which needs one.
 //!
@@ -37,7 +42,10 @@ use serde_json::{Map, Value};
 use crate::cipher::NONCE_BYTES;
 use crate::keyring::{Keyring, KeyringError, Keys};
 use crate::ports::{KeySubject, LogError, LogStore};
-use crate::record::{LogRecord, RecordV1, SealedLogRecord, Sha256Hex, sha256_hex, upcast};
+use crate::record::{
+    CanonicalEnvelope, LogRecord, RecordV1, SealedLogRecord, Sha256Hex, recorded_fingerprint,
+    sha256_hex, upcast,
+};
 
 mod base64;
 mod members;
@@ -315,8 +323,10 @@ impl SealedRecord {
 
     /// The record as its line would show it, opened: `format`, `position`,
     /// `operation_id` when there is one, `checksum`, and `record` with its
-    /// content in place. A piece whose key was destroyed leaves
-    /// `{"erased": <position>}` in each place it held.
+    /// content in place and the members a record of format 4 has: a record
+    /// that keeps no fingerprint shows the one its request gives. A piece
+    /// whose key was destroyed leaves `{"erased": <position>}` in each place
+    /// it held, and in the fingerprint it would have given.
     ///
     /// # Errors
     /// As [`SealedRecord::open`], except that a destroyed key is not one.
@@ -330,9 +340,10 @@ impl SealedRecord {
                 serde_json::to_value(&record).expect("a log record is serializable")
             }
             Checked::Sealed(skeleton) => {
-                open_pieces(skeleton, tenant, keyring, Destroyed::Marked)
-                    .await?
-                    .0
+                let (mut record, erased) =
+                    open_pieces(skeleton, tenant, keyring, Destroyed::Marked).await?;
+                fingerprint_again(&mut record, &erased)?;
+                record
             }
         };
         let mut line = Map::new();
@@ -448,7 +459,8 @@ impl RecordOpener for BlockingOpener {
 pub fn owners(records: &[LogRecord]) -> Result<Vec<KeySubject>, SealError> {
     let mut all: Vec<KeySubject> = Vec::new();
     for record in records {
-        for subject in members::owners(record).map_err(SealError::Corrupt)? {
+        let clear = serde_json::to_value(record).expect("a log record is serializable");
+        for subject in members::owners(&clear).map_err(SealError::Corrupt)? {
             if !all.contains(&subject) {
                 all.push(subject);
             }
@@ -465,20 +477,25 @@ pub fn owners(records: &[LogRecord]) -> Result<Vec<KeySubject>, SealError> {
 /// may be written about; [`SealError::Corrupt`] for a record whose parts a
 /// key does not cover.
 pub fn seal(record: &LogRecord, tenant: &TenantId, keys: &Keys) -> Result<SealedRecord, SealError> {
-    let split = members::split(record).map_err(SealError::Corrupt)?;
     let position = record.position;
+    let mut skeleton = serde_json::to_value(record).expect("a log record is serializable");
+    leave_out_what_is_not_kept(&mut skeleton);
+    let pieces = members::pieces(&skeleton).map_err(SealError::Corrupt)?;
     let mut sealed = Vec::new();
-    for (name, (subject, taken)) in split.pieces {
-        let key = keys.get(&subject).ok_or_else(|| {
+    for (name, piece) in pieces {
+        let key = keys.get(&piece.owner).ok_or_else(|| {
             SealError::Corrupt(format!("no key seals `{name}` of record {position}"))
         })?;
-        let named: Vec<String> = taken.iter().map(|(at, _)| at.clone()).collect();
-        let plain: Vec<Value> = taken.into_iter().map(|(_, value)| value).collect();
+        let mut plain = Vec::new();
+        for slot in &piece.slots {
+            plain.push(members::take(&mut skeleton, slot).map_err(SealError::Corrupt)?);
+        }
         let plain = serde_json::to_vec(&plain).expect("a list of members is serializable");
-        let (nonce, data) = key.seal(&plain, &bound(tenant, &name, position, &named));
-        sealed.push(piece(&name, &named, &nonce, &data));
+        let (nonce, data) = key.seal(&plain, &bound(tenant, &name, position, &piece.pointers()));
+        let mut line = nonce.to_vec();
+        line.extend_from_slice(&data);
+        sealed.push(Value::String(base64::encode(&line)));
     }
-    let mut skeleton = split.skeleton;
     if let Value::Object(map) = &mut skeleton {
         map.insert("sealed".to_owned(), Value::Array(sealed));
     }
@@ -493,24 +510,56 @@ pub fn seal(record: &LogRecord, tenant: &TenantId, keys: &Keys) -> Result<Sealed
     })
 }
 
-/// One piece of a sealed record as it is written: whose it is, the members
-/// it holds, its nonce and its ciphertext, both in base64.
-fn piece(name: &str, members: &[String], nonce: &[u8; NONCE_BYTES], data: &[u8]) -> Value {
-    let mut piece = Map::new();
-    piece.insert("for".to_owned(), Value::String(name.to_owned()));
-    piece.insert(
-        "members".to_owned(),
-        Value::Array(members.iter().cloned().map(Value::String).collect()),
-    );
-    piece.insert("nonce".to_owned(), Value::String(base64::encode(nonce)));
-    piece.insert("data".to_owned(), Value::String(base64::encode(data)));
-    Value::Object(piece)
+/// Leave out of a record what format 5 does not keep: the receipt's
+/// position, which is the record's; a parent transaction an attribution
+/// does not have; and the fingerprint of a batch asked under no operation
+/// id, which nothing compares a request with.
+fn leave_out_what_is_not_kept(record: &mut Value) {
+    let Some(map) = record.as_object_mut() else {
+        return;
+    };
+    if map.get("operation_id").is_none_or(Value::is_null) {
+        map.remove("fingerprint");
+    }
+    if let Some(receipt) = map.get_mut("receipt").and_then(Value::as_object_mut) {
+        receipt.remove("position");
+    }
+    for attribution in attributions(map) {
+        if attribution.get("parent_tx").is_some_and(Value::is_null) {
+            attribution.remove("parent_tx");
+        }
+    }
+}
+
+/// Put back what [`leave_out_what_is_not_kept`] left out and the record
+/// says on its own. The fingerprint stays out.
+fn put_back_what_is_not_kept(record: &mut Value, position: u64) {
+    let Some(map) = record.as_object_mut() else {
+        return;
+    };
+    if let Some(receipt) = map.get_mut("receipt").and_then(Value::as_object_mut) {
+        receipt.insert("position".to_owned(), Value::from(position));
+    }
+    for attribution in attributions(map) {
+        attribution
+            .entry("parent_tx".to_owned())
+            .or_insert(Value::Null);
+    }
+}
+
+fn attributions(record: &mut Map<String, Value>) -> impl Iterator<Item = &mut Map<String, Value>> {
+    record
+        .get_mut("attribution")
+        .and_then(Value::as_array_mut)
+        .into_iter()
+        .flatten()
+        .filter_map(Value::as_object_mut)
 }
 
 /// What a piece's associated data binds: the format, the tenant, whose
 /// piece it is, the record's position, and the members it holds -- so a
 /// piece moved to another record, another owner or another tenant, or
-/// given other members, does not open.
+/// whose record would seal other members, does not open.
 fn bound(tenant: &TenantId, name: &str, position: u64, members: &[String]) -> Vec<u8> {
     format!(
         "{WRITTEN_FORMAT}|{}|{name}|{position}|{}",
@@ -558,67 +607,117 @@ async fn open_pieces(
     if let Value::Object(map) = &mut record {
         map.remove("sealed");
     }
+    put_back_what_is_not_kept(&mut record, position);
+    let pieces = members::pieces(&record).map_err(SealError::Corrupt)?;
+    if pieces.len() != skeleton.sealed.len() {
+        return Err(SealError::Corrupt(format!(
+            "record {position} has {} pieces where its owners take {}",
+            skeleton.sealed.len(),
+            pieces.len()
+        ))
+        .into());
+    }
     let mut erased = Vec::new();
-    for piece in &skeleton.sealed {
-        let name = piece.for_.as_str();
-        let subject = KeySubject::from_name(name).ok_or_else(|| {
-            SealError::Corrupt(format!(
-                "record {position} has a piece that names `{name}`, which is no owner"
-            ))
-        })?;
-        let key = match keyring.content_key(tenant, &subject).await {
+    for ((name, piece), written) in pieces.into_iter().zip(&skeleton.sealed) {
+        let key = match keyring.content_key(tenant, &piece.owner).await {
             Ok(key) => key,
             Err(KeyringError::Destroyed { at, .. }) if destroyed == Destroyed::Marked => {
-                for at_member in &piece.members {
-                    let mut mark = Map::new();
-                    mark.insert("erased".to_owned(), Value::from(at.0));
-                    members::put_back(&mut record, at_member, Value::Object(mark))
+                for slot in &piece.slots {
+                    members::put_back(&mut record, slot, erased_mark(at.0))
                         .map_err(SealError::Corrupt)?;
                 }
-                erased.push((name.to_owned(), at.0));
+                erased.push((name, at.0));
                 continue;
             }
             Err(KeyringError::Destroyed { at, .. }) => {
                 return Err(SealError::Erased {
-                    subject: name.to_owned(),
+                    subject: name,
                     at: at.0,
                 }
                 .into());
             }
             Err(error) => return Err(error.into()),
         };
-        let nonce: [u8; NONCE_BYTES] = base64::decode(piece.nonce.as_str())
-            .and_then(|nonce| nonce.as_slice().try_into().ok())
-            .ok_or_else(|| {
-                SealError::Corrupt(format!("record {position} has a piece with no nonce"))
-            })?;
-        let data = base64::decode(piece.data.as_str()).ok_or_else(|| {
+        let line = base64::decode(written).ok_or_else(|| {
             SealError::Corrupt(format!("record {position} has a piece that is not base64"))
         })?;
-        let members = &piece.members;
+        let Some((nonce, data)) = line.split_first_chunk::<NONCE_BYTES>() else {
+            return Err(SealError::Corrupt(format!(
+                "record {position} has a piece shorter than its nonce"
+            ))
+            .into());
+        };
         let plain = key
-            .open(&nonce, &data, &bound(tenant, name, position, members))
+            .open(
+                nonce,
+                data,
+                &bound(tenant, &name, position, &piece.pointers()),
+            )
             .map_err(|_| {
-                SealError::Corrupt(format!("record {position} has a piece that does not open"))
+                SealError::Corrupt(format!(
+                    "record {position} has a piece of `{name}` that does not open"
+                ))
             })?;
         let values: Vec<Value> = serde_json::from_slice(&plain).map_err(|error| {
             SealError::Corrupt(format!(
                 "record {position} has a piece that is not a list of members: {error}"
             ))
         })?;
-        if values.len() != members.len() {
+        if values.len() != piece.slots.len() {
             return Err(SealError::Corrupt(format!(
-                "record {position} has a piece of {} members holding {} values",
-                members.len(),
+                "record {position} has a piece of `{name}` of {} members holding {} values",
+                piece.slots.len(),
                 values.len()
             ))
             .into());
         }
-        for (at, value) in members.iter().zip(values) {
-            members::put_back(&mut record, at, value).map_err(SealError::Corrupt)?;
+        for (slot, value) in piece.slots.iter().zip(values) {
+            members::put_back(&mut record, slot, value).map_err(SealError::Corrupt)?;
         }
     }
     Ok((record, erased))
+}
+
+/// Give an opened record that keeps no fingerprint the one its request
+/// has, so the record reads with the members a record of format 4 has. A
+/// request a destroyed key sealed gives none: the fingerprint is erased
+/// with it.
+fn fingerprint_again(record: &mut Value, erased: &[(String, u64)]) -> Result<(), SealError> {
+    let Some(map) = record.as_object_mut() else {
+        return Ok(());
+    };
+    if map.contains_key("fingerprint") {
+        return Ok(());
+    }
+    if let Some((_, at)) = erased.first() {
+        map.insert("fingerprint".to_owned(), erased_mark(*at));
+        return Ok(());
+    }
+    let position = map.get("position").cloned().unwrap_or(Value::Null);
+    let batch: Vec<CanonicalEnvelope> = serde_json::from_value(
+        map.get("batch").cloned().unwrap_or(Value::Null),
+    )
+    .map_err(|error| {
+        SealError::Corrupt(format!(
+            "record {position} has a batch that does not read: {error}"
+        ))
+    })?;
+    let fingerprint = recorded_fingerprint(&batch).map_err(|refused| {
+        SealError::Corrupt(format!(
+            "record {position} asks for what the kernel does not read: {}",
+            refused.message
+        ))
+    })?;
+    map.insert("fingerprint".to_owned(), Value::String(fingerprint));
+    Ok(())
+}
+
+/// What stands in an opened record where a destroyed key sealed something:
+/// the position of the erasure that destroyed it.
+fn erased_mark(at: u64) -> Value {
+    let mut mark = Map::new();
+    mark.insert("erased".to_owned(), Value::from(at));
+    Value::Object(mark)
 }
 
 /// Whether a format 1 line carries the checksum of itself. The checksum is

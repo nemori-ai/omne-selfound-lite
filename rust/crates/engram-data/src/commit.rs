@@ -598,7 +598,8 @@ fn record_of(
     LogRecord {
         position: receipt.position.0,
         operation_id: receipt.operation_id.clone(),
-        fingerprint: request,
+        // kept only where a repeat of the operation id is compared with it
+        fingerprint: receipt.operation_id.as_ref().map(|_| request),
         domain: model.domain.clone(),
         schema_version,
         batch: canonical_batch(&batch.envelopes),
@@ -749,7 +750,7 @@ fn violation_at(
 /// The answer to an operation id that `record` already carries: its receipt
 /// when the request is the same one, a conflict when it is another.
 fn same_or_conflict(operation: &OperationId, request: &str, record: &LogRecord) -> Answer {
-    if record.fingerprint == request {
+    if record.fingerprint.as_deref() == Some(request) {
         return Answer::Replayed {
             receipt: record.receipt.clone(),
         };
