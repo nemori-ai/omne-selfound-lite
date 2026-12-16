@@ -315,26 +315,22 @@ impl Policy {
     /// # Errors
     /// The first rule that cannot stand, and why.
     pub fn check(&self, types: &[&str]) -> Result<(), Refusal> {
-        let placed = Placed::new(self, types)?;
-        CHECKS.iter().try_for_each(|check| check(&placed))
+        let placed = self.placed(types)?;
+        // Agreement comes first: the lineage and window checks read the
+        // policy that holds, and two rules that give one facet two values
+        // leave that to the order they are written in. The rest follow the
+        // order of the model governance page.
+        facets_agree(&placed)?;
+        self.full_lineage_keeps_history(types, &placed)?;
+        self.window_within_retention(&placed)?;
+        no_erasure_on_request(&placed)?;
+        promises_have_executors(&placed)
     }
-}
 
-/// A policy with each of its rules placed where it holds: what the
-/// declaration checks read.
-struct Placed<'policy> {
-    policy: &'policy Policy,
-    rules: Vec<(Layer, &'policy Rule)>,
-    /// The types the domain declares, `text` and `media` aside.
-    types: &'policy [&'policy str],
-}
-
-impl<'policy> Placed<'policy> {
-    /// Place each rule in turn, refusing the first whose layer and target
-    /// do not go together or whose type the domain does not have.
-    fn new(policy: &'policy Policy, types: &'policy [&'policy str]) -> Result<Self, Refusal> {
-        let rules = policy
-            .rules
+    /// Each rule where it holds, in turn; or the first whose layer and
+    /// target do not go together, or whose type the domain does not have.
+    fn placed(&self, types: &[&str]) -> Result<Vec<(Layer, &Rule)>, Refusal> {
+        self.rules
             .iter()
             .map(|rule| {
                 let on = rule.on()?;
@@ -351,34 +347,74 @@ impl<'policy> Placed<'policy> {
                 }
                 Ok((on, rule))
             })
-            .collect::<Result<_, _>>()?;
-        Ok(Self {
-            policy,
-            rules,
-            types,
-        })
+            .collect()
+    }
+
+    /// Full lineage follows the versions of its sources, so it cannot meet
+    /// a latest history: on each type a rule could hold for, on one that no
+    /// rule names, and at each prefix a rule is placed at.
+    fn full_lineage_keeps_history(
+        &self,
+        types: &[&str],
+        placed: &[(Layer, &Rule)],
+    ) -> Result<(), Refusal> {
+        let kinds = BUILT_IN
+            .iter()
+            .map(|(name, _)| Some(*name))
+            .chain([None])
+            .chain(types.iter().copied().map(Some));
+        let paths: Vec<Option<&str>> = [None]
+            .into_iter()
+            .chain(placed.iter().filter_map(|(on, _)| match on {
+                Layer::Prefix(prefix) => Some(Some(prefix.as_str())),
+                Layer::Domain | Layer::Type(_) => None,
+            }))
+            .collect();
+        for kind in kinds {
+            for path in &paths {
+                let held = self.effective(kind.unwrap_or(UNNAMED_TYPE), *path);
+                if held.lineage.0 == Lineage::Full && held.history.0 == History::Latest {
+                    let at = path.map_or(String::new(), |prefix| format!(" under `{prefix}`"));
+                    let of = kind.map_or("a type no rule names".to_owned(), |name| {
+                        format!("type `{name}`")
+                    });
+                    return Err(refusal(
+                        ErrorCode::LineageNeedsHistory,
+                        format!(
+                            "{of}{at}: full lineage follows the versions of its sources, and the \
+                             history there is latest"
+                        ),
+                    ));
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// A rule reads no further back than items are kept where it holds.
+    fn window_within_retention(&self, placed: &[(Layer, &Rule)]) -> Result<(), Refusal> {
+        for (on, rule) in placed {
+            if let Some(AsOf::Window { days }) = rule.as_of
+                && let Retention::Period { days: kept } = self.at(on).retention.0
+                && days > kept
+            {
+                return Err(refusal(
+                    ErrorCode::AsOfExceedsRetention,
+                    format!(
+                        "{}: reads {days} days back, and items are kept {kept} days",
+                        named(on)
+                    ),
+                ));
+            }
+        }
+        Ok(())
     }
 }
 
-/// One declaration check: what a placed policy must pass.
-type Check = fn(&Placed<'_>) -> Result<(), Refusal>;
-
-/// The declaration checks, in the order a refusal is chosen: the first
-/// that fails is the answer. Agreement comes first, since the lineage and
-/// window checks read the policy that holds, which two rules that disagree
-/// leave ambiguous; the rest follow the order of the model governance page.
-const CHECKS: [Check; 5] = [
-    facets_agree,
-    full_lineage_keeps_history,
-    window_within_retention,
-    no_erasure_on_request,
-    promises_have_executors,
-];
-
 /// Two rules for one target give no facet two values.
-fn facets_agree(placed: &Placed<'_>) -> Result<(), Refusal> {
-    for (index, (on, rule)) in placed.rules.iter().enumerate() {
-        for (earlier_on, earlier) in &placed.rules[..index] {
+fn facets_agree(placed: &[(Layer, &Rule)]) -> Result<(), Refusal> {
+    for (index, (on, rule)) in placed.iter().enumerate() {
+        for (earlier_on, earlier) in &placed[..index] {
             if earlier_on == on
                 && let Some(facet) = earlier.clash(rule)
             {
@@ -392,67 +428,10 @@ fn facets_agree(placed: &Placed<'_>) -> Result<(), Refusal> {
     Ok(())
 }
 
-/// Full lineage follows the versions of its sources, so it cannot meet a
-/// latest history: on each type a rule could hold for, on one that no rule
-/// names, and at each prefix a rule is placed at.
-fn full_lineage_keeps_history(placed: &Placed<'_>) -> Result<(), Refusal> {
-    let kinds = BUILT_IN
-        .iter()
-        .map(|(name, _)| Some(*name))
-        .chain([None])
-        .chain(placed.types.iter().copied().map(Some));
-    let paths: Vec<Option<&str>> = [None]
-        .into_iter()
-        .chain(placed.rules.iter().filter_map(|(on, _)| match on {
-            Layer::Prefix(prefix) => Some(Some(prefix.as_str())),
-            Layer::Domain | Layer::Type(_) => None,
-        }))
-        .collect();
-    for kind in kinds {
-        for path in &paths {
-            let held = placed.policy.effective(kind.unwrap_or(UNNAMED_TYPE), *path);
-            if held.lineage.0 == Lineage::Full && held.history.0 == History::Latest {
-                let at = path.map_or(String::new(), |prefix| format!(" under `{prefix}`"));
-                let of = kind.map_or("a type no rule names".to_owned(), |name| {
-                    format!("type `{name}`")
-                });
-                return Err(refusal(
-                    ErrorCode::LineageNeedsHistory,
-                    format!(
-                        "{of}{at}: full lineage follows the versions of its sources, and the \
-                         history there is latest"
-                    ),
-                ));
-            }
-        }
-    }
-    Ok(())
-}
-
-/// A rule reads no further back than items are kept where it holds.
-fn window_within_retention(placed: &Placed<'_>) -> Result<(), Refusal> {
-    for (on, rule) in &placed.rules {
-        if let Some(AsOf::Window { days }) = rule.as_of
-            && let Retention::Period { days: kept } = placed.policy.at(on).retention.0
-            && days > kept
-        {
-            return Err(refusal(
-                ErrorCode::AsOfExceedsRetention,
-                format!(
-                    "{}: reads {days} days back, and items are kept {kept} days",
-                    named(on)
-                ),
-            ));
-        }
-    }
-    Ok(())
-}
-
 /// No rule promises erasure on request: it needs every backend that holds
 /// content to purge it, and none here can.
-fn no_erasure_on_request(placed: &Placed<'_>) -> Result<(), Refusal> {
+fn no_erasure_on_request(placed: &[(Layer, &Rule)]) -> Result<(), Refusal> {
     match placed
-        .rules
         .iter()
         .find(|(_, rule)| rule.retention == Some(Retention::OnRequest))
     {
@@ -468,44 +447,33 @@ fn no_erasure_on_request(placed: &Placed<'_>) -> Result<(), Refusal> {
     }
 }
 
-/// A promise this deployment has no executor for.
-struct Unexecuted {
-    /// Whether a rule makes the promise.
-    made: fn(&Rule) -> bool,
-    /// What keeping it would need.
-    needs: &'static str,
-}
-
-/// The promises besides erasure that this deployment has no executor for.
-/// A rule is refused for the first of them it makes.
-const UNEXECUTED: [Unexecuted; 3] = [
-    Unexecuted {
-        made: |rule| rule.attributes == Some(Attributes::LatestOnly),
-        needs: "attributes versioned apart from their value",
-    },
-    Unexecuted {
-        made: |rule| matches!(rule.retention, Some(Retention::Period { .. })),
-        needs: "reclaiming items when their period ends",
-    },
-    Unexecuted {
-        made: |rule| matches!(rule.as_of, Some(AsOf::Window { .. })),
-        needs: "reading as of an earlier time",
-    },
-];
-
-/// Every promise a rule makes has an executor in this deployment.
-fn promises_have_executors(placed: &Placed<'_>) -> Result<(), Refusal> {
-    for (on, rule) in &placed.rules {
-        if let Some(promise) = UNEXECUTED.iter().find(|promise| (promise.made)(rule)) {
+/// Every promise a rule makes, erasure aside, has an executor in this
+/// deployment.
+fn promises_have_executors(placed: &[(Layer, &Rule)]) -> Result<(), Refusal> {
+    for (on, rule) in placed {
+        if let Some(missing) = missing_executor(rule) {
             return Err(refusal(
                 ErrorCode::Unsupported,
                 format!(
-                    "{}: needs {}, which this deployment does not do",
-                    named(on),
-                    promise.needs
+                    "{}: needs {missing}, which this deployment does not do",
+                    named(on)
                 ),
             ));
         }
     }
     Ok(())
+}
+
+/// What keeping the rule's promises, erasure aside, would need that this
+/// deployment does not do: the first such thing, if any.
+fn missing_executor(rule: &Rule) -> Option<&'static str> {
+    if rule.attributes == Some(Attributes::LatestOnly) {
+        Some("attributes versioned apart from their value")
+    } else if matches!(rule.retention, Some(Retention::Period { .. })) {
+        Some("reclaiming items when their period ends")
+    } else if matches!(rule.as_of, Some(AsOf::Window { .. })) {
+        Some("reading as of an earlier time")
+    } else {
+        None
+    }
 }

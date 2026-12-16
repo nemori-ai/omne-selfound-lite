@@ -34,7 +34,8 @@ pub(crate) enum Reach {
     Found,
     /// Everything reachable was visited and the target is not among it.
     Clear,
-    /// More nodes are reachable than the search may visit.
+    /// The search reached its bound on the nodes it may visit or the edges
+    /// it may read before it came out.
     Bounded,
 }
 
@@ -121,15 +122,15 @@ enum Ceiling {
     /// One: functionality for the edges leaving a node, inverse
     /// functionality for those arriving at it.
     One,
-    /// A declared upper bound on the degree.
-    Degree(u64),
+    /// An upper bound declared on the degree.
+    Declared(u64),
 }
 
 impl Ceiling {
     fn max(self) -> u64 {
         match self {
             Self::One => 1,
-            Self::Degree(max) => max,
+            Self::Declared(max) => max,
         }
     }
 
@@ -143,7 +144,7 @@ impl Ceiling {
         match (self, way) {
             (Self::One, Way::Out) => FUNCTIONAL,
             (Self::One, Way::In) => INVERSE_FUNCTIONAL,
-            (Self::Degree(_), way) => degree_rule(way),
+            (Self::Declared(_), way) => degree_rule(way),
         }
     }
 }
@@ -172,41 +173,33 @@ fn which_end(way: Way) -> &'static str {
     }
 }
 
-impl Shape {
-    /// The properties the shape draws, in the order its violations are
-    /// told.
-    fn properties(&self) -> impl Iterator<Item = Property<'_>> {
-        [
-            self.functional
-                .then_some(Property::AtMost(Way::Out, Ceiling::One)),
-            self.inverse_functional
-                .then_some(Property::AtMost(Way::In, Ceiling::One)),
-            self.out
-                .max
-                .map(|max| Property::AtMost(Way::Out, Ceiling::Degree(max))),
-            self.into
-                .max
-                .map(|max| Property::AtMost(Way::In, Ceiling::Degree(max))),
-            self.out.min.map(|min| Property::AtLeast(Way::Out, min)),
-            self.into.min.map(|min| Property::AtLeast(Way::In, min)),
-            self.acyclic.then_some(Property::Acyclic),
-            self.center
-                .as_ref()
-                .map(|(key, types)| Property::Center { key, types }),
-        ]
-        .into_iter()
-        .flatten()
-    }
-}
-
-/// Every property `shapes` draw, each with its shape, shape by shape in the
-/// order declared.
-fn drawn<'covenant>(
-    shapes: impl Iterator<Item = &'covenant Shape>,
-) -> Vec<(&'covenant Shape, Property<'covenant>)> {
-    shapes
-        .flat_map(|shape| shape.properties().map(move |property| (shape, property)))
-        .collect()
+/// The properties `shape` draws, in the order its violations are told.
+fn properties(shape: &Shape) -> impl Iterator<Item = Property<'_>> {
+    [
+        shape
+            .functional
+            .then_some(Property::AtMost(Way::Out, Ceiling::One)),
+        shape
+            .inverse_functional
+            .then_some(Property::AtMost(Way::In, Ceiling::One)),
+        shape
+            .out
+            .max
+            .map(|max| Property::AtMost(Way::Out, Ceiling::Declared(max))),
+        shape
+            .into
+            .max
+            .map(|max| Property::AtMost(Way::In, Ceiling::Declared(max))),
+        shape.out.min.map(|min| Property::AtLeast(Way::Out, min)),
+        shape.into.min.map(|min| Property::AtLeast(Way::In, min)),
+        shape.acyclic.then_some(Property::Acyclic),
+        shape
+            .center
+            .as_ref()
+            .map(|(key, types)| Property::Center { key, types }),
+    ]
+    .into_iter()
+    .flatten()
 }
 
 /// One thing for each way an edge meets a node.
@@ -222,29 +215,6 @@ impl<T> ByWay<T> {
             Way::In => &self.arriving,
         }
     }
-}
-
-/// The edges of `decl` leaving `from` and arriving at `to`, the two ends
-/// of one edge. The host is asked for a side only when `counted` says a
-/// property counts the edges there.
-fn at_ends(
-    session: &Session,
-    decl: &TypeDecl,
-    from: &ItemId,
-    to: &ItemId,
-    counted: impl Fn(Way) -> bool,
-) -> Result<ByWay<Vec<Adjacent>>, Wanted> {
-    let side = |item: &ItemId, way: Way| {
-        if counted(way) {
-            session.adjacent(item, way, decl.number)
-        } else {
-            Ok(Vec::new())
-        }
-    };
-    Ok(ByWay {
-        leaving: side(from, Way::Out)?,
-        arriving: side(to, Way::In)?,
-    })
 }
 
 /// How many of `edges` leave and arrive at each node.
@@ -289,53 +259,54 @@ pub(crate) fn on_put(
     from: &ItemId,
     to: &ItemId,
 ) -> Result<Vec<Violation>, Wanted> {
-    let drawn = drawn(session.covenant().shapes_on(&decl.name));
-    let ends = at_ends(session, decl, from, to, |way| {
-        drawn
-            .iter()
-            .any(|(_, property)| matches!(property, Property::AtMost(at, _) if *at == way))
-    })?;
+    let ends = ByWay {
+        leaving: from,
+        arriving: to,
+    };
     let mut found = Vec::new();
-    for (shape, property) in drawn {
+    for shape in session.covenant().shapes_on(&decl.name) {
         let name = &shape.name;
-        match property {
-            Property::AtMost(way, ceiling) => {
-                if ceiling.exceeded(len(ends.at(way)).saturating_add(1)) {
-                    let message = match ceiling {
-                        Ceiling::One => format!(
-                            "`{name}`: the {} of a `{}` already has one",
-                            which_end(way),
+        for property in properties(shape) {
+            match property {
+                Property::AtMost(way, ceiling) => {
+                    let edges = session.adjacent(ends.at(way), way, decl.number)?;
+                    if ceiling.exceeded(len(&edges).saturating_add(1)) {
+                        let message = match ceiling {
+                            Ceiling::One => format!(
+                                "`{name}`: the {} of a `{}` already has one",
+                                which_end(way),
+                                decl.name
+                            ),
+                            Ceiling::Declared(max) => format!(
+                                "`{name}`: at most {max} `{}` may {} a node, and this is one more",
+                                decl.name,
+                                verb(way)
+                            ),
+                        };
+                        found.push(violated(shape, ceiling.rule(way), message));
+                    }
+                }
+                Property::Acyclic => match session.reach(decl.number, to, from)? {
+                    Reach::Found => found.push(violated(
+                        shape,
+                        ACYCLIC,
+                        format!("`{name}`: this `{}` closes a cycle", decl.name),
+                    )),
+                    Reach::Bounded => found.push(violated(
+                        shape,
+                        SEARCH_BOUND_RULE,
+                        format!(
+                            "`{name}`: more than {SEARCH_BOUND} nodes or {SEARCH_EDGE_BOUND} edges \
+                             are reachable from the end of this `{}`, so whether it closes a \
+                             cycle is not decided and it is refused",
                             decl.name
                         ),
-                        Ceiling::Degree(max) => format!(
-                            "`{name}`: at most {max} `{}` may {} a node, and this is one more",
-                            decl.name,
-                            verb(way)
-                        ),
-                    };
-                    found.push(violated(shape, ceiling.rule(way), message));
-                }
+                    )),
+                    Reach::Clear => {}
+                },
+                // A new edge lowers no degree and takes no node away.
+                Property::AtLeast(..) | Property::Center { .. } => {}
             }
-            Property::Acyclic => match session.reach(decl.number, to, from)? {
-                Reach::Found => found.push(violated(
-                    shape,
-                    ACYCLIC,
-                    format!("`{name}`: this `{}` closes a cycle", decl.name),
-                )),
-                Reach::Bounded => found.push(violated(
-                    shape,
-                    SEARCH_BOUND_RULE,
-                    format!(
-                        "`{name}`: more than {SEARCH_BOUND} nodes or {SEARCH_EDGE_BOUND} edges are \
-                         reachable from the end of this `{}`, so whether it closes a cycle is not \
-                         decided and it is refused",
-                        decl.name
-                    ),
-                )),
-                Reach::Clear => {}
-            },
-            // A new edge lowers no degree and takes no node away.
-            Property::AtLeast(..) | Property::Center { .. } => {}
         }
     }
     Ok(found)
@@ -350,35 +321,36 @@ pub(crate) fn on_drop_edge(
     from: &ItemId,
     to: &ItemId,
 ) -> Result<Vec<Violation>, Wanted> {
-    let drawn = drawn(session.covenant().shapes_on(&decl.name));
-    let ends = at_ends(session, decl, from, to, |way| {
-        drawn
-            .iter()
-            .any(|(_, property)| matches!(property, Property::AtLeast(at, _) if *at == way))
-    })?;
+    let ends = ByWay {
+        leaving: from,
+        arriving: to,
+    };
     let mut found = Vec::new();
-    for (shape, property) in drawn {
-        match property {
-            Property::AtLeast(way, min) => {
-                let edges = ends.at(way);
-                let remaining =
-                    len(edges) - u64::from(edges.iter().any(|adjacent| adjacent.edge == *edge));
-                if remaining < min {
-                    found.push(violated(
-                        shape,
-                        degree_rule(way),
-                        format!(
-                            "`{}`: at least {min} `{}` must {} a node, and this leaves {remaining}",
-                            shape.name,
-                            decl.name,
-                            verb(way)
-                        ),
-                    ));
+    for shape in session.covenant().shapes_on(&decl.name) {
+        for property in properties(shape) {
+            match property {
+                Property::AtLeast(way, min) => {
+                    let edges = session.adjacent(ends.at(way), way, decl.number)?;
+                    let remaining = len(&edges)
+                        - u64::from(edges.iter().any(|adjacent| adjacent.edge == *edge));
+                    if remaining < min {
+                        found.push(violated(
+                            shape,
+                            degree_rule(way),
+                            format!(
+                                "`{}`: at least {min} `{}` must {} a node, and this leaves \
+                                 {remaining}",
+                                shape.name,
+                                decl.name,
+                                verb(way)
+                            ),
+                        ));
+                    }
                 }
+                // An edge that goes raises no degree, closes no cycle and
+                // takes no node away.
+                Property::AtMost(..) | Property::Acyclic | Property::Center { .. } => {}
             }
-            // An edge that goes raises no degree, closes no cycle and
-            // takes no node away.
-            Property::AtMost(..) | Property::Acyclic | Property::Center { .. } => {}
         }
     }
     Ok(found)
@@ -388,23 +360,26 @@ pub(crate) fn on_drop_edge(
 /// `key`: the stars it is the center of.
 pub(crate) fn on_drop_node(session: &Session, type_number: u64, key: &str) -> Vec<Violation> {
     let mut found = Vec::new();
-    for (shape, property) in drawn(session.covenant().shapes().iter()) {
-        match property {
-            Property::Center { key: center, types } => {
-                if center == key && types.contains(&type_number) {
-                    found.push(violated(
-                        shape,
-                        CENTER,
-                        format!(
-                            "`{}`: `{key}` is the center the `{}` edges hang on",
-                            shape.name, shape.edge_type
-                        ),
-                    ));
+    for shape in session.covenant().shapes() {
+        for property in properties(shape) {
+            let hangs_on_it = match property {
+                Property::Center { key: center, types } => {
+                    center == key && types.contains(&type_number)
                 }
+                // A node goes only once no edge meets it, so it changes no
+                // degree and closes no cycle.
+                Property::AtMost(..) | Property::AtLeast(..) | Property::Acyclic => false,
+            };
+            if hangs_on_it {
+                found.push(violated(
+                    shape,
+                    CENTER,
+                    format!(
+                        "`{}`: `{key}` is the center the `{}` edges hang on",
+                        shape.name, shape.edge_type
+                    ),
+                ));
             }
-            // A node goes only once no edge meets it, so it changes no
-            // degree and closes no cycle.
-            Property::AtMost(..) | Property::AtLeast(..) | Property::Acyclic => {}
         }
     }
     found
@@ -420,44 +395,46 @@ pub(crate) fn standing(
 ) -> Vec<Violation> {
     let degrees = degrees(edges);
     let mut found = Vec::new();
-    for (shape, property) in drawn(shapes.iter().copied()) {
+    for shape in shapes {
         let name = &shape.name;
-        match property {
-            Property::AtMost(way, ceiling) => {
-                for (item, degree) in degrees.at(way) {
-                    if ceiling.exceeded(*degree) {
-                        let mut broken = violated(
-                            shape,
-                            ceiling.rule(way),
-                            format!(
-                                "`{name}`: {degree} `{}` {} a node, and at most {} may",
-                                decl.name,
-                                verb(way),
-                                ceiling.max()
-                            ),
-                        );
-                        broken
-                            .details
-                            .push(("item_id".to_owned(), item.as_str().to_owned()));
-                        found.push(broken);
+        for property in properties(shape) {
+            match property {
+                Property::AtMost(way, ceiling) => {
+                    for (item, degree) in degrees.at(way) {
+                        if ceiling.exceeded(*degree) {
+                            let mut broken = violated(
+                                shape,
+                                ceiling.rule(way),
+                                format!(
+                                    "`{name}`: {degree} `{}` {} a node, and at most {} may",
+                                    decl.name,
+                                    verb(way),
+                                    ceiling.max()
+                                ),
+                            );
+                            broken
+                                .details
+                                .push(("item_id".to_owned(), item.as_str().to_owned()));
+                            found.push(broken);
+                        }
                     }
                 }
-            }
-            Property::Acyclic => {
-                if cyclic(edges) {
-                    found.push(violated(
-                        shape,
-                        ACYCLIC,
-                        format!(
-                            "`{name}`: the `{}` edges that stand make a cycle",
-                            decl.name
-                        ),
-                    ));
+                Property::Acyclic => {
+                    if cyclic(edges) {
+                        found.push(violated(
+                            shape,
+                            ACYCLIC,
+                            format!(
+                                "`{name}`: the `{}` edges that stand make a cycle",
+                                decl.name
+                            ),
+                        ));
+                    }
                 }
+                // Lower bounds and centers are judged only when an edge or
+                // a node goes, so the edges that stand are not held to them.
+                Property::AtLeast(..) | Property::Center { .. } => {}
             }
-            // Lower bounds and centers are judged only when an edge or a
-            // node goes, so the edges that stand are not held to them.
-            Property::AtLeast(..) | Property::Center { .. } => {}
         }
     }
     found
