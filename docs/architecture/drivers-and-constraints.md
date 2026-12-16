@@ -186,7 +186,7 @@ agent 写领域本体。底座提供一个最小的、内容中立的元模型�
 
 系统要在很不一样的部署里运行：从一个本地文件目录，到一组专门的存储服务。所以哪种存储担任什么职责不能写死。
 
-存储能力靠三份声明对上：域声明需要什么，后端声明提供什么，部署声明谁在场。日志是知识语义的唯一权威；原件的字节由内容角色持有，按摘要校验，不能由日志重建；其余后端的内容都能由日志重建，所以它们可以增加、减少与替换。缺的能力具名拒绝，不悄悄降级。agent 不点名用哪种存储。
+存储能力靠三份声明对上：域声明需要什么，后端声明提供什么，部署声明谁在场。日志是知识语义的唯一权威；原件的字节由内容角色持有，按摘要校验，不能由日志重建；封着内容的密钥由密钥角色持有，同样不能由日志重建；其余后端的内容都能由日志重建，所以它们可以增加、减少与替换。缺的能力具名拒绝，不悄悄降级。agent 不点名用哪种存储。
 
 ## 公理
 
@@ -211,7 +211,7 @@ agent 写领域本体。底座提供一个最小的、内容中立的元模型�
 
 ## 不变式
 
-「谁守」指领域或接缝。I-1 到 I-20 与 I-27 到 I-52 的完整陈述归它所属领域的领域页，本表只索引；I-21 到 I-26 跨领域，完整陈述在本表。有形式化件守着的，最后一列链接到对应的形式化映射。
+「谁守」指领域或接缝。I-1 到 I-20 与 I-27 到 I-56 的完整陈述归它所属领域的领域页，本表只索引；I-21 到 I-26 跨领域，完整陈述在本表。有形式化件守着的，最后一列链接到对应的形式化映射。
 
 | 编号 | 性质 | 谁守 | 形式化 |
 | --- | --- | --- | --- |
@@ -267,6 +267,10 @@ agent 写领域本体。底座提供一个最小的、内容中立的元模型�
 | I-50 | 见[它所属领域](../domains/semantic-kernel/README.md)的不变式一节 | [语义内核](../domains/semantic-kernel/README.md)、[提交与账本](../domains/commit-and-ledger/README.md)、[投影与读面](../domains/projection-and-read/README.md) |  |
 | I-51 | 见[它所属领域](../domains/projection-and-read/README.md)的不变式一节 | [投影与读面](../domains/projection-and-read/README.md)、[存储后端与搭配](../domains/storage-backends/README.md)、[提交与账本](../domains/commit-and-ledger/README.md) |  |
 | I-52 | 见[它所属领域](../domains/commit-and-ledger/README.md)的不变式一节 | [提交与账本](../domains/commit-and-ledger/README.md)、[存储后端与搭配](../domains/storage-backends/README.md) |  |
+| I-53 | 见[它所属领域](../domains/commit-and-ledger/README.md)的不变式一节 | [提交与账本](../domains/commit-and-ledger/README.md)、[存储后端与搭配](../domains/storage-backends/README.md) | [protocols](verification/protocols/formal-mapping.md) |
+| I-54 | 见[它所属领域](../domains/storage-backends/README.md)的不变式一节 | [存储后端与搭配](../domains/storage-backends/README.md)、[提交与账本](../domains/commit-and-ledger/README.md) |  |
+| I-55 | 见[它所属领域](../domains/commit-and-ledger/README.md)的不变式一节 | [提交与账本](../domains/commit-and-ledger/README.md)、[存储后端与搭配](../domains/storage-backends/README.md) |  |
+| I-56 | 见[它所属领域](../domains/commit-and-ledger/README.md)的不变式一节 | [提交与账本](../domains/commit-and-ledger/README.md) |  |
 
 ## 性能类
 
