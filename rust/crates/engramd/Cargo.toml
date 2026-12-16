@@ -3,6 +3,7 @@ name = "engramd"
 version = "0.1.0"
 edition.workspace = true
 rust-version.workspace = true
+publish.workspace = true
 description = "The engram daemon: one process, loopback bind, MCP face and content endpoint."
 
 [dependencies]

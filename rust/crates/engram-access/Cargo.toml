@@ -3,6 +3,7 @@ name = "engram-access"
 version = "0.1.0"
 edition.workspace = true
 rust-version.workspace = true
+publish.workspace = true
 description = "Who may do what in a tenant: the one pure decision over identities, grants and boundaries."
 
 [dependencies]

@@ -3,6 +3,7 @@ name = "engram-mcp"
 version = "0.1.0"
 edition.workspace = true
 rust-version.workspace = true
+publish.workspace = true
 description = "The MCP face: seven agent tools over the engram services."
 
 [dependencies]

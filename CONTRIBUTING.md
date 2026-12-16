@@ -38,6 +38,7 @@ scripts/check_formal.sh
 | `cargo-llvm-cov` | Rust 覆盖率读数 | 本机安装的 0.9.x；需要 `llvm-tools` 组件 |
 | `rust-code-analysis-cli` | 逐函数复杂度读数 | 本机安装的 0.0.25 |
 | `cargo-mutants` | Rust 差分变异 | 本机安装的 27.x |
+| `cargo-deny` | 依赖的公告、许可证与来源（T1） | 本机安装的 0.22.2；判据在 `rust/deny.toml`；远端检查按版本与校验和装同一个 |
 
 缺少某个工具时，如实报告哪一类件没有跑。不把没跑的检查写成通过。
 
