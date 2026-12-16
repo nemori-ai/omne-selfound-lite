@@ -8,8 +8,9 @@ pub use engram_access::Area;
 use std::time::{Duration, SystemTime};
 
 use async_trait::async_trait;
-use engram_contract::{OperationId, Path, Position, TenantId};
+use engram_contract::{ItemId, OperationId, Path, Position, TenantId};
 
+use crate::cipher::ContentKey;
 use crate::seal::SealedRecord;
 
 /// SHA-256 over the canonical batch, as lowercase hex.
@@ -185,6 +186,215 @@ pub enum LoadError {
     Log(LogError),
     State(StateError),
     Maintenance(String),
+}
+
+/// Whose content a key seals: the tenant's own records, or one item.
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+pub enum KeySubject {
+    /// The parts of a record that belong to no item, such as its
+    /// fingerprint.
+    Tenant,
+    Item(ItemId),
+}
+
+impl KeySubject {
+    const TENANT: &'static str = "tenant";
+    const ITEM: &'static str = "item:";
+
+    /// The subject as the key role stores and orders it. A backend keeps
+    /// this string and does not interpret it.
+    pub fn name(&self) -> String {
+        match self {
+            Self::Tenant => Self::TENANT.to_owned(),
+            Self::Item(item) => format!("{}{}", Self::ITEM, item.as_str()),
+        }
+    }
+
+    /// The subject a stored name stands for, when it is one.
+    pub fn from_name(name: &str) -> Option<Self> {
+        if name == Self::TENANT {
+            return Some(Self::Tenant);
+        }
+        let item = name.strip_prefix(Self::ITEM)?;
+        ItemId::try_from(item).ok().map(Self::Item)
+    }
+}
+
+/// Which master key wrapped a key. It names the master key and says
+/// nothing about its bytes.
+#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct MasterKeyId(String);
+
+impl MasterKeyId {
+    /// A master key's identifier: 1 to 64 lowercase letters, digits and
+    /// hyphens.
+    pub fn new(name: &str) -> Option<Self> {
+        let fits = !name.is_empty()
+            && name.len() <= 64
+            && name
+                .bytes()
+                .all(|byte| byte.is_ascii_lowercase() || byte.is_ascii_digit() || byte == b'-');
+        fits.then(|| Self(name.to_owned()))
+    }
+
+    pub fn as_str(&self) -> &str {
+        &self.0
+    }
+}
+
+impl std::fmt::Display for MasterKeyId {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+
+/// A key as the key role keeps it: wrapped by a master key, with the name
+/// of that master key. The bytes are not a key without it.
+#[derive(Clone, PartialEq, Eq)]
+pub struct WrappedKey {
+    pub bytes: Vec<u8>,
+    pub under: MasterKeyId,
+}
+
+impl std::fmt::Debug for WrappedKey {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("WrappedKey")
+            .field("bytes", &self.bytes.len())
+            .field("under", &self.under)
+            .finish()
+    }
+}
+
+/// What the key role holds for one subject. Absent, live and destroyed are
+/// three answers: a key that was never made is not a key that was erased.
+#[derive(Clone, Debug)]
+pub enum KeyState {
+    Absent,
+    Live(WrappedKey),
+    /// Destroyed by the erasure recorded at `at`. The mark is permanent.
+    Destroyed {
+        at: Position,
+    },
+}
+
+impl PartialEq for KeyState {
+    fn eq(&self, other: &Self) -> bool {
+        match (self, other) {
+            (Self::Absent, Self::Absent) => true,
+            (Self::Live(one), Self::Live(other)) => one == other,
+            (Self::Destroyed { at: one }, Self::Destroyed { at: other }) => one.0 == other.0,
+            _ => false,
+        }
+    }
+}
+
+impl Eq for KeyState {}
+
+/// Why the key role did not do what was asked.
+#[derive(Debug)]
+pub enum KeyError {
+    /// A key was asked to be made for a subject whose key was destroyed.
+    /// Nothing of the group was made.
+    Destroyed {
+        subject: KeySubject,
+        at: Position,
+    },
+    Io(String),
+    Corrupt(String),
+}
+
+impl std::fmt::Display for KeyError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Destroyed { subject, at } => write!(
+                f,
+                "the key of {} was destroyed by the erasure at position {}",
+                subject.name(),
+                at.0
+            ),
+            Self::Io(detail) => write!(f, "the key role cannot be used: {detail}"),
+            Self::Corrupt(detail) => write!(f, "the key role holds something unreadable: {detail}"),
+        }
+    }
+}
+
+impl std::error::Error for KeyError {}
+
+/// What a rewrap did.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Rewrapped {
+    /// The key was under the master key named, and now is under the new one.
+    Rewrapped,
+    /// Nothing to do: no live key, or one that is not under the master key
+    /// named.
+    Unchanged,
+}
+
+/// The key role: wrapped keys and the marks destroyed keys leave, per
+/// tenant and subject. It neither knows nor unwraps a master key.
+#[async_trait]
+pub trait KeyStore: Send + Sync {
+    /// Make the keys of `wanted` that are absent, all or none, durable on
+    /// return; a live one is kept as it is. Answers, in the order asked,
+    /// the key each subject has now.
+    ///
+    /// # Errors
+    /// [`KeyError::Destroyed`] when a subject's key was destroyed: nothing of
+    /// the group is made.
+    async fn make(
+        &self,
+        tenant: &TenantId,
+        wanted: &[(KeySubject, WrappedKey)],
+    ) -> Result<Vec<WrappedKey>, KeyError>;
+    async fn get(&self, tenant: &TenantId, subject: &KeySubject) -> Result<KeyState, KeyError>;
+    /// Destroy the keys of `subjects`, as the erasure at `at` asks: the
+    /// wrapped bytes leave the backend's files, and a mark stays. A subject
+    /// with no key gets the mark too; one destroyed before keeps its own.
+    async fn destroy(
+        &self,
+        tenant: &TenantId,
+        subjects: &[KeySubject],
+        at: Position,
+    ) -> Result<(), KeyError>;
+    /// Replace the key of `subject` with `to` when it is live under `from`.
+    /// Compared and replaced in one step; the old wrapped bytes leave the
+    /// backend's files.
+    async fn rewrap(
+        &self,
+        tenant: &TenantId,
+        subject: &KeySubject,
+        from: &MasterKeyId,
+        to: WrappedKey,
+    ) -> Result<Rewrapped, KeyError>;
+    /// At most `limit` subjects of the tenant with what is held for each,
+    /// in the order of their names, after `after` when it is given.
+    async fn scan(
+        &self,
+        tenant: &TenantId,
+        after: Option<&KeySubject>,
+        limit: usize,
+    ) -> Result<Vec<(KeySubject, KeyState)>, KeyError>;
+}
+
+/// Why the master-key source could not wrap or unwrap a key.
+#[derive(Debug, PartialEq, Eq)]
+pub enum MasterKeyError {
+    /// The master key that wrapped this key is not held by the source.
+    Missing(MasterKeyId),
+    /// The wrapped bytes do not unwrap under the master key they name.
+    Unwrap(MasterKeyId),
+}
+
+/// Where the master keys come from: the deployment's source. The data plane
+/// asks it three things and nothing else.
+#[async_trait]
+pub trait MasterKeys: Send + Sync {
+    /// The master key new keys are wrapped by.
+    fn current(&self) -> MasterKeyId;
+    /// `key`, wrapped by the current master key.
+    async fn wrap(&self, key: &ContentKey) -> Result<WrappedKey, MasterKeyError>;
+    /// The key `wrapped` holds, unwrapped by the master key it names.
+    async fn unwrap(&self, wrapped: &WrappedKey) -> Result<ContentKey, MasterKeyError>;
 }
 
 /// The append-only log. Appending is the commit point.

@@ -6,6 +6,7 @@
 pub mod authorize;
 pub mod bucket;
 pub mod changes;
+pub mod cipher;
 pub mod commit;
 pub mod composition;
 #[cfg(debug_assertions)]
@@ -14,6 +15,7 @@ pub mod describe;
 pub mod domain;
 pub mod fold;
 pub mod graph;
+pub mod keyring;
 pub mod keys;
 pub mod lineage;
 pub mod locate;
@@ -56,4 +58,4 @@ pub use search::{
     KeywordRequest, LiteralQuery, MAX_BACKFILL_ROUNDS, search_keyword, search_literal,
 };
 pub use state::{Change, ItemEntry, ItemKind, PathEntry, StoredMedia, VersionRow};
-pub use writer::{Stores, Writer, WriterLimits};
+pub use writer::{StartError, Stores, Writer, WriterLimits};

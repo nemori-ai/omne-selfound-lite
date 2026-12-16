@@ -46,6 +46,11 @@ rmcp = { version = "3.12.1", features = ["transport-streamable-http-server"] }
 axum = "0.8.9"
 async-trait = "0.1"
 tokio = "1"
+# Encryption for erasure: content under AES-256-GCM, keys wrapped with AES-KW,
+# and key bytes cleared when dropped. Only the data plane depends on them.
+aes-gcm = "0.11.1"
+aes-kw = "0.3.1"
+zeroize = "1.9.2"
 # SQLite itself is compiled in: no system library, one version everywhere.
 rusqlite = { version = "0.43.0", features = ["bundled"] }
 

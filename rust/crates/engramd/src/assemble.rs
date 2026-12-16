@@ -15,10 +15,12 @@ use engram_contract::TenantId;
 use engram_data::composition::{
     BackendDeclaration, Capability, Composition, Plan, Planned, validate,
 };
-use engram_data::ports::{ContentStore, KeywordIndex, LogStore, StateStore, UploadLimits};
+use engram_data::ports::{
+    ContentStore, KeyStore, KeywordIndex, LogStore, StateStore, UploadLimits,
+};
 use engram_index_tantivy::TantivyIndex;
-use engram_store_fs::{FileContent, FileLog, FileState};
-use engram_store_sqlite::{Database, SqliteLog, SqliteState};
+use engram_store_fs::{FileContent, FileKeys, FileLog, FileState};
+use engram_store_sqlite::{Database, SqliteKeys, SqliteLog, SqliteState};
 
 use crate::home::{Env, Startup};
 
@@ -99,6 +101,7 @@ pub struct Assembled {
     pub states: Arc<dyn StateStore>,
     pub content: Option<Arc<dyn ContentStore>>,
     pub keyword: Option<Arc<dyn KeywordIndex>>,
+    pub keys: Arc<dyn KeyStore>,
     /// The file backend's state, when it takes the state role.
     file_state: Option<Arc<FileState>>,
 }
@@ -192,6 +195,7 @@ pub fn assemble(plan: Plan, data_root: &Path, uploads: UploadLimits) -> Result<A
         ))),
         Some(planned) => return Err(no_adapter(planned, "content")),
     };
+    let keys = key_store(&plan, data_root, &mut databases)?;
     let keyword: Option<Arc<dyn KeywordIndex>> = match plan.provider(Capability::KeywordSearch) {
         None => None,
         Some(planned) if planned.kind() == "tantivy" => {
@@ -205,8 +209,29 @@ pub fn assemble(plan: Plan, data_root: &Path, uploads: UploadLimits) -> Result<A
         states,
         content,
         keyword,
+        keys,
         file_state,
     })
+}
+
+/// The key role a plan names, opened alone: what a command that only looks
+/// at keys needs.
+pub fn keys_only(plan: &Plan, data_root: &Path) -> Result<Arc<dyn KeyStore>, String> {
+    key_store(plan, data_root, &mut Databases::default())
+}
+
+fn key_store(
+    plan: &Plan,
+    data_root: &Path,
+    databases: &mut Databases,
+) -> Result<Arc<dyn KeyStore>, String> {
+    match plan.keys.kind() {
+        "file" => Ok(Arc::new(FileKeys::new(place(&plan.keys, data_root, "")))),
+        "sqlite" => Ok(Arc::new(SqliteKeys::new(
+            databases.of(&plan.keys, data_root)?,
+        ))),
+        _ => Err(no_adapter(&plan.keys, "keys")),
+    }
 }
 
 impl Assembled {

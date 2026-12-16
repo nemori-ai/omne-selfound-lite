@@ -74,6 +74,7 @@ fn composition(plan: &Plan) -> CompositionInfo {
         state: backend(&plan.state),
         content: plan.content.as_ref().map(backend),
         sidebands: plan.sidebands.iter().map(backend).collect(),
+        keys: backend(&plan.keys),
     }
 }
 

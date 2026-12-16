@@ -14,7 +14,7 @@ use engram_conformance::writes::{MutationKind, Payload, Typed};
 use engram_contract::{ItemId, Path as ItemPath, Position, SubmitResult, TenantId};
 use engram_data::{LogStore, SealedRecord, Stores, UuidIds, Writer, WriterLimits, catch_up};
 use engram_kernel::{ActiveModel, Attribution, Batch, Envelope, Limits};
-use engram_store_fs::{FileLog, FileState};
+use engram_store_fs::{FileKeys, FileLog, FileState};
 use engram_store_sqlite::{Database, SqliteLog, SqliteState};
 use engramd::import::{Copied, copy_log};
 
@@ -138,6 +138,7 @@ fn long_source(records: usize) -> (tempfile::TempDir, FileLog) {
         states: Arc::new(FileState::new(dir.path())),
         content: None,
         projector: None,
+        keyring: engram_conformance::master::keyring(Arc::new(FileKeys::new(dir.path()))),
     };
     let model = ActiveModel {
         domain: "default".to_owned(),

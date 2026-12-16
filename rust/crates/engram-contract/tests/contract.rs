@@ -627,7 +627,8 @@ fn describe_results_round_trip() {
             "log": {"name": "main", "kind": "sqlite"},
             "state": {"name": "main", "kind": "sqlite"},
             "content": {"name": "files", "kind": "file"},
-            "sidebands": [{"name": "words", "kind": "tantivy"}]
+            "sidebands": [{"name": "words", "kind": "tantivy"}],
+            "keys": {"name": "main", "kind": "sqlite"}
         },
         "writer": true
     });

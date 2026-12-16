@@ -25,6 +25,7 @@ use std::time::{Duration, SystemTime};
 use async_trait::async_trait;
 use tokio::sync::{OwnedRwLockReadGuard, RwLock};
 
+use super::keys::MemKeys;
 use super::lineage::{Claim, Unit};
 use super::picture::{Picture, picture};
 use super::{Model, Op, PATHS, wire};
@@ -32,6 +33,7 @@ use engram_conformance::writes::{CitationClaim, DerivationClaim, MutationKind, P
 use engram_contract::{
     Digest, ItemId, OperationId, Path, Position, Receipt, SubmitResult, TenantId, Version,
 };
+use engram_data::keyring::Keyring;
 use engram_data::ports::{
     AcquireError, Applied, Begun, ContentError, ContentStore, Direction, KeyRange, Lease, LogError,
     LogStore, StateError, StateStore, StateView, Upload, UploadId, Write,
@@ -147,6 +149,9 @@ pub(crate) struct MemLog {
     /// The holder whose renewals do not reach the log, as those of a
     /// process cut off from its store would not.
     cut_off: Mutex<Option<String>>,
+    /// The deployment's keys: they travel with the log, so every rig over
+    /// this log takes its keys from the same key role and master key.
+    keyring: std::sync::OnceLock<Arc<Keyring>>,
     /// How many renewals were granted.
     pub renewals: AtomicU64,
 }
@@ -205,6 +210,14 @@ impl MemLog {
             bytes,
             stored.checksum(),
         );
+    }
+
+    /// The keyring of the deployment this log belongs to.
+    pub(crate) fn keyring(&self) -> Arc<Keyring> {
+        Arc::clone(
+            self.keyring
+                .get_or_init(|| engram_conformance::master::keyring(Arc::new(MemKeys::default()))),
+        )
     }
 
     /// Append a record a test crafted, sealed as a writer would seal it.
@@ -902,6 +915,7 @@ impl Rig {
                 states: Arc::<MemStates>::clone(&states),
                 content: Some(Arc::new(MemContent::with_fixtures(super::MEDIA_COUNT))),
                 projector,
+                keyring: log.keyring(),
             },
             sources_per_item,
             limits,

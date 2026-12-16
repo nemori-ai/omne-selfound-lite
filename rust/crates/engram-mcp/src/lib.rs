@@ -1620,9 +1620,10 @@ mod tests {
         };
         let plan = Plan {
             log: files.clone(),
-            state: files,
+            state: files.clone(),
             content: None,
             sidebands: Vec::new(),
+            keys: files,
         };
         let runtime = Runtime::new(BTreeMap::new(), plan);
         EngramMcp::new(Arc::new(runtime), Tokens::from_json(tokens).unwrap())

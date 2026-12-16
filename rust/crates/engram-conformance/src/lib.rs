@@ -20,9 +20,11 @@
 //! notice.
 
 pub mod content;
+pub mod keys;
 pub mod keyword;
 pub mod lease;
 pub mod log;
+pub mod master;
 pub mod state;
 pub mod writes;
 
@@ -179,6 +181,32 @@ macro_rules! content_port {
             a_completed_upload_stays_as_it_is,
             an_upload_over_the_bound_is_refused_at_the_start,
             an_empty_object_completes_with_no_parts
+        }
+    };
+}
+
+/// The suite of the key role: [`keys`].
+#[macro_export]
+macro_rules! keys_port {
+    ($mode:ident; $new:expr) => {
+        $crate::__cases! {
+            $mode; keys; $new;
+            making_an_absent_key_stores_it_durably,
+            making_a_live_key_answers_the_one_there,
+            making_a_destroyed_key_is_refused,
+            getting_an_absent_key_answers_absent,
+            getting_a_live_key_answers_its_bytes_and_master,
+            getting_a_destroyed_key_answers_its_position,
+            destroying_an_absent_key_leaves_a_mark,
+            destroying_a_live_key_leaves_a_mark_in_its_place,
+            destroying_a_destroyed_key_is_idempotent,
+            rewrapping_an_absent_key_does_nothing,
+            rewrapping_a_key_under_the_old_master_replaces_it,
+            rewrapping_a_key_already_under_the_new_master_does_nothing,
+            rewrapping_a_destroyed_key_does_nothing,
+            a_group_is_made_together,
+            a_scan_runs_in_subject_order_and_is_bounded,
+            tenants_hold_separate_keys
         }
     };
 }

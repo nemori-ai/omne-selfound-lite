@@ -21,10 +21,11 @@ use engram_contract::{
 use engram_data::ports::{AcquireError, LogError, LogStore, StateStore};
 use engram_data::seal::{SealedRecord, read_opened};
 use engram_data::{
-    Address, ItemKind, Source, Stores, UuidIds, Writer, WriterLimits, catch_up, read_text,
+    Address, ItemKind, Source, StartError, Stores, UuidIds, Writer, WriterLimits, catch_up,
+    read_text,
 };
 use engram_kernel::{ActiveModel, Attribution, Batch, Envelope, Limits, RangeUnit, SourceRange};
-use engram_store_fs::{FileContent, FileLog, FileState};
+use engram_store_fs::{FileContent, FileKeys, FileLog, FileState};
 use tempfile::TempDir;
 
 #[path = "../../engram-data/tests/common/picture.rs"]
@@ -100,6 +101,7 @@ fn start(
                 states: Arc::<FileState>::clone(states),
                 content: Some(Arc::new(FileContent::new(root))),
                 projector: None,
+                keyring: engram_conformance::master::keyring(Arc::new(FileKeys::new(root))),
             },
             model(text_bytes),
             Arc::new(UuidIds),
@@ -571,13 +573,16 @@ fn corruption_before_the_tail_is_maintenance_not_a_guess() {
             states: Arc::new(FileState::new(harness.dir.path())),
             content: Some(Arc::new(FileContent::new(harness.dir.path()))),
             projector: None,
+            keyring: engram_conformance::master::keyring(Arc::new(FileKeys::new(
+                harness.dir.path(),
+            ))),
         },
         model(1024),
         Arc::new(UuidIds),
         WriterLimits::default(),
     ));
     assert!(
-        matches!(started, Err(LogError::Maintenance(_))),
+        matches!(started, Err(StartError::Log(LogError::Maintenance(_)))),
         "a writer must not start over a damaged log"
     );
     // And a state folded from the log does not guess past the damage

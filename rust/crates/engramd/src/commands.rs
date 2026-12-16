@@ -8,6 +8,7 @@
 use std::sync::Arc;
 
 use engram_data::composition::Composition;
+use engram_data::keyring;
 use engram_data::ports::{AcquireError, LogStore, UploadLimits};
 use engram_data::{Projector, WriterLimits};
 use engram_store_fs::FileLog;
@@ -15,6 +16,7 @@ use engram_store_fs::FileLog;
 use crate::assemble;
 use crate::home::{self, ProcessEnv, Startup};
 use crate::import::lease_holder;
+use crate::master::{self, AnyKeys, LocalMasterKeys, MasterKeyStartError};
 
 /// Carry every tenant's log from the file backend at the data root into
 /// the log this deployment's composition names, record for record. The
@@ -216,4 +218,71 @@ pub async fn rebuild_index(startup: &Startup) -> Result<(), String> {
             .map_err(|error| format!("cannot release the lease for {tenant:?}: {error:?}"))?;
     }
     Ok(())
+}
+
+/// `engramd keys status`: where the master key file is, which master keys
+/// it holds and which one is current, and for each tenant how many keys
+/// each master key wraps and how many were destroyed. Only reads: no lease
+/// is taken, no file is made, no key is shown. It runs while the daemon
+/// serves.
+pub async fn keys_status(startup: &Startup) -> Result<(), String> {
+    let composition = assemble::load(
+        &assemble::source(&ProcessEnv, startup),
+        Composition::minimal(),
+    )?;
+    let plan = assemble::plan(&composition)?;
+    let keys = assemble::keys_only(&plan, &startup.data_root)?;
+    let path =
+        master::key_file(&ProcessEnv, &startup.data_root).map_err(|error| error.to_string())?;
+    println!("key role: `{}` ({})", plan.keys.name, plan.keys.kind());
+    match LocalMasterKeys::open(&path, AnyKeys::Some) {
+        Ok(master) => {
+            println!("master key file: {}", master.path().display());
+            for (index, held) in master.held().iter().enumerate() {
+                let current = if index == 0 { "current" } else { "earlier" };
+                println!(
+                    "master key {} {current}, made unix:{}",
+                    held.id, held.created_unix
+                );
+            }
+        }
+        Err(MasterKeyStartError::Missing { path }) => {
+            println!("master key file: {} is not there", path.display());
+        }
+        Err(other) => return Err(other.to_string()),
+    }
+    for tenant in served_tenants(startup)? {
+        let census = keyring::census(keys.as_ref(), &tenant)
+            .await
+            .map_err(|error| error.to_string())?;
+        let live: Vec<String> = census
+            .under
+            .iter()
+            .map(|(master, count)| format!("{count} under {master}"))
+            .collect();
+        println!(
+            "tenant {tenant:?}: live keys {}; destroyed {}",
+            if live.is_empty() {
+                "none".to_owned()
+            } else {
+                live.join(", ")
+            },
+            census.destroyed
+        );
+    }
+    Ok(())
+}
+
+/// The tenants the token table names, without making a token file that is
+/// not there.
+fn served_tenants(
+    startup: &Startup,
+) -> Result<std::collections::BTreeSet<engram_contract::TenantId>, String> {
+    if let home::TokenSource::File(path) = &startup.tokens
+        && !path.exists()
+    {
+        return Ok(std::collections::BTreeSet::new());
+    }
+    let tokens = home::load_tokens(&startup.tokens).map_err(|error| error.to_string())?;
+    Ok(tokens.tenants())
 }

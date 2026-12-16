@@ -35,6 +35,7 @@ use crate::authorize::Caller;
 use crate::commit::{Answer, Asked, Deciding, IdSource, Landed, Settled};
 use crate::domain;
 use crate::fold::catch_up;
+use crate::keyring::{Keyring, KeyringError};
 use crate::model::{self, Based};
 use crate::offset;
 use crate::overlay::Overlay;
@@ -84,6 +85,8 @@ pub struct Stores {
     pub content: Option<Arc<dyn ContentStore>>,
     /// The keyword side-band, advanced after each group when there is one.
     pub projector: Option<Arc<Projector>>,
+    /// Where every key is taken from.
+    pub keyring: Arc<Keyring>,
 }
 
 // The ports are trait objects with no Debug of their own.
@@ -94,6 +97,26 @@ impl std::fmt::Debug for Stores {
             .finish_non_exhaustive()
     }
 }
+
+/// Why a writer did not start.
+#[derive(Debug)]
+pub enum StartError {
+    /// The log could not be read or mended.
+    Log(LogError),
+    /// The tenant's key could not be made or unwrapped.
+    Keys(KeyringError),
+}
+
+impl std::fmt::Display for StartError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Log(error) => write!(f, "the log cannot be used: {error:?}"),
+            Self::Keys(error) => write!(f, "{error}"),
+        }
+    }
+}
+
+impl std::error::Error for StartError {}
 
 /// One tenant's writer, as a request sees it: a queue to hand a batch to.
 pub struct Writer {
@@ -169,14 +192,17 @@ impl Writer {
     /// mid-append is mended before anything is served. A tenant another
     /// writer holds is not an error: this writer refuses batches as
     /// `not_writer` and asks again when one comes. A log that cannot be
-    /// mended is an error, and no writer is started over it.
+    /// mended is an error, and no writer is started over it. A writer that
+    /// holds the lease makes sure of the tenant's key: one it cannot unwrap
+    /// is an error too, so a deployment without its master key is not
+    /// served.
     pub async fn start(
         tenant: TenantId,
         stores: Stores,
         model: ActiveModel,
         ids: Arc<dyn IdSource>,
         limits: WriterLimits,
-    ) -> Result<Self, LogError> {
+    ) -> Result<Self, StartError> {
         let (queue, inbox) = mpsc::channel(limits.queue.max(1));
         let (landed, watched) = watch::channel(0);
         let mut task = Task {
@@ -193,8 +219,15 @@ impl Writer {
         };
         let holds_lease = Arc::clone(&task.holds_lease);
         match task.acquire().await {
-            Ok(()) | Err(AcquireError::Held { .. }) => {}
-            Err(AcquireError::Log(error)) => return Err(error),
+            Ok(()) => {
+                task.stores
+                    .keyring
+                    .ensure_tenant_key(&task.tenant)
+                    .await
+                    .map_err(StartError::Keys)?;
+            }
+            Err(AcquireError::Held { .. }) => {}
+            Err(AcquireError::Log(error)) => return Err(StartError::Log(error)),
         }
         tokio::spawn(task.run(inbox));
         Ok(Self {

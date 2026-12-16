@@ -653,6 +653,7 @@ fn without_a_content_role_media_is_refused_by_name() {
             states: Arc::<MemStates>::clone(&states),
             content: None,
             projector: None,
+            keyring: log.keyring(),
         },
         1024,
         WriterLimits::default(),

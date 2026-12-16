@@ -236,7 +236,7 @@ mod two_handles {
         );
         let said = refused.to_string();
         assert!(
-            said.contains("layout 7") && said.contains("layout 1"),
+            said.contains("layout 7") && said.contains("layout 2"),
             "{said}"
         );
 

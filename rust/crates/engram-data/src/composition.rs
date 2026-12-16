@@ -23,6 +23,8 @@ pub enum Role {
     Content,
     /// Products derived for retrieval. Any number, in order of preference.
     Sideband,
+    /// Wrapped keys and the marks destroyed keys leave. Exactly one backend.
+    Keys,
 }
 
 impl Role {
@@ -32,6 +34,7 @@ impl Role {
             Self::State => "state",
             Self::Content => "content",
             Self::Sideband => "sideband",
+            Self::Keys => "keys",
         }
     }
 
@@ -58,6 +61,13 @@ impl Role {
                 Guarantee::RangeRead,
             ],
             Self::Sideband => &[],
+            Self::Keys => &[
+                Guarantee::KeysMadeOnce,
+                Guarantee::KeysErasedWhenDestroyed,
+                Guarantee::KeysThreeStates,
+                Guarantee::KeysRewrappedIfUnder,
+                Guarantee::KeysOrderedScan,
+            ],
         }
     }
 }
@@ -91,6 +101,19 @@ pub enum Guarantee {
     MissingAndCorruptDistinct,
     /// Content: bytes are read by range.
     RangeRead,
+    /// Keys: a key is made only when there is none, and a group is made all
+    /// or none, durable on return.
+    KeysMadeOnce,
+    /// Keys: a destroyed key's wrapped bytes leave the backend's files, and
+    /// a permanent mark stays; it is never made again.
+    KeysErasedWhenDestroyed,
+    /// Keys: absent, live and destroyed are three answers.
+    KeysThreeStates,
+    /// Keys: a rewrap replaces a key only when it is under the master key
+    /// named, in one step.
+    KeysRewrappedIfUnder,
+    /// Keys: subjects are scanned in the order of their names, bounded.
+    KeysOrderedScan,
 }
 
 /// A way of reading a side-band backend makes possible.
@@ -154,6 +177,8 @@ pub struct Assignments {
     /// Side-band backends, the preferred one first.
     #[serde(default)]
     pub sideband: Vec<String>,
+    #[serde(default)]
+    pub keys: Vec<String>,
 }
 
 /// A storage composition as a deployment gives it.
@@ -166,8 +191,8 @@ pub struct Composition {
 
 impl Composition {
     /// The composition used when none is given: the file-directory backend
-    /// alone takes the log, the state and the content, and there is no
-    /// side-band.
+    /// alone takes the log, the state, the content and the keys, and there
+    /// is no side-band.
     pub fn minimal() -> Self {
         let files = || vec!["files".to_owned()];
         Self {
@@ -181,6 +206,7 @@ impl Composition {
                 state: files(),
                 content: files(),
                 sideband: Vec::new(),
+                keys: files(),
             },
         }
     }
@@ -208,9 +234,10 @@ pub enum InvalidComposition {
     UnknownKind { name: String, kind: String },
     /// A role is assigned to a name the composition does not list.
     UnknownBackend { role: Role, name: String },
-    /// The log or the state has no backend.
+    /// The log, the state or the keys have no backend.
     Unassigned { role: Role },
-    /// The log, the state or the content has more than one backend.
+    /// The log, the state, the content or the keys have more than one
+    /// backend.
     AssignedTwice { role: Role, names: Vec<String> },
     /// A backend is given a role its declaration does not include.
     RoleNotDeclared {
@@ -306,6 +333,7 @@ pub struct Plan {
     /// `None`: media writes are refused by name; text is served as ever.
     pub content: Option<Planned>,
     pub sidebands: Vec<Planned>,
+    pub keys: Planned,
 }
 
 impl Plan {
@@ -419,5 +447,6 @@ pub fn validate(
             .iter()
             .map(|name| planned(Role::Sideband, name))
             .collect::<Result<_, _>>()?,
+        keys: exactly_one(Role::Keys, &roles.keys)?,
     })
 }

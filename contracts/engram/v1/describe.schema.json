@@ -349,7 +349,7 @@
       "additionalProperties": false
     },
     "CompositionInfo": {
-      "description": "Which backend takes each storage role in this deployment. log and state always have one. content is absent when the deployment takes no media. sidebands are the backends that provide derived ways of reading, the preferred one first.",
+      "description": "Which backend takes each storage role in this deployment. log, state and keys always have one. content is absent when the deployment takes no media. sidebands are the backends that provide derived ways of reading, the preferred one first. keys is the backend that keeps the wrapped keys.",
       "type": "object",
       "properties": {
         "log": {
@@ -366,12 +366,16 @@
           "items": {
             "$ref": "#/$defs/BackendInfo"
           }
+        },
+        "keys": {
+          "$ref": "#/$defs/BackendInfo"
         }
       },
       "required": [
         "log",
         "state",
-        "sidebands"
+        "sidebands",
+        "keys"
       ],
       "additionalProperties": false
     },

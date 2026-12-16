@@ -25,13 +25,15 @@ use engram_boundary::identity::{
 };
 use engram_boundary::{Tokens, content::ContentState, content_router};
 use engram_data::composition::Composition;
-use engram_data::ports::{ContentStore, UploadLimits};
+use engram_data::keyring::{self, Keyring};
+use engram_data::ports::{ContentStore, KeyStore, UploadLimits};
 use engram_data::{Projector, Stores, UuidIds, Writer, WriterLimits, catch_up};
 use engram_kernel::{ActiveModel, Limits};
 use engram_mcp::{ContentFace, EngramMcp, Runtime, TenantRuntime};
 use engramd::assemble::{self, Assembled};
 use engramd::commands::{self, FilesWork};
 use engramd::home::{self, ProcessEnv, Startup};
+use engramd::master::{self, AnyKeys, LocalMasterKeys};
 use rmcp::transport::streamable_http_server::session::local::LocalSessionManager;
 use rmcp::transport::streamable_http_server::{StreamableHttpServerConfig, StreamableHttpService};
 use tokio::net::TcpListener;
@@ -64,13 +66,16 @@ async fn run() -> Result<(), String> {
         Some("import") => return commands::import(&startup).await,
         Some("rebuild-files") => return commands::files(&startup, FilesWork::Rebuild).await,
         Some("check-files") => return commands::files(&startup, FilesWork::Check).await,
+        Some("keys") => {
+            return keys_command(&startup, &std::env::args().skip(2).collect::<Vec<_>>()).await;
+        }
         Some("identity") => {
             return identity_command(&startup, &std::env::args().skip(2).collect::<Vec<_>>());
         }
         Some(other) => {
             return Err(format!(
                 "unknown subcommand {other:?}; known: token, identity, rebuild-index, import, \
-                 rebuild-files, check-files"
+                 rebuild-files, check-files, keys"
             ));
         }
         None => {}
@@ -189,6 +194,14 @@ fn parse_grant(text: &str) -> Result<GrantEntry, String> {
     })
 }
 
+/// `engramd keys <action>`.
+async fn keys_command(startup: &Startup, args: &[String]) -> Result<(), String> {
+    match args.first().map(String::as_str) {
+        Some("status") => commands::keys_status(startup).await,
+        _ => Err("usage: engramd keys status".to_owned()),
+    }
+}
+
 /// Write the generated owner token to standard output: the one place a
 /// secret is printed, so it can be piped into a host's settings.
 fn print_token(startup: &Startup) -> Result<(), String> {
@@ -295,8 +308,9 @@ async fn serve(startup: &Startup, tokens: &Tokens, settings: &Settings) -> Resul
         &startup.data_root,
         settings.uploads,
     )?;
+    let keyring = keyring(startup, tokens, &assembled.keys).await?;
     let limits = settings.writer;
-    let tenants = tenants(&assembled, tokens, settings, limits).await?;
+    let tenants = tenants(&assembled, tokens, settings, limits, keyring).await?;
     let running: Vec<Arc<TenantRuntime>> = tenants.values().cloned().collect();
     let mut runtime = Runtime::new(tenants, assembled.plan.clone());
     runtime.range_limit = settings.range_bytes;
@@ -394,6 +408,31 @@ async fn asked_to_stop() {
     }
 }
 
+/// The keyring of this deployment: its key role and its master keys. The
+/// master key file is made only when no tenant this process serves holds a
+/// key; a key without its master key stops the start, by name.
+async fn keyring(
+    startup: &Startup,
+    tokens: &Tokens,
+    keys: &Arc<dyn KeyStore>,
+) -> Result<Arc<Keyring>, String> {
+    let path =
+        master::key_file(&ProcessEnv, &startup.data_root).map_err(|error| error.to_string())?;
+    let mut holds_keys = false;
+    for tenant in tokens.tenants() {
+        holds_keys |= keyring::holds_keys(keys.as_ref(), &tenant)
+            .await
+            .map_err(|error| error.to_string())?;
+    }
+    let held = if holds_keys {
+        AnyKeys::Some
+    } else {
+        AnyKeys::None
+    };
+    let master = LocalMasterKeys::open(&path, held).map_err(|error| error.to_string())?;
+    Ok(Arc::new(Keyring::new(Arc::clone(keys), Arc::new(master))))
+}
+
 /// One runtime per tenant the token table names, its state caught up with
 /// its log and, when the plan has a keyword index, the index too, before
 /// serving.
@@ -402,6 +441,7 @@ async fn tenants(
     tokens: &Tokens,
     settings: &Settings,
     limits: WriterLimits,
+    keyring: Arc<Keyring>,
 ) -> Result<BTreeMap<String, Arc<TenantRuntime>>, String> {
     let projector = assembled
         .keyword
@@ -422,13 +462,14 @@ async fn tenants(
                 states: Arc::clone(&assembled.states),
                 content: assembled.content.clone(),
                 projector: projector.clone(),
+                keyring: Arc::clone(&keyring),
             },
             settings.model.clone(),
             Arc::new(UuidIds),
             limits,
         )
         .await
-        .map_err(|error| format!("cannot load tenant {tenant_id}: {error:?}"))?;
+        .map_err(|error| format!("cannot load tenant {tenant_id}: {error}"))?;
         // A tenant another process is writing can be served here only off
         // a log and a state that process's writes show up in.
         if !writer.holds_lease() && !assembled.plan.shared_across_processes() {

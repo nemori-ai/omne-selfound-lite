@@ -1,0 +1,255 @@
+//! The one place the data plane takes keys from, and the only place the key
+//! role and the master-key source are called.
+//!
+//! A key is asked for by subject. A tenant's key is made when it is absent
+//! and the caller may make one (the tenant's writer); any other absence is
+//! a named failure, never "erased". The unwrapped key is kept for a while:
+//! reading one old version of a text otherwise asks the key role for the
+//! same key once per record it replays. The cache is bounded, and a key
+//! leaves it by being dropped, which clears its bytes.
+
+use std::collections::{HashMap, VecDeque};
+use std::sync::{Arc, Mutex, PoisonError};
+
+use engram_contract::{Position, TenantId};
+
+use crate::cipher::ContentKey;
+use crate::ports::{
+    KeyError, KeyState, KeyStore, KeySubject, MasterKeyError, MasterKeyId, MasterKeys, WrappedKey,
+};
+
+/// How many unwrapped keys one process keeps. The bound the spec declares.
+pub const KEY_CACHE: usize = 4096;
+
+/// Why a key could not be taken.
+#[derive(Debug)]
+pub enum KeyringError {
+    /// No key was ever made for the subject. This is not an erasure: only a
+    /// destruction mark says a key was destroyed.
+    Missing(KeySubject),
+    /// The subject's key was destroyed by the erasure at `at`.
+    Destroyed {
+        subject: KeySubject,
+        at: Position,
+    },
+    /// The master key that wrapped a key is not held by the source.
+    MasterMissing(MasterKeyId),
+    /// The wrapped bytes do not unwrap under the master key they name.
+    MasterUnwrap(MasterKeyId),
+    Store(KeyError),
+}
+
+impl std::fmt::Display for KeyringError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Missing(subject) => {
+                write!(f, "no key was made for {}", subject.name())
+            }
+            Self::Destroyed { subject, at } => write!(
+                f,
+                "the key of {} was destroyed by the erasure at position {}",
+                subject.name(),
+                at.0
+            ),
+            Self::MasterMissing(master) => write!(
+                f,
+                "MasterKeyMissing: the master key `{master}` that wraps this tenant's keys is not \
+                 held by this deployment"
+            ),
+            Self::MasterUnwrap(master) => {
+                write!(
+                    f,
+                    "a key names master key `{master}` and does not unwrap under it"
+                )
+            }
+            Self::Store(error) => write!(f, "{error}"),
+        }
+    }
+}
+
+impl std::error::Error for KeyringError {}
+
+impl From<KeyError> for KeyringError {
+    fn from(error: KeyError) -> Self {
+        Self::Store(error)
+    }
+}
+
+impl From<MasterKeyError> for KeyringError {
+    fn from(error: MasterKeyError) -> Self {
+        match error {
+            MasterKeyError::Missing(master) => Self::MasterMissing(master),
+            MasterKeyError::Unwrap(master) => Self::MasterUnwrap(master),
+        }
+    }
+}
+
+/// What one tenant's keys are, by the master key that wraps them: for the
+/// self-description and for the rotation.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct Census {
+    /// Live keys per master key.
+    pub under: Vec<(MasterKeyId, u64)>,
+    /// Keys destroyed.
+    pub destroyed: u64,
+}
+
+/// What the tenant's keys are, by master key: taken from the key role
+/// alone, so it is known with or without the master keys.
+///
+/// # Errors
+/// The key role's failure.
+pub async fn census(keys: &dyn KeyStore, tenant: &TenantId) -> Result<Census, KeyError> {
+    let mut census = Census::default();
+    let mut after: Option<KeySubject> = None;
+    loop {
+        let page = keys.scan(tenant, after.as_ref(), 256).await?;
+        let Some((last, _)) = page.last() else {
+            break;
+        };
+        after = Some(last.clone());
+        for (_, state) in &page {
+            match state {
+                KeyState::Live(WrappedKey { under, .. }) => {
+                    match census.under.iter_mut().find(|(master, _)| master == under) {
+                        Some((_, count)) => *count += 1,
+                        None => census.under.push((under.clone(), 1)),
+                    }
+                }
+                KeyState::Destroyed { .. } => census.destroyed += 1,
+                KeyState::Absent => {}
+            }
+        }
+    }
+    census.under.sort();
+    Ok(census)
+}
+
+/// Whether the tenant's key role holds anything at all: asked before there
+/// is a master key, to decide whether one may be made.
+///
+/// # Errors
+/// The key role's failure.
+pub async fn holds_keys(keys: &dyn KeyStore, tenant: &TenantId) -> Result<bool, KeyError> {
+    Ok(!keys.scan(tenant, None, 1).await?.is_empty())
+}
+
+/// The one place the data plane takes keys from.
+pub struct Keyring {
+    keys: Arc<dyn KeyStore>,
+    master: Arc<dyn MasterKeys>,
+    cache: Mutex<Cache>,
+}
+
+// The ports are trait objects with no Debug of their own, and the cache
+// holds keys, which are never shown.
+impl std::fmt::Debug for Keyring {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let cached = self.cache.lock().map_or(0, |cache| cache.entries.len());
+        f.debug_struct("Keyring")
+            .field("master", &self.master.current())
+            .field("cached", &cached)
+            .finish_non_exhaustive()
+    }
+}
+
+#[derive(Default)]
+struct Cache {
+    entries: HashMap<(String, String), ContentKey>,
+    order: VecDeque<(String, String)>,
+}
+
+impl Keyring {
+    pub fn new(keys: Arc<dyn KeyStore>, master: Arc<dyn MasterKeys>) -> Self {
+        Self {
+            keys,
+            master,
+            cache: Mutex::new(Cache::default()),
+        }
+    }
+
+    /// The tenant's key, made when there is none: what its writer's batches
+    /// take. A destroyed key is a refusal, not a new key.
+    ///
+    /// # Errors
+    /// [`KeyringError::Destroyed`] when the key was destroyed;
+    /// [`KeyringError::Store`] when the key role refuses or fails.
+    pub async fn ensure_tenant_key(&self, tenant: &TenantId) -> Result<ContentKey, KeyringError> {
+        let subject = KeySubject::Tenant;
+        if let Some(cached) = self.cached(tenant, &subject) {
+            return Ok(cached);
+        }
+        let wrapped = match self.keys.get(tenant, &subject).await? {
+            KeyState::Live(key) => key,
+            KeyState::Destroyed { at } => return Err(KeyringError::Destroyed { subject, at }),
+            KeyState::Absent => {
+                let made = self.master.wrap(&ContentKey::generate()).await?;
+                let answered = self.keys.make(tenant, &[(subject.clone(), made)]).await?;
+                answered.into_iter().next().ok_or_else(|| {
+                    KeyringError::Store(KeyError::Corrupt(
+                        "a group of one key answered with none".to_owned(),
+                    ))
+                })?
+            }
+        };
+        self.unwrap(tenant, &subject, &wrapped).await
+    }
+
+    /// The live key of a subject; no key is made here.
+    ///
+    /// # Errors
+    /// [`KeyringError::Missing`] when the subject has no key;
+    /// [`KeyringError::Destroyed`] when its key was destroyed.
+    pub async fn content_key(
+        &self,
+        tenant: &TenantId,
+        subject: &KeySubject,
+    ) -> Result<ContentKey, KeyringError> {
+        if let Some(cached) = self.cached(tenant, subject) {
+            return Ok(cached);
+        }
+        match self.keys.get(tenant, subject).await? {
+            KeyState::Live(key) => self.unwrap(tenant, subject, &key).await,
+            KeyState::Destroyed { at } => Err(KeyringError::Destroyed {
+                subject: subject.clone(),
+                at,
+            }),
+            KeyState::Absent => Err(KeyringError::Missing(subject.clone())),
+        }
+    }
+
+    async fn unwrap(
+        &self,
+        tenant: &TenantId,
+        subject: &KeySubject,
+        wrapped: &WrappedKey,
+    ) -> Result<ContentKey, KeyringError> {
+        let opened = self.master.unwrap(wrapped).await?;
+        self.remember(tenant, subject, &opened);
+        Ok(opened)
+    }
+
+    fn cached(&self, tenant: &TenantId, subject: &KeySubject) -> Option<ContentKey> {
+        let cache = self.cache.lock().unwrap_or_else(PoisonError::into_inner);
+        cache
+            .entries
+            .get(&(tenant.to_string(), subject.name()))
+            .map(ContentKey::copy)
+    }
+
+    /// Keep `content` for the next use; past the bound, the key kept
+    /// longest goes.
+    fn remember(&self, tenant: &TenantId, subject: &KeySubject, content: &ContentKey) {
+        let key = (tenant.to_string(), subject.name());
+        let mut cache = self.cache.lock().unwrap_or_else(PoisonError::into_inner);
+        if cache.entries.insert(key.clone(), content.copy()).is_none() {
+            cache.order.push_back(key);
+        }
+        while cache.entries.len() > KEY_CACHE {
+            let Some(oldest) = cache.order.pop_front() else {
+                break;
+            };
+            cache.entries.remove(&oldest);
+        }
+    }
+}

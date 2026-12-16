@@ -32,7 +32,8 @@ use engram_data::seal::read_opened;
 use engram_data::{Stores, UuidIds, Writer, WriterLimits, catch_up};
 use engram_kernel::{ActiveModel, Attribution, Batch, Envelope, Limits};
 use engram_store_fs::{
-    Case, Drift, FileContent, FileLog, FileState, Mirror, Skipped, Unplaced, folded, placement,
+    Case, Drift, FileContent, FileKeys, FileLog, FileState, Mirror, Skipped, Unplaced, folded,
+    placement,
 };
 use tempfile::TempDir;
 
@@ -79,6 +80,7 @@ fn serve(root: &FsPath) -> (Arc<FileLog>, Writer) {
                 states: Arc::<FileState>::clone(&states),
                 content: Some(Arc::new(FileContent::new(root))),
                 projector: None,
+                keyring: engram_conformance::master::keyring(Arc::new(FileKeys::new(root))),
             },
             model,
             Arc::new(UuidIds),

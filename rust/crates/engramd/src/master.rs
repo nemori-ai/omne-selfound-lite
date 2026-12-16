@@ -1,0 +1,464 @@
+//! The master keys of a deployment, kept in a file beside the data root.
+//!
+//! The file is the one implementation of the master-key source this
+//! program carries: a list of master keys, each with its name and when it
+//! was made, and which one is current. It lives outside the data root, so
+//! a copy of the data root carries no master key. It is made the first
+//! time a deployment starts with no key anywhere, owner-only, and the way
+//! the token file is made: written whole to a private temporary file, then
+//! linked into place, so when several processes start at once one file
+//! wins and the others read it. A file that is there and cannot be read is
+//! never written over.
+//!
+//! The wrapping itself is done by the data plane's cipher; this module only
+//! keeps the keys.
+
+use std::collections::BTreeMap;
+use std::fmt;
+use std::fs::{self, OpenOptions};
+use std::io::{self, Write as _};
+use std::os::unix::fs::OpenOptionsExt;
+use std::path::{Path, PathBuf};
+use std::time::{SystemTime, UNIX_EPOCH};
+
+use async_trait::async_trait;
+use engram_data::cipher::{ContentKey, MasterKey};
+use engram_data::ports::{MasterKeyError, MasterKeyId, MasterKeys, WrappedKey};
+use engram_data::{IdSource, UuidIds};
+use serde::{Deserialize, Serialize};
+
+use crate::home::Env;
+
+/// The variable that names the key file.
+pub const KEY_FILE_VARIABLE: &str = "ENGRAM_MASTER_KEYS";
+
+/// The layout of the key file this program reads and writes.
+const KEY_FILE_FORMAT: u32 = 1;
+
+const PRIVATE_FILE: u32 = 0o600;
+
+/// Why the master keys could not be had.
+#[derive(Debug)]
+pub enum MasterKeyStartError {
+    /// Keys are in the key role and the key file is not there. Nothing was
+    /// generated: a new master key could not unwrap them.
+    Missing {
+        path: PathBuf,
+    },
+    /// The key file is there and cannot be used. It was left as it is.
+    Unreadable {
+        path: PathBuf,
+        reason: String,
+    },
+    /// The key file would lie inside the data root.
+    InsideDataRoot {
+        path: PathBuf,
+    },
+    /// There is no place beside the data root for the file, and none is
+    /// named.
+    NoPlace {
+        data_root: PathBuf,
+    },
+    Io {
+        path: PathBuf,
+        error: io::Error,
+    },
+}
+
+impl fmt::Display for MasterKeyStartError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Missing { path } => write!(
+                f,
+                "MasterKeyMissing: the key role holds keys and the master key file {} is not \
+                 there; nothing was generated. Put the key file back, or name it with \
+                 {KEY_FILE_VARIABLE}",
+                path.display()
+            ),
+            Self::Unreadable { path, reason } => write!(
+                f,
+                "the master key file {} cannot be used ({reason}); it was left as it is",
+                path.display()
+            ),
+            Self::InsideDataRoot { path } => write!(
+                f,
+                "the master key file {} lies inside the data root; it must be kept outside it",
+                path.display()
+            ),
+            Self::NoPlace { data_root } => write!(
+                f,
+                "the data root {} has no directory beside it for the master key file; name the \
+                 file with {KEY_FILE_VARIABLE}",
+                data_root.display()
+            ),
+            Self::Io { path, error } => write!(f, "cannot use {}: {error}", path.display()),
+        }
+    }
+}
+
+impl std::error::Error for MasterKeyStartError {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        match self {
+            Self::Io { error, .. } => Some(error),
+            Self::Missing { .. }
+            | Self::Unreadable { .. }
+            | Self::InsideDataRoot { .. }
+            | Self::NoPlace { .. } => None,
+        }
+    }
+}
+
+fn io_error(path: &Path, error: io::Error) -> MasterKeyStartError {
+    MasterKeyStartError::Io {
+        path: path.to_path_buf(),
+        error,
+    }
+}
+
+/// Where the key file is: the one `ENGRAM_MASTER_KEYS` names, or the
+/// sibling of the data root named after it with `.keys` added.
+///
+/// # Errors
+/// [`MasterKeyStartError::InsideDataRoot`] when the file would lie inside
+/// the data root; [`MasterKeyStartError::NoPlace`] when the data root has
+/// no name to take one from.
+pub fn key_file(env: &dyn Env, data_root: &Path) -> Result<PathBuf, MasterKeyStartError> {
+    let root = std::path::absolute(data_root).map_err(|error| io_error(data_root, error))?;
+    let path = if let Some(named) = env.var(KEY_FILE_VARIABLE).filter(|value| !value.is_empty()) {
+        let named = PathBuf::from(named);
+        std::path::absolute(&named).map_err(|error| io_error(&named, error))?
+    } else {
+        let (Some(parent), Some(name)) = (root.parent(), root.file_name()) else {
+            return Err(MasterKeyStartError::NoPlace {
+                data_root: data_root.to_path_buf(),
+            });
+        };
+        let mut file = name.to_os_string();
+        file.push(".keys");
+        parent.join(file)
+    };
+    if path.starts_with(&root) {
+        return Err(MasterKeyStartError::InsideDataRoot { path });
+    }
+    Ok(path)
+}
+
+/// The key file as it is written.
+#[derive(Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct KeyFile {
+    format: u32,
+    current: String,
+    keys: Vec<KeyEntry>,
+}
+
+#[derive(Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct KeyEntry {
+    id: String,
+    /// When the key was made, in seconds since the Unix epoch.
+    created_unix: u64,
+    /// The key's 32 bytes, as hex.
+    secret: String,
+}
+
+/// One master key the file holds, as the status shows it: never its bytes.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Held {
+    pub id: MasterKeyId,
+    pub created_unix: u64,
+}
+
+/// Whether the key role already holds keys: what decides whether a start
+/// may make a master key.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum AnyKeys {
+    /// No key is in the key role yet.
+    None,
+    /// Keys are in the key role, and their master key must be found.
+    Some,
+}
+
+/// The master keys a key file holds.
+pub struct LocalMasterKeys {
+    path: PathBuf,
+    current: MasterKeyId,
+    keys: BTreeMap<MasterKeyId, (MasterKey, u64)>,
+}
+
+// The keys are never shown: their names and the file are.
+impl fmt::Debug for LocalMasterKeys {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("LocalMasterKeys")
+            .field("path", &self.path)
+            .field("current", &self.current)
+            .field("held", &self.keys.len())
+            .finish()
+    }
+}
+
+fn now_unix() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_or(0, |elapsed| elapsed.as_secs())
+}
+
+fn hex(bytes: &[u8]) -> String {
+    use std::fmt::Write as _;
+    bytes.iter().fold(String::new(), |mut text, byte| {
+        let _ = write!(text, "{byte:02x}");
+        text
+    })
+}
+
+fn unhex(text: &str) -> Option<Vec<u8>> {
+    if !text.len().is_multiple_of(2) {
+        return None;
+    }
+    (0..text.len())
+        .step_by(2)
+        .map(|at| u8::from_str_radix(text.get(at..at + 2)?, 16).ok())
+        .collect()
+}
+
+impl LocalMasterKeys {
+    /// The master keys at `path`, or new ones when there is no file and
+    /// `held` says no key exists anywhere.
+    ///
+    /// # Errors
+    /// [`MasterKeyStartError::Missing`] when there is no file and keys
+    /// exist; [`MasterKeyStartError::Unreadable`] when the file cannot be
+    /// used; [`MasterKeyStartError::Io`] when it cannot be read or placed.
+    pub fn open(path: &Path, held: AnyKeys) -> Result<Self, MasterKeyStartError> {
+        match fs::read(path) {
+            Ok(bytes) => return Self::parse(path, &bytes),
+            Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+            Err(error) => return Err(io_error(path, error)),
+        }
+        if held == AnyKeys::Some {
+            return Err(MasterKeyStartError::Missing {
+                path: path.to_path_buf(),
+            });
+        }
+        place_new(path, &generated())?;
+        let bytes = fs::read(path).map_err(|error| io_error(path, error))?;
+        Self::parse(path, &bytes)
+    }
+
+    fn parse(path: &Path, bytes: &[u8]) -> Result<Self, MasterKeyStartError> {
+        let unreadable = |reason: String| MasterKeyStartError::Unreadable {
+            path: path.to_path_buf(),
+            reason,
+        };
+        let file: KeyFile = serde_json::from_slice(bytes)
+            .map_err(|error| unreadable(format!("it does not parse: {error}")))?;
+        if file.format != KEY_FILE_FORMAT {
+            return Err(unreadable(format!(
+                "it is of format {}; this program reads format {KEY_FILE_FORMAT}",
+                file.format
+            )));
+        }
+        let mut keys = BTreeMap::new();
+        for entry in file.keys {
+            let id = MasterKeyId::new(&entry.id)
+                .ok_or_else(|| unreadable(format!("`{}` is not a master key name", entry.id)))?;
+            let key = unhex(&entry.secret)
+                .and_then(|bytes| MasterKey::from_bytes(&bytes).ok())
+                .ok_or_else(|| unreadable(format!("the key `{id}` is not 32 bytes of hex")))?;
+            if keys.insert(id.clone(), (key, entry.created_unix)).is_some() {
+                return Err(unreadable(format!("the key `{id}` is there twice")));
+            }
+        }
+        let current = MasterKeyId::new(&file.current)
+            .filter(|current| keys.contains_key(current))
+            .ok_or_else(|| {
+                unreadable(format!("its current key `{}` is not in it", file.current))
+            })?;
+        Ok(Self {
+            path: path.to_path_buf(),
+            current,
+            keys,
+        })
+    }
+
+    /// Where the file is.
+    pub fn path(&self) -> &Path {
+        &self.path
+    }
+
+    /// The master keys held, current first, without their bytes.
+    pub fn held(&self) -> Vec<Held> {
+        let mut held: Vec<Held> = self
+            .keys
+            .iter()
+            .map(|(id, (_, created_unix))| Held {
+                id: id.clone(),
+                created_unix: *created_unix,
+            })
+            .collect();
+        held.sort_by_key(|held| held.id != self.current);
+        held
+    }
+}
+
+/// A new key file with one master key, current.
+fn generated() -> String {
+    let id = format!("mk-{}", &UuidIds.item_id().replace('-', "")[..16]);
+    let key = MasterKey::generate();
+    let file = KeyFile {
+        format: KEY_FILE_FORMAT,
+        current: id.clone(),
+        keys: vec![KeyEntry {
+            id,
+            created_unix: now_unix(),
+            secret: hex(key.secret_bytes()),
+        }],
+    };
+    serde_json::to_string(&file).expect("a key file is serializable")
+}
+
+/// Write `text` to a private temporary file beside `path`, then link it to
+/// `path`. The link fails when `path` exists, so the first process wins
+/// whole and a later one reads the winner's file.
+fn place_new(path: &Path, text: &str) -> Result<(), MasterKeyStartError> {
+    let parent = path.parent().unwrap_or_else(|| Path::new("."));
+    fs::create_dir_all(parent).map_err(|error| io_error(parent, error))?;
+    let name = path
+        .file_name()
+        .map_or_else(|| "keys".into(), |name| name.to_string_lossy().into_owned());
+    let temporary = parent.join(format!(".{name}.{}.tmp", UuidIds.item_id()));
+    let written = (|| -> io::Result<()> {
+        let mut file = OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .mode(PRIVATE_FILE)
+            .open(&temporary)?;
+        file.write_all(text.as_bytes())?;
+        file.sync_all()
+    })();
+    let linked = written.and_then(|()| fs::hard_link(&temporary, path));
+    let removed = fs::remove_file(&temporary);
+    match linked {
+        Ok(()) => {}
+        Err(error) if error.kind() == io::ErrorKind::AlreadyExists => {}
+        Err(error) => return Err(io_error(path, error)),
+    }
+    if let Ok(dir) = fs::File::open(parent) {
+        let _ = dir.sync_all();
+    }
+    removed.map_err(|error| io_error(&temporary, error))
+}
+
+#[async_trait]
+impl MasterKeys for LocalMasterKeys {
+    fn current(&self) -> MasterKeyId {
+        self.current.clone()
+    }
+
+    async fn wrap(&self, key: &ContentKey) -> Result<WrappedKey, MasterKeyError> {
+        let (master, _) = self
+            .keys
+            .get(&self.current)
+            .ok_or_else(|| MasterKeyError::Missing(self.current.clone()))?;
+        Ok(WrappedKey {
+            bytes: master.wrap(key),
+            under: self.current.clone(),
+        })
+    }
+
+    async fn unwrap(&self, wrapped: &WrappedKey) -> Result<ContentKey, MasterKeyError> {
+        let (master, _) = self
+            .keys
+            .get(&wrapped.under)
+            .ok_or_else(|| MasterKeyError::Missing(wrapped.under.clone()))?;
+        master
+            .unwrap(&wrapped.bytes)
+            .map_err(|_| MasterKeyError::Unwrap(wrapped.under.clone()))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::collections::BTreeMap;
+
+    use super::{AnyKeys, LocalMasterKeys, MasterKeyStartError, key_file};
+
+    fn env(pairs: &[(&str, &str)]) -> BTreeMap<String, String> {
+        pairs
+            .iter()
+            .map(|(name, value)| ((*name).to_owned(), (*value).to_owned()))
+            .collect()
+    }
+
+    #[test]
+    fn the_key_file_sits_beside_the_data_root_unless_named() {
+        let dir = tempfile::tempdir().expect("a temporary directory");
+        let root = dir.path().join("data");
+        let beside = key_file(&env(&[]), &root).expect("a place beside the root");
+        assert_eq!(beside, dir.path().join("data.keys"), "named after the root");
+        let named = dir.path().join("elsewhere.keys");
+        let chosen = key_file(
+            &env(&[("ENGRAM_MASTER_KEYS", named.to_str().expect("utf-8"))]),
+            &root,
+        )
+        .expect("the named place");
+        assert_eq!(chosen, named, "the variable wins");
+        let inside = root.join("keys");
+        let refused = key_file(
+            &env(&[("ENGRAM_MASTER_KEYS", inside.to_str().expect("utf-8"))]),
+            &root,
+        );
+        assert!(
+            matches!(refused, Err(MasterKeyStartError::InsideDataRoot { .. })),
+            "a file inside the data root is refused: {refused:?}"
+        );
+    }
+
+    #[test]
+    fn a_first_open_makes_one_owner_only_file_and_a_second_reads_it() {
+        let dir = tempfile::tempdir().expect("a temporary directory");
+        let path = dir.path().join("data.keys");
+        let first = LocalMasterKeys::open(&path, AnyKeys::None).expect("made");
+        let mode = std::os::unix::fs::PermissionsExt::mode(
+            &std::fs::metadata(&path)
+                .expect("the file is there")
+                .permissions(),
+        );
+        assert_eq!(mode & 0o777, 0o600, "owner only");
+        let second = LocalMasterKeys::open(&path, AnyKeys::Some).expect("read back");
+        assert_eq!(first.held(), second.held(), "the same key");
+        assert!(
+            !format!("{first:?}").contains("secret"),
+            "Debug shows no key"
+        );
+    }
+
+    #[test]
+    fn no_file_with_keys_present_is_missing_and_makes_nothing() {
+        let dir = tempfile::tempdir().expect("a temporary directory");
+        let path = dir.path().join("data.keys");
+        let refused = LocalMasterKeys::open(&path, AnyKeys::Some);
+        assert!(
+            matches!(refused, Err(MasterKeyStartError::Missing { .. })),
+            "{refused:?}"
+        );
+        assert!(!path.exists(), "no file was generated");
+    }
+
+    #[test]
+    fn an_unreadable_file_is_refused_and_left_as_it_is() {
+        let dir = tempfile::tempdir().expect("a temporary directory");
+        let path = dir.path().join("data.keys");
+        std::fs::write(&path, b"not a key file").expect("written");
+        let refused = LocalMasterKeys::open(&path, AnyKeys::None);
+        assert!(
+            matches!(refused, Err(MasterKeyStartError::Unreadable { .. })),
+            "{refused:?}"
+        );
+        assert_eq!(
+            std::fs::read(&path).expect("still there"),
+            b"not a key file",
+            "untouched"
+        );
+    }
+}

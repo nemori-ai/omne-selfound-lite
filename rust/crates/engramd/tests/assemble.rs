@@ -30,7 +30,7 @@ fn startup(home: Option<&str>) -> Startup {
 const SQLITE: &str = r#"{
     "backends": [{"name": "main", "kind": "sqlite", "path": "db/main.db"},
                  {"name": "files", "kind": "file"}],
-    "roles": {"log": ["main"], "state": ["main"], "content": ["files"]}
+    "roles": {"log": ["main"], "state": ["main"], "content": ["files"], "keys": ["main"]}
 }"#;
 
 /// `ENGRAM_COMPOSITION` names the file; without it a home's
@@ -119,11 +119,20 @@ fn the_backends_the_plan_names_are_the_ones_opened() {
         "no database for a file composition"
     );
 
-    let mut invalid = composition;
+    let mut invalid = composition.clone();
     invalid.roles.state.clear();
     let refused = assemble::plan(&invalid).unwrap_err();
     assert!(
         refused.contains("not valid") && refused.contains("state role"),
+        "{refused}"
+    );
+    // A composition that names no key role is refused by name: it is one
+    // written before the key role, and it does not start.
+    let mut without_keys = composition;
+    without_keys.roles.keys.clear();
+    let refused = assemble::plan(&without_keys).unwrap_err();
+    assert!(
+        refused.contains("not valid") && refused.contains("keys role"),
         "{refused}"
     );
 }

@@ -21,6 +21,7 @@ use serde::Serialize;
 use serde_json::{Value, json};
 
 use super::MEDIA_COUNT;
+use super::keys::MemKeys;
 use super::mem::{Driver, MemContent, MemLog, MemStates, tenant, wait};
 
 /// One set of backends with a tenant running on it.
@@ -48,6 +49,7 @@ impl Composition {
                 // is compared here.
                 content: Some(Arc::new(MemContent::with_fixtures(MEDIA_COUNT))),
                 projector: None,
+                keyring: engram_conformance::master::keyring(Arc::new(MemKeys::default())),
             },
             1024,
             WriterLimits::default(),

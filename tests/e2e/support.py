@@ -68,6 +68,7 @@ COMPOSITIONS: dict[str, dict | None] = {
             "state": ["main"],
             "content": ["files"],
             "sideband": ["keywords"],
+            "keys": ["main"],
         },
     },
 }

@@ -4,3 +4,4 @@ pub mod assemble;
 pub mod commands;
 pub mod home;
 pub mod import;
+pub mod master;

@@ -41,6 +41,7 @@ SUITES = {
     "StateStore": "state_port",
     "ContentStore": "content_port",
     "KeywordIndex": "keyword_port",
+    "KeyStore": "keys_port",
 }
 IMPLEMENTS = re.compile(r"\bimpl\s+(" + "|".join(SUITES) + r")\s+for\s+(\w+)")
 # The role a declaration names, and the port a backend implements to take it.
@@ -49,6 +50,7 @@ ROLES = {
     "State": "StateStore",
     "Content": "ContentStore",
     "Sideband": "KeywordIndex",
+    "Keys": "KeyStore",
 }
 DECLARED = re.compile(r"\bconformance\s*:\s*&\[([^\]]*)\]")
 

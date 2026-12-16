@@ -1,7 +1,7 @@
-//! SQLite implementations of the log and state ports.
+//! SQLite implementations of the log, state and key ports.
 //!
-//! One database file holds the logs, the writer leases and the current
-//! states of every tenant. SQLite is compiled into the program, so every
+//! One database file holds the logs, the writer leases, the current states
+//! and the wrapped keys of every tenant. SQLite is compiled into the program, so every
 //! build runs the same version.
 //!
 //! What the ports promise is kept by transactions:
@@ -14,9 +14,12 @@
 //! - A view is a read transaction on a connection of its own. It reads the
 //!   database as it was when the view was opened, whatever is committed
 //!   after, and it holds no writer up.
+//! - Making keys is one write transaction; destroying one is a write
+//!   transaction and then a checkpoint (see [`keys`]).
 //!
 //! The database runs in write-ahead mode with `synchronous=FULL`: a commit
-//! that returned is on disk. Write-ahead mode needs every process on the
+//! that returned is on disk. Every connection runs with `secure_delete`, so
+//! content a write replaces or removes is zeroed in its page. Write-ahead mode needs every process on the
 //! same host, so this backend serves several processes on one host and no
 //! more. Every write goes through one connection per process; a second
 //! process waits for the write lock up to [`BUSY_WAIT`].
@@ -37,11 +40,15 @@ use engram_data::ports::{
 use engram_data::seal::SealedRecord;
 use rusqlite::{Connection, OptionalExtension, TransactionBehavior, params};
 
-/// What this backend says about itself. It takes the log and the state,
-/// and several processes on one host may share its file.
+mod keys;
+
+pub use keys::SqliteKeys;
+
+/// What this backend says about itself. It takes the log, the state and the
+/// keys, and several processes on one host may share its file.
 pub const DECLARATION: BackendDeclaration = BackendDeclaration {
     kind: "sqlite",
-    roles: &[Role::Log, Role::State],
+    roles: &[Role::Log, Role::State, Role::Keys],
     guarantees: &[
         Guarantee::AtomicAppend,
         Guarantee::TotalOrder,
@@ -52,10 +59,15 @@ pub const DECLARATION: BackendDeclaration = BackendDeclaration {
         Guarantee::ConsistentView,
         Guarantee::OrderedScan,
         Guarantee::Resettable,
+        Guarantee::KeysMadeOnce,
+        Guarantee::KeysErasedWhenDestroyed,
+        Guarantee::KeysThreeStates,
+        Guarantee::KeysRewrappedIfUnder,
+        Guarantee::KeysOrderedScan,
     ],
     capabilities: &[],
     shared_across_processes: true,
-    conformance: &[Role::Log, Role::State],
+    conformance: &[Role::Log, Role::State, Role::Keys],
 };
 
 /// How long a statement waits for another process's write lock.
@@ -63,8 +75,12 @@ pub const BUSY_WAIT: Duration = Duration::from_secs(5);
 
 /// The layout this program reads and writes, kept in the database's
 /// `user_version`. A database with another number was written by another
-/// program and is not touched.
-const LAYOUT: i64 = 1;
+/// program and is not touched, except one of [`EARLIER_LAYOUT`].
+const LAYOUT: i64 = 2;
+
+/// The layout before the key role: the same tables less `keys`. Opening one
+/// adds that table and moves the number on; no row is touched.
+const EARLIER_LAYOUT: i64 = 1;
 
 const SCHEMA: &str = "
 CREATE TABLE IF NOT EXISTS log(
@@ -94,6 +110,14 @@ CREATE TABLE IF NOT EXISTS state(
 CREATE TABLE IF NOT EXISTS watermark(
     tenant TEXT PRIMARY KEY,
     position INTEGER NOT NULL
+) WITHOUT ROWID;
+CREATE TABLE IF NOT EXISTS keys(
+    tenant TEXT NOT NULL,
+    subject TEXT NOT NULL,
+    wrapped BLOB,
+    under TEXT,
+    destroyed INTEGER,
+    PRIMARY KEY(tenant, subject)
 ) WITHOUT ROWID;
 ";
 
@@ -151,6 +175,9 @@ fn connect(path: &FsPath) -> rusqlite::Result<Connection> {
     // Where a plain sync does not reach the platter, ask for the one that
     // does. A no-op elsewhere.
     connection.pragma_update(None, "fullfsync", "ON")?;
+    // What a write replaces or removes is zeroed in its page, so a destroyed
+    // key's bytes do not stay behind in free space.
+    connection.pragma_update(None, "secure_delete", "ON")?;
     Ok(connection)
 }
 
@@ -189,12 +216,14 @@ impl Database {
         let tables: i64 = writer
             .query_row("SELECT count(*) FROM sqlite_schema", [], |row| row.get(0))
             .map_err(|error| io(&error))?;
-        if found != LAYOUT && (found != 0 || tables != 0) {
+        let fresh = found == 0 && tables == 0;
+        if found != LAYOUT && found != EARLIER_LAYOUT && !fresh {
             return Err(OpenError::Layout { found });
         }
         writer
-            .execute_batch(SCHEMA)
-            .and_then(|()| writer.pragma_update(None, "user_version", LAYOUT))
+            .execute_batch(&format!(
+                "BEGIN IMMEDIATE; {SCHEMA} PRAGMA user_version = {LAYOUT}; COMMIT;"
+            ))
             .map_err(|error| io(&error))?;
         Ok(Arc::new(Self {
             path,

@@ -1,0 +1,190 @@
+//! Key material and the one way a key is wrapped by a master key.
+//!
+//! Two kinds of key live in this program. A [`ContentKey`] seals what one
+//! item, one run of media bytes or the tenant itself writes. A [`MasterKey`]
+//! wraps content keys, and comes from the deployment's master-key source
+//! (see [`crate::ports::MasterKeys`]). Both are 32 bytes, cleared when they
+//! are dropped, never printed and never serialized: the only way their
+//! bytes leave this module is [`MasterKey::secret_bytes`], for the source
+//! that keeps a master key in a file.
+//!
+//! Wrapping is AES-KW (RFC 3394) with AES-256: deterministic, no nonce, and
+//! a wrapped key that was not wrapped by this master key fails to unwrap.
+
+use aes_gcm::aead::Generate;
+use aes_gcm::{Aes256Gcm, Key, KeyInit};
+use aes_kw::KwAes256;
+use zeroize::{Zeroize, Zeroizing};
+
+/// The length of every key here.
+pub const KEY_BYTES: usize = 32;
+
+/// The length of a content key once it is wrapped.
+pub const WRAPPED_BYTES: usize = KEY_BYTES + 8;
+
+/// A key that seals content. Cleared when dropped; it has no `Clone`, no
+/// `Serialize`, and its `Debug` says only what it is.
+pub struct ContentKey(Zeroizing<[u8; KEY_BYTES]>);
+
+/// A key that wraps content keys. Cleared when dropped; it has no `Clone`,
+/// no `Serialize`, and its `Debug` says only what it is.
+pub struct MasterKey(Zeroizing<[u8; KEY_BYTES]>);
+
+impl std::fmt::Debug for ContentKey {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("ContentKey(32 bytes)")
+    }
+}
+
+impl std::fmt::Debug for MasterKey {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("MasterKey(32 bytes)")
+    }
+}
+
+/// 32 bytes from the operating system's random source.
+fn random_key() -> Zeroizing<[u8; KEY_BYTES]> {
+    let mut generated = Key::<Aes256Gcm>::generate();
+    let mut bytes = Zeroizing::new([0u8; KEY_BYTES]);
+    bytes.copy_from_slice(generated.as_slice());
+    generated.as_mut_slice().zeroize();
+    bytes
+}
+
+impl ContentKey {
+    /// A new key from the operating system's random source.
+    pub fn generate() -> Self {
+        Self(random_key())
+    }
+
+    pub(crate) fn bytes(&self) -> &[u8; KEY_BYTES] {
+        &self.0
+    }
+
+    /// A second copy, for a cache that keeps one: it is cleared when it is
+    /// dropped, as this one is.
+    pub(crate) fn copy(&self) -> Self {
+        Self(Zeroizing::new(*self.0))
+    }
+}
+
+impl MasterKey {
+    /// A new key from the operating system's random source.
+    pub fn generate() -> Self {
+        Self(random_key())
+    }
+
+    /// The key a source kept, from its 32 bytes.
+    ///
+    /// # Errors
+    /// The length the bytes have, when it is not 32.
+    pub fn from_bytes(bytes: &[u8]) -> Result<Self, usize> {
+        let array: [u8; KEY_BYTES] = bytes.try_into().map_err(|_| bytes.len())?;
+        Ok(Self(Zeroizing::new(array)))
+    }
+
+    /// The key's bytes, for the source that keeps it in a file. Nothing else
+    /// reads them.
+    pub fn secret_bytes(&self) -> &[u8; KEY_BYTES] {
+        &self.0
+    }
+
+    /// `key`, wrapped by this master key.
+    pub fn wrap(&self, key: &ContentKey) -> Vec<u8> {
+        let mut wrapped = vec![0u8; WRAPPED_BYTES];
+        KwAes256::new(&(*self.0).into())
+            .wrap_key(key.bytes(), &mut wrapped)
+            .expect("a 32-byte key wraps into 40 bytes");
+        wrapped
+    }
+
+    /// The content key `wrapped` holds, when this master key wrapped it.
+    ///
+    /// # Errors
+    /// [`Unwrap`] when `wrapped` is not a key this master key wrapped: the
+    /// wrong master key, a wrong length, or damaged bytes.
+    pub fn unwrap(&self, wrapped: &[u8]) -> Result<ContentKey, Unwrap> {
+        if wrapped.len() != WRAPPED_BYTES {
+            return Err(Unwrap);
+        }
+        let mut key = Zeroizing::new([0u8; KEY_BYTES]);
+        KwAes256::new(&(*self.0).into())
+            .unwrap_key(wrapped, key.as_mut_slice())
+            .map_err(|_| Unwrap)?;
+        Ok(ContentKey(key))
+    }
+}
+
+/// Wrapped bytes this master key did not wrap, or that were damaged.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Unwrap;
+
+impl std::fmt::Display for Unwrap {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("the wrapped key does not unwrap under this master key")
+    }
+}
+
+impl std::error::Error for Unwrap {}
+
+#[cfg(test)]
+mod tests {
+    use super::{ContentKey, MasterKey, WRAPPED_BYTES};
+
+    #[test]
+    fn a_wrapped_key_unwraps_under_its_master_only() {
+        let master = MasterKey::generate();
+        let other = MasterKey::generate();
+        let key = ContentKey::generate();
+        let wrapped = master.wrap(&key);
+        assert_eq!(wrapped.len(), WRAPPED_BYTES, "AES-KW adds eight bytes");
+        let back = master.unwrap(&wrapped).expect("its own master unwraps it");
+        assert_eq!(back.bytes(), key.bytes(), "the key comes back as it was");
+        assert!(other.unwrap(&wrapped).is_err(), "another master is refused");
+        let mut damaged = wrapped.clone();
+        damaged[3] ^= 1;
+        assert!(
+            master.unwrap(&damaged).is_err(),
+            "a damaged byte is refused"
+        );
+        assert!(
+            master.unwrap(&wrapped[..39]).is_err(),
+            "a short key is refused"
+        );
+    }
+
+    #[test]
+    fn generated_keys_differ_and_never_print_their_bytes() {
+        let first = ContentKey::generate();
+        let second = ContentKey::generate();
+        assert_ne!(first.bytes(), second.bytes(), "two keys are not the same");
+        assert_eq!(
+            format!("{first:?}"),
+            "ContentKey(32 bytes)",
+            "Debug says what it is"
+        );
+        let master = MasterKey::generate();
+        assert_eq!(
+            format!("{master:?}"),
+            "MasterKey(32 bytes)",
+            "Debug says what it is"
+        );
+    }
+
+    #[test]
+    fn a_master_key_is_restored_from_its_bytes_only() {
+        let master = MasterKey::generate();
+        let restored = MasterKey::from_bytes(master.secret_bytes()).expect("32 bytes restore");
+        let key = ContentKey::generate();
+        let wrapped = master.wrap(&key);
+        assert!(
+            restored.unwrap(&wrapped).is_ok(),
+            "the restored key is the same key"
+        );
+        assert_eq!(
+            MasterKey::from_bytes(&[0; 31]).err(),
+            Some(31),
+            "a wrong length is named"
+        );
+    }
+}

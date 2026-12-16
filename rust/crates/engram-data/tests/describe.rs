@@ -616,7 +616,7 @@ fn every_path_names_the_backend_of_the_plan_that_serves_it() {
             ],
             "roles": {
                 "log": ["ledger"], "state": ["now"], "content": ["bytes"],
-                "sideband": ["words", "spare-words"]
+                "sideband": ["words", "spare-words"], "keys": ["ledger"]
             }
         }"#,
     )
@@ -675,6 +675,11 @@ fn every_path_names_the_backend_of_the_plan_that_serves_it() {
             ("words".to_owned(), "tantivy".to_owned()),
             ("spare-words".to_owned(), "tantivy".to_owned())
         ]
+    );
+    assert_eq!(
+        named(&composition.keys),
+        ("ledger".to_owned(), "sqlite".to_owned()),
+        "the description says who keeps the keys"
     );
     assert!(writer);
 
