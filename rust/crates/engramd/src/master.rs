@@ -381,7 +381,7 @@ impl MasterKeys for LocalMasterKeys {
 mod tests {
     use std::collections::BTreeMap;
 
-    use super::{AnyKeys, LocalMasterKeys, MasterKeyStartError, key_file};
+    use super::{AnyKeys, LocalMasterKeys, MasterKeyStartError, key_file, place_new};
 
     fn env(pairs: &[(&str, &str)]) -> BTreeMap<String, String> {
         pairs
@@ -426,11 +426,122 @@ mod tests {
         );
         assert_eq!(mode & 0o777, 0o600, "owner only");
         let second = LocalMasterKeys::open(&path, AnyKeys::Some).expect("read back");
-        assert_eq!(first.held(), second.held(), "the same key");
+        let held = first.held();
+        assert_eq!(held.len(), 1, "one key: {held:?}");
+        assert_eq!(held, second.held(), "the same key");
         assert!(
-            !format!("{first:?}").contains("secret"),
-            "Debug shows no key"
+            held[0].created_unix > 1_700_000_000,
+            "made now: {}",
+            held[0].created_unix
         );
+        let shown = format!("{first:?}");
+        assert!(
+            shown.contains("data.keys") && shown.contains("held: 1") && !shown.contains("secret"),
+            "Debug shows the file and the count, no key: {shown}"
+        );
+    }
+
+    #[test]
+    fn the_current_key_is_listed_first() {
+        let dir = tempfile::tempdir().expect("a temporary directory");
+        let path = dir.path().join("data.keys");
+        let secret = "ab".repeat(32);
+        std::fs::write(
+            &path,
+            format!(
+                r#"{{"format":1,"current":"mk-z","keys":[{{"id":"mk-a","created_unix":1,"secret":"{secret}"}},{{"id":"mk-z","created_unix":2,"secret":"{secret}"}}]}}"#
+            ),
+        )
+        .expect("written");
+        let keys = LocalMasterKeys::open(&path, AnyKeys::Some).expect("read");
+        let names: Vec<String> = keys
+            .held()
+            .iter()
+            .map(|held| held.id.as_str().to_owned())
+            .collect();
+        assert_eq!(names, ["mk-z", "mk-a"], "current first");
+    }
+
+    #[test]
+    fn a_key_file_that_is_there_and_cannot_be_read_is_never_missing() {
+        let dir = tempfile::tempdir().expect("a temporary directory");
+        let path = dir.path().join("data.keys");
+        std::fs::create_dir(&path).expect("a directory where the file goes");
+        let refused = LocalMasterKeys::open(&path, AnyKeys::Some);
+        assert!(
+            matches!(&refused, Err(MasterKeyStartError::Io { path: named, .. }) if *named == path),
+            "{refused:?}"
+        );
+    }
+
+    #[test]
+    fn a_process_that_loses_the_race_keeps_the_winners_file() {
+        let dir = tempfile::tempdir().expect("a temporary directory");
+        let path = dir.path().join("data.keys");
+        std::fs::write(&path, "the winner").expect("written");
+        place_new(&path, "the loser").expect("losing is not an error");
+        assert_eq!(
+            std::fs::read_to_string(&path).expect("there"),
+            "the winner",
+            "the winner's file is kept"
+        );
+        let left: Vec<_> = std::fs::read_dir(dir.path())
+            .expect("listed")
+            .map(|entry| entry.expect("an entry").file_name())
+            .collect();
+        assert_eq!(left.len(), 1, "no temporary file is left: {left:?}");
+    }
+
+    #[test]
+    fn a_key_file_that_cannot_be_written_names_the_key_file() {
+        use std::os::unix::fs::PermissionsExt as _;
+        let dir = tempfile::tempdir().expect("a temporary directory");
+        let shut = dir.path().join("shut");
+        std::fs::create_dir(&shut).expect("made");
+        std::fs::set_permissions(&shut, std::fs::Permissions::from_mode(0o500)).expect("shut");
+        let path = shut.join("data.keys");
+        let refused = LocalMasterKeys::open(&path, AnyKeys::None);
+        std::fs::set_permissions(&shut, std::fs::Permissions::from_mode(0o700)).expect("opened");
+        assert!(
+            matches!(&refused, Err(MasterKeyStartError::Io { path: named, .. }) if *named == path),
+            "{refused:?}"
+        );
+    }
+
+    #[test]
+    fn each_refusal_says_what_it_is() {
+        let path = std::path::PathBuf::from("/somewhere/data.keys");
+        let said = |error: MasterKeyStartError| error.to_string();
+        assert!(
+            said(MasterKeyStartError::Missing { path: path.clone() })
+                .starts_with("MasterKeyMissing")
+        );
+        assert!(
+            said(MasterKeyStartError::Unreadable {
+                path: path.clone(),
+                reason: "why".to_owned()
+            })
+            .contains("left as it is")
+        );
+        assert!(
+            said(MasterKeyStartError::InsideDataRoot { path: path.clone() })
+                .contains("inside the data root")
+        );
+        assert!(
+            said(MasterKeyStartError::NoPlace {
+                data_root: path.clone()
+            })
+            .contains("ENGRAM_MASTER_KEYS")
+        );
+        let io = MasterKeyStartError::Io {
+            path,
+            error: std::io::Error::other("the disk"),
+        };
+        assert!(
+            std::error::Error::source(&io).is_some(),
+            "the cause is kept"
+        );
+        assert!(said(io).contains("the disk"));
     }
 
     #[test]

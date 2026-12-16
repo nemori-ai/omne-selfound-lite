@@ -9,7 +9,7 @@ use std::sync::Arc;
 
 use engram_data::composition::Composition;
 use engram_data::keyring;
-use engram_data::ports::{AcquireError, LogStore, UploadLimits};
+use engram_data::ports::{AcquireError, LogStore, MasterKeys as _, UploadLimits};
 use engram_data::{Projector, WriterLimits};
 use engram_store_fs::FileLog;
 
@@ -238,8 +238,12 @@ pub async fn keys_status(startup: &Startup) -> Result<(), String> {
     match LocalMasterKeys::open(&path, AnyKeys::Some) {
         Ok(master) => {
             println!("master key file: {}", master.path().display());
-            for (index, held) in master.held().iter().enumerate() {
-                let current = if index == 0 { "current" } else { "earlier" };
+            for held in master.held() {
+                let current = if held.id == master.current() {
+                    "current"
+                } else {
+                    "earlier"
+                };
                 println!(
                     "master key {} {current}, made unix:{}",
                     held.id, held.created_unix
