@@ -26,6 +26,7 @@ use engram_boundary::identity::{
 use engram_boundary::{Tokens, content::ContentState, content_router};
 use engram_data::composition::Composition;
 use engram_data::keyring::Keyring;
+use engram_data::media::Media;
 use engram_data::ports::{ContentStore, UploadLimits};
 use engram_data::{Projector, Stores, UuidIds, Writer, WriterLimits, catch_up};
 use engram_kernel::{ActiveModel, Limits};
@@ -307,11 +308,7 @@ async fn serve(startup: &Startup, tokens: &Tokens, settings: &Settings) -> Resul
         Composition::minimal()
     };
     let composition = assemble::load(&assemble::source(&ProcessEnv, startup), minimal)?;
-    let assembled = assemble::assemble(
-        assemble::plan(&composition)?,
-        &startup.data_root,
-        settings.uploads,
-    )?;
+    let assembled = assemble::assemble(assemble::plan(&composition)?, &startup.data_root)?;
     let served: Vec<_> = tokens.tenants().into_iter().collect();
     let keyring = master::keyring(
         &ProcessEnv,
@@ -322,13 +319,30 @@ async fn serve(startup: &Startup, tokens: &Tokens, settings: &Settings) -> Resul
     )
     .await?;
     let limits = settings.writer;
-    let tenants = tenants(&assembled, tokens, settings, limits, keyring).await?;
+    // The content endpoint exists only when a backend holds the bytes.
+    let content: Option<Arc<dyn ContentStore>> = assembled.blobs.as_ref().map(|blobs| {
+        let media: Arc<dyn ContentStore> = Arc::new(Media::new(
+            Arc::clone(blobs),
+            Arc::clone(&keyring),
+            Arc::clone(&assembled.states),
+            settings.uploads,
+        ));
+        media
+    });
+    let tenants = tenants(
+        &assembled,
+        content.clone(),
+        tokens,
+        settings,
+        limits,
+        keyring,
+    )
+    .await?;
     let running: Vec<Arc<TenantRuntime>> = tenants.values().cloned().collect();
     let mut runtime = Runtime::new(tenants, assembled.plan.clone());
     runtime.range_limit = settings.range_bytes;
     runtime.group_limit = limits.group;
-    // The content endpoint exists only when a backend holds the bytes.
-    let content_routes = assembled.content.as_ref().map(|content| {
+    let content_routes = content.as_ref().map(|content| {
         runtime.content = Some(ContentFace {
             base: content_base.clone(),
             put_limit: settings.media_put_bytes,
@@ -425,6 +439,7 @@ async fn asked_to_stop() {
 /// serving.
 async fn tenants(
     assembled: &Assembled,
+    content: Option<Arc<dyn ContentStore>>,
     tokens: &Tokens,
     settings: &Settings,
     limits: WriterLimits,
@@ -447,7 +462,7 @@ async fn tenants(
             Stores {
                 log: Arc::clone(&assembled.log),
                 states: Arc::clone(&assembled.states),
-                content: assembled.content.clone(),
+                content: content.clone(),
                 projector: projector.clone(),
                 keyring: Arc::clone(&keyring),
             },

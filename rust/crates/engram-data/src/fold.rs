@@ -337,17 +337,23 @@ async fn put(
             size,
             digest,
             title,
-        } => (
-            ItemKind::Media,
-            Some(StoredMedia {
-                media_type: media_type.clone(),
-                size: *size,
-                digest: digest.clone(),
-                title: title.clone(),
-            }),
-            Vec::new(),
-            None,
-        ),
+            blob,
+        } => {
+            if let Some(write) = note_run(view, digest, *size, blob.as_deref()).await? {
+                writes.push(write);
+            }
+            (
+                ItemKind::Media,
+                Some(StoredMedia {
+                    media_type: media_type.clone(),
+                    size: *size,
+                    digest: digest.clone(),
+                    title: title.clone(),
+                }),
+                Vec::new(),
+                None,
+            )
+        }
     };
     let gathered = text
         .as_ref()
@@ -395,6 +401,30 @@ async fn put(
         state::encode(&row.row(version, change, path, changed)),
     ));
     Ok(writes)
+}
+
+/// Name the run that holds a digest in current state, once: the first
+/// record to cite these bytes writes it; a later one leaves it as it
+/// stands.
+async fn note_run(
+    view: &dyn StateView,
+    digest: &str,
+    size: u64,
+    blob: Option<&str>,
+) -> Result<Option<Write>, FoldError> {
+    let Some(blob) = blob else {
+        return Ok(None);
+    };
+    if view.get(&keys::raw(digest)).await?.is_some() {
+        return Ok(None);
+    }
+    Ok(Some(Write::Put(
+        keys::raw(digest),
+        state::encode(&state::RawMedia {
+            blob: blob.to_owned(),
+            size,
+        }),
+    )))
 }
 
 /// Leave an item's tombstone: its entry stays, marked deleted, with the path

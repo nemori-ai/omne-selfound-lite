@@ -34,6 +34,14 @@ pub struct StoredMedia {
     pub title: Option<String>,
 }
 
+/// The run of sealed bytes the content role holds the bytes of one
+/// original in, and how many bytes they are.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RawMedia {
+    pub blob: String,
+    pub size: u64,
+}
+
 /// How a version came to be.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -156,7 +164,7 @@ pub(crate) fn encode<T: Serialize>(value: &T) -> Vec<u8> {
     serde_json::to_vec(value).expect("a state entry is serializable")
 }
 
-fn decode<T: DeserializeOwned>(family: &str, bytes: &[u8]) -> Result<T, StateError> {
+pub(crate) fn decode<T: DeserializeOwned>(family: &str, bytes: &[u8]) -> Result<T, StateError> {
     serde_json::from_slice(bytes)
         .map_err(|error| StateError::Corrupt(format!("a stored {family} does not decode: {error}")))
 }

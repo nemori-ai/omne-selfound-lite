@@ -207,6 +207,15 @@ pub(crate) struct Accepted {
     pub landed: Vec<Landed>,
 }
 
+/// The answer when state or the content role cannot be read: maintenance,
+/// named with what failed and why.
+fn unavailable(what: &str, error: &impl std::fmt::Debug) -> Settled {
+    Settled::Answered(Answer::NotServable {
+        code: ErrorCode::Maintenance,
+        message: format!("{what}: {error:?}"),
+    })
+}
+
 impl Deciding<'_> {
     /// Settle one batch. `state` is the current state with the writes of
     /// `pending` laid over it; `pending` are the group's records so far,
@@ -286,12 +295,7 @@ impl Deciding<'_> {
         };
         let schema_version = match self.schema_version(state).await {
             Ok(version) => version,
-            Err(error) => {
-                return Settled::Answered(Answer::NotServable {
-                    code: ErrorCode::Maintenance,
-                    message: format!("cannot read the schema version: {error:?}"),
-                });
-            }
+            Err(error) => return unavailable("cannot read the schema version", &error),
         };
         let landed = effects
             .iter()
@@ -300,7 +304,11 @@ impl Deciding<'_> {
                 _ => None,
             })
             .collect();
-        let effects = match recorded_effects(state, receipt.position.0, &effects).await {
+        let blobs = match self.blobs_of(&effects).await {
+            Ok(blobs) => blobs,
+            Err(error) => return unavailable("the content store failed", &error),
+        };
+        let effects = match recorded_effects(state, receipt.position.0, &effects, &blobs).await {
             Ok(effects) => effects,
             Err(refusal) => return Settled::Answered(refusal),
         };
@@ -525,6 +533,28 @@ impl Deciding<'_> {
                 ))
             })?;
         Ok(Some(record))
+    }
+
+    /// The run of sealed bytes each media value the batch writes names, by
+    /// the digest the value carries: the bytes an earlier program kept in
+    /// the clear have none.
+    async fn blobs_of(
+        &self,
+        effects: &[AtomicOp],
+    ) -> Result<HashMap<String, String>, ContentError> {
+        let mut blobs = HashMap::new();
+        let Some(content) = self.content else {
+            return Ok(blobs);
+        };
+        for effect in effects {
+            if let AtomicOp::PutNode(node) = effect
+                && let NodeValue::Media { digest, .. } = &node.value
+                && let Some(blob) = content.blob_of(self.tenant, digest).await?
+            {
+                blobs.insert(digest.to_string(), blob.as_str().to_owned());
+            }
+        }
+        Ok(blobs)
     }
 
     /// Media bytes must already be stored and must match their digest before
@@ -1061,6 +1091,7 @@ fn kernel_value(value: &RecordedValue) -> Option<ItemValue> {
             size,
             digest,
             title,
+            ..
         } => ItemValue::Media {
             media_type: media_type.clone(),
             size: *size,
@@ -1076,11 +1107,13 @@ async fn recorded_effects(
     state: &dyn StateView,
     at: u64,
     effects: &[AtomicOp],
+    blobs: &HashMap<String, String>,
 ) -> Result<Vec<RecordedEffect>, Answer> {
     let mut texts = Texts {
         view: state,
         at,
         standing: HashMap::new(),
+        blobs,
     };
     let mut recorded = Vec::with_capacity(effects.len());
     for effect in effects {
@@ -1121,6 +1154,8 @@ struct Texts<'a> {
     /// The position the batch's record takes.
     at: u64,
     standing: HashMap<ItemId, Standing>,
+    /// The run each media digest the batch writes is held in.
+    blobs: &'a HashMap<String, String>,
 }
 
 impl Texts<'_> {
@@ -1226,7 +1261,7 @@ impl Texts<'_> {
                     version: node.version.clone(),
                     value: self.text(&node.item_id, body, derivations, None).await?,
                 }),
-                _ => recorded_effect(effect),
+                _ => recorded_effect(effect, self.blobs),
             },
             AtomicOp::EditText {
                 item_id,
@@ -1246,9 +1281,9 @@ impl Texts<'_> {
             }),
             AtomicOp::DeleteNode { item_id, .. } => {
                 self.standing.remove(item_id);
-                recorded_effect(effect)
+                recorded_effect(effect, self.blobs)
             }
-            _ => recorded_effect(effect),
+            _ => recorded_effect(effect, self.blobs),
         })
     }
 }
@@ -1256,7 +1291,7 @@ impl Texts<'_> {
 /// An effect that is no text version, as a record keeps it. A put at a path
 /// carries a media value here; a node or an edge there is not a record this
 /// program writes.
-fn recorded_effect(effect: &AtomicOp) -> Option<RecordedEffect> {
+fn recorded_effect(effect: &AtomicOp, blobs: &HashMap<String, String>) -> Option<RecordedEffect> {
     Some(match effect {
         AtomicOp::PutType {
             decl,
@@ -1293,6 +1328,7 @@ fn recorded_effect(effect: &AtomicOp) -> Option<RecordedEffect> {
                     size: *size,
                     digest: digest.to_string(),
                     title: title.clone(),
+                    blob: blobs.get(digest.as_str()).cloned(),
                 },
                 // A text version is recorded by `Texts`, which knows the
                 // version before it.

@@ -163,6 +163,7 @@ pub(crate) async fn current_value(
                 size: media.size,
                 digest: media.digest.clone(),
                 title: media.title.clone(),
+                blob: None,
             })
         }
     }
@@ -694,6 +695,7 @@ async fn admit_media(
         size,
         digest,
         title,
+        blob: _,
     } = value_of(source, &target).await?
     else {
         return Err(maintenance("a media version holds no media metadata"));

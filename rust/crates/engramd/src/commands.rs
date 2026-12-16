@@ -10,7 +10,7 @@ use std::sync::Arc;
 
 use engram_data::composition::Composition;
 use engram_data::keyring::{self, Keyring};
-use engram_data::ports::{AcquireError, LogStore, MasterKeys as _, UploadLimits};
+use engram_data::ports::{AcquireError, LogStore, MasterKeys as _};
 use engram_data::seal::BlockingOpener;
 use engram_data::{Projector, WriterLimits};
 use engram_store_fs::{FileKeys, FileLog};
@@ -30,11 +30,7 @@ pub async fn import(startup: &Startup) -> Result<(), String> {
         &assemble::source(&ProcessEnv, startup),
         Composition::minimal(),
     )?;
-    let assembled = assemble::assemble(
-        assemble::plan(&composition)?,
-        &startup.data_root,
-        UploadLimits::default(),
-    )?;
+    let assembled = assemble::assemble(assemble::plan(&composition)?, &startup.data_root)?;
     if assembled.plan.log.kind() == "file" {
         return Err(format!(
             "the composition keeps its log on `{}`, a file backend: there is nothing to import \
@@ -299,11 +295,7 @@ pub async fn rebuild_index(startup: &Startup) -> Result<(), String> {
         &assemble::source(&ProcessEnv, startup),
         Composition::minimal().with_keyword_index(),
     )?;
-    let assembled = assemble::assemble(
-        assemble::plan(&composition)?,
-        &startup.data_root,
-        UploadLimits::default(),
-    )?;
+    let assembled = assemble::assemble(assemble::plan(&composition)?, &startup.data_root)?;
     let Some(index) = assembled.keyword.clone() else {
         return Err("the composition has no keyword index to rebuild".to_owned());
     };

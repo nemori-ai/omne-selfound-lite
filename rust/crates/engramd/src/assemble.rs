@@ -15,9 +15,7 @@ use engram_contract::TenantId;
 use engram_data::composition::{
     BackendDeclaration, Capability, Composition, Plan, Planned, validate,
 };
-use engram_data::ports::{
-    ContentStore, KeyStore, KeywordIndex, LogStore, StateStore, UploadLimits,
-};
+use engram_data::ports::{BlobStore, KeyStore, KeywordIndex, LogStore, StateStore};
 use engram_index_tantivy::TantivyIndex;
 use engram_store_fs::{FileContent, FileKeys, FileLog, FileState};
 use engram_store_sqlite::{Database, SqliteKeys, SqliteLog, SqliteState};
@@ -99,7 +97,7 @@ pub struct Assembled {
     pub plan: Plan,
     pub log: Arc<dyn LogStore>,
     pub states: Arc<dyn StateStore>,
-    pub content: Option<Arc<dyn ContentStore>>,
+    pub blobs: Option<Arc<dyn BlobStore>>,
     pub keyword: Option<Arc<dyn KeywordIndex>>,
     pub keys: Arc<dyn KeyStore>,
     /// The file backend's state, when it takes the state role.
@@ -168,9 +166,8 @@ pub fn file_log(plan: &Plan, data_root: &Path) -> Result<FileLog, String> {
     Ok(FileLog::new(place(&plan.log, data_root, "")))
 }
 
-/// Open the backends `plan` names under `data_root`. `uploads` are the
-/// bounds the content backend keeps on uploads in parts.
-pub fn assemble(plan: Plan, data_root: &Path, uploads: UploadLimits) -> Result<Assembled, String> {
+/// Open the backends `plan` names under `data_root`.
+pub fn assemble(plan: Plan, data_root: &Path) -> Result<Assembled, String> {
     let mut databases = Databases::default();
     let log: Arc<dyn LogStore> = match plan.log.kind() {
         "file" => Arc::new(FileLog::new(place(&plan.log, data_root, ""))),
@@ -187,12 +184,11 @@ pub fn assemble(plan: Plan, data_root: &Path, uploads: UploadLimits) -> Result<A
         "sqlite" => Arc::new(SqliteState::new(databases.of(&plan.state, data_root)?)),
         _ => return Err(no_adapter(&plan.state, "state")),
     };
-    let content: Option<Arc<dyn ContentStore>> = match &plan.content {
+    let blobs: Option<Arc<dyn BlobStore>> = match &plan.content {
         None => None,
-        Some(planned) if planned.kind() == "file" => Some(Arc::new(FileContent::with_limits(
-            place(planned, data_root, ""),
-            uploads,
-        ))),
+        Some(planned) if planned.kind() == "file" => {
+            Some(Arc::new(FileContent::new(place(planned, data_root, ""))))
+        }
         Some(planned) => return Err(no_adapter(planned, "content")),
     };
     let keys = key_store(&plan, data_root, &mut databases)?;
@@ -207,7 +203,7 @@ pub fn assemble(plan: Plan, data_root: &Path, uploads: UploadLimits) -> Result<A
         plan,
         log,
         states,
-        content,
+        blobs,
         keyword,
         keys,
         file_state,

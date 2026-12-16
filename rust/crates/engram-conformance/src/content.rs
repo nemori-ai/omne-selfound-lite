@@ -1,5 +1,7 @@
-//! The content port's conformance cases: what any backend that holds media
-//! bytes must do, whatever it is built on.
+//! The content role's conformance cases: what the data plane's content
+//! role must do for media bytes, over any content backend it is built on.
+//! Every case runs through the digest-addressed facade, so the backend's
+//! own port is exercised underneath without knowing a digest.
 //!
 //! Property guarded: bytes are stored under the digest of what they are,
 //! once, per tenant, and come back as they went in. A digest that has no

@@ -19,6 +19,7 @@
 //! fails, for a test that breaks a backend on purpose to see the suite
 //! notice.
 
+pub mod blob;
 pub mod content;
 pub mod keys;
 pub mod keyword;
@@ -181,6 +182,19 @@ macro_rules! content_port {
             a_completed_upload_stays_as_it_is,
             an_upload_over_the_bound_is_refused_at_the_start,
             an_empty_object_completes_with_no_parts
+        }
+    };
+}
+
+/// The suite of the content backend port: [`blob`].
+#[macro_export]
+macro_rules! blob_port {
+    ($mode:ident; $new:expr) => {
+        $crate::__cases! {
+            $mode; blob; $new;
+            a_run_reads_back_and_a_missing_one_is_absent,
+            a_slot_keeps_its_note_and_drops_its_parts_and_whole_self,
+            a_slot_is_stale_only_before_it_was_touched
         }
     };
 }

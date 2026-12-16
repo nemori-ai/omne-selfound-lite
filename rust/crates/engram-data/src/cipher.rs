@@ -16,6 +16,7 @@
 use aes_gcm::aead::{Aead, Generate, Payload};
 use aes_gcm::{Aes256Gcm, Key, KeyInit};
 use aes_kw::KwAes256;
+use sha2::Digest as _;
 use zeroize::{Zeroize, Zeroizing};
 
 /// The length of every key here.
@@ -75,7 +76,22 @@ impl ContentKey {
     /// `plain` sealed under this key, with `bound` authenticated beside it:
     /// a fresh nonce and the ciphertext with its tag.
     pub fn seal(&self, plain: &[u8], bound: &[u8]) -> ([u8; NONCE_BYTES], Vec<u8>) {
-        let nonce = aes_gcm::Nonce::generate();
+        let fresh = aes_gcm::Nonce::<aes_gcm::aead::consts::U12>::generate();
+        let mut nonce = [0u8; NONCE_BYTES];
+        nonce.copy_from_slice(fresh.as_slice());
+        self.seal_with(plain, bound, nonce)
+    }
+
+    /// `plain` sealed under this key with a nonce the caller chose, and
+    /// `bound` authenticated beside it. The caller keeps every nonce it
+    /// seals under this key distinct.
+    pub fn seal_with(
+        &self,
+        plain: &[u8],
+        bound: &[u8],
+        nonce: [u8; NONCE_BYTES],
+    ) -> ([u8; NONCE_BYTES], Vec<u8>) {
+        let nonce = aes_gcm::Nonce::<aes_gcm::aead::consts::U12>::from(nonce);
         let sealed = Aes256Gcm::new(&(*self.0).into())
             .encrypt(
                 &nonce,
@@ -88,6 +104,13 @@ impl ContentKey {
         let mut kept = [0u8; NONCE_BYTES];
         kept.copy_from_slice(nonce.as_slice());
         (kept, sealed)
+    }
+
+    /// A name derived from this key that reveals nothing of `label` to
+    /// one who does not hold the key: HMAC-SHA256 (RFC 2104) with the key
+    /// as the HMAC key, in lowercase hex.
+    pub fn tag(&self, label: &[u8]) -> String {
+        hmac_sha256(self.0.as_slice(), label)
     }
 
     /// What `sealed` holds, when this key sealed it under `nonce` with
@@ -112,6 +135,33 @@ impl ContentKey {
             )
             .map_err(|_| Unseal)
     }
+}
+
+/// HMAC-SHA256 of `label` under `key`, in lowercase hex.
+fn hmac_sha256(key: &[u8], label: &[u8]) -> String {
+    const BLOCK: usize = 64;
+    let mut padded = Zeroizing::new([0u8; BLOCK]);
+    if key.len() > BLOCK {
+        let hashed = sha2::Sha256::digest(key);
+        padded[..hashed.len()].copy_from_slice(&hashed);
+    } else {
+        padded[..key.len()].copy_from_slice(key);
+    }
+    let mut inner = <sha2::Sha256 as sha2::Digest>::new();
+    let mut pad = Zeroizing::new([0u8; BLOCK]);
+    for (at, byte) in padded.iter().enumerate() {
+        pad[at] = byte ^ 0x36;
+    }
+    inner.update(pad.as_slice());
+    inner.update(label);
+    let inner = inner.finalize();
+    let mut outer = <sha2::Sha256 as sha2::Digest>::new();
+    for (at, byte) in padded.iter().enumerate() {
+        pad[at] = byte ^ 0x5c;
+    }
+    outer.update(pad.as_slice());
+    outer.update(inner);
+    format!("{:x}", outer.finalize())
 }
 
 impl MasterKey {
@@ -188,7 +238,7 @@ impl std::error::Error for Unseal {}
 
 #[cfg(test)]
 mod tests {
-    use super::{ContentKey, MasterKey, Unseal, WRAPPED_BYTES};
+    use super::{ContentKey, MasterKey, Unseal, WRAPPED_BYTES, hmac_sha256};
 
     #[test]
     fn a_sealed_piece_opens_under_its_key_nonce_and_bound_only() {
@@ -286,5 +336,50 @@ mod tests {
             Some(31),
             "a wrong length is named"
         );
+    }
+
+    /// The examples of RFC 4231 that use SHA-256, with the key as written.
+    #[test]
+    fn a_tag_is_hmac_sha256_of_rfc_4231() {
+        for (key, label, tag) in [
+            (
+                vec![0x0b_u8; 20],
+                b"Hi There".as_slice(),
+                "b0344c61d8db38535ca8afceaf0bf12b881dc200c9833da726e9376c2e32cff7",
+            ),
+            (
+                b"Jefe".to_vec(),
+                b"what do ya want for nothing?".as_slice(),
+                "5bdcc146bf60754e6a042426089575c75a003f089d2739839dec58b964ec3843",
+            ),
+            (
+                (1..=25_u8).collect(),
+                &[0xcd_u8; 50],
+                "82558a389a443c0ea4cc819899f2083a85f0faa3e578f8077a2e3ff46729665b",
+            ),
+            (
+                vec![0xaa_u8; 131],
+                b"Test Using Larger Than Block-Size Key - Hash Key First".as_slice(),
+                "60e431591ee0b67f0d8a26aacbf5b77f8e0bc6213728c5140546040f0ee37f54",
+            ),
+        ] {
+            assert_eq!(hmac_sha256(&key, label), tag);
+        }
+    }
+
+    #[test]
+    fn a_keyed_tag_names_a_label_for_the_key_alone() {
+        let key = ContentKey::generate();
+        let other = ContentKey::generate();
+        let tag = key.tag(b"sha256:abc-12");
+        assert_eq!(tag, key.tag(b"sha256:abc-12"), "the same name twice");
+        assert_eq!(tag.len(), 64);
+        assert!(!tag.contains("abc"));
+        assert_ne!(tag, key.tag(b"sha256:abc-13"));
+        assert_ne!(tag, other.tag(b"sha256:abc-12"));
+        let (nonce, sealed) = key.seal_with(b"words", b"bound", [7u8; 12]);
+        assert_eq!(nonce, [7u8; 12]);
+        assert_eq!(key.open(&nonce, &sealed, b"bound"), Ok(b"words".to_vec()));
+        assert_eq!(key.open(&nonce, &sealed, b"other"), Err(Unseal));
     }
 }

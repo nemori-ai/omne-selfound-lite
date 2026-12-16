@@ -780,6 +780,14 @@ impl ContentStore for MemContent {
     ) -> Result<u64, ContentError> {
         Err(no_uploads())
     }
+    // What this store holds is in the clear, as an earlier program kept it.
+    async fn blob_of(
+        &self,
+        _tenant: &TenantId,
+        _digest: &Digest,
+    ) -> Result<Option<engram_data::ports::BlobId>, ContentError> {
+        Ok(None)
+    }
 }
 
 fn no_uploads() -> ContentError {

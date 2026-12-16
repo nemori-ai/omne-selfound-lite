@@ -441,7 +441,11 @@
             "media_type": { "type": "string" },
             "size": { "type": "integer", "minimum": 0 },
             "digest": { "type": "string" },
-            "title": { "type": ["string", "null"] }
+            "title": { "type": ["string", "null"] },
+            "blob": {
+              "description": "The name the content role keeps the sealed bytes under. An earlier program wrote no name: its bytes are in the clear under their digest.",
+              "type": "string"
+            }
           },
           "required": ["kind", "media_type", "size", "digest", "title"]
         }

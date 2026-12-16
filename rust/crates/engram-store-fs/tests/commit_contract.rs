@@ -18,7 +18,10 @@ use engram_conformance::writes::{
 use engram_contract::{
     ErrorCode, OperationId, Path, Position, SubmitResult, TenantId, TextReadResult,
 };
-use engram_data::ports::{AcquireError, LogError, LogStore, StateStore};
+use engram_data::media::Media;
+use engram_data::ports::{
+    AcquireError, ContentStore, LogError, LogStore, StateStore, UploadLimits,
+};
 use engram_data::seal::{SealedRecord, read_opened};
 use engram_data::{
     Address, ItemKind, Source, StartError, Stores, UuidIds, Writer, WriterLimits, catch_up,
@@ -90,6 +93,16 @@ fn keyring_at(root: &FsPath) -> Arc<engram_data::keyring::Keyring> {
     engram_conformance::master::keyring(Arc::new(FileKeys::new(root)))
 }
 
+/// The content face a writer at `root` takes: sealed runs over the files.
+fn content_at(root: &FsPath, states: Arc<FileState>) -> Arc<dyn ContentStore> {
+    Arc::new(Media::new(
+        Arc::new(FileContent::new(root)),
+        keyring_at(root),
+        states,
+        UploadLimits::default(),
+    ))
+}
+
 /// Start a tenant the way a process does: its writer first, which takes the
 /// lease and mends the log's tail, then the state caught up with the log.
 fn start(
@@ -105,7 +118,7 @@ fn start(
             Stores {
                 log: Arc::<FileLog>::clone(log),
                 states: Arc::<FileState>::clone(states),
-                content: Some(Arc::new(FileContent::new(root))),
+                content: Some(content_at(root, Arc::clone(states))),
                 projector: None,
                 keyring: engram_conformance::master::keyring(Arc::new(FileKeys::new(root))),
             },
@@ -584,7 +597,10 @@ fn corruption_before_the_tail_is_maintenance_not_a_guess() {
         Stores {
             log: Arc::<FileLog>::clone(&log),
             states: Arc::new(FileState::new(harness.dir.path())),
-            content: Some(Arc::new(FileContent::new(harness.dir.path()))),
+            content: Some(content_at(
+                harness.dir.path(),
+                Arc::new(FileState::new(harness.dir.path())),
+            )),
             projector: None,
             keyring: engram_conformance::master::keyring(Arc::new(FileKeys::new(
                 harness.dir.path(),
@@ -1155,4 +1171,66 @@ fn everything() -> &'static engram_data::scope::ReadScope {
             )
         });
     &EVERYTHING
+}
+
+/// A media record names the run that holds its bytes: the commit resolves
+/// the digest to the run the content role keeps it in, writes that name
+/// into the record and into current state. Dropping the name or writing
+/// another one turns this red.
+#[test]
+fn a_media_record_names_the_run_that_holds_its_bytes() {
+    let harness = harness_with(1024);
+    let bytes = b"the bytes of one uploaded original";
+    let digest = engram_contract::Digest::try_from(format!(
+        "sha256:{}",
+        engram_data::record::sha256_hex(bytes)
+    ))
+    .unwrap();
+    let media = Media::new(
+        Arc::new(FileContent::new(harness.dir.path())),
+        keyring_at(harness.dir.path()),
+        Arc::new(FileState::new(harness.dir.path())),
+        UploadLimits::default(),
+    );
+    wait(media.put(&tenant(TENANT), &digest, bytes)).unwrap();
+    let blob = wait(media.blob_of(&tenant(TENANT), &digest))
+        .unwrap()
+        .unwrap();
+
+    let envelope = Envelope::from(Typed {
+        kind: MutationKind::MediaPut,
+        item_id: engram_contract::ItemId::try_from(uuid_like()).unwrap(),
+        path: path("media/one.bin"),
+        payload: Payload::Media {
+            media_type: "application/octet-stream".to_owned(),
+            size: u64::try_from(bytes.len()).unwrap(),
+            digest: digest.clone(),
+            title: None,
+        },
+        based_on: None,
+        attribution: Attribution {
+            initiated_by: "agent-a".to_owned(),
+            intent: "contract test".to_owned(),
+            occurred_at: "2026-01-01T00:00:00Z".to_owned(),
+            parent_tx: None,
+        },
+    });
+    let result = wait(harness.writer.submit(
+        None,
+        &Batch {
+            envelopes: vec![envelope],
+        },
+        &owner(),
+    ));
+    assert!(matches!(result, SubmitResult::Applied { .. }), "{result:?}");
+
+    let state = whole(&harness.states);
+    let held: Vec<_> = state
+        .raw
+        .iter()
+        .filter(|(key, _)| key == &engram_data::keys::raw(digest.as_str()))
+        .collect();
+    assert_eq!(held.len(), 1, "one run is named for the digest");
+    let text = String::from_utf8(held[0].1.clone()).unwrap();
+    assert!(text.contains(blob.as_str()), "{text}");
 }

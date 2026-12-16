@@ -26,7 +26,8 @@ use std::sync::Arc;
 
 use engram_conformance::writes::{MutationKind, Payload, Typed};
 use engram_contract::{ItemId, Path, Position, SubmitResult, TenantId, Version};
-use engram_data::ports::ContentStore;
+use engram_data::media::Media;
+use engram_data::ports::{ContentStore, UploadLimits};
 use engram_data::record::sha256_hex;
 use engram_data::seal::read_opened;
 use engram_data::{Stores, UuidIds, Writer, WriterLimits, catch_up};
@@ -65,6 +66,16 @@ fn keyring_at(root: &FsPath) -> Arc<engram_data::keyring::Keyring> {
     engram_conformance::master::keyring(Arc::new(FileKeys::new(root)))
 }
 
+/// The content face a writer at `root` takes: sealed runs over the files.
+fn content_at(root: &FsPath) -> Arc<dyn ContentStore> {
+    Arc::new(Media::new(
+        Arc::new(FileContent::new(root)),
+        keyring_at(root),
+        Arc::new(FileState::new(root)),
+        UploadLimits::default(),
+    ))
+}
+
 fn serve(root: &FsPath) -> (Arc<FileLog>, Writer) {
     let log = Arc::new(FileLog::new(root));
     let states = Arc::new(FileState::new(root));
@@ -84,7 +95,7 @@ fn serve(root: &FsPath) -> (Arc<FileLog>, Writer) {
             Stores {
                 log: Arc::<FileLog>::clone(&log),
                 states: Arc::<FileState>::clone(&states),
-                content: Some(Arc::new(FileContent::new(root))),
+                content: Some(content_at(root)),
                 projector: None,
                 keyring: engram_conformance::master::keyring(Arc::new(FileKeys::new(root))),
             },
@@ -164,8 +175,8 @@ impl Served {
     fn media(&self, at: &str, bytes: &[u8]) {
         let digest =
             engram_contract::Digest::try_from(format!("sha256:{}", sha256_hex(bytes))).unwrap();
-        let content = FileContent::new(self.dir.path());
-        wait(ContentStore::put(&content, &tenant(), &digest, bytes)).unwrap();
+        let content = content_at(self.dir.path());
+        wait(content.put(&tenant(), &digest, bytes)).unwrap();
         let payload = Payload::Media {
             media_type: "application/octet-stream".to_owned(),
             size: u64::try_from(bytes.len()).unwrap(),

@@ -46,6 +46,19 @@ def upload_dirs(root: pathlib.Path) -> list[str]:
     return sorted(entry.name for entry in directory.iterdir()) if directory.exists() else []
 
 
+def upload_parts(root: pathlib.Path) -> list[str]:
+    """The part files kept under the upload area's slots."""
+    directory = root / "tenant-a" / "content" / "uploads"
+    if not directory.exists():
+        return []
+    return sorted(
+        str(part.relative_to(directory))
+        for slot in directory.iterdir()
+        for part in slot.iterdir()
+        if part.name.startswith("part-")
+    )
+
+
 def test_bytes_sent_in_parts_are_stored_and_read_back(daemon):
     """C12: an object sent in parts is registered and read back by range.
 
@@ -93,7 +106,9 @@ def test_bytes_sent_in_parts_are_stored_and_read_back(daemon):
         assert body == DATA[start : end + 1], (start, end)
     stat = client.call("media_stat", {"path": "media/whole.bin"})
     assert (stat["item"]["digest"], stat["item"]["size"]) == (DIGEST, len(DATA))
-    assert upload_dirs(daemon.data_root) == [], "a completed upload leaves no parts behind"
+    assert upload_parts(daemon.data_root) == [], "a completed upload leaves no parts behind"
+    for name in upload_dirs(daemon.data_root):
+        assert DIGEST.removeprefix("sha256:") not in name, "a slot is not named by the digest"
 
     # Complete, and so is asking again.
     assert uploads.begin(daemon.address, DIGEST, len(DATA))[1] == {"outcome": "exists"}
@@ -188,7 +203,10 @@ def test_parts_that_do_not_hash_to_the_digest_leave_nothing(daemon):
 def test_an_upload_given_up_leaves_nothing(daemon):
     """C12: giving an upload up drops its parts; doing it again changes nothing."""
     left = uploads.send(daemon.address, DATA, stop_after=5)
-    assert upload_dirs(daemon.data_root) == [left["upload_id"]]
+    slots = upload_dirs(daemon.data_root)
+    assert len(slots) == 1, slots
+    assert slots[0] != left["upload_id"]
+    assert DIGEST.removeprefix("sha256:") not in slots[0]
     assert uploads.abort(daemon.address, left["upload_id"])[0] == 204
     assert upload_dirs(daemon.data_root) == []
     assert uploads.abort(daemon.address, left["upload_id"])[0] == 204
@@ -203,7 +221,7 @@ def test_an_upload_nobody_touches_is_dropped(tmp_path):
     server = Daemon(tmp_path, {**SMALL, "ENGRAM_UPLOAD_SECONDS": "1"})
     try:
         left = uploads.send(server.address, DATA, stop_after=2)
-        assert upload_dirs(tmp_path) == [left["upload_id"]]
+        assert len(upload_dirs(tmp_path)) == 1
         deadline = time.monotonic() + 15
         while upload_dirs(tmp_path) and time.monotonic() < deadline:
             time.sleep(0.2)

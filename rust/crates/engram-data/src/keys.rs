@@ -42,6 +42,10 @@ const NODE_KEY: u8 = b'k';
 const ENDS: u8 = b'e';
 const ADJACENT: u8 = b'a';
 
+/// The family of the bytes of one original: digest to the run that holds
+/// them and its size.
+const RAW: u8 = b'm';
+
 /// Which way an edge runs from the item an adjacency entry stands at.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Way {
@@ -336,4 +340,18 @@ pub fn cited_of(key: &[u8]) -> Option<(ItemId, ItemId)> {
 /// Every path of a domain.
 pub fn all_paths(domain: &str) -> KeyRange {
     paths(domain, "", None)
+}
+
+// --- original bytes: by digest --------------------------------------------------
+
+pub fn raw(digest: &str) -> Vec<u8> {
+    key(RAW, &[digest.as_bytes()])
+}
+
+pub fn raw_of(key: &[u8]) -> Option<String> {
+    text(key.strip_prefix(&[RAW, SEP])?)
+}
+
+pub fn raws() -> KeyRange {
+    starting_with(key(RAW, &[b""]))
 }

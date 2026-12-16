@@ -189,18 +189,48 @@ pub enum LoadError {
     Maintenance(String),
 }
 
-/// Whose content a key seals: the tenant's own records, or one item.
+/// The name of one run of media bytes in the content role: minted at
+/// random by the data plane, so it says nothing of the bytes. 1 to 64
+/// lowercase letters and digits.
+#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct BlobId(String);
+
+impl BlobId {
+    /// A name read back from where it was kept, when it is one.
+    pub fn new(name: &str) -> Option<Self> {
+        let fits = !name.is_empty()
+            && name.len() <= 64
+            && name
+                .bytes()
+                .all(|byte| byte.is_ascii_lowercase() || byte.is_ascii_digit());
+        fits.then(|| Self(name.to_owned()))
+    }
+
+    /// A new name from the operating system's random source.
+    pub fn mint() -> Self {
+        Self(format!("b{}", uuid::Uuid::new_v4().simple()))
+    }
+
+    pub fn as_str(&self) -> &str {
+        &self.0
+    }
+}
+
+/// Whose content a key seals: the tenant's own records, one item, or one
+/// run of media bytes.
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub enum KeySubject {
     /// The parts of a record that belong to no item, such as its
     /// fingerprint.
     Tenant,
     Item(ItemId),
+    Blob(BlobId),
 }
 
 impl KeySubject {
     const TENANT: &'static str = "tenant";
     const ITEM: &'static str = "item:";
+    const BLOB: &'static str = "blob:";
 
     /// The subject as the key role stores and orders it. A backend keeps
     /// this string and does not interpret it.
@@ -208,6 +238,7 @@ impl KeySubject {
         match self {
             Self::Tenant => Self::TENANT.to_owned(),
             Self::Item(item) => format!("{}{}", Self::ITEM, item.as_str()),
+            Self::Blob(blob) => format!("{}{}", Self::BLOB, blob.as_str()),
         }
     }
 
@@ -215,6 +246,9 @@ impl KeySubject {
     pub fn from_name(name: &str) -> Option<Self> {
         if name == Self::TENANT {
             return Some(Self::Tenant);
+        }
+        if let Some(blob) = name.strip_prefix(Self::BLOB) {
+            return BlobId::new(blob).map(Self::Blob);
         }
         let item = name.strip_prefix(Self::ITEM)?;
         ItemId::try_from(item).ok().map(Self::Item)
@@ -457,8 +491,133 @@ pub trait LogStore: Send + Sync {
     fn open_records_with(&self, _opener: Arc<dyn crate::seal::RecordOpener>) {}
 }
 
-/// The content role: bytes addressed by digest, written once, read back and
-/// checked. Every method is tenant-scoped.
+/// The name of an upload's place in the content role: derived by the data
+/// plane with a key, so it says nothing of the bytes. 64 lowercase hex
+/// digits.
+#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct UploadSlot(String);
+
+impl UploadSlot {
+    /// A slot's name, when it is one.
+    pub fn new(name: &str) -> Option<Self> {
+        let fits = name.len() == 64
+            && name
+                .bytes()
+                .all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte));
+        fits.then(|| Self(name.to_owned()))
+    }
+
+    pub fn as_str(&self) -> &str {
+        &self.0
+    }
+}
+
+/// A run of bytes on its way into the content role. It appears under its
+/// name only when it is finished; dropped unfinished, it leaves nothing
+/// under the name.
+#[async_trait]
+pub trait BlobSink: Send {
+    /// The next bytes of the run.
+    async fn append(&mut self, bytes: &[u8]) -> Result<(), ContentError>;
+    /// Make the run durable and give it its name.
+    async fn finish(self: Box<Self>) -> Result<(), ContentError>;
+}
+
+/// The content role's port: runs of sealed bytes under names the data plane
+/// mints, and the places of uploads in progress. It holds no key, opens
+/// nothing and knows no digest, except that it still reads the bytes the
+/// programs before this one stored in the clear under their digest.
+/// Every method is tenant-scoped.
+#[async_trait]
+pub trait BlobStore: Send + Sync {
+    /// Begin writing the run named `blob`.
+    async fn create(
+        &self,
+        tenant: &TenantId,
+        blob: &BlobId,
+    ) -> Result<Box<dyn BlobSink>, ContentError>;
+    /// How many bytes the run named `blob` holds, if it is there.
+    async fn stored_len(
+        &self,
+        tenant: &TenantId,
+        blob: &BlobId,
+    ) -> Result<Option<u64>, ContentError>;
+    /// At most `len` bytes of the run from `offset`: fewer when the run
+    /// ends first. [`ContentError::Missing`] when there is no such run.
+    async fn read_at(
+        &self,
+        tenant: &TenantId,
+        blob: &BlobId,
+        offset: u64,
+        len: u64,
+    ) -> Result<Vec<u8>, ContentError>;
+    /// Delete the run; deleting what is not there changes nothing.
+    async fn remove(&self, tenant: &TenantId, blob: &BlobId) -> Result<(), ContentError>;
+
+    /// Keep `note` as what the upload in `slot` is, making the slot when it
+    /// is new. It counts as the sender touching the upload.
+    async fn note_upload(
+        &self,
+        tenant: &TenantId,
+        slot: &UploadSlot,
+        note: &[u8],
+    ) -> Result<(), ContentError>;
+    /// What was last kept as the upload in `slot`, if the slot is there.
+    async fn upload_note(
+        &self,
+        tenant: &TenantId,
+        slot: &UploadSlot,
+    ) -> Result<Option<Vec<u8>>, ContentError>;
+    /// The numbers of the parts the slot holds, in order.
+    async fn parts(&self, tenant: &TenantId, slot: &UploadSlot) -> Result<Vec<u64>, ContentError>;
+    /// Keep `bytes` as part `part`, unless the slot holds that part already:
+    /// `true` when these bytes were kept, `false` when another's were there.
+    async fn put_part(
+        &self,
+        tenant: &TenantId,
+        slot: &UploadSlot,
+        part: u64,
+        bytes: &[u8],
+    ) -> Result<bool, ContentError>;
+    /// The bytes of part `part`, if the slot holds it.
+    async fn read_part(
+        &self,
+        tenant: &TenantId,
+        slot: &UploadSlot,
+        part: u64,
+    ) -> Result<Option<Vec<u8>>, ContentError>;
+    /// Drop the slot's parts; its note stays.
+    async fn drop_parts(&self, tenant: &TenantId, slot: &UploadSlot) -> Result<(), ContentError>;
+    /// Drop the slot whole; dropping what is not there changes nothing.
+    async fn drop_upload(&self, tenant: &TenantId, slot: &UploadSlot) -> Result<(), ContentError>;
+    /// The slots nobody has touched since before `before`.
+    async fn untouched(
+        &self,
+        tenant: &TenantId,
+        before: SystemTime,
+    ) -> Result<Vec<UploadSlot>, ContentError>;
+
+    /// How many bytes an earlier program stored in the clear under
+    /// `digest`, if it did.
+    async fn legacy_len(
+        &self,
+        tenant: &TenantId,
+        digest: &engram_contract::Digest,
+    ) -> Result<Option<u64>, ContentError>;
+    /// At most `len` of those bytes from `offset`.
+    async fn legacy_read(
+        &self,
+        tenant: &TenantId,
+        digest: &engram_contract::Digest,
+        offset: u64,
+        len: u64,
+    ) -> Result<Vec<u8>, ContentError>;
+}
+
+/// Media bytes by digest, as the faces and the writer reach them: the data
+/// plane's way to the content role. A digest is an address here; which run
+/// of sealed bytes it names is the data plane's to know, and the role it
+/// keeps holds no digest. Every method is tenant-scoped.
 #[async_trait]
 pub trait ContentStore: Send + Sync {
     /// Whether the digest has bytes of exactly this size.
@@ -534,6 +693,13 @@ pub trait ContentStore: Send + Sync {
     /// the store keeps them, as of `now`. Returns how many were dropped.
     async fn expire_uploads(&self, tenant: &TenantId, now: SystemTime)
     -> Result<u64, ContentError>;
+    /// The run that holds the bytes of `digest`, when it is a sealed run:
+    /// none for bytes an earlier program kept in the clear.
+    async fn blob_of(
+        &self,
+        tenant: &TenantId,
+        digest: &engram_contract::Digest,
+    ) -> Result<Option<BlobId>, ContentError>;
 }
 
 /// One change to current state: a key gets a value, or stops existing.

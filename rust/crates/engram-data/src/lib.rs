@@ -6,6 +6,7 @@
 pub mod authorize;
 pub mod bucket;
 pub mod changes;
+pub mod chunks;
 pub mod cipher;
 pub mod commit;
 pub mod composition;
@@ -19,6 +20,7 @@ pub mod keyring;
 pub mod keys;
 pub mod lineage;
 pub mod locate;
+pub mod media;
 pub mod model;
 pub mod offset;
 pub mod overlay;
