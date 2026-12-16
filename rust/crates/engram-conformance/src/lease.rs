@@ -25,7 +25,9 @@ use std::time::{Duration, SystemTime};
 use engram_contract::{ItemId, Position, TenantId, Version};
 use engram_data::ports::{AcquireError, Lease, LogError, LogStore};
 use engram_data::record::LogRecord;
-use engram_data::seal::{SealedRecord, seal};
+use engram_data::seal::SealedRecord;
+
+use crate::master::sealed;
 
 const ME: &str = "writer-me";
 const ANOTHER: &str = "writer-another";
@@ -56,7 +58,7 @@ fn record(position: u64) -> SealedRecord {
             Version::from(std::num::NonZeroU64::new(1).unwrap()),
         ),
     };
-    seal(&record)
+    sealed(&record, &tenant())
 }
 
 async fn take(log: &dyn LogStore, holder: &str, ttl: Duration) -> Result<Lease, AcquireError> {

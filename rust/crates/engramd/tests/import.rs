@@ -65,6 +65,12 @@ fn database(dir: &Path) -> (SqliteLog, SqliteState) {
     )
 }
 
+/// The keyring of the files under `root`: the old lines carry no sealed
+/// part, so no key is ever asked of it.
+fn keyring(root: &Path) -> Arc<engram_data::keyring::Keyring> {
+    engram_conformance::master::keyring(Arc::new(engram_store_fs::FileKeys::new(root)))
+}
+
 async fn all(log: &dyn LogStore) -> Vec<SealedRecord> {
     log.read(&tenant(), Position::from(1), usize::MAX)
         .await
@@ -100,7 +106,9 @@ async fn an_import_carries_every_record_as_it_is() {
     assert_eq!(bytes(&moved), expected);
     for (record, position) in moved.iter().zip(1..) {
         assert_eq!(record.position().0, position);
-        record.open().expect("an imported record opens");
+        record
+            .check()
+            .expect("an imported record passes its checks");
     }
     let with_operation = moved.iter().find_map(|record| {
         record
@@ -115,7 +123,7 @@ async fn an_import_carries_every_record_as_it_is() {
             .expect("the lookup");
         assert_eq!(found.map(|found| found.0), Some(position.0));
     }
-    let head = catch_up(&tenant(), &to, &states)
+    let head = catch_up(&tenant(), &to, &states, &keyring(root.path()))
         .await
         .expect("the state folds from the imported log");
     assert_eq!(head.0, count(&lines));
@@ -211,7 +219,9 @@ async fn an_import_longer_than_a_page_arrives_whole() {
     let copied = copy_log(&tenant(), &from, &to).await.expect("the import");
     assert_eq!((copied.already, copied.copied), (0, count(&source)));
     assert_eq!(bytes(&all(&to).await), bytes(&source));
-    let head = catch_up(&tenant(), &to, &states).await.expect("it folds");
+    let head = catch_up(&tenant(), &to, &states, &keyring(root.path()))
+        .await
+        .expect("it folds");
     assert_eq!(head.0, count(&source));
     let again = copy_log(&tenant(), &from, &to).await.expect("once more");
     assert_eq!((again.already, again.copied), (count(&source), 0));

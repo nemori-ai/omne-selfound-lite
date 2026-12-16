@@ -13,6 +13,7 @@ use engram_contract::{
     TextReadResultActual, Version, VersionEntry, VersionEntryActorKind, VersionEntryChange,
 };
 
+use crate::keyring::Keyring;
 use crate::lineage;
 use crate::locate::{Address, Located, locate};
 use crate::offset;
@@ -60,6 +61,8 @@ pub struct Source<'a> {
     pub tenant: &'a TenantId,
     pub view: &'a dyn StateView,
     pub log: &'a dyn LogStore,
+    /// The keys the log's records are opened with.
+    pub keyring: &'a Keyring,
     /// What the read may see.
     pub scope: &'a ReadScope,
 }
@@ -258,8 +261,13 @@ async fn seen_at(
 }
 
 /// The record at one position of the log.
-async fn record_at(log: &dyn LogStore, tenant: &TenantId, at: u64) -> Result<LogRecord, ReadError> {
-    read_opened(log, tenant, Position::from(at), 1)
+async fn record_at(
+    log: &dyn LogStore,
+    keyring: &Keyring,
+    tenant: &TenantId,
+    at: u64,
+) -> Result<LogRecord, ReadError> {
+    read_opened(log, tenant, Position::from(at), 1, keyring)
         .await
         .map_err(|error| maintenance(format!("cannot read the log at {at}: {error:?}")))?
         .into_iter()
@@ -276,11 +284,12 @@ async fn record_at(log: &dyn LogStore, tenant: &TenantId, at: u64) -> Result<Log
 /// text the record keeps as a patch is read back whole, from its keyframe.
 pub async fn past_value(
     log: &dyn LogStore,
+    keyring: &Keyring,
     tenant: &TenantId,
     item_id: &ItemId,
     row: &VersionRow,
 ) -> Result<RecordedValue, ReadError> {
-    past_value_among(&[], log, tenant, item_id, row).await
+    past_value_among(&[], log, keyring, tenant, item_id, row).await
 }
 
 /// [`past_value`] for a reader that holds records the log does not have
@@ -288,15 +297,17 @@ pub async fn past_value(
 pub(crate) async fn past_value_among(
     waiting: &[LogRecord],
     log: &dyn LogStore,
+    keyring: &Keyring,
     tenant: &TenantId,
     item_id: &ItemId,
     row: &VersionRow,
 ) -> Result<RecordedValue, ReadError> {
-    let first = record_among(waiting, log, tenant, row.position.0).await?;
+    let first = record_among(waiting, log, keyring, tenant, row.position.0).await?;
     if let Some(media @ RecordedValue::Media { .. }) = held(&first, item_id, row.version.get()) {
         return Ok(media.clone());
     }
-    let (body, derivations) = text_from(waiting, log, tenant, first, item_id, &row.version).await?;
+    let (body, derivations) =
+        text_from(waiting, log, keyring, tenant, first, item_id, &row.version).await?;
     Ok(RecordedValue::Text {
         body,
         derivations,
@@ -307,12 +318,13 @@ pub(crate) async fn past_value_among(
 async fn record_among(
     waiting: &[LogRecord],
     log: &dyn LogStore,
+    keyring: &Keyring,
     tenant: &TenantId,
     at: u64,
 ) -> Result<LogRecord, ReadError> {
     match waiting.iter().find(|record| record.position == at) {
         Some(record) => Ok(record.clone()),
-        None => record_at(log, tenant, at).await,
+        None => record_at(log, keyring, tenant, at).await,
     }
 }
 
@@ -322,6 +334,7 @@ async fn record_among(
 pub(crate) async fn text_from(
     waiting: &[LogRecord],
     log: &dyn LogStore,
+    keyring: &Keyring,
     tenant: &TenantId,
     first: LogRecord,
     item_id: &ItemId,
@@ -332,7 +345,9 @@ pub(crate) async fn text_from(
     loop {
         match replay.take(&record).map_err(maintenance)? {
             Replayed::Whole { body, derivations } => return Ok((body, derivations)),
-            Replayed::Before(at) => record = record_among(waiting, log, tenant, at).await?,
+            Replayed::Before(at) => {
+                record = record_among(waiting, log, keyring, tenant, at).await?;
+            }
         }
     }
 }
@@ -341,11 +356,12 @@ pub(crate) async fn text_from(
 /// version carries it, so this reads the one record the row names.
 pub(crate) async fn past_derivations(
     log: &dyn LogStore,
+    keyring: &Keyring,
     tenant: &TenantId,
     item_id: &ItemId,
     row: &VersionRow,
 ) -> Result<Vec<RecordedDerivation>, ReadError> {
-    let record = record_at(log, tenant, row.position.0).await?;
+    let record = record_at(log, keyring, tenant, row.position.0).await?;
     match held(&record, item_id, row.version.get()) {
         Some(
             RecordedValue::Text { derivations, .. } | RecordedValue::TextPatch { derivations, .. },
@@ -364,12 +380,13 @@ pub(crate) async fn past_derivations(
 /// record, or a record that does not carry this version.
 pub async fn past_structure(
     log: &dyn LogStore,
+    keyring: &Keyring,
     tenant: &TenantId,
     item_id: &ItemId,
     row: &StructRow,
 ) -> Result<StructEntry, ReadError> {
     let at = row.position.0;
-    let record = read_opened(log, tenant, row.position.clone(), 1)
+    let record = read_opened(log, tenant, row.position.clone(), 1, keyring)
         .await
         .map_err(|error| maintenance(format!("cannot read the log at {at}: {error:?}")))?
         .into_iter()
@@ -387,7 +404,16 @@ pub async fn past_structure(
 async fn value_of(source: &Source<'_>, target: &Target) -> Result<RecordedValue, ReadError> {
     match &target.held {
         Held::Now(value) => Ok(value.clone()),
-        Held::At(row) => past_value(source.log, source.tenant, &target.item_id, row).await,
+        Held::At(row) => {
+            past_value(
+                source.log,
+                source.keyring,
+                source.tenant,
+                &target.item_id,
+                row,
+            )
+            .await
+        }
     }
 }
 

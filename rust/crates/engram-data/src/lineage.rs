@@ -258,11 +258,26 @@ async fn provenance_of(
     Ok(match &located.held {
         Held::Now(derivations) => derivations.clone(),
         Held::Nothing => Vec::new(),
-        Held::At(row) => past_derivations(source.log, source.tenant, &located.item_id, row).await?,
+        Held::At(row) => {
+            past_derivations(
+                source.log,
+                source.keyring,
+                source.tenant,
+                &located.item_id,
+                row,
+            )
+            .await?
+        }
         Held::Kept(row) => {
-            past_structure(source.log, source.tenant, &located.item_id, row)
-                .await?
-                .derivations
+            past_structure(
+                source.log,
+                source.keyring,
+                source.tenant,
+                &located.item_id,
+                row,
+            )
+            .await?
+            .derivations
         }
     })
 }

@@ -99,6 +99,7 @@ pub async fn changes(source: &Source<'_>, asked: Asked<'_>) -> Result<ChangesRes
             source.tenant,
             Position::from(next + 1),
             LOG_PAGE,
+            source.keyring,
         )
         .await
         .map_err(|error| {
@@ -484,7 +485,8 @@ async fn governance_changes(
                 let row = structure::row(source.view, item_id, &before)
                     .await?
                     .ok_or_else(|| kept_wrong("a system node without its version before"))?;
-                let kept = past_structure(source.log, source.tenant, item_id, &row).await?;
+                let kept = past_structure(source.log, source.keyring, source.tenant, item_id, &row)
+                    .await?;
                 (item_id, version, kept.fields, true)
             }
             _ => continue,

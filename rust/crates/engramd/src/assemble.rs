@@ -216,6 +216,17 @@ pub fn assemble(plan: Plan, data_root: &Path, uploads: UploadLimits) -> Result<A
 
 /// The key role a plan names, opened alone: what a command that only looks
 /// at keys needs.
+/// The log role of a plan on its own, for a command that only reads it.
+pub fn log_only(plan: &Plan, data_root: &Path) -> Result<Arc<dyn LogStore>, String> {
+    match plan.log.kind() {
+        "file" => Ok(Arc::new(FileLog::new(place(&plan.log, data_root, "")))),
+        "sqlite" => Ok(Arc::new(SqliteLog::new(
+            Databases::default().of(&plan.log, data_root)?,
+        ))),
+        _ => Err(no_adapter(&plan.log, "log")),
+    }
+}
+
 pub fn keys_only(plan: &Plan, data_root: &Path) -> Result<Arc<dyn KeyStore>, String> {
     key_store(plan, data_root, &mut Databases::default())
 }

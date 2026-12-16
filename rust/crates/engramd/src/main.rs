@@ -25,15 +25,15 @@ use engram_boundary::identity::{
 };
 use engram_boundary::{Tokens, content::ContentState, content_router};
 use engram_data::composition::Composition;
-use engram_data::keyring::{self, Keyring};
-use engram_data::ports::{ContentStore, KeyStore, UploadLimits};
+use engram_data::keyring::Keyring;
+use engram_data::ports::{ContentStore, UploadLimits};
 use engram_data::{Projector, Stores, UuidIds, Writer, WriterLimits, catch_up};
 use engram_kernel::{ActiveModel, Limits};
 use engram_mcp::{ContentFace, EngramMcp, Runtime, TenantRuntime};
 use engramd::assemble::{self, Assembled};
 use engramd::commands::{self, FilesWork};
 use engramd::home::{self, ProcessEnv, Startup};
-use engramd::master::{self, AnyKeys, LocalMasterKeys};
+use engramd::master::{self, Making};
 use rmcp::transport::streamable_http_server::session::local::LocalSessionManager;
 use rmcp::transport::streamable_http_server::{StreamableHttpServerConfig, StreamableHttpService};
 use tokio::net::TcpListener;
@@ -66,6 +66,10 @@ async fn run() -> Result<(), String> {
         Some("import") => return commands::import(&startup).await,
         Some("rebuild-files") => return commands::files(&startup, FilesWork::Rebuild).await,
         Some("check-files") => return commands::files(&startup, FilesWork::Check).await,
+        Some("records") => {
+            return commands::records(&startup, &std::env::args().skip(2).collect::<Vec<_>>())
+                .await;
+        }
         Some("keys") => {
             return keys_command(&startup, &std::env::args().skip(2).collect::<Vec<_>>()).await;
         }
@@ -75,7 +79,7 @@ async fn run() -> Result<(), String> {
         Some(other) => {
             return Err(format!(
                 "unknown subcommand {other:?}; known: token, identity, rebuild-index, import, \
-                 rebuild-files, check-files, keys"
+                 rebuild-files, check-files, records, keys"
             ));
         }
         None => {}
@@ -308,7 +312,15 @@ async fn serve(startup: &Startup, tokens: &Tokens, settings: &Settings) -> Resul
         &startup.data_root,
         settings.uploads,
     )?;
-    let keyring = keyring(startup, tokens, &assembled.keys).await?;
+    let served: Vec<_> = tokens.tenants().into_iter().collect();
+    let keyring = master::keyring(
+        &ProcessEnv,
+        &startup.data_root,
+        &served,
+        &assembled.keys,
+        Making::MayMake,
+    )
+    .await?;
     let limits = settings.writer;
     let tenants = tenants(&assembled, tokens, settings, limits, keyring).await?;
     let running: Vec<Arc<TenantRuntime>> = tenants.values().cloned().collect();
@@ -408,31 +420,6 @@ async fn asked_to_stop() {
     }
 }
 
-/// The keyring of this deployment: its key role and its master keys. The
-/// master key file is made only when no tenant this process serves holds a
-/// key; a key without its master key stops the start, by name.
-async fn keyring(
-    startup: &Startup,
-    tokens: &Tokens,
-    keys: &Arc<dyn KeyStore>,
-) -> Result<Arc<Keyring>, String> {
-    let path =
-        master::key_file(&ProcessEnv, &startup.data_root).map_err(|error| error.to_string())?;
-    let mut holds_keys = false;
-    for tenant in tokens.tenants() {
-        holds_keys |= keyring::holds_keys(keys.as_ref(), &tenant)
-            .await
-            .map_err(|error| error.to_string())?;
-    }
-    let held = if holds_keys {
-        AnyKeys::Some
-    } else {
-        AnyKeys::None
-    };
-    let master = LocalMasterKeys::open(&path, held).map_err(|error| error.to_string())?;
-    Ok(Arc::new(Keyring::new(Arc::clone(keys), Arc::new(master))))
-}
-
 /// One runtime per tenant the token table names, its state caught up with
 /// its log and, when the plan has a keyword index, the index too, before
 /// serving.
@@ -484,9 +471,14 @@ async fn tenants(
             ));
         }
         // Redo: bring the state up to the log before anything is served.
-        let head = catch_up(&tenant, assembled.log.as_ref(), assembled.states.as_ref())
-            .await
-            .map_err(|error| format!("cannot load tenant {tenant_id}: {error:?}"))?;
+        let head = catch_up(
+            &tenant,
+            assembled.log.as_ref(),
+            assembled.states.as_ref(),
+            keyring.as_ref(),
+        )
+        .await
+        .map_err(|error| format!("cannot load tenant {tenant_id}: {error:?}"))?;
         assembled.settled(&tenant).await?;
         // Startup catch-up: serve only after the side-band has folded the
         // whole log. A failure leaves it stale rather than blocking. The
@@ -494,7 +486,7 @@ async fn tenants(
         // writer reads what the writer built.
         if let Some(projector) = projector.as_ref().filter(|_| writer.holds_lease()) {
             let _ = projector
-                .project(&tenant, assembled.log.as_ref(), &head)
+                .project(&tenant, assembled.log.as_ref(), keyring.as_ref(), &head)
                 .await;
         }
         tenants.insert(
@@ -503,6 +495,7 @@ async fn tenants(
                 writer,
                 states: Arc::clone(&assembled.states),
                 log: Arc::clone(&assembled.log),
+                keyring: Arc::clone(&keyring),
                 projector: projector.clone(),
             }),
         );

@@ -5,6 +5,7 @@
 //! records and does not look inside them.
 
 pub use engram_access::Area;
+use std::sync::Arc;
 use std::time::{Duration, SystemTime};
 
 use async_trait::async_trait;
@@ -451,6 +452,9 @@ pub trait LogStore: Send + Sync {
         tenant: &TenantId,
         operation: &OperationId,
     ) -> Result<Option<Position>, LogError>;
+    /// Give a backend that keeps a copy of what records hold the means to
+    /// open sealed ones. A backend that keeps none has nothing to do.
+    fn open_records_with(&self, _opener: Arc<dyn crate::seal::RecordOpener>) {}
 }
 
 /// The content role: bytes addressed by digest, written once, read back and

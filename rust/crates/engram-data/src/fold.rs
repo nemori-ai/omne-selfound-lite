@@ -19,6 +19,7 @@ use std::collections::BTreeSet;
 use engram_contract::{ItemId, Path, Position, TenantId, Version};
 use engram_kernel::SYSTEM_DOMAIN;
 
+use crate::keyring::Keyring;
 use crate::keys::{self, Way};
 use crate::overlay::Overlay;
 use crate::ports::{LoadError, LogError, LogStore, StateError, StateStore, StateView, Write};
@@ -634,6 +635,7 @@ pub async fn catch_up(
     tenant: &TenantId,
     log: &dyn LogStore,
     states: &dyn StateStore,
+    keyring: &Keyring,
 ) -> Result<Position, LoadError> {
     let head = log.head(tenant).await.map_err(LoadError::Log)?;
     loop {
@@ -649,7 +651,7 @@ pub async fn catch_up(
             return Ok(head);
         }
         let from = watermark + 1;
-        let records = read_opened(log, tenant, Position::from(from), CATCH_UP_PAGE)
+        let records = read_opened(log, tenant, Position::from(from), CATCH_UP_PAGE, keyring)
             .await
             .map_err(|error| match error {
                 LogError::Corrupt(detail) | LogError::Maintenance(detail) => {

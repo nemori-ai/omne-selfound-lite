@@ -165,7 +165,22 @@ fn a_patch_laid_on_a_record_of_an_earlier_format_folds_and_reads_back() {
         let sealed = rig.log.sealed.lock().unwrap();
         sealed.iter().map(SealedRecord::format).collect()
     };
-    assert_eq!(formats, [1, 1, 1, 1, 1, 1, 1, 1, 2, 4, 4]);
+    assert_eq!(
+        formats,
+        [
+            1,
+            1,
+            1,
+            1,
+            1,
+            1,
+            1,
+            1,
+            2,
+            engram_data::seal::WRITTEN_FORMAT,
+            engram_data::seal::WRITTEN_FORMAT
+        ]
+    );
     let bases: Vec<u64> = rig.log.records()[9..]
         .iter()
         .map(|record| match &record.effects[0] {
@@ -405,7 +420,9 @@ fn reading_any_version_back_reads_no_more_records_than_declared() {
 /// A 40-byte change to a 100 KB text adds a record far smaller than the
 /// text, whether it is an append or an edit of a part. The bound leaves
 /// room for the header a backend's line puts around the record, so the line
-/// stays under 1 KiB.
+/// stays under 1.5 KiB: sealing adds a fixed amount to every record (for
+/// each owner a nonce, a tag and the list of members it holds), which does
+/// not grow with the text.
 #[test]
 fn a_small_change_to_a_large_text_adds_a_small_record() {
     // The header of a line, and what a real identifier and a real clock
@@ -430,7 +447,7 @@ fn a_small_change_to_a_large_text_adds_a_small_record() {
     assert!(sizes[0] > 200_000, "the first write keeps the text twice");
     for (index, size) in sizes.iter().enumerate().skip(1) {
         assert!(
-            size + LINE_HEADER <= 1024,
+            size + LINE_HEADER <= 1536,
             "record {} is {size} bytes",
             index + 1
         );
@@ -449,7 +466,7 @@ fn a_small_change_to_a_large_text_adds_a_small_record() {
     // What the three small records come to, so a change in them is seen.
     assert_eq!(
         &sizes[1..],
-        [742, 774, 792],
+        [1103, 1128, 1152],
         "the sizes of the three records"
     );
 }
@@ -578,7 +595,7 @@ fn a_patch_that_does_not_fit_the_version_before_is_refused_by_name() {
             damage(base, edits);
         });
         let fresh = MemStates::default();
-        match wait(catch_up(&tenant(), rig.log.as_ref(), &fresh)) {
+        match wait(catch_up(&tenant(), rig.log.as_ref(), &fresh, &rig.keyring)) {
             Err(LoadError::Maintenance(reason)) => {
                 assert!(
                     reason.starts_with("record 3 patches") && reason.contains(why),

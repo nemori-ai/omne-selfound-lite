@@ -19,11 +19,14 @@ use std::fs::{self, OpenOptions};
 use std::io::{self, Write as _};
 use std::os::unix::fs::OpenOptionsExt;
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use async_trait::async_trait;
+use engram_contract::TenantId;
 use engram_data::cipher::{ContentKey, MasterKey};
-use engram_data::ports::{MasterKeyError, MasterKeyId, MasterKeys, WrappedKey};
+use engram_data::keyring::{Keyring, holds_keys};
+use engram_data::ports::{KeyStore, MasterKeyError, MasterKeyId, MasterKeys, WrappedKey};
 use engram_data::{IdSource, UuidIds};
 use serde::{Deserialize, Serialize};
 
@@ -230,8 +233,22 @@ impl LocalMasterKeys {
     /// exist; [`MasterKeyStartError::Unreadable`] when the file cannot be
     /// used; [`MasterKeyStartError::Io`] when it cannot be read or placed.
     pub fn open(path: &Path, held: AnyKeys) -> Result<Self, MasterKeyStartError> {
+        if let Some(found) = Self::open_or_absent(path, held)? {
+            return Ok(found);
+        }
+        place_new(path, &generated())?;
+        let bytes = fs::read(path).map_err(|error| io_error(path, error))?;
+        Self::parse(path, &bytes)
+    }
+
+    /// The master keys at `path`; `None` when there is no file and `held`
+    /// says no key exists anywhere, so one may be made. Nothing is made here.
+    ///
+    /// # Errors
+    /// As [`LocalMasterKeys::open`].
+    pub fn open_or_absent(path: &Path, held: AnyKeys) -> Result<Option<Self>, MasterKeyStartError> {
         match fs::read(path) {
-            Ok(bytes) => return Self::parse(path, &bytes),
+            Ok(bytes) => return Self::parse(path, &bytes).map(Some),
             Err(error) if error.kind() == io::ErrorKind::NotFound => {}
             Err(error) => return Err(io_error(path, error)),
         }
@@ -240,9 +257,7 @@ impl LocalMasterKeys {
                 path: path.to_path_buf(),
             });
         }
-        place_new(path, &generated())?;
-        let bytes = fs::read(path).map_err(|error| io_error(path, error))?;
-        Self::parse(path, &bytes)
+        Ok(None)
     }
 
     fn parse(path: &Path, bytes: &[u8]) -> Result<Self, MasterKeyStartError> {
@@ -374,6 +389,69 @@ impl MasterKeys for LocalMasterKeys {
         master
             .unwrap(&wrapped.bytes)
             .map_err(|_| MasterKeyError::Unwrap(wrapped.under.clone()))
+    }
+}
+
+/// Whether taking the keyring may make the master key file.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Making {
+    /// A start: the file is made when no tenant holds a key.
+    MayMake,
+    /// An operator's command: it never makes the file. With no file and no
+    /// key anywhere there is nothing sealed to open, and a key asked for
+    /// answers that no master key is held.
+    Never,
+}
+
+/// The keyring of a deployment: its key role and its master keys. A key
+/// without its master key stops the caller, by name.
+///
+/// # Errors
+/// What [`key_file`] and [`LocalMasterKeys::open`] refuse with, and a key
+/// role that cannot be read.
+pub async fn keyring(
+    env: &dyn Env,
+    data_root: &Path,
+    tenants: &[TenantId],
+    keys: &Arc<dyn KeyStore>,
+    making: Making,
+) -> Result<Arc<Keyring>, String> {
+    let path = key_file(env, data_root).map_err(|error| error.to_string())?;
+    let mut holds = false;
+    for tenant in tenants {
+        holds |= holds_keys(keys.as_ref(), tenant)
+            .await
+            .map_err(|error| error.to_string())?;
+    }
+    let held = if holds { AnyKeys::Some } else { AnyKeys::None };
+    let master: Arc<dyn MasterKeys> = match (making, LocalMasterKeys::open_or_absent(&path, held)) {
+        (_, Ok(Some(master))) => Arc::new(master),
+        (Making::MayMake, Ok(None)) => {
+            Arc::new(LocalMasterKeys::open(&path, held).map_err(|error| error.to_string())?)
+        }
+        (Making::Never, Ok(None)) => Arc::new(NoMasterKeys),
+        (_, Err(error)) => return Err(error.to_string()),
+    };
+    Ok(Arc::new(Keyring::new(Arc::clone(keys), master)))
+}
+
+/// The master-key source of a deployment that has none yet: every key it
+/// is asked to wrap or unwrap is refused by name.
+#[derive(Debug)]
+struct NoMasterKeys;
+
+#[async_trait]
+impl MasterKeys for NoMasterKeys {
+    fn current(&self) -> MasterKeyId {
+        MasterKeyId::new("none").expect("a valid master key name")
+    }
+
+    async fn wrap(&self, _: &ContentKey) -> Result<WrappedKey, MasterKeyError> {
+        Err(MasterKeyError::Missing(self.current()))
+    }
+
+    async fn unwrap(&self, wrapped: &WrappedKey) -> Result<ContentKey, MasterKeyError> {
+        Err(MasterKeyError::Missing(wrapped.under.clone()))
     }
 }
 

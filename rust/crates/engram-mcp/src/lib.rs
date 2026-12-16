@@ -26,6 +26,7 @@ use engram_data::changes::{Asked, CHANGES_LIMIT, CHANGES_WAIT_MS, changes};
 use engram_data::composition::Plan;
 use engram_data::describe::{Wiring, describe};
 use engram_data::graph::{list_nodes, list_types, read_node, type_as_it_stands};
+use engram_data::keyring::Keyring;
 use engram_data::lineage::item_lineage;
 use engram_data::place::{LOCATE_VERSIONS, item_locate};
 use engram_data::ports::UploadLimits;
@@ -58,6 +59,8 @@ pub struct TenantRuntime {
     pub states: Arc<dyn StateStore>,
     /// The tenant's log, for reading the values of past versions.
     pub log: Arc<dyn LogStore>,
+    /// The keys the log's records are opened with.
+    pub keyring: Arc<Keyring>,
     pub projector: Option<Arc<Projector>>,
 }
 
@@ -370,6 +373,7 @@ impl EngramMcp {
             tenant,
             view,
             log: runtime.log.as_ref(),
+            keyring: runtime.keyring.as_ref(),
             scope: &scope,
         };
         match tool {
@@ -1005,6 +1009,7 @@ async fn feed(
                 tenant,
                 view: view.as_ref(),
                 log: runtime.log.as_ref(),
+                keyring: runtime.keyring.as_ref(),
                 scope: &scope,
             };
             changes(&source, asked).await

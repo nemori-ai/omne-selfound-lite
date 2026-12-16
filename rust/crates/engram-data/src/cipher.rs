@@ -10,8 +10,10 @@
 //!
 //! Wrapping is AES-KW (RFC 3394) with AES-256: deterministic, no nonce, and
 //! a wrapped key that was not wrapped by this master key fails to unwrap.
+//! Sealing is AES-256-GCM under a content key, with a random 96-bit nonce
+//! per sealed piece and the caller's associated data bound into the tag.
 
-use aes_gcm::aead::Generate;
+use aes_gcm::aead::{Aead, Generate, Payload};
 use aes_gcm::{Aes256Gcm, Key, KeyInit};
 use aes_kw::KwAes256;
 use zeroize::{Zeroize, Zeroizing};
@@ -21,6 +23,9 @@ pub const KEY_BYTES: usize = 32;
 
 /// The length of a content key once it is wrapped.
 pub const WRAPPED_BYTES: usize = KEY_BYTES + 8;
+
+/// The length of the nonce each sealed piece carries.
+pub const NONCE_BYTES: usize = 12;
 
 /// A key that seals content. Cleared when dropped; it has no `Clone`, no
 /// `Serialize`, and its `Debug` says only what it is.
@@ -65,6 +70,47 @@ impl ContentKey {
     /// dropped, as this one is.
     pub(crate) fn copy(&self) -> Self {
         Self(Zeroizing::new(*self.0))
+    }
+
+    /// `plain` sealed under this key, with `bound` authenticated beside it:
+    /// a fresh nonce and the ciphertext with its tag.
+    pub fn seal(&self, plain: &[u8], bound: &[u8]) -> ([u8; NONCE_BYTES], Vec<u8>) {
+        let nonce = aes_gcm::Nonce::generate();
+        let sealed = Aes256Gcm::new(&(*self.0).into())
+            .encrypt(
+                &nonce,
+                Payload {
+                    msg: plain,
+                    aad: bound,
+                },
+            )
+            .expect("AES-GCM seals any message under 64 GiB");
+        let mut kept = [0u8; NONCE_BYTES];
+        kept.copy_from_slice(nonce.as_slice());
+        (kept, sealed)
+    }
+
+    /// What `sealed` holds, when this key sealed it under `nonce` with
+    /// `bound` beside it.
+    ///
+    /// # Errors
+    /// [`Unseal`] when any of the four differs from what was sealed: another
+    /// key, another nonce, other associated data, or a changed byte.
+    pub fn open(
+        &self,
+        nonce: &[u8; NONCE_BYTES],
+        sealed: &[u8],
+        bound: &[u8],
+    ) -> Result<Vec<u8>, Unseal> {
+        Aes256Gcm::new(&(*self.0).into())
+            .decrypt(
+                &(*nonce).into(),
+                Payload {
+                    msg: sealed,
+                    aad: bound,
+                },
+            )
+            .map_err(|_| Unseal)
     }
 }
 
@@ -127,9 +173,63 @@ impl std::fmt::Display for Unwrap {
 
 impl std::error::Error for Unwrap {}
 
+/// Sealed bytes that this key, this nonce and this associated data did not
+/// seal, or that were changed.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Unseal;
+
+impl std::fmt::Display for Unseal {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("the sealed bytes do not open under this key")
+    }
+}
+
+impl std::error::Error for Unseal {}
+
 #[cfg(test)]
 mod tests {
-    use super::{ContentKey, MasterKey, WRAPPED_BYTES};
+    use super::{ContentKey, MasterKey, Unseal, WRAPPED_BYTES};
+
+    #[test]
+    fn a_sealed_piece_opens_under_its_key_nonce_and_bound_only() {
+        let key = ContentKey::generate();
+        let (nonce, sealed) = key.seal(b"the plain words", b"bound");
+        assert!(
+            !sealed.windows(5).any(|window| window == b"plain"),
+            "the words are not in the sealed bytes"
+        );
+        assert_eq!(
+            key.open(&nonce, &sealed, b"bound"),
+            Ok(b"the plain words".to_vec())
+        );
+        assert_eq!(
+            key.open(&nonce, &sealed, b"other"),
+            Err(Unseal),
+            "other bound data"
+        );
+        let other = ContentKey::generate();
+        assert_eq!(
+            other.open(&nonce, &sealed, b"bound"),
+            Err(Unseal),
+            "another key"
+        );
+        let mut changed = sealed.clone();
+        changed[0] ^= 1;
+        assert_eq!(
+            key.open(&nonce, &changed, b"bound"),
+            Err(Unseal),
+            "a changed byte"
+        );
+        let mut moved = nonce;
+        moved[0] ^= 1;
+        assert_eq!(
+            key.open(&moved, &sealed, b"bound"),
+            Err(Unseal),
+            "another nonce"
+        );
+        let (again, _) = key.seal(b"the plain words", b"bound");
+        assert_ne!(again, nonce, "each piece takes a fresh nonce");
+    }
 
     #[test]
     fn a_wrapped_key_unwraps_under_its_master_only() {

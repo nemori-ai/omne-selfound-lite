@@ -122,6 +122,7 @@ fn the_same_path_in_two_domains_is_two_items() {
             tenant: &tenant(),
             view,
             log: rig.log.as_ref(),
+            keyring: rig.keyring.as_ref(),
             scope: &scope,
         };
         let asked = Asked {

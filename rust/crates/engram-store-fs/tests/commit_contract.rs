@@ -84,6 +84,12 @@ fn harness() -> Harness {
     harness_with(1024)
 }
 
+/// The keyring of the files under `root`: their key role and the tests'
+/// one master key, as every writer here takes it.
+fn keyring_at(root: &FsPath) -> Arc<engram_data::keyring::Keyring> {
+    engram_conformance::master::keyring(Arc::new(FileKeys::new(root)))
+}
+
 /// Start a tenant the way a process does: its writer first, which takes the
 /// lease and mends the log's tail, then the state caught up with the log.
 fn start(
@@ -109,9 +115,14 @@ fn start(
         )
         .await
         .unwrap();
-        catch_up(&tenant(tenant_name), log.as_ref(), states.as_ref())
-            .await
-            .unwrap();
+        catch_up(
+            &tenant(tenant_name),
+            log.as_ref(),
+            states.as_ref(),
+            &keyring_at(root),
+        )
+        .await
+        .unwrap();
         writer
     })
 }
@@ -244,10 +255,12 @@ fn read_in(
     let log = FileLog::new(harness.dir.path());
     let tenant = tenant(tenant_name);
     let view = wait(states.view(&tenant)).unwrap();
+    let keyring = keyring_at(harness.dir.path());
     let source = Source {
         tenant: &tenant,
         view: view.as_ref(),
         log: &log,
+        keyring: &keyring,
         scope: everything(),
     };
     wait(read_text(
@@ -590,7 +603,13 @@ fn corruption_before_the_tail_is_maintenance_not_a_guess() {
     let _ = std::fs::remove_file(harness.dir.path().join(TENANT).join("state.json"));
     let states = FileState::new(harness.dir.path());
     assert!(
-        wait(catch_up(&tenant(TENANT), log.as_ref(), &states)).is_err(),
+        wait(catch_up(
+            &tenant(TENANT),
+            log.as_ref(),
+            &states,
+            &keyring_at(harness.dir.path()),
+        ))
+        .is_err(),
         "a non-tail corrupt record must not be skipped"
     );
     assert_eq!(
@@ -878,6 +897,7 @@ fn a_move_and_a_delete_land_and_survive_a_restart() {
         &tenant(TENANT),
         Position::from(3u64),
         2,
+        &keyring_at(harness.dir.path()),
     ))
     .unwrap();
     assert_eq!(records[0].batch[0].kind, "item_move");
@@ -1078,10 +1098,20 @@ fn a_damaged_log_refuses_a_claimed_write_as_maintenance() {
     let harness = harness();
     let source = source_with_two_versions(&harness);
     let log_path = harness.dir.path().join(TENANT).join("log.jsonl");
-    let damaged =
-        std::fs::read_to_string(&log_path)
-            .unwrap()
-            .replacen("\"first body\"", "\"first bodx\"", 2);
+    // A byte of a sealed piece changed: the line still parses, and only the
+    // tag of the piece tells, when the write needs what it holds.
+    let intact = std::fs::read_to_string(&log_path).unwrap();
+    let at = intact.find("\"data\":\"").expect("a sealed record") + "\"data\":\"".len();
+    let damaged = format!(
+        "{}{}{}",
+        &intact[..at],
+        if intact[at..].starts_with('A') {
+            'B'
+        } else {
+            'A'
+        },
+        &intact[at + 1..]
+    );
     std::fs::write(&log_path, damaged).unwrap();
     let log_before = std::fs::read(&log_path).unwrap();
 

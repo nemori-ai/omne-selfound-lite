@@ -3,7 +3,7 @@
   "$id": "https://omne.selfound/contracts/engram/v1/record.schema.json",
   "$defs": {
     "LogRecord": {
-      "description": "A log record of format 2, 3 or 4: one accepted batch. It names the domain the batch was judged in and the schema version it was judged against; the checksum over its bytes is kept beside the bytes, not inside them. Format 3 keeps a text version whole or as the parts it changed, and leaves out the members that hold nothing: an absent operation id, base version or warning list reads as none. Format 4 says in each attribution what kind of party acted and the party it acted for.",
+      "description": "A log record of format 2, 3 or 4, and a record of format 5 once it is opened: one accepted batch. It names the domain the batch was judged in and the schema version it was judged against; the checksum over its bytes is kept beside the bytes, not inside them. Format 3 keeps a text version whole or as the parts it changed, and leaves out the members that hold nothing: an absent operation id, base version or warning list reads as none. Format 4 says in each attribution what kind of party acted and the party it acted for.",
       "type": "object",
       "properties": {
         "position": { "type": "integer", "minimum": 0 },
@@ -37,6 +37,62 @@
         "effects",
         "receipt"
       ]
+    },
+    "SealedLogRecord": {
+      "description": "A log record of format 5 as it is written: a LogRecord from which every member that carries content has been taken out and sealed, item by item, into `sealed`. What stays in the clear is the position, the operation id, the domain, the schema version, what kind of change each envelope asks and of which item, the attribution but its intent, the kind, item, version and type number of each effect, an edge's two ends by item, declared types, and the receipt. Each piece of `sealed` holds the members of one item, or of the tenant, that it names by JSON pointer into the opened record, in the order they are listed. The checksum beside the record covers these bytes, so it is checked without a key.",
+      "type": "object",
+      "properties": {
+        "position": { "type": "integer", "minimum": 0 },
+        "operation_id": {
+          "oneOf": [{ "$ref": "common.schema.json#/$defs/OperationId" }, { "type": "null" }]
+        },
+        "domain": { "type": "string" },
+        "schema_version": { "type": "integer", "minimum": 0 },
+        "batch": {
+          "description": "Each envelope with its target's path or key, the key of an end named by key, and its payload taken out.",
+          "type": "array",
+          "items": { "type": "object" }
+        },
+        "attribution": {
+          "description": "Each attribution with its intent taken out.",
+          "type": "array",
+          "items": { "type": "object" }
+        },
+        "effects": {
+          "description": "Each effect with its path, key, value, fields and derivations taken out.",
+          "type": "array",
+          "items": { "type": "object" }
+        },
+        "receipt": { "$ref": "#/$defs/RecordedReceipt" },
+        "sealed": {
+          "type": "array",
+          "items": { "$ref": "#/$defs/SealedPiece" }
+        }
+      },
+      "required": [
+        "position",
+        "domain",
+        "schema_version",
+        "batch",
+        "attribution",
+        "effects",
+        "receipt",
+        "sealed"
+      ]
+    },
+    "SealedPiece": {
+      "description": "The members of one item, or of the tenant, sealed with AES-256-GCM under that item's or the tenant's key. `for` is `tenant`, or `item:` and the item id. `members` are JSON pointers into the opened record; the plain text is a JSON array of their values in the same order. The associated data binds the format, the tenant, `for`, the record's position and `members`, so a piece moved to another record, item or tenant does not open. `nonce` is 12 bytes and `data` the ciphertext with its tag, both in base64 with the standard alphabet and no padding.",
+      "type": "object",
+      "properties": {
+        "for": { "type": "string" },
+        "members": {
+          "type": "array",
+          "items": { "type": "string" }
+        },
+        "nonce": { "type": "string" },
+        "data": { "type": "string" }
+      },
+      "required": ["for", "members", "nonce", "data"]
     },
     "CanonicalEnvelope": {
       "description": "One envelope of a batch as it was asked, without attribution: the kind by its registered name, what it addresses, the payload as the data it was, and the version it was based on.",

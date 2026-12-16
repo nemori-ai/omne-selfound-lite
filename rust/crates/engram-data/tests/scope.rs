@@ -370,6 +370,7 @@ fn a_reader_lists_searches_and_follows_only_what_it_may_read() {
             tenant: &common::mem::tenant(),
             view: view.as_ref(),
             log: rig.log.as_ref(),
+            keyring: rig.keyring.as_ref(),
             scope: &scope,
         };
         let asked = Asked {
@@ -701,6 +702,7 @@ fn reads_by_identifier_by_kind_and_by_walk_give_a_narrow_reader_what_it_reads() 
         tenant: &common::mem::tenant(),
         view: view.as_ref(),
         log: rig.log.as_ref(),
+        keyring: rig.keyring.as_ref(),
         scope: &scope,
     };
 
@@ -967,6 +969,7 @@ fn a_revocation_is_in_the_feed_of_whoever_may_share_there() {
         tenant: &common::mem::tenant(),
         view: view.as_ref(),
         log: rig.log.as_ref(),
+        keyring: rig.keyring.as_ref(),
         scope: &scope,
     };
     let ChangesResult::Served { changes, .. } = wait(changes(

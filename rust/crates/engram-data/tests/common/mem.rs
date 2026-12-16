@@ -173,12 +173,21 @@ impl MemLog {
 
     /// Every record, opened. A test that damaged one sees the failure here.
     pub(crate) fn records(&self) -> Vec<LogRecord> {
-        self.sealed
-            .lock()
-            .unwrap()
+        let sealed = self.sealed.lock().unwrap().clone();
+        let keyring = self.keyring();
+        sealed
             .iter()
-            .map(|sealed| sealed.open().unwrap())
+            .map(|sealed| wait(sealed.open(&tenant(), &keyring)).unwrap())
             .collect()
+    }
+
+    /// `record` sealed as the tests' tenant's writer seals it, with keys
+    /// from this log's key role.
+    pub(crate) fn seal(&self, record: &LogRecord) -> SealedRecord {
+        let keyring = self.keyring();
+        let owners = engram_data::seal::owners(std::slice::from_ref(record)).unwrap();
+        let keys = wait(keyring.keys(&tenant(), &owners)).unwrap();
+        engram_data::seal(record, &tenant(), &keys).unwrap()
     }
 
     pub(crate) fn len(&self) -> usize {
@@ -189,10 +198,10 @@ impl MemLog {
     /// wrote something else would have: every checksum still holds, so what
     /// a test sees is how the content is judged.
     pub(crate) fn tamper(&self, index: usize, change: impl FnOnce(&mut LogRecord)) {
-        let mut sealed = self.sealed.lock().unwrap();
-        let mut record = sealed[index].open().unwrap();
+        let mut record = self.records().swap_remove(index);
         change(&mut record);
-        sealed[index] = engram_data::seal(&record);
+        let resealed = self.seal(&record);
+        self.sealed.lock().unwrap()[index] = resealed;
     }
 
     /// Change one byte of the record at `index` and leave its checksum as
@@ -222,7 +231,8 @@ impl MemLog {
 
     /// Append a record a test crafted, sealed as a writer would seal it.
     pub(crate) fn push(&self, record: &LogRecord) {
-        self.sealed.lock().unwrap().push(engram_data::seal(record));
+        let sealed = self.seal(record);
+        self.sealed.lock().unwrap().push(sealed);
     }
 
     /// The epoch of the lease the log last granted; 0 before the first.
@@ -818,6 +828,7 @@ pub(crate) struct Reader {
     tenant: TenantId,
     view: Box<dyn StateView>,
     log: Arc<MemLog>,
+    keyring: Arc<Keyring>,
 }
 
 impl Reader {
@@ -826,6 +837,7 @@ impl Reader {
             tenant: &self.tenant,
             view: self.view.as_ref(),
             log: self.log.as_ref(),
+            keyring: self.keyring.as_ref(),
             scope: everything(),
         }
     }
@@ -841,6 +853,8 @@ pub(crate) struct Driver {
 pub(crate) struct Rig {
     pub log: Arc<MemLog>,
     pub states: Arc<MemStates>,
+    /// The keys the rig's records are sealed with.
+    pub keyring: Arc<Keyring>,
     driver: Driver,
 }
 
@@ -922,6 +936,7 @@ impl Rig {
             first_id,
         );
         Self {
+            keyring: log.keyring(),
             log,
             states,
             driver,
@@ -941,7 +956,11 @@ impl Driver {
         first_id: u64,
     ) -> Self {
         let writer = wait(async {
-            let (log, states) = (Arc::clone(&stores.log), Arc::clone(&stores.states));
+            let (log, states, keyring) = (
+                Arc::clone(&stores.log),
+                Arc::clone(&stores.states),
+                Arc::clone(&stores.keyring),
+            );
             let writer = Writer::start(
                 tenant(),
                 stores,
@@ -953,7 +972,7 @@ impl Driver {
             .unwrap();
             // What a start does before it serves; a state the log cannot be
             // folded into is the next write's business to report.
-            let _ = catch_up(&tenant(), log.as_ref(), states.as_ref()).await;
+            let _ = catch_up(&tenant(), log.as_ref(), states.as_ref(), &keyring).await;
             writer
         });
         Self { writer }
@@ -1190,6 +1209,7 @@ impl Rig {
             tenant: tenant(),
             view: self.view(),
             log: Arc::clone(&self.log),
+            keyring: self.log.keyring(),
         }
     }
 
@@ -1201,7 +1221,13 @@ impl Rig {
     /// The state a restarted process would fold from this log alone.
     pub(crate) fn refold(&self) -> Picture {
         let fresh = MemStates::default();
-        wait(catch_up(&tenant(), self.log.as_ref(), &fresh)).unwrap();
+        wait(catch_up(
+            &tenant(),
+            self.log.as_ref(),
+            &fresh,
+            &self.log.keyring(),
+        ))
+        .unwrap();
         let view = wait(fresh.view(&tenant())).unwrap();
         wait(picture(view.as_ref()))
     }

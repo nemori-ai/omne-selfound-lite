@@ -16,8 +16,8 @@
     reason = "in a test helper a failed unwrap is the failing assertion"
 )]
 
-use engram_data::record::{CanonicalEnvelope, RecordedTarget, fingerprint};
-use engram_data::seal::{SealError, SealedRecord};
+use engram_data::record::{CanonicalEnvelope, LogRecord, RecordedTarget, fingerprint};
+use engram_data::seal::{Checked, SealError, SealedRecord};
 use engram_kernel::{Attribution, Envelope, Target};
 
 const LOGS: [&str; 3] = [
@@ -55,6 +55,17 @@ fn envelope(recorded: &CanonicalEnvelope) -> Envelope {
     }
 }
 
+/// A record of an old format, read with the checks that take no key. A
+/// record of format 5 is not one, and is the failure `Corrupt` names.
+fn plain(sealed: &SealedRecord) -> Result<LogRecord, SealError> {
+    match sealed.check()? {
+        Checked::Opened(record) => Ok(record),
+        Checked::Sealed(_) => Err(SealError::Corrupt(
+            "an old line keeps its content in the clear".to_owned(),
+        )),
+    }
+}
+
 #[test]
 fn an_old_line_is_stored_as_its_own_bytes() {
     for line in lines() {
@@ -67,14 +78,14 @@ fn an_old_line_is_stored_as_its_own_bytes() {
 #[test]
 fn an_old_line_keeps_a_valid_checksum_and_a_changed_byte_is_seen() {
     for line in lines() {
-        let record = sealed(line).open().unwrap();
+        let record = plain(&sealed(line)).unwrap();
         assert_eq!(record.domain, "default");
         assert_eq!(record.schema_version, 0);
 
         // The same line with one character of a recorded string changed.
         let changed = line.replacen("\"intent\":\"", "\"intent\":\"x", 1);
         assert_ne!(changed, line, "every record carries an intent");
-        match sealed(&changed).open() {
+        match plain(&sealed(&changed)) {
             Err(SealError::Corrupt(message)) => {
                 assert!(message.contains("checksum"), "{message}");
             }
@@ -86,7 +97,7 @@ fn an_old_line_keeps_a_valid_checksum_and_a_changed_byte_is_seen() {
 #[test]
 fn an_old_request_keeps_its_fingerprint() {
     for line in lines() {
-        let record = sealed(line).open().unwrap();
+        let record = plain(&sealed(line)).unwrap();
         let request: Vec<Envelope> = record.batch.iter().map(envelope).collect();
         assert_eq!(
             fingerprint(&request).unwrap(),

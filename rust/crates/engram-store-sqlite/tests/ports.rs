@@ -59,7 +59,7 @@ mod two_handles {
         AcquireError, Direction, KeyRange, LogError, LogStore, StateStore, Write,
     };
     use engram_data::record::LogRecord;
-    use engram_data::seal::{SealedRecord, seal};
+    use engram_data::seal::SealedRecord;
     use engram_store_sqlite::{Database, OpenError, SqliteLog, SqliteState};
 
     fn tenant() -> TenantId {
@@ -83,7 +83,7 @@ mod two_handles {
                 Version::from(std::num::NonZeroU64::new(1).unwrap()),
             ),
         };
-        seal(&record)
+        engram_conformance::master::sealed(&record, &tenant())
     }
 
     fn put(key: &[u8], value: &[u8]) -> Write {

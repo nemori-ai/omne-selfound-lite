@@ -29,6 +29,7 @@ pub(crate) struct Composition {
     pub name: &'static str,
     pub log: Arc<dyn LogStore>,
     pub states: Arc<dyn StateStore>,
+    pub keyring: Arc<engram_data::keyring::Keyring>,
     pub driver: Driver,
     /// What the backends live in, removed when the composition goes.
     _kept: Box<dyn Any>,
@@ -41,6 +42,7 @@ impl Composition {
         states: Arc<dyn StateStore>,
         kept: Box<dyn Any>,
     ) -> Self {
+        let keyring = engram_conformance::master::keyring(Arc::new(MemKeys::default()));
         let driver = Driver::start(
             Stores {
                 log: Arc::clone(&log),
@@ -49,7 +51,7 @@ impl Composition {
                 // is compared here.
                 content: Some(Arc::new(MemContent::with_fixtures(MEDIA_COUNT))),
                 projector: None,
-                keyring: engram_conformance::master::keyring(Arc::new(MemKeys::default())),
+                keyring: Arc::clone(&keyring),
             },
             1024,
             WriterLimits::default(),
@@ -59,6 +61,7 @@ impl Composition {
             name,
             log,
             states,
+            keyring,
             driver,
             _kept: kept,
         }
@@ -120,21 +123,25 @@ pub(crate) fn said<T: Serialize>(answer: Result<T, ReadError>) -> Value {
     }
 }
 
-/// The log as the port gives it back: each record's position and bytes.
-pub(crate) fn log_of(composition: &Composition) -> Vec<(u64, Vec<u8>, String)> {
-    wait(
+/// The log as the port gives it back, opened: each record's position, the
+/// format it was written in and what it holds. The bytes differ between
+/// compositions, since each seals under keys of its own; the records do not.
+pub(crate) fn log_of(composition: &Composition) -> Vec<(u64, u32, Value)> {
+    let sealed = wait(
         composition
             .log
             .read(&tenant(), Position::from(1u64), usize::MAX / 2),
     )
-    .unwrap()
-    .iter()
-    .map(|record| {
-        (
-            record.position().0,
-            record.bytes().to_vec(),
-            record.checksum().to_string(),
-        )
-    })
-    .collect()
+    .unwrap();
+    sealed
+        .iter()
+        .map(|record| {
+            let opened = wait(record.open(&tenant(), &composition.keyring)).unwrap();
+            (
+                record.position().0,
+                record.format(),
+                serde_json::to_value(opened).unwrap(),
+            )
+        })
+        .collect()
 }

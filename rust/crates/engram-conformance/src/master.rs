@@ -8,7 +8,7 @@ use std::sync::Arc;
 
 use async_trait::async_trait;
 use engram_data::cipher::{ContentKey, MasterKey};
-use engram_data::keyring::Keyring;
+use engram_data::keyring::{Keyring, Keys};
 use engram_data::ports::{KeyStore, MasterKeyError, MasterKeyId, MasterKeys, WrappedKey};
 
 /// The one fixed master key of the tests.
@@ -53,4 +53,23 @@ impl MasterKeys for OneMasterKey {
 /// A keyring over `keys` with a master key of its own.
 pub fn keyring(keys: Arc<dyn KeyStore>) -> Arc<Keyring> {
     Arc::new(Keyring::new(keys, Arc::new(OneMasterKey::default())))
+}
+
+/// `record` sealed as a writer seals it, under keys made here for each of
+/// its parts and kept nowhere: for a suite that stores sealed records and
+/// reads back only what is in the clear.
+///
+/// # Panics
+/// Never: a key is made for every part the record has.
+pub fn sealed(
+    record: &engram_data::record::LogRecord,
+    tenant: &engram_contract::TenantId,
+) -> engram_data::seal::SealedRecord {
+    let mut keys = Keys::default();
+    for subject in engram_data::seal::owners(std::slice::from_ref(record))
+        .expect("the record says whose each part is")
+    {
+        keys.insert(&subject, ContentKey::generate());
+    }
+    engram_data::seal::seal(record, tenant, &keys).expect("a key is made for every part")
 }

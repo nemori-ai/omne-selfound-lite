@@ -1011,6 +1011,7 @@ fn governing<'a>(rig: &'a Rig, tenant: &'a TenantId, owner: &'a Caller) -> Gover
         writer: &rig.writer,
         states: rig.states.as_ref(),
         log: rig.log.as_ref(),
+        keyring: rig.keyring.as_ref(),
         domain: "default",
         caller: owner,
         attribution: attribution("owner", "tool:model_change"),

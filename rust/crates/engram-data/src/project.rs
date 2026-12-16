@@ -11,6 +11,7 @@ use std::sync::atomic::{AtomicU32, Ordering};
 
 use engram_contract::{Position, TenantId, Warning, WarningCode};
 
+use crate::keyring::Keyring;
 use crate::lineage;
 use crate::offset;
 use crate::passage::passages;
@@ -80,6 +81,7 @@ impl Projector {
         &self,
         tenant: &TenantId,
         log: &dyn LogStore,
+        keyring: &Keyring,
         head: &Position,
     ) -> Result<(), IndexError> {
         let mut mark = self.index.mark(tenant).await?;
@@ -92,7 +94,7 @@ impl Projector {
         }
         let mut from = mark.map_or(0, |mark| mark.watermark.0);
         while from < head.0 {
-            let records = read_opened(log, tenant, Position::from(from), PROJECT_BATCH)
+            let records = read_opened(log, tenant, Position::from(from), PROJECT_BATCH, keyring)
                 .await
                 .map_err(|error| IndexError::Io(format!("{error:?}")))?;
             if records.is_empty() {
@@ -101,7 +103,7 @@ impl Projector {
             let mut ops = Vec::new();
             let mut last = from;
             for record in &records {
-                collect_ops(tenant, log, record, &mut ops).await?;
+                collect_ops(tenant, log, keyring, record, &mut ops).await?;
                 last = record.position;
             }
             let mark = IndexMark {
@@ -120,9 +122,10 @@ impl Projector {
         &self,
         tenant: &TenantId,
         log: &dyn LogStore,
+        keyring: &Keyring,
         head: &Position,
     ) -> Option<Warning> {
-        match self.project(tenant, log, head).await {
+        match self.project(tenant, log, keyring, head).await {
             Ok(()) => {
                 self.failures.store(0, Ordering::SeqCst);
                 None
@@ -145,6 +148,7 @@ impl Projector {
 async fn collect_ops(
     tenant: &TenantId,
     log: &dyn LogStore,
+    keyring: &Keyring,
     record: &LogRecord,
     ops: &mut Vec<IndexOp>,
 ) -> Result<(), IndexError> {
@@ -177,7 +181,7 @@ async fn collect_ops(
                 body, derivations, ..
             } => (body, derivations),
             RecordedValue::TextPatch { .. } => {
-                whole = text_from(&[], log, tenant, record.clone(), item_id, version)
+                whole = text_from(&[], log, keyring, tenant, record.clone(), item_id, version)
                     .await
                     .map_err(|error| IndexError::Io(error.message))?;
                 (&whole.0, &whole.1)

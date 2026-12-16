@@ -377,7 +377,7 @@ pub async fn read_node(
                 let Some(row) = structure::row(view, &by_id.id, wanted).await? else {
                     return Ok(not_found());
                 };
-                past_structure(source.log, source.tenant, &by_id.id, &row).await?
+                past_structure(source.log, source.keyring, source.tenant, &by_id.id, &row).await?
             };
             (by_id.id.clone(), entry, Some(standing))
         }

@@ -16,13 +16,14 @@ use std::time::Duration;
 
 use common::mem::wait;
 use engram_contract::{ItemId, OperationId, Position, TenantId, Version};
+use engram_data::keyring::Keyring;
 use engram_data::ports::{
     AcquireError, CandidatePage, IndexError, IndexMark, IndexOp, KeywordIndex, KeywordQuery, Lease,
     LogError, LogStore,
 };
 use engram_data::project::{Projector, Readiness, readiness};
 use engram_data::record::LogRecord;
-use engram_data::seal::{SealedRecord, seal};
+use engram_data::seal::{SealedRecord, owners, seal};
 
 #[derive(Default)]
 struct FakeIndex {
@@ -82,6 +83,14 @@ impl KeywordIndex for FakeIndex {
     }
 }
 
+/// The keys the fake log seals with and the projector opens with.
+fn keyring() -> &'static Keyring {
+    static KEYRING: std::sync::OnceLock<Arc<Keyring>> = std::sync::OnceLock::new();
+    KEYRING.get_or_init(|| {
+        engram_conformance::master::keyring(Arc::new(common::keys::MemKeys::default()))
+    })
+}
+
 struct FakeLog {
     records: Vec<LogRecord>,
 }
@@ -116,17 +125,24 @@ impl LogStore for FakeLog {
     }
     async fn read(
         &self,
-        _t: &TenantId,
+        tenant: &TenantId,
         from: Position,
         limit: usize,
     ) -> Result<Vec<SealedRecord>, LogError> {
-        Ok(self
+        let mut sealed = Vec::new();
+        for record in self
             .records
             .iter()
             .filter(|record| record.position >= from.0)
             .take(limit)
-            .map(seal)
-            .collect())
+        {
+            let keys = keyring()
+                .keys(tenant, &owners(std::slice::from_ref(record)).unwrap())
+                .await
+                .unwrap();
+            sealed.push(seal(record, tenant, &keys).unwrap());
+        }
+        Ok(sealed)
     }
     async fn position_of(
         &self,
@@ -170,7 +186,7 @@ fn a_failed_advance_is_a_warning_and_three_in_a_row_are_degraded() {
     let state = Position::from(0u64);
 
     *index.failing.lock().unwrap() = true;
-    let warning = wait(projector.after_commit(&tenant(), &log, &Position::from(1u64)))
+    let warning = wait(projector.after_commit(&tenant(), &log, keyring(), &Position::from(1u64)))
         .expect("a failure is a warning");
     assert_eq!(warning.code.to_string(), "index_behind");
     assert_eq!(projector.failures(), 1);
@@ -180,7 +196,7 @@ fn a_failed_advance_is_a_warning_and_three_in_a_row_are_degraded() {
     );
 
     for _ in 0..2 {
-        wait(projector.after_commit(&tenant(), &log, &Position::from(1u64)));
+        wait(projector.after_commit(&tenant(), &log, keyring(), &Position::from(1u64)));
     }
     assert_eq!(projector.failures(), 3);
     assert!(matches!(
@@ -189,7 +205,9 @@ fn a_failed_advance_is_a_warning_and_three_in_a_row_are_degraded() {
     ));
 
     *index.failing.lock().unwrap() = false;
-    assert!(wait(projector.after_commit(&tenant(), &log, &Position::from(1u64))).is_none());
+    assert!(
+        wait(projector.after_commit(&tenant(), &log, keyring(), &Position::from(1u64))).is_none()
+    );
     assert_eq!(projector.failures(), 0);
     assert_eq!(
         wait(readiness(&projector, &state, &tenant())).unwrap(),
@@ -211,7 +229,7 @@ fn an_index_under_the_previous_passage_rule_is_rebuilt() {
     let log = FakeLog {
         records: vec![record(1), record(2)],
     };
-    wait(projector.project(&tenant(), &log, &Position::from(2u64))).unwrap();
+    wait(projector.project(&tenant(), &log, keyring(), &Position::from(2u64))).unwrap();
     assert_eq!(*index.resets.lock().unwrap(), 1);
     let mark = index.mark.lock().unwrap().clone().unwrap();
     assert_eq!(
@@ -231,7 +249,7 @@ fn a_foreign_fingerprint_resets_before_advancing() {
     let log = FakeLog {
         records: vec![record(1), record(2)],
     };
-    wait(projector.project(&tenant(), &log, &Position::from(2u64))).unwrap();
+    wait(projector.project(&tenant(), &log, keyring(), &Position::from(2u64))).unwrap();
     assert_eq!(*index.resets.lock().unwrap(), 1);
     assert_eq!(
         index
@@ -256,7 +274,7 @@ fn an_index_ahead_of_the_log_is_reset_rather_than_trusted() {
     let log = FakeLog {
         records: vec![record(1)],
     };
-    wait(projector.project(&tenant(), &log, &Position::from(1u64))).unwrap();
+    wait(projector.project(&tenant(), &log, keyring(), &Position::from(1u64))).unwrap();
     assert_eq!(*index.resets.lock().unwrap(), 1);
 }
 
@@ -297,7 +315,7 @@ fn a_text_record_becomes_passages_at_the_new_watermark() {
     let log = FakeLog {
         records: vec![text],
     };
-    wait(projector.project(&tenant(), &log, &Position::from(1u64))).unwrap();
+    wait(projector.project(&tenant(), &log, keyring(), &Position::from(1u64))).unwrap();
     assert_eq!(*index.applies.lock().unwrap(), 1);
     assert_eq!(*index.passages.lock().unwrap(), 2);
     assert_eq!(index.mark.lock().unwrap().as_ref().unwrap().watermark.0, 1);
@@ -346,6 +364,7 @@ fn readiness_is_stale_exactly_when_the_mark_lags_or_a_strike_stands() {
         &FakeLog {
             records: vec![record(4)],
         },
+        keyring(),
         &Position::from(4u64),
     ));
     assert_eq!(projector.failures(), 1);
@@ -364,6 +383,7 @@ fn readiness_is_stale_exactly_when_the_mark_lags_or_a_strike_stands() {
         &FakeLog {
             records: vec![record(1)],
         },
+        keyring(),
         &Position::from(1u64),
     ));
     assert_eq!(empty_projector.failures(), 1);

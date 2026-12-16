@@ -260,7 +260,7 @@ fn strike(projector: &Projector, index: &FakeIndex, log: &MemLog, times: usize) 
     let head = Position::from(u64::try_from(log.len()).unwrap());
     for _ in 0..times {
         assert!(
-            wait(projector.after_commit(&tenant(), log, &head)).is_some(),
+            wait(projector.after_commit(&tenant(), log, &log.keyring(), &head)).is_some(),
             "a failed advance is a warning"
         );
     }

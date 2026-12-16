@@ -44,7 +44,7 @@ use crate::ports::{
 };
 use crate::project::Projector;
 use crate::record::LogRecord;
-use crate::seal::seal;
+use crate::seal::{BlockingOpener, owners, seal};
 
 /// The bounds a writer keeps.
 #[derive(Clone, Copy, Debug)]
@@ -218,6 +218,14 @@ impl Writer {
             covenants: std::sync::Mutex::new(std::collections::HashMap::new()),
         };
         let holds_lease = Arc::clone(&task.holds_lease);
+        // A log that keeps a copy of what records hold opens them with the
+        // keys this writer seals with; it does so before the lease, which
+        // brings that copy up to the log.
+        task.stores
+            .log
+            .open_records_with(Arc::new(BlockingOpener::new(Arc::clone(
+                &task.stores.keyring,
+            ))));
         match task.acquire().await {
             Ok(()) => {
                 task.stores
@@ -608,7 +616,35 @@ impl Task {
         head: &Position,
         records: &[LogRecord],
     ) -> Result<(), Answer> {
-        let sealed: Vec<_> = records.iter().map(seal).collect();
+        // The keys the group's records take, in one call: the items it
+        // writes for the first time have theirs made together.
+        let owners = owners(records).map_err(|error| {
+            not_servable(
+                ErrorCode::Maintenance,
+                format!("cannot seal the record: {error}"),
+            )
+        })?;
+        let keys = self
+            .stores
+            .keyring
+            .keys(&self.tenant, &owners)
+            .await
+            .map_err(|error| {
+                not_servable(
+                    ErrorCode::Maintenance,
+                    format!("cannot take the keys the records are sealed with: {error}"),
+                )
+            })?;
+        let sealed = records
+            .iter()
+            .map(|record| seal(record, &self.tenant, &keys))
+            .collect::<Result<Vec<_>, _>>()
+            .map_err(|error| {
+                not_servable(
+                    ErrorCode::Maintenance,
+                    format!("cannot seal the record: {error}"),
+                )
+            })?;
         match self
             .stores
             .log
@@ -655,7 +691,12 @@ impl Task {
     async fn advance(&self, through: &Position) -> Option<Warning> {
         let projector = self.stores.projector.as_ref()?;
         projector
-            .after_commit(&self.tenant, self.stores.log.as_ref(), through)
+            .after_commit(
+                &self.tenant,
+                self.stores.log.as_ref(),
+                self.stores.keyring.as_ref(),
+                through,
+            )
             .await
     }
 
@@ -690,6 +731,7 @@ impl Task {
             let deciding = Deciding {
                 tenant: &self.tenant,
                 log: self.stores.log.as_ref(),
+                keyring: self.stores.keyring.as_ref(),
                 content: self.stores.content.as_deref(),
                 model: &model,
                 governing,
@@ -919,9 +961,14 @@ impl Task {
                 ),
             )
         };
-        catch_up(&self.tenant, self.stores.log.as_ref(), states)
-            .await
-            .map_err(|error| behind(format!("{error:?}")))?;
+        catch_up(
+            &self.tenant,
+            self.stores.log.as_ref(),
+            states,
+            self.stores.keyring.as_ref(),
+        )
+        .await
+        .map_err(|error| behind(format!("{error:?}")))?;
         let view = states.view(&self.tenant).await.map_err(unreadable)?;
         if view.watermark().0 == head.0 {
             Ok(view)

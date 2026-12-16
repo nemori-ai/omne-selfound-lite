@@ -5,18 +5,20 @@
 //! lease before it touches the tenant, so a process that is serving it
 //! keeps the command out. Each prints one line per tenant.
 
+use std::io::Write as _;
 use std::sync::Arc;
 
 use engram_data::composition::Composition;
-use engram_data::keyring;
+use engram_data::keyring::{self, Keyring};
 use engram_data::ports::{AcquireError, LogStore, MasterKeys as _, UploadLimits};
+use engram_data::seal::BlockingOpener;
 use engram_data::{Projector, WriterLimits};
-use engram_store_fs::FileLog;
+use engram_store_fs::{FileKeys, FileLog};
 
 use crate::assemble;
 use crate::home::{self, ProcessEnv, Startup};
 use crate::import::lease_holder;
-use crate::master::{self, AnyKeys, LocalMasterKeys, MasterKeyStartError};
+use crate::master::{self, AnyKeys, LocalMasterKeys, Making, MasterKeyStartError};
 
 /// Carry every tenant's log from the file backend at the data root into
 /// the log this deployment's composition names, record for record. The
@@ -41,18 +43,142 @@ pub async fn import(startup: &Startup) -> Result<(), String> {
         ));
     }
     let from = FileLog::new(startup.data_root.clone());
+    let keys_from = FileKeys::new(startup.data_root.clone());
     let mut seen = std::collections::BTreeSet::new();
     for tenant in tokens.tenants() {
         if !seen.insert(tenant.to_string()) {
             continue;
         }
+        // The keys first: a record carried without its key could not be read.
+        let keys = crate::import::copy_keys(&tenant, &keys_from, assembled.keys.as_ref()).await?;
         let copied = crate::import::copy_log(&tenant, &from, assembled.log.as_ref()).await?;
         println!(
-            "{tenant:?} imported {} records into `{}`; {} were there already",
-            copied.copied, assembled.plan.log.name, copied.already
+            "{tenant:?} imported {} records into `{}`; {} were there already; {keys} keys \
+             carried into `{}`",
+            copied.copied, assembled.plan.log.name, copied.already, assembled.plan.keys.name
         );
     }
     Ok(())
+}
+
+/// The keyring an operator's command opens records with: the deployment's
+/// key role and its master key file, which the command never makes.
+async fn operator_keyring(
+    startup: &Startup,
+    tokens: &engram_boundary::Tokens,
+    plan: &engram_data::composition::Plan,
+) -> Result<Arc<Keyring>, String> {
+    let keys = assemble::keys_only(plan, &startup.data_root)?;
+    let tenants: Vec<_> = tokens.tenants().into_iter().collect();
+    master::keyring(
+        &ProcessEnv,
+        &startup.data_root,
+        &tenants,
+        &keys,
+        Making::Never,
+    )
+    .await
+}
+
+/// `engramd records [--tenant <tenant>] [--from <position>] [--to <position>]`:
+/// every record of one tenant's log, opened, one JSON line each, shaped as
+/// the log's own line: `format`, `position`, `operation_id` when there is
+/// one, `checksum`, and `record` with its content in place. A part whose key
+/// was destroyed reads `{"erased": <position>}` in each place it held. It
+/// only reads, so it runs beside a serving process. Without `--tenant` the
+/// one tenant there is is read; with several, one has to be named.
+pub async fn records(startup: &Startup, args: &[String]) -> Result<(), String> {
+    let asked = RecordsAsked::parse(args)?;
+    let tokens = home::load_tokens(&startup.tokens).map_err(|error| error.to_string())?;
+    let tenants: std::collections::BTreeSet<_> = tokens.tenants().into_iter().collect();
+    let tenant = match asked.tenant {
+        Some(named) => {
+            let tenant = engram_contract::TenantId::try_from(named.as_str())
+                .map_err(|error| format!("`{named}` is not a tenant id: {error}"))?;
+            if !tenants.contains(&tenant) {
+                return Err(format!("no identity serves tenant `{named}`"));
+            }
+            tenant
+        }
+        None if tenants.len() == 1 => tenants.into_iter().next().expect("one tenant"),
+        None => {
+            return Err(format!(
+                "{} tenants are served here; name one with --tenant",
+                tenants.len()
+            ));
+        }
+    };
+    let composition = assemble::load(
+        &assemble::source(&ProcessEnv, startup),
+        Composition::minimal(),
+    )?;
+    let plan = assemble::plan(&composition)?;
+    let log = assemble::log_only(&plan, &startup.data_root)?;
+    let keyring = operator_keyring(startup, &tokens, &plan).await?;
+    let head = log
+        .head(&tenant)
+        .await
+        .map_err(|error| format!("cannot read the log head of {tenant:?}: {error:?}"))?
+        .0;
+    let last = asked.to.map_or(head, |to| to.min(head));
+    let mut at = asked.from.max(1);
+    let mut out = std::io::stdout().lock();
+    while at <= last {
+        let wanted = usize::try_from(last - at + 1)
+            .unwrap_or(usize::MAX)
+            .min(256);
+        let page = log
+            .read(&tenant, engram_contract::Position::from(at), wanted)
+            .await
+            .map_err(|error| format!("cannot read the log of {tenant:?} at {at}: {error:?}"))?;
+        if page.is_empty() {
+            break;
+        }
+        for sealed in &page {
+            let line = sealed
+                .opened_line(&tenant, &keyring)
+                .await
+                .map_err(|error| {
+                    format!("record {} cannot be opened: {error}", sealed.position().0)
+                })?;
+            writeln!(out, "{line}").map_err(|error| error.to_string())?;
+            at = sealed.position().0 + 1;
+        }
+    }
+    Ok(())
+}
+
+/// What `engramd records` was asked for.
+#[derive(Debug, Default)]
+struct RecordsAsked {
+    tenant: Option<String>,
+    from: u64,
+    to: Option<u64>,
+}
+
+impl RecordsAsked {
+    const USAGE: &str =
+        "usage: engramd records [--tenant <tenant>] [--from <position>] [--to <position>]";
+
+    fn parse(args: &[String]) -> Result<Self, String> {
+        let mut asked = Self::default();
+        let mut rest = args.iter();
+        while let Some(flag) = rest.next() {
+            let value = rest.next().ok_or_else(|| Self::USAGE.to_owned())?;
+            let position = || {
+                value
+                    .parse::<u64>()
+                    .map_err(|_| format!("`{value}` is not a position; {}", Self::USAGE))
+            };
+            match flag.as_str() {
+                "--tenant" => asked.tenant = Some(value.clone()),
+                "--from" => asked.from = position()?,
+                "--to" => asked.to = Some(position()?),
+                _ => return Err(Self::USAGE.to_owned()),
+            }
+        }
+        Ok(asked)
+    }
 }
 
 /// What is asked of the copy of the texts kept as files.
@@ -73,7 +199,10 @@ pub async fn files(startup: &Startup, work: FilesWork) -> Result<(), String> {
         &assemble::source(&ProcessEnv, startup),
         Composition::minimal(),
     )?;
-    let log = assemble::file_log(&assemble::plan(&composition)?, &startup.data_root)?;
+    let plan = assemble::plan(&composition)?;
+    let log = assemble::file_log(&plan, &startup.data_root)?;
+    let keyring = operator_keyring(startup, &tokens, &plan).await?;
+    log.open_records_with(Arc::new(BlockingOpener::new(keyring)));
     let mut seen = std::collections::BTreeSet::new();
     let mut differing = 0;
     for tenant in tokens.tenants() {
@@ -179,6 +308,7 @@ pub async fn rebuild_index(startup: &Startup) -> Result<(), String> {
         return Err("the composition has no keyword index to rebuild".to_owned());
     };
     let log = Arc::clone(&assembled.log);
+    let keyring = operator_keyring(startup, &tokens, &assembled.plan).await?;
     let projector = Projector::new(index);
     let mut seen = std::collections::BTreeSet::new();
     for tenant in tokens.tenants() {
@@ -204,7 +334,7 @@ pub async fn rebuild_index(startup: &Startup) -> Result<(), String> {
             .await
             .map_err(|error| format!("cannot read the log head for {tenant:?}: {error:?}"))?;
         projector
-            .project(&tenant, log.as_ref(), &head)
+            .project(&tenant, log.as_ref(), keyring.as_ref(), &head)
             .await
             .map_err(|error| format!("cannot rebuild the index for {tenant:?}: {error:?}"))?;
         let mark = projector

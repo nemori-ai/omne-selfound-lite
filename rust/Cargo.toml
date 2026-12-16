@@ -111,3 +111,33 @@ module_name_repetitions = "allow"
 must_use_candidate = "allow"
 module_inception = "allow"
 enum_glob_use = "allow"
+
+# The cipher crates the data plane seals content with are compiled with
+# optimization in a debug build too. Unoptimized, AES-GCM takes about a fifth
+# of a second per megabyte each way, which every test and debug daemon would
+# spend on each write of a large text. None of them was in the tree before the
+# data plane sealed content, so nothing else gets faster.
+[profile.dev.package.aes]
+opt-level = 3
+[profile.dev.package.aes-gcm]
+opt-level = 3
+[profile.dev.package.aes-kw]
+opt-level = 3
+[profile.dev.package.aead]
+opt-level = 3
+[profile.dev.package.cipher]
+opt-level = 3
+[profile.dev.package.ctr]
+opt-level = 3
+[profile.dev.package.ghash]
+opt-level = 3
+[profile.dev.package.polyval]
+opt-level = 3
+[profile.dev.package.universal-hash]
+opt-level = 3
+[profile.dev.package.inout]
+opt-level = 3
+[profile.dev.package.hybrid-array]
+opt-level = 3
+[profile.dev.package."crypto-common@0.2.2"]
+opt-level = 3

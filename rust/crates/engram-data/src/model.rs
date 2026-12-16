@@ -27,6 +27,7 @@ use serde_json::{Map, Value, json};
 
 use crate::authorize::{Caller, in_force, no_grant};
 use crate::commit::Answer;
+use crate::keyring::Keyring;
 use crate::keys;
 use crate::ports::{LogStore, StateError, StateStore, StateView};
 use crate::record::{RecordedFieldValue, RecordedSettled};
@@ -495,6 +496,8 @@ pub struct Governing<'a> {
     pub writer: &'a Writer,
     pub states: &'a dyn StateStore,
     pub log: &'a dyn LogStore,
+    /// The keys the log's records are opened with.
+    pub keyring: &'a Keyring,
     pub domain: &'a str,
     pub caller: &'a Caller,
     /// Who asked and why, as each envelope records it.
@@ -1072,7 +1075,7 @@ impl Governing<'_> {
         changeset: &Changeset,
         position: Position,
     ) -> Result<Changed, Refused> {
-        let records = read_opened(self.log, self.tenant, position.clone(), 1)
+        let records = read_opened(self.log, self.tenant, position.clone(), 1, self.keyring)
             .await
             .map_err(|error| Refused::unreadable(&error))?;
         let schema_version = records

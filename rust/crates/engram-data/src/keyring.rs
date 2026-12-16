@@ -8,7 +8,7 @@
 //! same key once per record it replays. The cache is bounded, and a key
 //! leaves it by being dropped, which clears its bytes.
 
-use std::collections::{HashMap, VecDeque};
+use std::collections::{BTreeMap, HashMap, VecDeque};
 use std::sync::{Arc, Mutex, PoisonError};
 
 use engram_contract::{Position, TenantId};
@@ -81,6 +81,33 @@ impl From<MasterKeyError> for KeyringError {
             MasterKeyError::Missing(master) => Self::MasterMissing(master),
             MasterKeyError::Unwrap(master) => Self::MasterUnwrap(master),
         }
+    }
+}
+
+/// The content keys one group of records takes, by subject: what sealing a
+/// group gets from one call, so a batch of new items writes its keys once.
+#[derive(Default)]
+pub struct Keys(BTreeMap<String, ContentKey>);
+
+// The keys are never shown: whose they are is.
+impl std::fmt::Debug for Keys {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_tuple("Keys")
+            .field(&self.0.keys().collect::<Vec<_>>())
+            .finish()
+    }
+}
+
+impl Keys {
+    /// The key that seals `subject`, when it is among these.
+    pub fn get(&self, subject: &KeySubject) -> Option<&ContentKey> {
+        self.0.get(&subject.name())
+    }
+
+    /// Hold `key` as the key of `subject`: for a test that seals records
+    /// with keys no key role keeps.
+    pub fn insert(&mut self, subject: &KeySubject, key: ContentKey) {
+        self.0.insert(subject.name(), key);
     }
 }
 
@@ -193,6 +220,61 @@ impl Keyring {
             }
         };
         self.unwrap(tenant, &subject, &wrapped).await
+    }
+
+    /// The keys that seal the parts of the subjects, made when a subject has
+    /// none: a group of records that writes an item for the first time makes
+    /// its key, in one call on the key role. Only sealing asks for keys this
+    /// way; opening never makes one. A destroyed key is a refusal.
+    ///
+    /// # Errors
+    /// [`KeyringError::Destroyed`] for a subject whose key was destroyed;
+    /// [`KeyringError::Store`] when the key role refuses or fails.
+    pub async fn keys(
+        &self,
+        tenant: &TenantId,
+        subjects: &[KeySubject],
+    ) -> Result<Keys, KeyringError> {
+        let mut found: BTreeMap<String, ContentKey> = BTreeMap::new();
+        let mut wanted: BTreeMap<String, KeySubject> = BTreeMap::new();
+        for subject in subjects {
+            let name = subject.name();
+            if found.contains_key(&name) || wanted.contains_key(&name) {
+                continue;
+            }
+            match self.cached(tenant, subject) {
+                Some(key) => {
+                    found.insert(name, key);
+                }
+                None => {
+                    wanted.insert(name, subject.clone());
+                }
+            }
+        }
+        let mut missing: Vec<KeySubject> = Vec::new();
+        for (name, subject) in wanted {
+            match self.keys.get(tenant, &subject).await? {
+                KeyState::Live(key) => {
+                    let opened = self.unwrap(tenant, &subject, &key).await?;
+                    found.insert(name, opened);
+                }
+                KeyState::Destroyed { at } => return Err(KeyringError::Destroyed { subject, at }),
+                KeyState::Absent => missing.push(subject),
+            }
+        }
+        if missing.is_empty() {
+            return Ok(Keys(found));
+        }
+        let mut made: Vec<(KeySubject, WrappedKey)> = Vec::new();
+        for subject in missing {
+            made.push((subject, self.master.wrap(&ContentKey::generate()).await?));
+        }
+        let answered = self.keys.make(tenant, &made).await?;
+        for ((subject, _), wrapped) in made.into_iter().zip(answered) {
+            let opened = self.unwrap(tenant, &subject, &wrapped).await?;
+            found.insert(subject.name(), opened);
+        }
+        Ok(Keys(found))
     }
 
     /// The live key of a subject; no key is made here.

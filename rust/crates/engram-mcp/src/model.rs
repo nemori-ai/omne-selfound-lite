@@ -217,6 +217,7 @@ pub(crate) async fn change(
         writer: &runtime.writer,
         states: runtime.states.as_ref(),
         log: runtime.log.as_ref(),
+        keyring: runtime.keyring.as_ref(),
         domain,
         caller: &caller,
         attribution: attribution(&principal.subject, "model_change"),

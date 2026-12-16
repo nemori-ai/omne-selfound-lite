@@ -15,7 +15,7 @@ use engram_data::keys::DEFAULT_DOMAIN;
 use engram_data::offset;
 use engram_data::ports::{AcquireError, Lease, LogError, LogStore};
 use engram_data::record::LogRecord;
-use engram_data::seal::SealedRecord;
+use engram_data::seal::{Checked, RecordOpener, SealedRecord};
 use fs2::FileExt;
 use serde::{Deserialize, Serialize};
 
@@ -48,6 +48,9 @@ struct LogFiles {
     leases: Mutex<HashMap<PathBuf, HeldLease>>,
     /// The copies of the texts kept as files, by tenant directory.
     mirrors: Mutex<HashMap<PathBuf, Arc<Mirror>>>,
+    /// What opens a record whose content is sealed, once the process has
+    /// keys. Until then the copy of the texts stays where it stands.
+    opener: std::sync::OnceLock<Arc<dyn RecordOpener>>,
 }
 
 /// A lease held through this handle. The lock on `log.lock` lives exactly
@@ -306,11 +309,27 @@ impl LogFiles {
         let sealed = self
             .read(tenant, &Position::from(at), 1)
             .map_err(|error| std::io::Error::other(format!("{error:?}")))?;
-        sealed
+        let sealed = sealed
             .first()
-            .ok_or_else(|| std::io::Error::other(format!("the log has no record at {at}")))?
-            .open()
-            .map_err(|error| std::io::Error::other(error.to_string()))
+            .ok_or_else(|| std::io::Error::other(format!("the log has no record at {at}")))?;
+        self.opened(tenant, sealed).map_err(std::io::Error::other)
+    }
+
+    /// The record `sealed` holds, with its content: as it is, for a format
+    /// that keeps it in the clear, or through the opener.
+    fn opened(&self, tenant: &TenantId, sealed: &SealedRecord) -> Result<LogRecord, String> {
+        match sealed.check().map_err(|error| error.to_string())? {
+            Checked::Opened(record) => Ok(record),
+            Checked::Sealed(_) => {
+                let opener = self.opener.get().ok_or_else(|| {
+                    format!(
+                        "record {} is sealed and this process has no keys to open it",
+                        sealed.position().0
+                    )
+                })?;
+                opener.open(tenant, sealed)
+            }
+        }
     }
 
     /// Fold into `mirror` the records from its watermark up to `through`.
@@ -323,9 +342,7 @@ impl LogFiles {
                 break;
             }
             for sealed in &records {
-                let record = sealed
-                    .open()
-                    .map_err(|error| LogError::Corrupt(error.to_string()))?;
+                let record = self.opened(tenant, sealed).map_err(LogError::Maintenance)?;
                 mirror
                     .apply(&record, &|at| self.record_at(tenant, at))
                     .map_err(log_io)?;
@@ -351,7 +368,7 @@ impl LogFiles {
     fn mirror_appended(&self, tenant: &TenantId, before: u64, records: &[SealedRecord]) {
         let Ok(opened) = records
             .iter()
-            .map(SealedRecord::open)
+            .map(|sealed| self.opened(tenant, sealed))
             .collect::<Result<Vec<_>, _>>()
         else {
             return;
@@ -723,6 +740,7 @@ impl FileLog {
                 tables: Mutex::new(HashMap::new()),
                 leases: Mutex::new(HashMap::new()),
                 mirrors: Mutex::new(HashMap::new()),
+                opener: std::sync::OnceLock::new(),
             }),
         }
     }
@@ -872,6 +890,12 @@ impl LogStore for FileLog {
             files.position_of(tenant, &operation)
         })
         .await
+    }
+
+    /// The copy of the texts follows sealed records once it has this.
+    /// Every clone of this handle shares it; a second call keeps the first.
+    fn open_records_with(&self, opener: Arc<dyn RecordOpener>) {
+        let _ = self.files.opener.set(opener);
     }
 }
 

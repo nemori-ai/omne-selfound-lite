@@ -24,6 +24,7 @@ use engram_kernel::{
 use crate::authorize::{self, Caller};
 use crate::bucket::Rejection;
 use crate::fold::fold;
+use crate::keyring::Keyring;
 use crate::model;
 use crate::offset;
 use crate::ports::{ContentError, ContentStore, LogError, LogStore, StateError, StateView, Write};
@@ -57,6 +58,8 @@ impl IdSource for UuidIds {
 pub(crate) struct Deciding<'a> {
     pub tenant: &'a TenantId,
     pub log: &'a dyn LogStore,
+    /// The keys the log's records are opened with.
+    pub keyring: &'a Keyring,
     /// The content role, when the composition has one.
     pub content: Option<&'a dyn ContentStore>,
     pub model: &'a ActiveModel,
@@ -429,6 +432,7 @@ impl Deciding<'_> {
             view: state,
             domain: &self.model.domain,
             log: self.log,
+            keyring: self.keyring,
             tenant: self.tenant,
             pending,
         };
@@ -510,7 +514,7 @@ impl Deciding<'_> {
             return Ok(None);
         };
         let at = position.0;
-        let record = read_opened(self.log, self.tenant, position, 1)
+        let record = read_opened(self.log, self.tenant, position, 1, self.keyring)
             .await?
             .into_iter()
             .next()
@@ -767,6 +771,7 @@ struct Committed<'a> {
     /// The domain the batch is judged in: where its paths and edges are.
     domain: &'a str,
     log: &'a dyn LogStore,
+    keyring: &'a Keyring,
     tenant: &'a TenantId,
     pending: &'a [LogRecord],
 }
@@ -951,10 +956,12 @@ impl Committed<'_> {
             let at = row.position.0;
             match self.pending.iter().find(|record| record.position == at) {
                 Some(record) => structure::entry_in(record, item_id, version),
-                None => match past_structure(self.log, self.tenant, item_id, &row).await {
-                    Ok(entry) => Some(entry),
-                    Err(error) => return Some(Supplied::Unreadable(error.message)),
-                },
+                None => {
+                    match past_structure(self.log, self.keyring, self.tenant, item_id, &row).await {
+                        Ok(entry) => Some(entry),
+                        Err(error) => return Some(Supplied::Unreadable(error.message)),
+                    }
+                }
             }
         };
         Some(match held.as_ref().and_then(structure::kernel_value) {
@@ -980,7 +987,15 @@ impl Committed<'_> {
         item_id: &ItemId,
         row: &VersionRow,
     ) -> Result<RecordedValue, ReadError> {
-        past_value_among(self.pending, self.log, self.tenant, item_id, row).await
+        past_value_among(
+            self.pending,
+            self.log,
+            self.keyring,
+            self.tenant,
+            item_id,
+            row,
+        )
+        .await
     }
 
     /// What each committed version of a text after `after` changed. An

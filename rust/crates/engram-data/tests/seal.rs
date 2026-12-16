@@ -19,10 +19,16 @@
 
 mod common;
 
+use std::sync::Arc;
+
 use common::mem::{MemLog, tenant, wait};
 use engram_contract::{OperationId, Position};
+use engram_data::keyring::{Keyring, Keys};
 use engram_data::ports::{LogError, LogStore};
-use engram_data::seal::{SealError, SealedRecord, WRITTEN_FORMAT, read_opened, seal};
+use engram_data::record::LogRecord;
+use engram_data::seal::{
+    Checked, SealError, SealedRecord, WRITTEN_FORMAT, owners, read_opened, seal,
+};
 
 /// The fifth run's two tenant logs. Copies of the files under
 /// `tests/e2e/fixtures/fifth-slice-data/data/`, kept inside the crate because
@@ -37,6 +43,33 @@ fn old_lines() -> Vec<&'static str> {
         .into_iter()
         .flat_map(str::lines)
         .collect()
+}
+
+/// A keyring the tests seal and open with: the tests' one master key over
+/// a key role of their own.
+fn keyring() -> Arc<Keyring> {
+    engram_conformance::master::keyring(Arc::new(common::keys::MemKeys::default()))
+}
+
+/// `record` sealed as a writer seals it, with keys from `keys`.
+fn sealed(record: &LogRecord, keys: &Keys) -> SealedRecord {
+    seal(record, &tenant(), keys).unwrap()
+}
+
+/// The keys a record's parts take, from `keyring`.
+fn keys_for(keyring: &Keyring, record: &LogRecord) -> Keys {
+    wait(keyring.keys(&tenant(), &owners(std::slice::from_ref(record)).unwrap())).unwrap()
+}
+
+/// A record of an old format, read with the checks that take no key. A
+/// record of format 5 is not one, and is the failure `Corrupt` names.
+fn plain(sealed: &SealedRecord) -> Result<LogRecord, SealError> {
+    match sealed.check()? {
+        Checked::Opened(record) => Ok(record),
+        Checked::Sealed(_) => Err(SealError::Corrupt(
+            "an old line keeps its content in the clear".to_owned(),
+        )),
+    }
 }
 
 fn first_line() -> SealedRecord {
@@ -68,7 +101,7 @@ fn every_old_line_opens_and_a_sealed_record_survives_its_line() {
     for line in lines {
         let framed = SealedRecord::headerless(line.as_bytes().to_vec()).unwrap();
         assert_eq!(framed.format(), 1);
-        let record = framed.open().unwrap();
+        let record = plain(&framed).unwrap();
         assert_eq!(framed.position().0, record.position);
         assert_eq!(framed.operation(), record.operation_id.as_ref());
         with_operation += usize::from(record.operation_id.is_some());
@@ -77,8 +110,9 @@ fn every_old_line_opens_and_a_sealed_record_survives_its_line() {
 
         // Sealed again it is a record of the written format: the same
         // position, operation id and content, under a checksum of its new
-        // bytes, and the line a backend keeps for it gives all of it back.
-        let sealed = seal(&record);
+        // bytes, and the line a backend keeps for it gives it back opened.
+        let keyring = keyring();
+        let sealed = sealed(&record, &keys_for(&keyring, &record));
         assert_eq!(sealed.format(), WRITTEN_FORMAT);
         assert_eq!(sealed.position().0, framed.position().0);
         assert_eq!(sealed.operation(), framed.operation());
@@ -88,7 +122,7 @@ fn every_old_line_opens_and_a_sealed_record_survives_its_line() {
             (sealed.format(), sealed.bytes(), sealed.checksum())
         );
         assert_eq!(
-            serde_json::to_value(back.open().unwrap()).unwrap(),
+            serde_json::to_value(wait(back.open(&tenant(), &keyring)).unwrap()).unwrap(),
             serde_json::to_value(&record).unwrap()
         );
     }
@@ -137,7 +171,7 @@ fn one_changed_byte_is_a_named_corruption_wherever_it_is() {
             changed.clone(),
         );
         assert!(
-            matches!(stored.open(), Err(SealError::Corrupt(_))),
+            matches!(stored.check(), Err(SealError::Corrupt(_))),
             "byte {at} under the stored checksum"
         );
         assert!(!stored.intact());
@@ -146,7 +180,7 @@ fn one_changed_byte_is_a_named_corruption_wherever_it_is() {
         // the record's own checksum can tell.
         if let Ok(framed) = SealedRecord::headerless(changed) {
             assert!(
-                matches!(framed.open(), Err(SealError::Corrupt(_))),
+                matches!(framed.check(), Err(SealError::Corrupt(_))),
                 "byte {at} in a headerless line"
             );
         }
@@ -167,7 +201,7 @@ fn a_record_that_disagrees_with_its_envelope_is_refused() {
         sealed.operation().cloned(),
         bytes.clone(),
     );
-    assert!(matches!(moved.open(), Err(SealError::Corrupt(_))));
+    assert!(matches!(moved.check(), Err(SealError::Corrupt(_))));
 
     let renamed = with(
         &sealed,
@@ -176,7 +210,7 @@ fn a_record_that_disagrees_with_its_envelope_is_refused() {
         Some(OperationId::try_from("another-operation").unwrap()),
         bytes,
     );
-    assert!(matches!(renamed.open(), Err(SealError::Corrupt(_))));
+    assert!(matches!(renamed.check(), Err(SealError::Corrupt(_))));
 }
 
 #[test]
@@ -195,7 +229,7 @@ fn a_format_this_program_does_not_know_is_named_not_guessed() {
         "a stored format is given back"
     );
     assert_eq!(
-        newer.open().unwrap_err(),
+        newer.check().unwrap_err(),
         SealError::UnknownFormat(WRITTEN_FORMAT + 1)
     );
     assert!(
@@ -234,6 +268,7 @@ fn old_log() -> (MemLog, usize) {
 #[test]
 fn reading_opened_records_answers_the_positions_asked_for() {
     let (log, count) = old_log();
+    let keyring = keyring();
     for (from, limit, expected) in [
         (0u64, 3usize, vec![1u64, 2, 3]),
         (1, 3, vec![1, 2, 3]),
@@ -241,11 +276,17 @@ fn reading_opened_records_answers_the_positions_asked_for() {
         (20, 100, vec![20, 21]),
         (22, 5, vec![]),
     ] {
-        let positions: Vec<u64> = wait(read_opened(&log, &tenant(), Position::from(from), limit))
-            .unwrap()
-            .iter()
-            .map(|record| record.position)
-            .collect();
+        let positions: Vec<u64> = wait(read_opened(
+            &log,
+            &tenant(),
+            Position::from(from),
+            limit,
+            &keyring,
+        ))
+        .unwrap()
+        .iter()
+        .map(|record| record.position)
+        .collect();
         assert_eq!(positions, expected, "from {from} limit {limit}");
     }
     assert_eq!(count, 21);
@@ -253,16 +294,29 @@ fn reading_opened_records_answers_the_positions_asked_for() {
 
 #[test]
 fn a_damaged_or_misplaced_record_fails_the_whole_read_by_name() {
+    let keyring = keyring();
     let (log, _) = old_log();
     log.damage(3);
     assert!(matches!(
-        wait(read_opened(&log, &tenant(), Position::from(2u64), 5)),
+        wait(read_opened(
+            &log,
+            &tenant(),
+            Position::from(2u64),
+            5,
+            &keyring
+        )),
         Err(LogError::Corrupt(_))
     ));
     assert_eq!(
-        wait(read_opened(&log, &tenant(), Position::from(1u64), 3))
-            .unwrap()
-            .len(),
+        wait(read_opened(
+            &log,
+            &tenant(),
+            Position::from(1u64),
+            3,
+            &keyring
+        ))
+        .unwrap()
+        .len(),
         3,
         "records before the damage still read"
     );
@@ -271,7 +325,13 @@ fn a_damaged_or_misplaced_record_fails_the_whole_read_by_name() {
     let (log, _) = old_log();
     log.sealed.lock().unwrap().remove(4);
     assert!(matches!(
-        wait(read_opened(&log, &tenant(), Position::from(4u64), 3)),
+        wait(read_opened(
+            &log,
+            &tenant(),
+            Position::from(4u64),
+            3,
+            &keyring
+        )),
         Err(LogError::Maintenance(_))
     ));
     assert!(wait(log.head(&tenant())).is_ok());
@@ -322,5 +382,5 @@ fn a_sum_under_another_name_does_not_vouch_for_a_line() {
     assert_eq!(renamed.len(), line.len());
     let framed = SealedRecord::headerless(renamed.into_bytes()).unwrap();
     assert!(!framed.intact(), "a sum under another name was taken");
-    assert!(matches!(framed.open(), Err(SealError::Corrupt(_))));
+    assert!(matches!(framed.check(), Err(SealError::Corrupt(_))));
 }

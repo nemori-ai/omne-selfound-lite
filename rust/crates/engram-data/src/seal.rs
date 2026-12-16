@@ -14,6 +14,14 @@
 //! frames one from its bytes alone, and the record's own checksum vouches
 //! for them.
 //!
+//! Format 5 seals content: every member that carries what an item was
+//! written with -- a path, a payload, a value, a node's key, what an effect
+//! put there -- is moved into a piece sealed under that item's key (see
+//! [`members`]), and the record that stays in the clear keeps the positions,
+//! the identifiers, the kinds and the receipt. The checksum still covers
+//! only the bytes that were written, so it is checked without a key; the
+//! content is read only by [`open`], which needs one.
+//!
 //! Format 2 keeps the checksum beside the bytes. A backend with columns
 //! stores the five things apart; a backend that keeps one line per record
 //! stores [`SealedRecord::line`], one JSON object whose last member is the
@@ -24,12 +32,18 @@
 
 use engram_contract::{Digest, OperationId, Position, TenantId};
 use serde::{Deserialize, Serialize};
+use serde_json::{Map, Value};
 
-use crate::ports::{LogError, LogStore};
-use crate::record::{LogRecord, RecordV1, Sha256Hex, sha256_hex, upcast};
+use crate::cipher::NONCE_BYTES;
+use crate::keyring::{Keyring, KeyringError, Keys};
+use crate::ports::{KeySubject, LogError, LogStore};
+use crate::record::{LogRecord, RecordV1, SealedLogRecord, Sha256Hex, sha256_hex, upcast};
+
+mod base64;
+mod members;
 
 /// The format this program writes.
-pub const WRITTEN_FORMAT: u32 = 4;
+pub const WRITTEN_FORMAT: u32 = 5;
 
 /// How a line that carries its header begins.
 const FRAMED: &[u8] = b"{\"format\":";
@@ -63,6 +77,9 @@ pub enum SealError {
     Corrupt(String),
     /// A format this program does not know. A newer program wrote it.
     UnknownFormat(u32),
+    /// The item's key was destroyed: what the record says of it is the
+    /// erasure's, and cannot be opened.
+    Erased { subject: String, at: u64 },
 }
 
 impl std::fmt::Display for SealError {
@@ -72,6 +89,10 @@ impl std::fmt::Display for SealError {
             Self::UnknownFormat(format) => write!(
                 f,
                 "the record is in format {format}, which this program does not read; a newer program wrote it"
+            ),
+            Self::Erased { subject, at } => write!(
+                f,
+                "the key of `{subject}` was destroyed by the erasure at position {at}"
             ),
         }
     }
@@ -213,11 +234,16 @@ impl SealedRecord {
             .unwrap_or_else(|| digest_of(&self.bytes))
     }
 
-    /// The record these bytes hold, as a current record, after every check
-    /// its format has: the checksum stored beside the bytes when there is
-    /// one, for format 1 the record's own checksum, and for every format the
-    /// record's position and operation id against the envelope's.
-    pub fn open(&self) -> Result<LogRecord, SealError> {
+    /// Every check these bytes pass without a key: the checksum stored
+    /// beside them when there is one, for format 1 the record's own
+    /// checksum, and the record's position and operation id against the
+    /// envelope's. A record of format 5 comes back with its content still
+    /// sealed; one of an older format, which has none, as a record.
+    ///
+    /// # Errors
+    /// [`SealError::Corrupt`] for bytes that are not what was written;
+    /// [`SealError::UnknownFormat`] for a format this program does not read.
+    pub fn check(&self) -> Result<Checked, SealError> {
         let at = self.position.0;
         let fails = || SealError::Corrupt(format!("record {at} fails its checksum"));
         let unreadable = |error: serde_json::Error| {
@@ -230,13 +256,14 @@ impl SealedRecord {
         {
             return Err(fails());
         }
-        let record = match self.format {
+        match self.format {
             1 => {
                 if !vouches_for_itself(&self.bytes) {
                     return Err(fails());
                 }
                 let old: RecordV1 = serde_json::from_slice(&self.bytes).map_err(unreadable)?;
-                upcast(old)
+                let record = upcast(old);
+                self.vouches(record).map(Checked::Opened)
             }
             2..=4 => {
                 if self.checksum.is_none() {
@@ -244,37 +271,354 @@ impl SealedRecord {
                         "record {at} has no checksum beside it"
                     )));
                 }
-                serde_json::from_slice(&self.bytes).map_err(unreadable)?
+                let record: LogRecord = serde_json::from_slice(&self.bytes).map_err(unreadable)?;
+                self.vouches(record).map(Checked::Opened)
             }
-            other => return Err(SealError::UnknownFormat(other)),
+            5 => {
+                if self.checksum.is_none() {
+                    return Err(SealError::Corrupt(format!(
+                        "record {at} has no checksum beside it"
+                    )));
+                }
+                let skeleton: SealedLogRecord =
+                    serde_json::from_slice(&self.bytes).map_err(unreadable)?;
+                if skeleton.position != at || skeleton.operation_id != self.operation {
+                    return Err(SealError::Corrupt(format!(
+                        "record {at} disagrees with its envelope"
+                    )));
+                }
+                Ok(Checked::Sealed(skeleton))
+            }
+            other => Err(SealError::UnknownFormat(other)),
+        }
+    }
+
+    /// Whether [`SealedRecord::check`] would succeed. A backend may ask this
+    /// of its own tail without learning what the bytes mean.
+    pub fn intact(&self) -> bool {
+        self.check().is_ok()
+    }
+
+    /// The record these bytes hold, with its content opened under the
+    /// tenant's keys.
+    ///
+    /// # Errors
+    /// [`SealError`] for bytes that are not what was written;
+    /// [`KeyringError`] for a key that cannot be had, and for a destroyed
+    /// one, which is reported as [`SealError::Erased`] by [`open`].
+    pub async fn open(&self, tenant: &TenantId, keyring: &Keyring) -> Result<LogRecord, OpenError> {
+        match self.check()? {
+            Checked::Opened(record) => Ok(record),
+            Checked::Sealed(skeleton) => open_record(self, skeleton, tenant, keyring).await,
+        }
+    }
+
+    /// The record as its line would show it, opened: `format`, `position`,
+    /// `operation_id` when there is one, `checksum`, and `record` with its
+    /// content in place. A piece whose key was destroyed leaves
+    /// `{"erased": <position>}` in each place it held.
+    ///
+    /// # Errors
+    /// As [`SealedRecord::open`], except that a destroyed key is not one.
+    pub async fn opened_line(
+        &self,
+        tenant: &TenantId,
+        keyring: &Keyring,
+    ) -> Result<Value, OpenError> {
+        let record = match self.check()? {
+            Checked::Opened(record) => {
+                serde_json::to_value(&record).expect("a log record is serializable")
+            }
+            Checked::Sealed(skeleton) => {
+                open_pieces(skeleton, tenant, keyring, Destroyed::Marked)
+                    .await?
+                    .0
+            }
         };
-        if record.position != at || record.operation_id != self.operation {
+        let mut line = Map::new();
+        line.insert("format".to_owned(), Value::from(self.format));
+        line.insert("position".to_owned(), Value::from(self.position.0));
+        if let Some(operation) = &self.operation {
+            line.insert(
+                "operation_id".to_owned(),
+                serde_json::to_value(operation).expect("an operation id is serializable"),
+            );
+        }
+        line.insert(
+            "checksum".to_owned(),
+            serde_json::to_value(self.checksum()).expect("a digest is serializable"),
+        );
+        line.insert("record".to_owned(), record);
+        Ok(Value::Object(line))
+    }
+
+    /// The record disagrees with the envelope it came in.
+    fn vouches(&self, record: LogRecord) -> Result<LogRecord, SealError> {
+        if record.position != self.position.0 || record.operation_id != self.operation {
             return Err(SealError::Corrupt(format!(
-                "record {at} disagrees with its envelope"
+                "record {} disagrees with its envelope",
+                self.position.0
             )));
         }
         Ok(record)
     }
+}
 
-    /// Whether [`SealedRecord::open`] would succeed. A backend may ask this
-    /// of its own tail without learning what the bytes mean.
-    pub fn intact(&self) -> bool {
-        self.open().is_ok()
+/// What a record's bytes check to without a key: the record, when it has
+/// no sealed content, or the skeleton it keeps in the clear.
+#[derive(Clone, Debug)]
+pub enum Checked {
+    Opened(LogRecord),
+    Sealed(SealedLogRecord),
+}
+
+/// Why a record could not be opened.
+#[derive(Debug)]
+pub enum OpenError {
+    Seal(SealError),
+    Keys(KeyringError),
+}
+
+impl From<SealError> for OpenError {
+    fn from(error: SealError) -> Self {
+        Self::Seal(error)
     }
 }
 
-/// Seal a record in the format this program writes. The only way a record
-/// becomes bytes.
-pub fn seal(record: &LogRecord) -> SealedRecord {
-    let bytes = serde_json::to_vec(record).expect("a log record is serializable");
+impl From<KeyringError> for OpenError {
+    fn from(error: KeyringError) -> Self {
+        Self::Keys(error)
+    }
+}
+
+impl std::fmt::Display for OpenError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Seal(error) => error.fmt(f),
+            Self::Keys(error) => error.fmt(f),
+        }
+    }
+}
+
+impl std::error::Error for OpenError {}
+
+/// Opens records for a backend that keeps a copy of their content and does
+/// that work on a blocking thread: the file backend's copy of the texts.
+pub trait RecordOpener: Send + Sync + std::fmt::Debug {
+    /// The record `sealed` holds, opened under the tenant's keys.
+    ///
+    /// # Errors
+    /// Why it was not opened, as [`SealedRecord::open`] says it.
+    fn open(&self, tenant: &TenantId, sealed: &SealedRecord) -> Result<LogRecord, String>;
+}
+
+/// The opener a writer gives its log: it opens through the keyring and
+/// waits for it on the runtime whose blocking thread calls it.
+#[derive(Debug)]
+pub struct BlockingOpener {
+    keyring: std::sync::Arc<Keyring>,
+}
+
+impl BlockingOpener {
+    pub fn new(keyring: std::sync::Arc<Keyring>) -> Self {
+        Self { keyring }
+    }
+}
+
+impl RecordOpener for BlockingOpener {
+    fn open(&self, tenant: &TenantId, sealed: &SealedRecord) -> Result<LogRecord, String> {
+        let runtime = tokio::runtime::Handle::try_current().map_err(|_| {
+            format!(
+                "record {} is sealed and is opened only on a thread of the runtime",
+                sealed.position().0
+            )
+        })?;
+        runtime
+            .block_on(sealed.open(tenant, &self.keyring))
+            .map_err(|error| error.to_string())
+    }
+}
+
+/// Every key sealing `records` takes, across the group: what a writer asks
+/// the keyring for before it seals them.
+///
+/// # Errors
+/// [`SealError::Corrupt`] for a record whose receipt does not say whose
+/// each envelope's content is.
+pub fn owners(records: &[LogRecord]) -> Result<Vec<KeySubject>, SealError> {
+    let mut all: Vec<KeySubject> = Vec::new();
+    for record in records {
+        for subject in members::owners(record).map_err(SealError::Corrupt)? {
+            if !all.contains(&subject) {
+                all.push(subject);
+            }
+        }
+    }
+    Ok(all)
+}
+
+/// Seal a record in the format this program writes, with the keys its
+/// owners' parts take. The only way a record becomes bytes.
+///
+/// # Errors
+/// [`SealError::Erased`] for an item whose key is destroyed, which no record
+/// may be written about; [`SealError::Corrupt`] for a record whose parts a
+/// key does not cover.
+pub fn seal(record: &LogRecord, tenant: &TenantId, keys: &Keys) -> Result<SealedRecord, SealError> {
+    let split = members::split(record).map_err(SealError::Corrupt)?;
+    let position = record.position;
+    let mut sealed = Vec::new();
+    for (name, (subject, taken)) in split.pieces {
+        let key = keys.get(&subject).ok_or_else(|| {
+            SealError::Corrupt(format!("no key seals `{name}` of record {position}"))
+        })?;
+        let named: Vec<String> = taken.iter().map(|(at, _)| at.clone()).collect();
+        let plain: Vec<Value> = taken.into_iter().map(|(_, value)| value).collect();
+        let plain = serde_json::to_vec(&plain).expect("a list of members is serializable");
+        let (nonce, data) = key.seal(&plain, &bound(tenant, &name, position, &named));
+        sealed.push(piece(&name, &named, &nonce, &data));
+    }
+    let mut skeleton = split.skeleton;
+    if let Value::Object(map) = &mut skeleton {
+        map.insert("sealed".to_owned(), Value::Array(sealed));
+    }
+    let bytes = serde_json::to_vec(&skeleton).expect("a skeleton is serializable");
     let checksum = digest_of(&bytes);
-    SealedRecord {
+    Ok(SealedRecord {
         format: WRITTEN_FORMAT,
-        position: Position::from(record.position),
+        position: Position::from(position),
         operation: record.operation_id.clone(),
         bytes,
         checksum: Some(checksum),
+    })
+}
+
+/// One piece of a sealed record as it is written: whose it is, the members
+/// it holds, its nonce and its ciphertext, both in base64.
+fn piece(name: &str, members: &[String], nonce: &[u8; NONCE_BYTES], data: &[u8]) -> Value {
+    let mut piece = Map::new();
+    piece.insert("for".to_owned(), Value::String(name.to_owned()));
+    piece.insert(
+        "members".to_owned(),
+        Value::Array(members.iter().cloned().map(Value::String).collect()),
+    );
+    piece.insert("nonce".to_owned(), Value::String(base64::encode(nonce)));
+    piece.insert("data".to_owned(), Value::String(base64::encode(data)));
+    Value::Object(piece)
+}
+
+/// What a piece's associated data binds: the format, the tenant, whose
+/// piece it is, the record's position, and the members it holds -- so a
+/// piece moved to another record, another owner or another tenant, or
+/// given other members, does not open.
+fn bound(tenant: &TenantId, name: &str, position: u64, members: &[String]) -> Vec<u8> {
+    format!(
+        "{WRITTEN_FORMAT}|{}|{name}|{position}|{}",
+        tenant.as_str(),
+        members.join(",")
+    )
+    .into_bytes()
+}
+
+/// A record of format 5 with its content put back: every piece opened under
+/// its owner's key, its members at the pointers it names.
+async fn open_record(
+    sealed: &SealedRecord,
+    skeleton: SealedLogRecord,
+    tenant: &TenantId,
+    keyring: &Keyring,
+) -> Result<LogRecord, OpenError> {
+    let position = skeleton.position;
+    let (record, _) = open_pieces(skeleton, tenant, keyring, Destroyed::Refused).await?;
+    let record: LogRecord = serde_json::from_value(record).map_err(|error| {
+        SealError::Corrupt(format!("record {position} does not read opened: {error}"))
+    })?;
+    sealed.vouches(record).map_err(OpenError::Seal)
+}
+
+/// What opening does with a piece whose key was destroyed.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Destroyed {
+    /// The record cannot be opened: [`SealError::Erased`].
+    Refused,
+    /// Each member the piece held reads `{"erased": <position>}`.
+    Marked,
+}
+
+/// The record of `skeleton` as JSON, every piece opened and its members put
+/// back, and the pieces whose keys were destroyed.
+async fn open_pieces(
+    skeleton: SealedLogRecord,
+    tenant: &TenantId,
+    keyring: &Keyring,
+    destroyed: Destroyed,
+) -> Result<(Value, Vec<(String, u64)>), OpenError> {
+    let position = skeleton.position;
+    let mut record = serde_json::to_value(&skeleton).expect("a skeleton is serializable");
+    if let Value::Object(map) = &mut record {
+        map.remove("sealed");
     }
+    let mut erased = Vec::new();
+    for piece in &skeleton.sealed {
+        let name = piece.for_.as_str();
+        let subject = KeySubject::from_name(name).ok_or_else(|| {
+            SealError::Corrupt(format!(
+                "record {position} has a piece that names `{name}`, which is no owner"
+            ))
+        })?;
+        let key = match keyring.content_key(tenant, &subject).await {
+            Ok(key) => key,
+            Err(KeyringError::Destroyed { at, .. }) if destroyed == Destroyed::Marked => {
+                for at_member in &piece.members {
+                    let mut mark = Map::new();
+                    mark.insert("erased".to_owned(), Value::from(at.0));
+                    members::put_back(&mut record, at_member, Value::Object(mark))
+                        .map_err(SealError::Corrupt)?;
+                }
+                erased.push((name.to_owned(), at.0));
+                continue;
+            }
+            Err(KeyringError::Destroyed { at, .. }) => {
+                return Err(SealError::Erased {
+                    subject: name.to_owned(),
+                    at: at.0,
+                }
+                .into());
+            }
+            Err(error) => return Err(error.into()),
+        };
+        let nonce: [u8; NONCE_BYTES] = base64::decode(piece.nonce.as_str())
+            .and_then(|nonce| nonce.as_slice().try_into().ok())
+            .ok_or_else(|| {
+                SealError::Corrupt(format!("record {position} has a piece with no nonce"))
+            })?;
+        let data = base64::decode(piece.data.as_str()).ok_or_else(|| {
+            SealError::Corrupt(format!("record {position} has a piece that is not base64"))
+        })?;
+        let members = &piece.members;
+        let plain = key
+            .open(&nonce, &data, &bound(tenant, name, position, members))
+            .map_err(|_| {
+                SealError::Corrupt(format!("record {position} has a piece that does not open"))
+            })?;
+        let values: Vec<Value> = serde_json::from_slice(&plain).map_err(|error| {
+            SealError::Corrupt(format!(
+                "record {position} has a piece that is not a list of members: {error}"
+            ))
+        })?;
+        if values.len() != members.len() {
+            return Err(SealError::Corrupt(format!(
+                "record {position} has a piece of {} members holding {} values",
+                members.len(),
+                values.len()
+            ))
+            .into());
+        }
+        for (at, value) in members.iter().zip(values) {
+            members::put_back(&mut record, at, value).map_err(SealError::Corrupt)?;
+        }
+    }
+    Ok((record, erased))
 }
 
 /// Whether a format 1 line carries the checksum of itself. The checksum is
@@ -312,6 +656,7 @@ pub async fn read_opened(
     tenant: &TenantId,
     from: Position,
     limit: usize,
+    keyring: &Keyring,
 ) -> Result<Vec<LogRecord>, LogError> {
     let first = from.0.max(1);
     let mut records = Vec::new();
@@ -327,10 +672,16 @@ pub async fn read_opened(
                 "expected the record at {expected}, found {found}"
             )));
         }
-        records.push(sealed.open().map_err(|error| match error {
-            SealError::Corrupt(detail) => LogError::Corrupt(detail),
-            unknown @ SealError::UnknownFormat(_) => LogError::Maintenance(unknown.to_string()),
-        })?);
+        records.push(
+            sealed
+                .open(tenant, keyring)
+                .await
+                .map_err(|error| match error {
+                    OpenError::Seal(SealError::Corrupt(detail)) => LogError::Corrupt(detail),
+                    OpenError::Seal(SealError::Erased { .. } | SealError::UnknownFormat(_))
+                    | OpenError::Keys(_) => LogError::Maintenance(error.to_string()),
+                })?,
+        );
     }
     Ok(records)
 }

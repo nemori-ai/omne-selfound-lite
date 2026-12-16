@@ -59,6 +59,12 @@ struct Served {
     writer: Writer,
 }
 
+/// The keyring of the files under `root`: their key role and the tests'
+/// one master key, as every writer here takes it.
+fn keyring_at(root: &FsPath) -> Arc<engram_data::keyring::Keyring> {
+    engram_conformance::master::keyring(Arc::new(FileKeys::new(root)))
+}
+
 fn serve(root: &FsPath) -> (Arc<FileLog>, Writer) {
     let log = Arc::new(FileLog::new(root));
     let states = Arc::new(FileState::new(root));
@@ -88,7 +94,7 @@ fn serve(root: &FsPath) -> (Arc<FileLog>, Writer) {
         )
         .await
         .unwrap();
-        catch_up(&tenant(), log.as_ref(), states.as_ref())
+        catch_up(&tenant(), log.as_ref(), states.as_ref(), &keyring_at(root))
             .await
             .unwrap();
         writer
@@ -447,6 +453,7 @@ fn paths_that_differ_only_in_case_do_not_share_a_file() {
         &tenant(),
         Position::from(1),
         100,
+        &keyring_at(served.dir.path()),
     ))
     .unwrap();
     assert_eq!(records.len(), 5);

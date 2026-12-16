@@ -39,7 +39,7 @@ pub use types::{
     RecordedCitation, RecordedDerivation, RecordedEdit, RecordedEffect, RecordedField,
     RecordedFieldType, RecordedFieldValue, RecordedHunk, RecordedRange, RecordedReceipt,
     RecordedRef, RecordedSettled, RecordedSpan, RecordedTarget, RecordedType, RecordedTypeKind,
-    RecordedUnit, RecordedValue,
+    RecordedUnit, RecordedValue, SealedLogRecord, SealedPiece,
 };
 
 impl From<ByteSpan> for RecordedSpan {
