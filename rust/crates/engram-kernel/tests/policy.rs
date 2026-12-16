@@ -154,6 +154,35 @@ fn a_rule_names_a_target_its_layer_has_and_a_type_that_is_declared() {
     );
 }
 
+/// Agreement is checked before what the rules hold: the first rule alone
+/// would break lineage, but with the second the domain's history is two
+/// values, and that is the answer.
+#[test]
+fn a_conflict_is_answered_before_what_either_rule_would_hold() {
+    assert_eq!(
+        checked(&json!([
+            {"layer": "domain", "lineage": "full", "history": "latest"},
+            {"layer": "domain", "history": "versioned"}
+        ])),
+        Err(ErrorCode::PolicyConflict)
+    );
+}
+
+/// Rules for one target conflict only on a facet they give two values:
+/// naming different facets, or one facet the same way, they stand.
+#[test]
+fn rules_for_one_target_that_agree_stand() {
+    assert_eq!(
+        checked(&json!([
+            {"layer": "prefix", "target": "law/", "history": "immutable"},
+            {"layer": "prefix", "target": "law/", "lineage": "audit"},
+            {"layer": "domain", "history": "versioned"},
+            {"layer": "domain", "history": "versioned"}
+        ])),
+        Ok(())
+    );
+}
+
 // --- three layers -------------------------------------------------------------------
 
 #[test]

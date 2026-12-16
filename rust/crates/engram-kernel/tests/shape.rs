@@ -754,6 +754,128 @@ fn every_shape_an_edge_breaks_is_reported() {
     );
 }
 
+/// What a verdict refuses under, rule and message, in order.
+fn told(verdict: &Verdict) -> Vec<(String, String)> {
+    match verdict {
+        Verdict::Reject { violations } => violations
+            .iter()
+            .map(|violation| (rule_name(violation), violation.message.clone()))
+            .collect(),
+        Verdict::Accept { .. } => Vec::new(),
+    }
+}
+
+fn pairs(expected: &[(&str, &str)]) -> Vec<(String, String)> {
+    expected
+        .iter()
+        .map(|(rule, message)| ((*rule).to_owned(), (*message).to_owned()))
+        .collect()
+}
+
+/// Each property a change breaks is told under its rule, in the order the
+/// shape's properties are listed, in words an agent can act on: which end
+/// of the edge, which way, how many.
+#[test]
+fn each_property_a_change_breaks_is_told_in_order_and_in_words() {
+    let strict = covenant(&[shape(
+        "strict",
+        "depends_on",
+        &json!({
+            "functional": true,
+            "inverse_functional": true,
+            "acyclic": true,
+            "out": {"min": 1, "max": 1},
+            "in": {"min": 1, "max": 1}
+        }),
+    )]);
+    let mut world = World::with_tasks(&["a", "b", "c", "d"]);
+    for (from, to) in [("d", "b"), ("b", "a"), ("a", "c")] {
+        accepted(&world.write(&strict, vec![edge(DEPENDS_ON, from, to)]));
+    }
+    // a already has an edge leaving it, b one arriving, and b reaches a.
+    assert_eq!(
+        told(&world.write(&strict, vec![edge(DEPENDS_ON, "a", "b")])),
+        pairs(&[
+            (
+                "topology.functional",
+                "`strict`: the start of a `depends_on` already has one"
+            ),
+            (
+                "topology.inverse_functional",
+                "`strict`: the end of a `depends_on` already has one"
+            ),
+            (
+                "topology.out_degree",
+                "`strict`: at most 1 `depends_on` may leave a node, and this is one more"
+            ),
+            (
+                "topology.in_degree",
+                "`strict`: at most 1 `depends_on` may arrive at a node, and this is one more"
+            ),
+            (
+                "topology.acyclic",
+                "`strict`: this `depends_on` closes a cycle"
+            ),
+        ])
+    );
+    assert_eq!(
+        told(&world.write(&strict, vec![drop_edge(DEPENDS_ON, "a", "c")])),
+        pairs(&[
+            (
+                "topology.out_degree",
+                "`strict`: at least 1 `depends_on` must leave a node, and this leaves 0"
+            ),
+            (
+                "topology.in_degree",
+                "`strict`: at least 1 `depends_on` must arrive at a node, and this leaves 0"
+            ),
+        ])
+    );
+    let depends_on = schema()
+        .types
+        .into_iter()
+        .find(|decl| decl.name == "depends_on")
+        .unwrap();
+    // a has two edges leaving it, c two arriving.
+    let fan = [(id("a"), id("b")), (id("a"), id("c")), (id("b"), id("c"))];
+    let at_most_one: Vec<(String, String)> = strict
+        .standing(&depends_on, &fan)
+        .iter()
+        .map(|violation| (rule_name(violation), violation.message.clone()))
+        .collect();
+    assert_eq!(
+        at_most_one,
+        pairs(&[
+            (
+                "topology.functional",
+                "`strict`: 2 `depends_on` leave a node, and at most 1 may"
+            ),
+            (
+                "topology.inverse_functional",
+                "`strict`: 2 `depends_on` arrive at a node, and at most 1 may"
+            ),
+            (
+                "topology.out_degree",
+                "`strict`: 2 `depends_on` leave a node, and at most 1 may"
+            ),
+            (
+                "topology.in_degree",
+                "`strict`: 2 `depends_on` arrive at a node, and at most 1 may"
+            ),
+        ])
+    );
+    let star = covenant(&[shape("spokes", "owned_by", &json!({"center": "hub"}))]);
+    let mut world = World::default();
+    world.put_node(TEAM, "hub");
+    assert_eq!(
+        told(&world.write(&star, vec![drop_item("n-hub")])),
+        pairs(&[(
+            "topology.center",
+            "`spokes`: `hub` is the center the `owned_by` edges hang on"
+        )])
+    );
+}
+
 // --- the incremental verdict against a full check -------------------------------
 
 /// A small, seeded generator: the same seed gives the same history.
