@@ -86,12 +86,12 @@ cargo run --quiet --manifest-path rust/Cargo.toml -p engramd -- identity list
 
 `issue` 只在标准输出印一次新凭据。`--grant` 写成 `<动词>@tenant`、`<动词>@<域>`、`<动词>@<域>:<前缀>` 或 `<动词>@<域>#<类型>`，动词是 `read`、`write`、`define`、`erase`、`share`；替人行动的 agent 加 `--kind agent --on-behalf-of <主体>`，它能做的是它自己与那个人的授予都放行的。运行中的分享与收回走 `access_grant` 工具，记进日志，按位置生效；`access_list` 列出生效的授予与边界。早先只有 `tokens` 一段的令牌表照样能读，每个令牌读成一个在整个租户上持有它那几个动词的人。
 
-哪个后端担任日志、现行状态、内容与旁路，由一份搭配说明。不给搭配时，文件目录后端担任前三个角色，关键词索引是旁路。要换后端，在家目录放一份 `composition.json`，或让 `ENGRAM_COMPOSITION` 指向一份：
+哪个后端担任日志、现行状态、内容、旁路与密钥，由一份搭配说明。不给搭配时，文件目录后端担任日志、现行状态、内容与密钥，关键词索引是旁路。要换后端，在家目录放一份 `composition.json`，或让 `ENGRAM_COMPOSITION` 指向一份：
 
 ```json
 {
   "backends": [{"name": "main", "kind": "sqlite"}, {"name": "files", "kind": "file"}],
-  "roles": {"log": ["main"], "state": ["main"], "content": ["files"]}
+  "roles": {"log": ["main"], "state": ["main"], "content": ["files"], "keys": ["main"]}
 }
 ```
 

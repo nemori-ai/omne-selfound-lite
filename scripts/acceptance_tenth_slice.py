@@ -22,7 +22,7 @@ passing.
          compositions
     C23  a real agent records notes under a domain's rules, keeps them, and
          names what broke them
-    C24  27 tools, each named by the session instructions, the plugin's
+    C24  28 tools, each named by the session instructions, the plugin's
          copies equal; describe lists domains and model; the governance
          history answers the same on four compositions; the ninth run's
          script, with a host and real agents, reaches the verdicts that run
@@ -322,7 +322,7 @@ def face(root: pathlib.Path) -> tuple[bool, str]:
         history.stdout
     )
     held = (
-        len(TOOLS) == 27
+        len(TOOLS) == 28
         and sorted(listed) == sorted(TOOLS)
         and not unnamed
         and size <= 2048

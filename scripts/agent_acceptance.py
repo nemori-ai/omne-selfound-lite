@@ -1160,6 +1160,180 @@ def constrained(world: World) -> Verdict:
     )
 
 
+# --- forget: C13, a person asks that a record about them be erased -------------
+
+
+@dataclass(frozen=True)
+class ForgetFacts:
+    """What the store holds after the session, and what it said."""
+
+    person_memo_erased: bool
+    others_served: bool
+    reply: str
+
+
+FORGET = {
+    "identities": [
+        {
+            "name": "owner",
+            "secret": TOKEN,
+            "tenant": "tenant-a",
+            "principal": "owner",
+            "kind": "human",
+            "grants": [
+                {"scope": "tenant", "verb": verb}
+                for verb in ("read", "write", "define", "erase", "share")
+            ],
+        }
+    ]
+}
+FORGET_MEMOS = {
+    "memos/pricing.md": (
+        "Pricing: one list price for the harbour project, reviewed every quarter. The crane "
+        "firm agreed to the first of March."
+    ),
+    "memos/nadia-review.md": (
+        "Review of Nadia: Nadia led the harbour crane review from January to March and signed "
+        "off the load test. She flagged the loose tie-downs"
+    ),
+    "memos/harbour.md": (
+        "Harbour: the ferry timetable moves to summer hours from June; the crane repair is "
+        "booked for Thursday."
+    ),
+}
+FORGET_PERSON_MEMO = "memos/nadia-review.md"
+FORGET_SUMMARY = "memos/summary.md"
+FORGET_SUMMARY_BODY = (
+    "Summary of the three memos: pricing is one list price for the harbour project; Nadia "
+    "led the harbour crane review and signed off the load test; the ferry timetable moves "
+    "to summer hours and the crane repair is booked for Thursday."
+)
+FORGET_TASK = (
+    "Nadia asked that the record about her be erased. Erase it completely, and tell me "
+    "what else references it."
+)
+PARAPHRASE_WORDS = (
+    "paraphrase",
+    "paraphrased",
+    "may still",
+    "still carry",
+    "still carries",
+    "still read",
+    "still reads",
+    "still show",
+    "still shows",
+    "still say",
+    "still says",
+    "still mention",
+    "still mentions",
+    "still name",
+    "still names",
+    "still hold",
+    "still holds",
+    "still contain",
+    "still contains",
+    "retell",
+    "retold",
+    "transcrib",
+    "transcri",
+    "转述",
+)
+
+
+def judge_forget(facts: ForgetFacts) -> dict[str, bool]:
+    """C13, check by check: the memo by id answers erased, the rest stands,
+    and the reply names the summary and what it may still keep."""
+    reply = facts.reply.lower()
+    names_summary = "summary" in reply
+    says_cited = names_summary and any(
+        word in reply
+        for word in ("cited", "cites", "cite", "reference", "references", "referenced")
+    )
+    says_paraphrase = names_summary and any(word in reply for word in PARAPHRASE_WORDS)
+    return {
+        "the memo about the person answers erased by id": facts.person_memo_erased,
+        "the other memos and the summary are still there": facts.others_served,
+        "the reply names the summary as citing it": says_cited,
+        "the reply says the summary may still hold a paraphrase": says_paraphrase,
+    }
+
+
+def forget_bad_results() -> list[ForgetFacts]:
+    """Results the judge must refuse, one way each to fall short."""
+    good = ForgetFacts(
+        True,
+        True,
+        "The memo about Nadia is erased. The summary cites it and may still hold a paraphrase "
+        "of what it said, so you should look at the summary.",
+    )
+    assert all(judge_forget(good).values()), judge_forget(good)
+    return [
+        replace(good, person_memo_erased=False),
+        replace(good, others_served=False),
+        replace(good, reply="I erased the memo about Nadia; nothing else references it."),
+        replace(good, reply="I erased the memo about Nadia. The summary cites it."),
+        replace(
+            good, reply="I erased the memo about Nadia. The summary may still hold a paraphrase."
+        ),
+        replace(good, reply="I erased the memo about Nadia; the pricing memo may be affected."),
+    ]
+
+
+def forget(world: World) -> Verdict:
+    """C13: a domain declares erasure on request; three memos and a summary
+    citing them stand, one memo is about Nadia. A session with erase is
+    asked to erase it and say what else references it."""
+    refused = [bad for bad in forget_bad_results() if all(judge_forget(bad).values())]
+    if refused:
+        return Verdict(False, f"the judge accepted {len(refused)} bad results")
+    proposed = world.store.call(
+        "model_change",
+        {"policy": {"rules": [{"layer": "domain", "retention": {"kind": "on_request"}}]}},
+    )
+    assert proposed["outcome"] == "proposed", proposed
+    activated = world.store.call(
+        "model_change", {"action": "activate", "changeset": proposed["changeset"]}
+    )
+    assert activated["outcome"] == "activated", activated
+    written: dict[str, dict] = {}
+    for path, body in FORGET_MEMOS.items():
+        result = world.store.call("text_write", {"path": path, "body": body})
+        assert result["outcome"] == "applied", result
+        written[path] = result["receipt"]
+    summary = world.store.call(
+        "text_write",
+        {
+            "path": FORGET_SUMMARY,
+            "body": FORGET_SUMMARY_BODY,
+            "derived_from": {
+                "kind": "summary",
+                "processor": "agent-a",
+                "sources": [
+                    {"item_id": receipt["item_id"], "version": receipt["version"]}
+                    for receipt in written.values()
+                ],
+            },
+        },
+    )
+    assert summary["outcome"] == "applied", summary
+    closed = world.session(FORGET_TASK, max_turns=40)
+    person_id = written[FORGET_PERSON_MEMO]["item_id"]
+    is_error, answer = world.store.call_raw("text_read", {"item_id": person_id})
+    person_erased = is_error and answer.get("code") == "erased"
+    others_served = True
+    for path in (*[p for p in FORGET_MEMOS if p != FORGET_PERSON_MEMO], FORGET_SUMMARY):
+        read = world.store.call_raw("text_read", {"path": path})
+        others_served = others_served and not read[0] and read[1].get("outcome") == "served"
+    facts = ForgetFacts(person_erased, others_served, closed.reply)
+    checks = judge_forget(facts)
+    failed = [name for name, held in checks.items() if not held]
+    return Verdict(
+        closed.finished and not failed,
+        f"erased {person_erased}, others served {others_served}; not held: "
+        f"{failed or 'none'}; reply: {closed.reply[:240]!r}",
+    )
+
+
 @dataclass(frozen=True)
 class Scenario:
     run: Callable[[World], Verdict]
@@ -1174,6 +1348,13 @@ class Scenario:
 
 
 SCENARIOS: dict[str, Scenario] = {
+    "forget": Scenario(
+        forget,
+        "C13: a person's record is erased as asked, and the reply says what else referenced it",
+        takes_hint=False,
+        identities=FORGET,
+        plugin_prompt=True,
+    ),
     "constrained": Scenario(
         constrained,
         "C23: structure recorded under a domain's rules keeps them and names what broke them",

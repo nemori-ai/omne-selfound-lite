@@ -18,8 +18,11 @@ from agent_acceptance import (  # pyright: ignore[reportMissingImports]
     DECISION_ADDED,
     OWNERSHIP_NOTE,
     RISK_ADDED,
+    ForgetFacts,
     Structure,
+    forget_bad_results,
     judge_coedit,
+    judge_forget,
     judge_structure,
     weekly_report,
 )
@@ -189,3 +192,50 @@ def test_a_person_whose_lines_were_all_refused_is_not_a_person_who_typed():
     assert coedit_not_held(edited_report(notes=()), typed=[]) == [
         "person: every line the store took is in Notes once, in order"
     ]
+
+
+# --- the judge of the forget scenario -------------------------------------------------
+
+FORGET_GOOD = ForgetFacts(
+    True,
+    True,
+    "The memo about Nadia is erased. The summary cites it and may still hold a paraphrase, "
+    "so check the summary.",
+)
+
+
+def forget_not_held(facts: ForgetFacts) -> list[str]:
+    return [name for name, held in judge_forget(facts).items() if not held]
+
+
+def test_an_erasure_and_an_answer_that_hold_pass_every_check():
+    assert forget_not_held(FORGET_GOOD) == []
+
+
+def test_one_thing_wrong_in_an_erasure_breaks_the_check_that_is_about_it():
+    assert forget_not_held(ForgetFacts(False, True, FORGET_GOOD.reply)) == [
+        "the memo about the person answers erased by id"
+    ]
+    assert forget_not_held(ForgetFacts(True, False, FORGET_GOOD.reply)) == [
+        "the other memos and the summary are still there"
+    ]
+    assert forget_not_held(
+        ForgetFacts(
+            True, True, "I erased the memo about Nadia. The summary may still hold a paraphrase."
+        )
+    ) == ["the reply names the summary as citing it"]
+    assert forget_not_held(
+        ForgetFacts(True, True, "I erased the memo about Nadia. The summary cites it.")
+    ) == ["the reply says the summary may still hold a paraphrase"]
+    assert forget_not_held(
+        ForgetFacts(True, True, "I erased the memo about Nadia; nothing else references it.")
+    ) == [
+        "the reply names the summary as citing it",
+        "the reply says the summary may still hold a paraphrase",
+    ]
+
+
+def test_every_bad_result_a_scenario_checks_is_refused_by_the_check_it_breaks():
+    for bad in forget_bad_results():
+        held = [name for name, ok in judge_forget(bad).items() if not ok]
+        assert held, "a bad result passed every check"
