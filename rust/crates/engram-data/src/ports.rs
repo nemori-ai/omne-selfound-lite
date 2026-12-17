@@ -405,6 +405,17 @@ pub trait KeyStore: Send + Sync {
         subjects: &[KeySubject],
         at: Position,
     ) -> Result<(), KeyError>;
+    /// Put the mark an erasure left, at `at`, under the master key `under`
+    /// that wrapped the bytes when they were destroyed: a key-role backup
+    /// or an import carries the mark as it was taken. A live key is
+    /// replaced by the mark; one destroyed before keeps its own.
+    async fn mark_destroyed(
+        &self,
+        tenant: &TenantId,
+        subject: &KeySubject,
+        at: Position,
+        under: Option<&MasterKeyId>,
+    ) -> Result<(), KeyError>;
     /// Replace the key of `subject` with `to` when it is live under `from`.
     /// Compared and replaced in one step; the old wrapped bytes leave the
     /// backend's files.
@@ -919,6 +930,12 @@ pub trait KeywordIndex: Send + Sync {
         ops: &[IndexOp],
         mark: &IndexMark,
     ) -> Result<(), IndexError>;
+    /// Finish a purge an erasure left due: a backend that clears erased
+    /// content out of its own files does so here when the last attempt did
+    /// not finish. A backend with no such work does nothing.
+    async fn retry_purge(&self, _tenant: &TenantId, _mark: &IndexMark) -> Result<(), IndexError> {
+        Ok(())
+    }
     /// Leave an empty index at watermark 0 under this fingerprint.
     async fn reset(&self, tenant: &TenantId, fingerprint: &str) -> Result<(), IndexError>;
     async fn search(

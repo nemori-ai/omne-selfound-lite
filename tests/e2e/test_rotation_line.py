@@ -214,6 +214,11 @@ def test_a_rotation_finishes_a_killed_run_and_makes_the_erasure_permanent(home):
         assert keep["item"]["body"] == KEEP, keep
         gone = client.call("text_read", {"path": "gone.md"})
         assert gone["outcome"] == "not_found", gone
+        # The mark restored from the backup still names the master that
+        # wrapped the erased key: that master is gone, so the erasure is
+        # permanent, not a mark that can never be counted.
+        keys = client.call("describe", {})["keys"]
+        assert keys["not_permanent_erasures"] == 0, keys
     finally:
         last.stop()
 

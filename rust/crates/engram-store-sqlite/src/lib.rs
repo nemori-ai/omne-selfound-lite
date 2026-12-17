@@ -27,6 +27,7 @@
 //! Every port method runs its database work on the blocking pool.
 
 use std::path::{Path as FsPath, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
@@ -659,6 +660,9 @@ impl LogStore for SqliteLog {
 #[derive(Clone, Debug)]
 pub struct SqliteState {
     database: Arc<Database>,
+    /// Whether a delete committed while the write-ahead log was not yet
+    /// folded into the database file: the next apply or settle tries again.
+    checkpoint_pending: Arc<AtomicBool>,
 }
 
 #[expect(
@@ -691,7 +695,10 @@ impl SqliteState {
     }
 
     pub fn new(database: Arc<Database>) -> Self {
-        Self { database }
+        Self {
+            database,
+            checkpoint_pending: Arc::new(AtomicBool::new(false)),
+        }
     }
 
     /// Run one write transaction on the write connection, as
@@ -817,7 +824,8 @@ impl StateStore for SqliteState {
         through: Position,
         writes: &[Write],
     ) -> Result<Applied, StateError> {
-        let sweeping = writes.iter().any(|write| matches!(write, Write::Delete(_)));
+        let sweeping = writes.iter().any(|write| matches!(write, Write::Delete(_)))
+            || self.checkpoint_pending.load(Ordering::SeqCst);
         let writes = writes.to_vec();
         let applied = self
             .write_with(tenant, move |connection, tenant| {
@@ -861,8 +869,10 @@ impl StateStore for SqliteState {
         // the database keeps what was deleted. A reader holding the log
         // makes this fail by name rather than pretend: the state stays
         // where it was and the next apply tries again.
-        if sweeping && applied == Applied::Now {
+        if sweeping {
+            self.checkpoint_pending.store(true, Ordering::SeqCst);
             self.checkpoint().await?;
+            self.checkpoint_pending.store(false, Ordering::SeqCst);
         }
         Ok(applied)
     }
@@ -878,7 +888,12 @@ impl StateStore for SqliteState {
 
     async fn settle(&self, _tenant: &TenantId) -> Result<(), StateError> {
         // Every apply is a committed transaction with synchronous FULL: the
-        // database already holds what the state holds.
+        // database already holds what the state holds. A delete whose
+        // checkpoint a reader held up is tried again here.
+        if self.checkpoint_pending.load(Ordering::SeqCst) {
+            self.checkpoint().await?;
+            self.checkpoint_pending.store(false, Ordering::SeqCst);
+        }
         Ok(())
     }
 }

@@ -279,17 +279,6 @@ pub(super) fn put_back(record: &mut Value, slot: &Slot, value: Value) -> Result<
     Ok(())
 }
 
-/// Every owner whose key sealing `record` takes.
-///
-/// # Errors
-/// As [`pieces`].
-pub(super) fn owners(record: &Value) -> Result<Vec<KeySubject>, String> {
-    Ok(pieces(record)?
-        .into_values()
-        .map(|piece| piece.owner)
-        .collect())
-}
-
 impl Present {
     /// Whether `entry` of `record` has the member.
     fn has(self, record: &Value, entry: &Value) -> bool {

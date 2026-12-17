@@ -326,6 +326,15 @@ impl KeyStore for Counted {
     ) -> Result<(), engram_data::ports::KeyError> {
         self.keys.destroy(tenant, subjects, at).await
     }
+    async fn mark_destroyed(
+        &self,
+        tenant: &TenantId,
+        subject: &KeySubject,
+        at: Position,
+        under: Option<&MasterKeyId>,
+    ) -> Result<(), engram_data::ports::KeyError> {
+        self.keys.mark_destroyed(tenant, subject, at, under).await
+    }
     async fn rewrap(
         &self,
         tenant: &TenantId,
@@ -400,6 +409,79 @@ fn unwrapped_keys_are_kept_up_to_the_bound() {
     );
     wait(keyring.ensure_tenant_key(&tenant())).unwrap();
     assert_eq!(counted.gets(), before + 1, "the key kept longest went");
+}
+
+/// A key role that answers one key fewer than it was asked for.
+struct Short(Arc<MemKeys>);
+
+#[async_trait::async_trait]
+impl KeyStore for Short {
+    async fn make(
+        &self,
+        tenant: &TenantId,
+        wanted: &[(KeySubject, WrappedKey)],
+    ) -> Result<Vec<WrappedKey>, engram_data::ports::KeyError> {
+        let mut answered = self.0.make(tenant, wanted).await?;
+        answered.pop();
+        Ok(answered)
+    }
+    async fn get(
+        &self,
+        tenant: &TenantId,
+        subject: &KeySubject,
+    ) -> Result<KeyState, engram_data::ports::KeyError> {
+        self.0.get(tenant, subject).await
+    }
+    async fn destroy(
+        &self,
+        tenant: &TenantId,
+        subjects: &[KeySubject],
+        at: Position,
+    ) -> Result<(), engram_data::ports::KeyError> {
+        self.0.destroy(tenant, subjects, at).await
+    }
+    async fn mark_destroyed(
+        &self,
+        tenant: &TenantId,
+        subject: &KeySubject,
+        at: Position,
+        under: Option<&MasterKeyId>,
+    ) -> Result<(), engram_data::ports::KeyError> {
+        self.0.mark_destroyed(tenant, subject, at, under).await
+    }
+    async fn rewrap(
+        &self,
+        tenant: &TenantId,
+        subject: &KeySubject,
+        from: &MasterKeyId,
+        to: WrappedKey,
+    ) -> Result<engram_data::ports::Rewrapped, engram_data::ports::KeyError> {
+        self.0.rewrap(tenant, subject, from, to).await
+    }
+    async fn scan(
+        &self,
+        tenant: &TenantId,
+        after: Option<&KeySubject>,
+        limit: usize,
+    ) -> Result<Vec<(KeySubject, KeyState)>, engram_data::ports::KeyError> {
+        self.0.scan(tenant, after, limit).await
+    }
+}
+
+/// A key role that answers fewer keys than a group asked for is named, not
+/// zipped short and left to fail later at sealing.
+#[test]
+fn a_short_group_reply_is_a_named_corrupt_store() {
+    let keys = Arc::new(MemKeys::default());
+    let source: Arc<dyn MasterKeys> = Source::named("mk-a");
+    let keyring = Keyring::new(Arc::new(Short(Arc::clone(&keys))), Arc::clone(&source));
+    let refused = wait(keyring.keys(&tenant(), &[item("i1"), item("i2")])).unwrap_err();
+    match refused {
+        KeyringError::Store(engram_data::ports::KeyError::Corrupt(message)) => {
+            assert!(message.contains("answered 1 of 2"), "{message}");
+        }
+        other => panic!("{other:?}"),
+    }
 }
 
 #[test]

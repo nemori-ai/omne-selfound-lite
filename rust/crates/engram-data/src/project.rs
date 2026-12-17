@@ -18,7 +18,7 @@ use crate::passage::passages;
 use crate::ports::{IndexError, IndexMark, IndexOp, KeywordIndex, LogStore, PassageDoc};
 use crate::read::text_from;
 use crate::record::{LogRecord, RecordedEffect, RecordedValue};
-use crate::seal::read_opened;
+use crate::seal::read_opened_for_index;
 
 /// The prefix of the fingerprint the projector writes; the analysis id comes
 /// from the backend.
@@ -92,19 +92,21 @@ impl Projector {
             self.index.reset(tenant, &self.fingerprint).await?;
             mark = None;
         }
+        if let Some(mark) = &mark {
+            self.index.retry_purge(tenant, mark).await?;
+        }
         let mut from = mark.map_or(0, |mark| mark.watermark.0);
         while from < head.0 {
-            let records = read_opened(log, tenant, Position::from(from), PROJECT_BATCH, keyring)
-                .await
-                .map_err(|error| IndexError::Io(format!("{error:?}")))?;
-            if records.is_empty() {
+            let (records, last) =
+                read_opened_for_index(log, tenant, Position::from(from), PROJECT_BATCH, keyring)
+                    .await
+                    .map_err(|error| IndexError::Io(format!("{error:?}")))?;
+            if last == from {
                 break;
             }
             let mut ops = Vec::new();
-            let mut last = from;
             for opened in &records {
                 collect_ops(tenant, log, keyring, &opened.record, &mut ops).await?;
-                last = opened.record.position;
             }
             // The backend carries forward how far erasures have been
             // cleared out of its own files; this mark says only how far the
@@ -144,6 +146,67 @@ impl Projector {
                 })
             }
         }
+    }
+
+    /// Advance after a committed write whose records the writer still holds
+    /// open: the same fold as [`Projector::after_commit`], taking the group
+    /// from them instead of reading and opening it back when the index
+    /// stands exactly where the group begins.
+    pub async fn after_records(
+        &self,
+        tenant: &TenantId,
+        log: &dyn LogStore,
+        keyring: &Keyring,
+        records: &[LogRecord],
+        head: &Position,
+        through: &Position,
+    ) -> Option<Warning> {
+        match self
+            .advance_records(tenant, log, keyring, records, head, through)
+            .await
+        {
+            Ok(()) => {
+                self.failures.store(0, Ordering::SeqCst);
+                None
+            }
+            Err(error) => {
+                let failures = self.failures.fetch_add(1, Ordering::SeqCst) + 1;
+                Some(Warning {
+                    code: WarningCode::try_from("index_behind").expect("the code is non-empty"),
+                    message: format!(
+                        "the keyword index did not advance ({failures} in a row): {error:?}"
+                    ),
+                })
+            }
+        }
+    }
+
+    async fn advance_records(
+        &self,
+        tenant: &TenantId,
+        log: &dyn LogStore,
+        keyring: &Keyring,
+        records: &[LogRecord],
+        head: &Position,
+        through: &Position,
+    ) -> Result<(), IndexError> {
+        let current = match self.index.mark(tenant).await? {
+            Some(mark) => mark.fingerprint == self.fingerprint && mark.watermark.0 == head.0,
+            None => false,
+        };
+        if !current {
+            return self.project(tenant, log, keyring, through).await;
+        }
+        let mut ops = Vec::new();
+        for record in records {
+            collect_ops(tenant, log, keyring, record, &mut ops).await?;
+        }
+        let mark = IndexMark {
+            watermark: through.clone(),
+            fingerprint: self.fingerprint.clone(),
+            purged: Position::from(0u64),
+        };
+        self.index.apply(tenant, &ops, &mark).await
     }
 }
 

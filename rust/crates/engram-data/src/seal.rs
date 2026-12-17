@@ -35,7 +35,7 @@
 //! members that hold nothing, and format 4 says of each attribution what
 //! kind of party acted and for whom.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 use engram_contract::{Digest, ItemId, OperationId, Position, TenantId, Version};
 use serde::{Deserialize, Serialize};
@@ -168,10 +168,7 @@ impl SealedRecord {
             return Self::headerless(line);
         }
         let framed = || SealError::Corrupt("a log line has a header and no record".to_owned());
-        let at = line
-            .windows(RECORD_KEY.len())
-            .position(|window| window == RECORD_KEY)
-            .ok_or_else(framed)?;
+        let at = find_record_key(&line).ok_or_else(framed)?;
         let Some((b'}', rest)) = line.split_last() else {
             return Err(framed());
         };
@@ -497,6 +494,86 @@ impl RecordOpener for BlockingOpener {
     }
 }
 
+/// One record's clear shape, with its pieces' members still in it: what
+/// the writer reads for the keys a group takes, and then seals.
+pub struct Prepared {
+    position: u64,
+    operation: Option<OperationId>,
+    skeleton: Value,
+    pieces: BTreeMap<String, members::Piece>,
+}
+
+// The skeleton is the whole record; its pieces are named by their owner.
+impl std::fmt::Debug for Prepared {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Prepared")
+            .field("position", &self.position)
+            .field("operation", &self.operation)
+            .field("pieces", &self.pieces.keys().collect::<Vec<_>>())
+            .finish_non_exhaustive()
+    }
+}
+
+impl Prepared {
+    /// The keys the record's parts take, one per owner, in the order of
+    /// their names.
+    pub fn owners(&self) -> impl Iterator<Item = &KeySubject> {
+        self.pieces.values().map(|piece| &piece.owner)
+    }
+
+    /// Seal this record in the format this program writes, with the keys
+    /// its owners' parts take. The only way a record becomes bytes.
+    ///
+    /// # Errors
+    /// [`SealError::Erased`] for an item whose key is destroyed, which no
+    /// record may be written about; [`SealError::Corrupt`] for a record
+    /// whose parts a key does not cover.
+    pub fn seal(mut self, tenant: &TenantId, keys: &Keys) -> Result<SealedRecord, SealError> {
+        let position = self.position;
+        let mut sealed = Vec::new();
+        for (name, piece) in self.pieces {
+            let key = keys.get(&piece.owner).ok_or_else(|| {
+                SealError::Corrupt(format!("no key seals `{name}` of record {position}"))
+            })?;
+            let mut values = Vec::new();
+            for slot in &piece.slots {
+                values.push(members::take(&mut self.skeleton, slot).map_err(SealError::Corrupt)?);
+            }
+            let bound = bound(tenant, &name, position, &piece.pointers());
+            sealed.push(Value::String(seal_piece(key, &values, &bound)));
+        }
+        if let Value::Object(map) = &mut self.skeleton {
+            map.insert("sealed".to_owned(), Value::Array(sealed));
+        }
+        let bytes = serde_json::to_vec(&self.skeleton).expect("a skeleton is serializable");
+        let checksum = digest_of(&bytes);
+        Ok(SealedRecord {
+            format: WRITTEN_FORMAT,
+            position: Position::from(position),
+            operation: self.operation,
+            bytes,
+            checksum: Some(checksum),
+        })
+    }
+}
+
+/// The clear shape of a record and its pieces, ready for the group's keys.
+///
+/// # Errors
+/// [`SealError::Corrupt`] for a record whose receipt does not say whose
+/// each envelope's content is.
+pub fn prepare(record: &LogRecord) -> Result<Prepared, SealError> {
+    let mut skeleton = serde_json::to_value(record).expect("a log record is serializable");
+    leave_out_what_is_not_kept(&mut skeleton);
+    let pieces = members::pieces(&skeleton).map_err(SealError::Corrupt)?;
+    Ok(Prepared {
+        position: record.position,
+        operation: record.operation_id.clone(),
+        skeleton,
+        pieces,
+    })
+}
+
 /// Every key sealing `records` takes, across the group: what a writer asks
 /// the keyring for before it seals them.
 ///
@@ -505,11 +582,11 @@ impl RecordOpener for BlockingOpener {
 /// each envelope's content is.
 pub fn owners(records: &[LogRecord]) -> Result<Vec<KeySubject>, SealError> {
     let mut all: Vec<KeySubject> = Vec::new();
+    let mut seen: BTreeSet<String> = BTreeSet::new();
     for record in records {
-        let clear = serde_json::to_value(record).expect("a log record is serializable");
-        for subject in members::owners(&clear).map_err(SealError::Corrupt)? {
-            if !all.contains(&subject) {
-                all.push(subject);
+        for subject in prepare(record)?.owners() {
+            if seen.insert(subject.name()) {
+                all.push(subject.clone());
             }
         }
     }
@@ -524,34 +601,7 @@ pub fn owners(records: &[LogRecord]) -> Result<Vec<KeySubject>, SealError> {
 /// may be written about; [`SealError::Corrupt`] for a record whose parts a
 /// key does not cover.
 pub fn seal(record: &LogRecord, tenant: &TenantId, keys: &Keys) -> Result<SealedRecord, SealError> {
-    let position = record.position;
-    let mut skeleton = serde_json::to_value(record).expect("a log record is serializable");
-    leave_out_what_is_not_kept(&mut skeleton);
-    let pieces = members::pieces(&skeleton).map_err(SealError::Corrupt)?;
-    let mut sealed = Vec::new();
-    for (name, piece) in pieces {
-        let key = keys.get(&piece.owner).ok_or_else(|| {
-            SealError::Corrupt(format!("no key seals `{name}` of record {position}"))
-        })?;
-        let mut values = Vec::new();
-        for slot in &piece.slots {
-            values.push(members::take(&mut skeleton, slot).map_err(SealError::Corrupt)?);
-        }
-        let bound = bound(tenant, &name, position, &piece.pointers());
-        sealed.push(Value::String(seal_piece(key, &values, &bound)));
-    }
-    if let Value::Object(map) = &mut skeleton {
-        map.insert("sealed".to_owned(), Value::Array(sealed));
-    }
-    let bytes = serde_json::to_vec(&skeleton).expect("a skeleton is serializable");
-    let checksum = digest_of(&bytes);
-    Ok(SealedRecord {
-        format: WRITTEN_FORMAT,
-        position: Position::from(position),
-        operation: record.operation_id.clone(),
-        bytes,
-        checksum: Some(checksum),
-    })
+    prepare(record)?.seal(tenant, keys)
 }
 
 /// Leave out of a record what format 5 does not keep: the receipt's
@@ -1028,6 +1078,22 @@ fn vouches_for_itself(line: &[u8]) -> bool {
     sum.finish().as_bytes() == digits
 }
 
+/// Where the record's bytes begin in a framed line: the first place the
+/// record key stands. The scan looks for its first byte alone, so a header
+/// with few commas is not compared byte by byte.
+fn find_record_key(line: &[u8]) -> Option<usize> {
+    let first = RECORD_KEY[0];
+    let mut at = 0;
+    while at + RECORD_KEY.len() <= line.len() {
+        let next = line[at..].iter().position(|byte| *byte == first)? + at;
+        if line[next..].starts_with(RECORD_KEY) {
+            return Some(next);
+        }
+        at = next + 1;
+    }
+    None
+}
+
 fn digest_of(bytes: &[u8]) -> Digest {
     Digest::try_from(format!("sha256:{}", sha256_hex(bytes)))
         .expect("sha256:<64 hex digits> is a digest")
@@ -1036,6 +1102,120 @@ fn digest_of(bytes: &[u8]) -> Digest {
 /// The records at positions `from..` (at most `limit`), opened. Each must sit
 /// at the position that follows the one before it; a record that does not
 /// open, or sits elsewhere, fails the whole read by name.
+/// Whether the record has an effect the keyword index keeps: a put of a
+/// text or media item, a deletion of one, or an erasure. A record of
+/// format 5 keeps the kind of each effect in the clear, so a record with
+/// none of them changes nothing in the index without being opened.
+///
+/// # Errors
+/// [`SealError`] for bytes that are not what was written.
+pub fn changes_index(sealed: &SealedRecord) -> Result<bool, OpenError> {
+    let kept = |op: &str| matches!(op, "put_node" | "delete_node" | "erase");
+    if sealed.format == 5 {
+        // Read only the members that say so: the kind of each effect, the
+        // position and the operation id. The rest of the skeleton, the
+        // sealed pieces among it, needs no parsing to be skipped.
+        let at = sealed.position.0;
+        if sealed
+            .checksum
+            .as_ref()
+            .is_some_and(|stored| &digest_of(&sealed.bytes) != stored)
+        {
+            return Err(SealError::Corrupt(format!("record {at} fails its checksum")).into());
+        }
+        if sealed.checksum.is_none() {
+            return Err(
+                SealError::Corrupt(format!("record {at} has no checksum beside it")).into(),
+            );
+        }
+        let preview: IndexPreview = serde_json::from_slice(&sealed.bytes)
+            .map_err(|error| SealError::Corrupt(format!("record {at} does not parse: {error}")))?;
+        if preview.position != at || preview.operation_id != sealed.operation {
+            return Err(
+                SealError::Corrupt(format!("record {at} disagrees with its envelope")).into(),
+            );
+        }
+        return Ok(preview.effects.iter().any(|effect| kept(&effect.op)));
+    }
+    match sealed.check()? {
+        Checked::Opened(record) => Ok(record.effects.iter().any(|effect| {
+            matches!(
+                effect,
+                RecordedEffect::PutNode { .. }
+                    | RecordedEffect::DeleteNode { .. }
+                    | RecordedEffect::Erase { .. }
+            )
+        })),
+        Checked::Sealed(skeleton) => Ok(skeleton
+            .effects
+            .iter()
+            .any(|effect| effect.get("op").and_then(Value::as_str).is_some_and(kept))),
+    }
+}
+
+/// What the keyword index needs from a sealed record of format 5: whose
+/// effects it has and which kind each is, beside what the envelope is
+/// checked against. Everything else in the skeleton is skipped.
+#[derive(Deserialize)]
+struct IndexPreview {
+    position: u64,
+    #[serde(default)]
+    operation_id: Option<OperationId>,
+    effects: Vec<IndexEffect>,
+}
+
+#[derive(Deserialize)]
+struct IndexEffect {
+    op: String,
+}
+
+/// Open the records from `from` that can change the keyword index and
+/// check the others without opening them. Answers the opened records and
+/// the position the batch reached, which is `from` when there is none.
+///
+/// # Errors
+/// As [`read_opened`].
+pub async fn read_opened_for_index(
+    log: &dyn LogStore,
+    tenant: &TenantId,
+    from: Position,
+    limit: usize,
+    keyring: &Keyring,
+) -> Result<(Vec<OpenedRecord>, u64), LogError> {
+    let first = from.0.max(1);
+    let mut records = Vec::new();
+    let mut last = from.0;
+    let failures = |error: OpenError| match error {
+        OpenError::Seal(SealError::Corrupt(detail)) => LogError::Corrupt(detail),
+        OpenError::Seal(SealError::Erased { .. } | SealError::UnknownFormat(_))
+        | OpenError::Keys(_) => LogError::Maintenance(error.to_string()),
+    };
+    for (sealed, expected) in log
+        .read(tenant, from, limit)
+        .await?
+        .into_iter()
+        .zip(first..)
+    {
+        let found = sealed.position().0;
+        if found != expected {
+            return Err(LogError::Maintenance(format!(
+                "expected the record at {expected}, found {found}"
+            )));
+        }
+        last = found;
+        if !changes_index(&sealed).map_err(failures)? {
+            continue;
+        }
+        records.push(
+            sealed
+                .open_opened(tenant, keyring)
+                .await
+                .map_err(failures)?,
+        );
+    }
+    Ok((records, last))
+}
+
 pub async fn read_opened(
     log: &dyn LogStore,
     tenant: &TenantId,

@@ -418,6 +418,31 @@ impl KeyStore for FileKeys {
         .await
     }
 
+    async fn mark_destroyed(
+        &self,
+        tenant: &TenantId,
+        subject: &KeySubject,
+        at: Position,
+        under: Option<&MasterKeyId>,
+    ) -> Result<(), KeyError> {
+        let name = subject.name();
+        let under = under.map(ToString::to_string);
+        self.with(tenant, move |table| {
+            if matches!(table.state(&name), KeyState::Destroyed { .. }) {
+                return Ok(());
+            }
+            table.append(&[Line {
+                subject: name.clone(),
+                key: None,
+                under,
+                destroyed: Some(at.0),
+            }])?;
+            table.erase(&name, 0)?;
+            Ok(())
+        })
+        .await
+    }
+
     async fn rewrap(
         &self,
         tenant: &TenantId,

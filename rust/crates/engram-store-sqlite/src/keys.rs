@@ -243,6 +243,40 @@ impl KeyStore for SqliteKeys {
         self.checkpoint().await
     }
 
+    async fn mark_destroyed(
+        &self,
+        tenant: &TenantId,
+        subject: &KeySubject,
+        at: Position,
+        under: Option<&MasterKeyId>,
+    ) -> Result<(), KeyError> {
+        let name = subject.name();
+        let under = under.map(ToString::to_string);
+        self.write_with(tenant, move |connection, tenant| {
+            let at = stored(at.0).map_err(key_io)?;
+            if let KeyState::Destroyed { .. } = read_state(connection, tenant, &name)? {
+                return Ok(());
+            }
+            connection
+                .execute(
+                    "UPDATE keys SET wrapped = NULL, under = ?4, destroyed = ?3
+                     WHERE tenant = ?1 AND subject = ?2 AND destroyed IS NULL",
+                    params![tenant, name, at, under],
+                )
+                .map_err(key_io)?;
+            connection
+                .execute(
+                    "INSERT OR IGNORE INTO keys(tenant, subject, wrapped, under, destroyed)
+                     VALUES(?1, ?2, NULL, ?4, ?3)",
+                    params![tenant, name, at, under],
+                )
+                .map_err(key_io)?;
+            Ok(())
+        })
+        .await?;
+        self.checkpoint().await
+    }
+
     async fn rewrap(
         &self,
         tenant: &TenantId,
@@ -252,21 +286,26 @@ impl KeyStore for SqliteKeys {
     ) -> Result<Rewrapped, KeyError> {
         let name = subject.name();
         let from = from.clone();
-        self.write_with(tenant, move |connection, tenant| {
-            let changed = connection
-                .execute(
-                    "UPDATE keys SET wrapped = ?3, under = ?4
-                     WHERE tenant = ?1 AND subject = ?2 AND destroyed IS NULL AND under = ?5",
-                    params![tenant, name, to.bytes, to.under.as_str(), from.as_str()],
-                )
-                .map_err(key_io)?;
-            Ok(if changed == 0 {
-                Rewrapped::Unchanged
-            } else {
-                Rewrapped::Rewrapped
+        let rewrapped = self
+            .write_with(tenant, move |connection, tenant| {
+                let changed = connection
+                    .execute(
+                        "UPDATE keys SET wrapped = ?3, under = ?4
+                         WHERE tenant = ?1 AND subject = ?2 AND destroyed IS NULL AND under = ?5",
+                        params![tenant, name, to.bytes, to.under.as_str(), from.as_str()],
+                    )
+                    .map_err(key_io)?;
+                Ok(if changed == 0 {
+                    Rewrapped::Unchanged
+                } else {
+                    Rewrapped::Rewrapped
+                })
             })
-        })
-        .await
+            .await?;
+        if matches!(rewrapped, Rewrapped::Rewrapped) {
+            self.checkpoint().await?;
+        }
+        Ok(rewrapped)
     }
 
     async fn scan(

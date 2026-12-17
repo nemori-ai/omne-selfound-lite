@@ -16,7 +16,7 @@ use engram_data::{LogStore, SealedRecord, Stores, UuidIds, Writer, WriterLimits,
 use engram_kernel::{ActiveModel, Attribution, Batch, Envelope, Limits};
 use engram_store_fs::{FileKeys, FileLog, FileState};
 use engram_store_sqlite::{Database, SqliteLog, SqliteState};
-use engramd::import::{Copied, copy_log};
+use engramd::import::{Copied, copy_keys, copy_log};
 
 /// How many records a slice holds, as the log counts them.
 fn count<T>(records: &[T]) -> u64 {
@@ -385,6 +385,43 @@ async fn a_second_run_of_a_command_does_not_share_the_firsts_lease() {
         .expect("the first run takes the tenant");
     let second = to.acquire(&tenant(), &two, Duration::from_secs(10)).await;
     assert!(second.is_err(), "the second run is kept out");
+}
+
+/// A destroyed mark copied to another key role keeps the master it
+/// names: the count of erasures that are not yet permanent reads it.
+#[tokio::test]
+async fn copying_keys_carries_a_destroyed_mark_with_its_master() {
+    use engram_data::ports::{KeyState, KeyStore, KeySubject, MasterKeyId, WrappedKey};
+    let from_dir = tempfile::tempdir().expect("a temporary directory");
+    let to_dir = tempfile::tempdir().expect("a temporary directory");
+    let from = FileKeys::new(from_dir.path());
+    let to = FileKeys::new(to_dir.path());
+    let subject = KeySubject::Item(ItemId::try_from("item-1").expect("an item id"));
+    let master = MasterKeyId::new("mk-a").expect("a master key name");
+    from.make(
+        &tenant(),
+        &[(
+            subject.clone(),
+            WrappedKey {
+                bytes: vec![7; 40],
+                under: master.clone(),
+            },
+        )],
+    )
+    .await
+    .expect("the key is made");
+    from.destroy(&tenant(), std::slice::from_ref(&subject), Position::from(4))
+        .await
+        .expect("the key is destroyed");
+    let carried = copy_keys(&tenant(), &from, &to).await.expect("the copy");
+    assert_eq!(carried, 1);
+    assert_eq!(
+        to.get(&tenant(), &subject).await.expect("the target reads"),
+        KeyState::Destroyed {
+            at: Position::from(4),
+            under: Some(master),
+        }
+    );
 }
 
 /// The tenant's owner: every verb on the whole tenant.

@@ -245,8 +245,14 @@ struct References {
     others: BTreeSet<String>,
 }
 
-/// The references in current state, split by whose they are.
-async fn references_of(view: &dyn StateView, item_id: &ItemId) -> Result<References, StateError> {
+/// The references in current state, split by whose they are. A holder in
+/// `ignored` is left out of both sides: the items an erasure removes
+/// together cannot keep each other's runs alive.
+async fn references_of(
+    view: &dyn StateView,
+    item_id: &ItemId,
+    ignored: &BTreeSet<ItemId>,
+) -> Result<References, StateError> {
     let mut references = References {
         mine: std::collections::BTreeMap::new(),
         others: BTreeSet::new(),
@@ -257,7 +263,7 @@ async fn references_of(view: &dyn StateView, item_id: &ItemId) -> Result<Referen
         };
         if &holder == item_id {
             references.mine.entry(digest).or_default().push(key);
-        } else {
+        } else if !ignored.contains(&holder) {
             references.others.insert(digest);
         }
     }
@@ -275,7 +281,7 @@ pub(crate) async fn orphaned_bytes(
 ) -> Result<Vec<crate::ports::BlobId>, StateError> {
     let mut runs = Vec::new();
     for item_id in items {
-        let References { mine, others } = references_of(view, item_id).await?;
+        let References { mine, others } = references_of(view, item_id, items).await?;
         for digest in mine.keys().filter(|digest| !others.contains(*digest)) {
             let Some(bytes) = view.get(&keys::raw(digest)).await? else {
                 continue;
@@ -302,7 +308,8 @@ async fn forget_references(
     item_id: &ItemId,
     writes: &mut Vec<Write>,
 ) -> Result<(), StateError> {
-    let References { mine, others } = references_of(view, item_id).await?;
+    let none = BTreeSet::new();
+    let References { mine, others } = references_of(view, item_id, &none).await?;
     for (digest, keys_) in mine {
         for key in keys_ {
             writes.push(Write::Delete(key));
@@ -911,18 +918,32 @@ pub async fn catch_up(
         // Key destruction is redone before the state's watermark passes the
         // erasure that asked for it: a crash between the append and the
         // destruction leaves the mark only in the log, and redoing it is
-        // idempotent.
-        for opened in &records {
-            for effect in &opened.record.effects {
-                if let RecordedEffect::Erase { item_id, .. } = effect {
-                    keyring
-                        .destroy(
-                            tenant,
-                            &[KeySubject::Item(item_id.clone())],
-                            Position::from(opened.record.position),
-                        )
-                        .await
-                        .map_err(|error| LoadError::Maintenance(error.to_string()))?;
+        // idempotent. What the erasures of the page leave to no one is read
+        // against the state the page starts from, as the commit path reads
+        // it: the runs of original bytes only the erased items cite go with
+        // them.
+        let erased: BTreeSet<ItemId> = records
+            .iter()
+            .flat_map(|opened| &opened.record.effects)
+            .filter_map(|effect| match effect {
+                RecordedEffect::Erase { item_id, .. } => Some(item_id.clone()),
+                _ => None,
+            })
+            .collect();
+        if !erased.is_empty() {
+            let runs = orphaned_bytes(view.as_ref(), &erased)
+                .await
+                .map_err(LoadError::State)?;
+            for opened in &records {
+                for effect in &opened.record.effects {
+                    if let RecordedEffect::Erase { item_id, .. } = effect {
+                        let mut subjects = vec![KeySubject::Item(item_id.clone())];
+                        subjects.extend(runs.iter().cloned().map(KeySubject::Blob));
+                        keyring
+                            .destroy(tenant, &subjects, Position::from(opened.record.position))
+                            .await
+                            .map_err(|error| LoadError::Maintenance(error.to_string()))?;
+                    }
                 }
             }
         }

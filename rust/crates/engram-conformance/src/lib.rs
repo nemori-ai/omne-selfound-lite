@@ -214,6 +214,7 @@ macro_rules! keys_port {
             destroying_an_absent_key_leaves_a_mark,
             destroying_a_live_key_leaves_a_mark_in_its_place,
             destroying_a_destroyed_key_is_idempotent,
+            keeping_a_mark_names_its_master,
             rewrapping_an_absent_key_does_nothing,
             rewrapping_a_key_under_the_old_master_replaces_it,
             rewrapping_a_key_already_under_the_new_master_does_nothing,

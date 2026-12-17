@@ -8,15 +8,17 @@
 )]
 
 use engram_conformance::wait;
-use engram_contract::{Digest, TenantId};
+use engram_contract::{Digest, Position, TenantId};
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 use engram_data::chunks::{CHUNK_BYTES, HEADER_BYTES, TAG_BYTES};
+use engram_data::keyring::{Keyring, KeyringError};
 use engram_data::keys;
 use engram_data::media::{Media, blobs_by_digest};
 use engram_data::ports::{
-    Begun, ContentError, ContentStore, StateStore, UploadId, UploadLimits, Write,
+    Begun, BlobId, ContentError, ContentStore, KeySubject, StateStore, UploadId, UploadLimits,
+    Write,
 };
 use engram_store_fs::{FileContent, FileKeys, FileState};
 use tempfile::TempDir;
@@ -47,6 +49,64 @@ fn fresh() -> (Media, TempDir) {
 }
 
 engram_conformance::content_port!(tests; fresh());
+
+/// A media facade and the keyring it uses, so a case can look at the keys.
+fn shared(dir: &Path, limits: UploadLimits) -> (Media, std::sync::Arc<Keyring>) {
+    let keyring = engram_conformance::master::keyring(std::sync::Arc::new(FileKeys::new(dir)));
+    let media = Media::new(
+        std::sync::Arc::new(FileContent::new(dir)),
+        std::sync::Arc::clone(&keyring),
+        std::sync::Arc::new(FileState::new(dir)),
+        limits,
+    );
+    (media, keyring)
+}
+
+/// Reading about a digest no write has touched creates nothing: without a
+/// tenant key, no upload note can exist, so every read answers an absence.
+#[test]
+fn a_read_does_not_make_the_tenant_key() {
+    let dir = tempfile::tempdir().unwrap();
+    let (content, keyring) = shared(dir.path(), limits(16));
+    let tenant = TenantId::try_from("tenant-a").unwrap();
+    let digest = Digest::try_from(format!("sha256:{}", "0".repeat(64))).unwrap();
+    assert_eq!(wait(content.size(&tenant, &digest)).unwrap(), None);
+    assert!(!wait(content.has(&tenant, &digest, 0)).unwrap());
+    let read = wait(content.read_range(&tenant, &digest, 0, 0));
+    assert!(matches!(read, Err(ContentError::Missing)), "{read:?}");
+    let verified = wait(content.verify(&tenant, &digest));
+    assert!(
+        matches!(verified, Err(ContentError::Missing)),
+        "{verified:?}"
+    );
+    let made = wait(keyring.content_key(&tenant, &KeySubject::Tenant));
+    assert!(matches!(made, Err(KeyringError::Missing(_))), "{made:?}");
+}
+
+/// A completed upload whose run key was destroyed by an erasure reads as
+/// absent, not as an I/O failure from a live upload note.
+#[test]
+fn a_destroyed_run_key_reads_as_missing() {
+    let dir = tempfile::tempdir().unwrap();
+    let (content, keyring) = shared(dir.path(), limits(16));
+    let tenant = TenantId::try_from("tenant-a").unwrap();
+    let bytes = b"a run whose key is erased";
+    let hex = engram_data::record::sha256_hex(bytes);
+    let digest = Digest::try_from(format!("sha256:{hex}")).unwrap();
+    wait(content.put(&tenant, &digest, bytes)).unwrap();
+    let file = blob_file(dir.path());
+    let blob = BlobId::new(file.file_name().unwrap().to_str().unwrap()).unwrap();
+    wait(keyring.destroy(&tenant, &[KeySubject::Blob(blob)], Position::from(9u64))).unwrap();
+    assert_eq!(wait(content.size(&tenant, &digest)).unwrap(), None);
+    assert!(!wait(content.has(&tenant, &digest, 39)).unwrap());
+    let read = wait(content.read_range(&tenant, &digest, 0, 3));
+    assert!(matches!(read, Err(ContentError::Missing)), "{read:?}");
+    let verified = wait(content.verify(&tenant, &digest));
+    assert!(
+        matches!(verified, Err(ContentError::Missing)),
+        "{verified:?}"
+    );
+}
 
 /// The one stored run of a tenant's content directory.
 fn blob_file(dir: &Path) -> PathBuf {

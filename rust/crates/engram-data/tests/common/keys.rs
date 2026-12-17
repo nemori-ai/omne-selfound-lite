@@ -155,6 +155,29 @@ impl KeyStore for MemKeys {
         Ok(())
     }
 
+    async fn mark_destroyed(
+        &self,
+        tenant: &TenantId,
+        subject: &KeySubject,
+        at: Position,
+        under: Option<&MasterKeyId>,
+    ) -> Result<(), KeyError> {
+        let fault = self.fault;
+        self.with(tenant, |held| {
+            let name = subject.name();
+            if matches!(held.get(&name), Some(Held::Destroyed { .. })) {
+                return;
+            }
+            let under = if fault == Some(KeyFault::DestroyForgets) {
+                None
+            } else {
+                under.cloned()
+            };
+            held.insert(name, Held::Destroyed { at: at.0, under });
+        });
+        Ok(())
+    }
+
     async fn rewrap(
         &self,
         tenant: &TenantId,

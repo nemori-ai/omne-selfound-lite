@@ -141,3 +141,9 @@ opt-level = 3
 opt-level = 3
 [profile.dev.package."crypto-common@0.2.2"]
 opt-level = 3
+[profile.dev.package.serde_json]
+opt-level = 3
+[profile.dev.package.base64]
+opt-level = 3
+[profile.dev.package.sha2]
+opt-level = 3

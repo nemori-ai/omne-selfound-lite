@@ -8,7 +8,7 @@
 //! same key once per record it replays. The cache is bounded, and a key
 //! leaves it by being dropped, which clears its bytes.
 
-use std::collections::{BTreeMap, HashMap, VecDeque};
+use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
 use std::sync::{Arc, Mutex, PoisonError};
 
 use engram_contract::{Position, TenantId};
@@ -390,42 +390,82 @@ impl Keyring {
         subjects: &[KeySubject],
     ) -> Result<Keys, KeyringError> {
         let mut found: BTreeMap<String, ContentKey> = BTreeMap::new();
-        let mut wanted: BTreeMap<String, KeySubject> = BTreeMap::new();
-        for subject in subjects {
-            let name = subject.name();
-            match self.cached(tenant, subject) {
-                Some(key) => {
-                    found.insert(name, key);
-                }
-                None => {
-                    wanted.insert(name, subject.clone());
+        let mut wanted: Vec<KeySubject> = Vec::new();
+        let mut asked_names: BTreeSet<String> = BTreeSet::new();
+        {
+            let owner = tenant.to_string();
+            let cache = self.cache.lock().unwrap_or_else(PoisonError::into_inner);
+            for subject in subjects {
+                let name = subject.name();
+                match cache.entries.get(&(owner.clone(), name.clone())) {
+                    Some(key) => {
+                        found.insert(name, key.copy());
+                    }
+                    None if asked_names.insert(name) => {
+                        wanted.push(subject.clone());
+                    }
+                    None => {}
                 }
             }
         }
-        let mut missing: Vec<KeySubject> = Vec::new();
-        for (name, subject) in wanted {
-            match self.keys.get(tenant, &subject).await? {
-                KeyState::Live(key) => {
-                    let opened = self.unwrap(tenant, &subject, &key).await?;
-                    found.insert(name, opened);
-                }
-                KeyState::Destroyed { at, .. } => {
-                    return Err(KeyringError::Destroyed { subject, at });
-                }
-                KeyState::Absent => missing.push(subject),
-            }
-        }
-        if missing.is_empty() {
+        if wanted.is_empty() {
             return Ok(Keys(found));
         }
-        let mut made: Vec<(KeySubject, WrappedKey)> = Vec::new();
-        for subject in missing {
-            made.push((subject, self.master.wrap(&ContentKey::generate()).await?));
+        // One group on the key role: a key already there stays as it is,
+        // an absent one is made, and one destroyed is refused by name. A
+        // key kept from before is unwrapped; one made here opens the key
+        // made for it.
+        let mut offered: Vec<(KeySubject, ContentKey, WrappedKey)> =
+            Vec::with_capacity(wanted.len());
+        for subject in wanted {
+            let key = ContentKey::generate();
+            let wrapped = self.master.wrap(&key).await?;
+            offered.push((subject, key, wrapped));
         }
-        let answered = self.keys.make(tenant, &made).await?;
-        for ((subject, _), wrapped) in made.into_iter().zip(answered) {
-            let opened = self.unwrap(tenant, &subject, &wrapped).await?;
-            found.insert(subject.name(), opened);
+        let asked: Vec<(KeySubject, WrappedKey)> = offered
+            .iter()
+            .map(|(subject, _, wrapped)| (subject.clone(), wrapped.clone()))
+            .collect();
+        let answered = self
+            .keys
+            .make(tenant, &asked)
+            .await
+            .map_err(|error| match error {
+                KeyError::Destroyed { subject, at } => KeyringError::Destroyed { subject, at },
+                other => KeyringError::Store(other),
+            })?;
+        if answered.len() != offered.len() {
+            return Err(KeyringError::Store(KeyError::Corrupt(format!(
+                "the key role answered {} of {} keys",
+                answered.len(),
+                offered.len()
+            ))));
+        }
+        let mut opened_now: Vec<(KeySubject, ContentKey)> = Vec::with_capacity(offered.len());
+        for ((subject, key, wrapped), returned) in offered.into_iter().zip(answered) {
+            let opened = if returned == wrapped {
+                key
+            } else {
+                self.master.unwrap(&returned).await?
+            };
+            found.insert(subject.name(), opened.copy());
+            opened_now.push((subject, opened));
+        }
+        {
+            let owner = tenant.to_string();
+            let mut cache = self.cache.lock().unwrap_or_else(PoisonError::into_inner);
+            for (subject, opened) in &opened_now {
+                let key = (owner.clone(), subject.name());
+                if cache.entries.insert(key.clone(), opened.copy()).is_none() {
+                    cache.order.push_back(key);
+                }
+            }
+            while cache.entries.len() > KEY_CACHE {
+                let Some(oldest) = cache.order.pop_front() else {
+                    break;
+                };
+                cache.entries.remove(&oldest);
+            }
         }
         Ok(Keys(found))
     }

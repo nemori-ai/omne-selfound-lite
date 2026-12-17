@@ -199,6 +199,49 @@ pub async fn destroying_a_destroyed_key_is_idempotent(keys: &dyn KeyStore) {
     );
 }
 
+pub async fn keeping_a_mark_names_its_master(keys: &dyn KeyStore) {
+    let subject = item("item-1");
+    keys.mark_destroyed(
+        &tenant(),
+        &subject,
+        Position::from(7),
+        Some(&master("mk-old")),
+    )
+    .await
+    .unwrap();
+    assert_eq!(
+        get(keys, &subject).await,
+        KeyState::Destroyed {
+            at: Position::from(7),
+            under: Some(master("mk-old")),
+        }
+    );
+    // A live key in its place is replaced by the mark; one destroyed before
+    // keeps its own.
+    let live = item("item-2");
+    make_one(keys, &live, wrapped(3, "mk-new")).await;
+    keys.mark_destroyed(&tenant(), &live, Position::from(8), Some(&master("mk-old")))
+        .await
+        .unwrap();
+    assert_eq!(
+        get(keys, &live).await,
+        KeyState::Destroyed {
+            at: Position::from(8),
+            under: Some(master("mk-old")),
+        }
+    );
+    keys.mark_destroyed(&tenant(), &subject, Position::from(12), None)
+        .await
+        .unwrap();
+    assert_eq!(
+        get(keys, &subject).await,
+        KeyState::Destroyed {
+            at: Position::from(7),
+            under: Some(master("mk-old")),
+        }
+    );
+}
+
 // --- rewrap -------------------------------------------------------------------------
 
 pub async fn rewrapping_an_absent_key_does_nothing(keys: &dyn KeyStore) {

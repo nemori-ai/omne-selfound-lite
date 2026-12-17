@@ -1045,6 +1045,122 @@ fn an_erasure_keeps_bytes_another_item_still_references() {
     assert!(destroyed(&rig, "bone"), "the last item takes the run's key");
 }
 
+/// Two items citing one run, erased in one group: neither counts the other
+/// as a holder left behind, so the run and its key go in that same group.
+#[test]
+fn erasing_two_items_of_one_run_together_takes_the_run_and_its_key() {
+    let rig = Rig::new();
+    let digest = format!("sha256:{}", "cd".repeat(32));
+    rig.log.push(&media_record(
+        1,
+        "media/one.bin",
+        "item-one",
+        &digest,
+        "bone",
+    ));
+    rig.log.push(&media_record(
+        2,
+        "media/two.bin",
+        "item-two",
+        &digest,
+        "bone",
+    ));
+    wait(catch_up(
+        &tenant(),
+        rig.log.as_ref(),
+        rig.states.as_ref(),
+        &rig.log.keyring(),
+    ))
+    .unwrap();
+    on_request(&rig);
+    let raw = engram_data::keys::raw(&digest);
+    assert!(rig.snapshot().raw.iter().any(|(key, _)| *key == raw));
+    erased_position(settle(
+        &rig,
+        vec![
+            erase_by_id(&item_id("item-one")),
+            erase_by_id(&item_id("item-two")),
+        ],
+    ));
+    assert!(
+        !rig.snapshot().raw.iter().any(|(key, _)| *key == raw),
+        "the shared run is not named after both items erase in one group"
+    );
+    let blob = KeySubject::Blob(BlobId::new("bone").expect("a run name"));
+    assert!(
+        matches!(
+            wait(rig.keyring.content_key(&tenant(), &blob)),
+            Err(KeyringError::Destroyed { .. })
+        ),
+        "the shared run's key is destroyed with the group"
+    );
+}
+
+/// A media erasure whose record landed before its keys were destroyed: the
+/// next start redoes the destruction for the item and the run it leaves.
+#[test]
+fn a_crash_after_a_media_erasure_landed_destroys_the_run_key_on_the_next_start() {
+    let rig = Rig::new();
+    let digest = format!("sha256:{}", "cd".repeat(32));
+    rig.log.push(&media_record(
+        1,
+        "media/one.bin",
+        "item-one",
+        &digest,
+        "bone",
+    ));
+    wait(catch_up(
+        &tenant(),
+        rig.log.as_ref(),
+        rig.states.as_ref(),
+        &rig.log.keyring(),
+    ))
+    .unwrap();
+    on_request(&rig);
+    let id = item_id("item-one");
+    let one = version(1);
+    let at = wait(rig.log.head(&tenant())).unwrap().0 + 1;
+    let record = LogRecord {
+        position: at,
+        operation_id: None,
+        fingerprint: None,
+        domain: DOMAIN.to_owned(),
+        schema_version: 0,
+        batch: Vec::new(),
+        attribution: Vec::new(),
+        effects: vec![RecordedEffect::Erase {
+            item_id: id.clone(),
+            version: one.clone(),
+            kind: RecordedEffectKind::Media,
+        }],
+        receipt: RecordedReceipt::item(Position::from(at), None, id, one),
+    };
+    rig.log.push(&record);
+    assert_eq!(wait(rig.log.head(&tenant())).unwrap().0, at);
+    assert_eq!(rig.view().watermark().0, at - 1);
+    let keyring = rig.log.keyring();
+    wait(catch_up(
+        &tenant(),
+        rig.log.as_ref(),
+        rig.states.as_ref(),
+        &keyring,
+    ))
+    .unwrap();
+    let blob = KeySubject::Blob(BlobId::new("bone").expect("a run name"));
+    assert!(
+        matches!(
+            wait(keyring.content_key(&tenant(), &blob)),
+            Err(KeyringError::Destroyed { at: destroyed, .. }) if destroyed.0 == at
+        ),
+        "the run's key is destroyed by the redo"
+    );
+    let raw = engram_data::keys::raw(&digest);
+    assert!(
+        !rig.snapshot().raw.iter().any(|(key, _)| *key == raw),
+        "the run is not named after the redo"
+    );
+}
+
 /// Erasing a node counts it out of its type once: a node erased after it was
 /// deleted was already counted out by the deletion.
 #[test]

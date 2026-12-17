@@ -15,7 +15,7 @@ use std::sync::Arc;
 
 use engram_conformance::wait;
 use engram_contract::{ItemId, Position, TenantId};
-use engram_data::ports::{KeyState, KeyStore, KeySubject, MasterKeyId, WrappedKey};
+use engram_data::ports::{KeyState, KeyStore, KeySubject, MasterKeyId, Rewrapped, WrappedKey};
 use engram_store_sqlite::{Database, SqliteKeys};
 use tempfile::TempDir;
 
@@ -89,6 +89,33 @@ fn a_destroyed_key_leaves_no_bytes_in_the_database() {
             under: Some(gone.under),
         },
         "the mark is read back"
+    );
+}
+
+/// A rewrap replaces the wrapped bytes and folds the old page images out of
+/// the write-ahead log, so the old wrapped bytes leave both files.
+#[test]
+fn rewrapping_folds_the_old_wrapped_bytes_out_of_the_log() {
+    let (keys, dir) = fresh();
+    let before = key(0x55, "mk-a");
+    wait(keys.make(&tenant(), &[(item("k"), before.clone())])).unwrap();
+    assert!(found(dir.path(), &before.bytes), "the made key is on disk");
+    let after = key(0x66, "mk-b");
+    let changed = wait(keys.rewrap(
+        &tenant(),
+        &item("k"),
+        &MasterKeyId::new("mk-a").unwrap(),
+        after.clone(),
+    ))
+    .unwrap();
+    assert!(matches!(changed, Rewrapped::Rewrapped));
+    assert!(
+        !found(dir.path(), &before.bytes),
+        "the old wrapped bytes leave the database's files"
+    );
+    assert!(
+        found(dir.path(), &after.bytes),
+        "the new wrapped bytes are kept"
     );
 }
 

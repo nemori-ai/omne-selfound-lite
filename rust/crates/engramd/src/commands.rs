@@ -591,6 +591,13 @@ pub async fn keys_retire(startup: &Startup, args: &[String]) -> Result<(), Strin
         ));
     }
     let tenants = served_tenants(startup)?;
+    if tenants.is_empty() {
+        return Err(
+            "NoTenant: the token table is missing or names no tenant; refusing to inspect or \
+             retire a master key"
+                .to_owned(),
+        );
+    }
     refuse_while_served(
         &plan,
         startup,
@@ -644,9 +651,16 @@ pub async fn keys_backup(startup: &Startup, args: &[String]) -> Result<(), Strin
     let master = LocalMasterKeys::open_or_absent(&path, AnyKeys::Some)
         .map_err(|error| error.to_string())?
         .ok_or_else(|| format!("there is no master key file at {}", path.display()))?;
+    let tenants = served_tenants(startup)?;
+    if tenants.is_empty() {
+        return Err(
+            "NoTenant: the token table is missing or names no tenant; nothing to back up"
+                .to_owned(),
+        );
+    }
     let mut rows = Vec::new();
-    for tenant in served_tenants(startup)? {
-        keyring::each_key(keys.as_ref(), &tenant, |subject, state| {
+    for tenant in &tenants {
+        keyring::each_key(keys.as_ref(), tenant, |subject, state| {
             let state = match state {
                 KeyState::Live(key) => BackupState::Live {
                     key: hex(&key.bytes),
@@ -707,7 +721,7 @@ pub async fn keys_backup(startup: &Startup, args: &[String]) -> Result<(), Strin
     println!(
         "{} keys of {} tenant(s) backed up to {} under master key {}",
         rows.len(),
-        served_tenants(startup)?.len(),
+        tenants.len(),
         out.display(),
         master.current()
     );
@@ -740,6 +754,67 @@ pub async fn keys_restore(startup: &Startup, args: &[String]) -> Result<(), Stri
     let master = LocalMasterKeys::open_or_absent(&path, AnyKeys::Some)
         .map_err(|error| error.to_string())?
         .ok_or_else(|| format!("there is no master key file at {}", path.display()))?;
+    let rows = open_backup(&file, &master).await?;
+    let mut tenants = std::collections::BTreeSet::new();
+    for row in &rows {
+        tenants.insert(
+            engram_contract::TenantId::try_from(row.tenant.as_str())
+                .map_err(|error| backup_unreadable(format!("a tenant name: {error}")))?,
+        );
+    }
+    for tenant in &tenants {
+        if keyring::holds_keys(keys.as_ref(), tenant)
+            .await
+            .map_err(|error| format!("cannot read the key role: {error:?}"))?
+        {
+            return Err(format!(
+                "NotEmpty: the key role of {tenant:?} already holds keys; restore into an empty one"
+            ));
+        }
+    }
+    let held_masters: std::collections::BTreeSet<String> = master
+        .listing()
+        .into_iter()
+        .map(|held| held.id.to_string())
+        .collect();
+    let mut planned: std::collections::BTreeMap<engram_contract::TenantId, Vec<PlannedRow>> =
+        std::collections::BTreeMap::new();
+    for row in plan_restore(&rows, &held_masters)? {
+        planned.entry(row.tenant.clone()).or_default().push(row);
+    }
+    for tenant in &tenants {
+        let Some(rows) = planned.remove(tenant) else {
+            continue;
+        };
+        let live: Vec<(KeySubject, WrappedKey)> = rows
+            .iter()
+            .filter_map(|row| match &row.state {
+                PlannedState::Live(wrapped) => Some((row.subject.clone(), wrapped.clone())),
+                PlannedState::Destroyed { .. } => None,
+            })
+            .collect();
+        if !live.is_empty() {
+            keys.make(tenant, &live)
+                .await
+                .map_err(|error| format!("cannot put a key back: {error:?}"))?;
+        }
+        for row in &rows {
+            if let PlannedState::Destroyed { at, under } = &row.state {
+                keys.mark_destroyed(tenant, &row.subject, at.clone(), under.as_ref())
+                    .await
+                    .map_err(|error| format!("cannot put a mark back: {error:?}"))?;
+            }
+        }
+    }
+    println!("{} keys restored into the key role", rows.len());
+    Ok(())
+}
+
+/// Open a backup under the key file's master key and read its rows.
+async fn open_backup(
+    file: &BackupFile,
+    master: &LocalMasterKeys,
+) -> Result<Vec<BackupRow>, String> {
     let unavailable = |why: &str| {
         format!(
             "KeysUnavailable: the backup was wrapped under {}, which {why}; it cannot be opened \
@@ -769,56 +844,156 @@ pub async fn keys_restore(startup: &Startup, args: &[String]) -> Result<(), Stri
     if engram_data::record::sha256_hex(&payload) != file.digest {
         return Err(backup_unreadable("its digest does not match".to_owned()));
     }
-    let rows: Vec<BackupRow> = serde_json::from_slice(&payload)
-        .map_err(|error| backup_unreadable(format!("its rows do not parse: {error}")))?;
-    let mut tenants = std::collections::BTreeSet::new();
-    for row in &rows {
-        tenants.insert(
-            engram_contract::TenantId::try_from(row.tenant.as_str())
-                .map_err(|error| backup_unreadable(format!("a tenant name: {error}")))?,
-        );
-    }
-    for tenant in &tenants {
-        if keyring::holds_keys(keys.as_ref(), tenant)
-            .await
-            .map_err(|error| format!("cannot read the key role: {error:?}"))?
-        {
-            return Err(format!(
-                "NotEmpty: the key role of {tenant:?} already holds keys; restore into an empty one"
-            ));
-        }
-    }
-    for row in &rows {
+    serde_json::from_slice(&payload)
+        .map_err(|error| backup_unreadable(format!("its rows do not parse: {error}")))
+}
+
+/// One row of a backup after validating every row before any is written.
+#[derive(Debug)]
+struct PlannedRow {
+    tenant: engram_contract::TenantId,
+    subject: KeySubject,
+    state: PlannedState,
+}
+
+#[derive(Debug)]
+enum PlannedState {
+    Live(WrappedKey),
+    Destroyed {
+        at: Position,
+        under: Option<MasterKeyId>,
+    },
+}
+
+/// Check every row of a backup before any key is written: names, a wrapped
+/// key of the right size under a master this key file holds, no subject
+/// named twice.
+fn plan_restore(
+    rows: &[BackupRow],
+    held_masters: &std::collections::BTreeSet<String>,
+) -> Result<Vec<PlannedRow>, String> {
+    let mut planned = Vec::with_capacity(rows.len());
+    let mut named = std::collections::BTreeSet::new();
+    for row in rows {
         let tenant = engram_contract::TenantId::try_from(row.tenant.as_str())
             .map_err(|error| backup_unreadable(format!("a tenant name: {error}")))?;
         let subject = KeySubject::from_name(&row.subject)
             .ok_or_else(|| backup_unreadable(format!("`{}` is not a key subject", row.subject)))?;
-        match &row.state {
+        if !named.insert((row.tenant.clone(), row.subject.clone())) {
+            return Err(backup_unreadable(format!(
+                "the backup names `{}` twice",
+                row.subject
+            )));
+        }
+        let state = match &row.state {
             BackupState::Live { key, under } => {
                 let under = MasterKeyId::new(under)
                     .ok_or_else(|| backup_unreadable("a row names no master key".to_owned()))?;
-                let wrapped = WrappedKey {
-                    bytes: unhex(key)
-                        .ok_or_else(|| backup_unreadable("a row's key is not hex".to_owned()))?,
+                if !held_masters.contains(under.as_str()) {
+                    return Err(backup_unreadable(format!(
+                        "a row names the master key `{under}`, which this key file does not hold"
+                    )));
+                }
+                let bytes = unhex(key)
+                    .ok_or_else(|| backup_unreadable("a row's key is not hex".to_owned()))?;
+                if bytes.len() != engram_data::cipher::WRAPPED_BYTES {
+                    return Err(backup_unreadable(format!(
+                        "a row's key is {} bytes, not {}",
+                        bytes.len(),
+                        engram_data::cipher::WRAPPED_BYTES
+                    )));
+                }
+                PlannedState::Live(WrappedKey { bytes, under })
+            }
+            BackupState::Destroyed { at, under } => {
+                let under = under
+                    .as_deref()
+                    .map(|name| {
+                        MasterKeyId::new(name).ok_or_else(|| {
+                            backup_unreadable("a row names no master key".to_owned())
+                        })
+                    })
+                    .transpose()?;
+                PlannedState::Destroyed {
+                    at: Position::from(*at),
                     under,
-                };
-                keys.make(&tenant, &[(subject, wrapped)])
-                    .await
-                    .map_err(|error| format!("cannot put a key back: {error:?}"))?;
+                }
             }
-            BackupState::Destroyed { at, .. } => {
-                keys.destroy(&tenant, &[subject], Position::from(*at))
-                    .await
-                    .map_err(|error| format!("cannot put a mark back: {error:?}"))?;
-            }
-        }
+        };
+        planned.push(PlannedRow {
+            tenant,
+            subject,
+            state,
+        });
     }
-    println!("{} keys restored into the key role", rows.len());
-    Ok(())
+    Ok(planned)
 }
 
 /// The value after `flag` in `args`, when the flag is there.
 fn flag_value(args: &[String], flag: &str) -> Option<String> {
     let at = args.iter().position(|arg| arg == flag)?;
     args.get(at + 1).cloned()
+}
+
+#[cfg(test)]
+mod restore_tests {
+    use super::{BackupRow, BackupState, plan_restore};
+    use std::collections::BTreeSet;
+
+    fn held() -> BTreeSet<String> {
+        BTreeSet::from(["mk-a".to_owned()])
+    }
+
+    fn live(tenant: &str, subject: &str, key: &str, under: &str) -> BackupRow {
+        BackupRow {
+            tenant: tenant.to_owned(),
+            subject: subject.to_owned(),
+            state: BackupState::Live {
+                key: key.to_owned(),
+                under: under.to_owned(),
+            },
+        }
+    }
+
+    #[test]
+    fn a_key_of_the_wrong_length_is_refused_before_any_write() {
+        let rows = [live("t", "item:i1", &"ab".repeat(8), "mk-a")];
+        let refused = plan_restore(&rows, &held()).unwrap_err();
+        assert!(refused.contains("not 40"), "{refused}");
+    }
+
+    #[test]
+    fn a_key_under_a_master_the_file_does_not_hold_is_refused() {
+        let rows = [live("t", "item:i1", &"ab".repeat(40), "mk-gone")];
+        let refused = plan_restore(&rows, &held()).unwrap_err();
+        assert!(refused.contains("mk-gone"), "{refused}");
+    }
+
+    #[test]
+    fn the_same_subject_twice_is_refused() {
+        let ok = "ab".repeat(40);
+        let rows = [
+            live("t", "item:i1", &ok, "mk-a"),
+            live("t", "item:i1", &ok, "mk-a"),
+        ];
+        let refused = plan_restore(&rows, &held()).unwrap_err();
+        assert!(refused.contains("twice"), "{refused}");
+    }
+
+    #[test]
+    fn a_live_row_and_a_destroyed_row_are_planned() {
+        let rows = [
+            live("t", "item:i1", &"ab".repeat(40), "mk-a"),
+            BackupRow {
+                tenant: "t".to_owned(),
+                subject: "item:i2".to_owned(),
+                state: BackupState::Destroyed {
+                    at: 7,
+                    under: Some("mk-old".to_owned()),
+                },
+            },
+        ];
+        let planned = plan_restore(&rows, &held()).unwrap();
+        assert_eq!(planned.len(), 2);
+    }
 }

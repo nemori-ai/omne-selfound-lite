@@ -46,7 +46,7 @@ use crate::ports::{
 };
 use crate::project::Projector;
 use crate::record::{LogRecord, RecordedEffect};
-use crate::seal::{BlockingOpener, owners, seal};
+use crate::seal::{BlockingOpener, prepare};
 
 /// The bounds a writer keeps.
 #[derive(Clone, Copy, Debug)]
@@ -628,7 +628,7 @@ impl Task {
         }
         // The state has the group: whoever waits for a change may look now.
         self.landed.send_replace(through.0);
-        warnings.extend(self.advance(&through).await);
+        warnings.extend(self.advance_records(&head, &through, &group.records).await);
         Ok(group.landed(&warnings))
     }
 
@@ -642,13 +642,27 @@ impl Task {
         records: &[LogRecord],
     ) -> Result<(), Answer> {
         // The keys the group's records take, in one call: the items it
-        // writes for the first time have theirs made together.
-        let owners = owners(records).map_err(|error| {
-            not_servable(
-                ErrorCode::Maintenance,
-                format!("cannot seal the record: {error}"),
-            )
-        })?;
+        // writes for the first time have theirs made together. The record's
+        // clear shape is read once and both phases use it.
+        let prepared = records
+            .iter()
+            .map(prepare)
+            .collect::<Result<Vec<_>, _>>()
+            .map_err(|error| {
+                not_servable(
+                    ErrorCode::Maintenance,
+                    format!("cannot seal the record: {error}"),
+                )
+            })?;
+        let mut owners: Vec<KeySubject> = Vec::new();
+        let mut seen: BTreeSet<String> = BTreeSet::new();
+        for record in &prepared {
+            for subject in record.owners() {
+                if seen.insert(subject.name()) {
+                    owners.push(subject.clone());
+                }
+            }
+        }
         let keys = self
             .stores
             .keyring
@@ -660,9 +674,9 @@ impl Task {
                     format!("cannot take the keys the records are sealed with: {error}"),
                 )
             })?;
-        let sealed = records
-            .iter()
-            .map(|record| seal(record, &self.tenant, &keys))
+        let sealed = prepared
+            .into_iter()
+            .map(|record| record.seal(&self.tenant, &keys))
             .collect::<Result<Vec<_>, _>>()
             .map_err(|error| {
                 not_servable(
@@ -765,7 +779,8 @@ impl Task {
             })
     }
 
-    /// Bring the keyword side-band up to the group, when there is one.
+    /// Bring the keyword side-band up to `through` from the log, when there
+    /// is one.
     async fn advance(&self, through: &Position) -> Option<Warning> {
         let projector = self.stores.projector.as_ref()?;
         projector
@@ -773,6 +788,27 @@ impl Task {
                 &self.tenant,
                 self.stores.log.as_ref(),
                 self.stores.keyring.as_ref(),
+                through,
+            )
+            .await
+    }
+
+    /// Bring the keyword side-band up to a group just committed, taking its
+    /// records from the writer when the index stands at `head`.
+    async fn advance_records(
+        &self,
+        head: &Position,
+        through: &Position,
+        records: &[LogRecord],
+    ) -> Option<Warning> {
+        let projector = self.stores.projector.as_ref()?;
+        projector
+            .after_records(
+                &self.tenant,
+                self.stores.log.as_ref(),
+                self.stores.keyring.as_ref(),
+                records,
+                head,
                 through,
             )
             .await

@@ -32,6 +32,7 @@ struct FakeIndex {
     resets: Mutex<u32>,
     failing: Mutex<bool>,
     passages: Mutex<usize>,
+    purged: Mutex<u32>,
 }
 
 #[async_trait::async_trait]
@@ -60,6 +61,10 @@ impl KeywordIndex for FakeIndex {
         }
         *self.mark.lock().unwrap() = Some(mark.clone());
         *self.applies.lock().unwrap() += 1;
+        Ok(())
+    }
+    async fn retry_purge(&self, _tenant: &TenantId, _mark: &IndexMark) -> Result<(), IndexError> {
+        *self.purged.lock().unwrap() += 1;
         Ok(())
     }
     async fn reset(&self, _tenant: &TenantId, fingerprint: &str) -> Result<(), IndexError> {
@@ -325,6 +330,100 @@ fn a_text_record_becomes_passages_at_the_new_watermark() {
     assert_eq!(*index.applies.lock().unwrap(), 1);
     assert_eq!(*index.passages.lock().unwrap(), 2);
     assert_eq!(index.mark.lock().unwrap().as_ref().unwrap().watermark.0, 1);
+}
+
+fn text_record(position: u64, body: &str) -> LogRecord {
+    let mut record = record(position);
+    record
+        .effects
+        .push(engram_data::record::RecordedEffect::PutNode {
+            item_id: ItemId::try_from("i1").unwrap(),
+            path: engram_contract::Path::try_from("a.md").unwrap(),
+            version: Version::from(std::num::NonZeroU64::new(1).unwrap()),
+            value: engram_data::record::RecordedValue::Text {
+                body: body.to_owned(),
+                derivations: Vec::new(),
+                changed: Vec::new(),
+            },
+        });
+    record
+}
+
+/// A write whose records the writer still holds is indexed from them: the
+/// log here has none, so reading it would index nothing.
+#[test]
+fn after_records_indexes_the_group_at_hand_when_the_mark_stands_at_head() {
+    let index = Arc::new(FakeIndex::default());
+    *index.mark.lock().unwrap() = Some(IndexMark {
+        watermark: Position::from(0u64),
+        fingerprint: "passages-v3:fake".to_owned(),
+        purged: Position::from(0u64),
+    });
+    let projector = Projector::new(Arc::<FakeIndex>::clone(&index));
+    let log = FakeLog {
+        records: Vec::new(),
+    };
+    let text = text_record(1, "one\n\ntwo");
+    let warning = wait(projector.after_records(
+        &tenant(),
+        &log,
+        keyring(),
+        std::slice::from_ref(&text),
+        &Position::from(0u64),
+        &Position::from(1u64),
+    ));
+    assert!(warning.is_none());
+    assert_eq!(*index.passages.lock().unwrap(), 2);
+    let mark = index.mark.lock().unwrap().clone().unwrap();
+    assert_eq!(
+        (mark.watermark.0, mark.fingerprint.as_str()),
+        (1, "passages-v3:fake")
+    );
+}
+
+/// The mark is behind the group's start: the fold starts over from the
+/// log, so the record the mark missed is indexed as well.
+#[test]
+fn after_records_projects_from_the_log_when_the_mark_is_not_at_head() {
+    let index = Arc::new(FakeIndex::default());
+    *index.mark.lock().unwrap() = Some(IndexMark {
+        watermark: Position::from(0u64),
+        fingerprint: "passages-v3:fake".to_owned(),
+        purged: Position::from(0u64),
+    });
+    let projector = Projector::new(Arc::<FakeIndex>::clone(&index));
+    let log = FakeLog {
+        records: vec![text_record(1, "a\n\nb"), text_record(2, "c")],
+    };
+    let warning = wait(projector.after_records(
+        &tenant(),
+        &log,
+        keyring(),
+        &[text_record(2, "c")],
+        &Position::from(1u64),
+        &Position::from(2u64),
+    ));
+    assert!(warning.is_none());
+    assert_eq!(*index.passages.lock().unwrap(), 3);
+    assert_eq!(index.mark.lock().unwrap().as_ref().unwrap().watermark.0, 2);
+}
+
+/// A caught-up projection still asks the backend to finish a purge an
+/// earlier merge left due.
+#[test]
+fn projecting_a_mark_at_head_retries_an_unfinished_purge() {
+    let index = Arc::new(FakeIndex::default());
+    *index.mark.lock().unwrap() = Some(IndexMark {
+        watermark: Position::from(1u64),
+        fingerprint: "passages-v3:fake".to_owned(),
+        purged: Position::from(0u64),
+    });
+    let projector = Projector::new(Arc::<FakeIndex>::clone(&index));
+    let log = FakeLog {
+        records: vec![record(1)],
+    };
+    wait(projector.project(&tenant(), &log, keyring(), &Position::from(1u64))).unwrap();
+    assert_eq!(*index.purged.lock().unwrap(), 1);
 }
 
 #[test]

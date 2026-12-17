@@ -382,7 +382,9 @@ impl LocalMasterKeys {
     /// # Errors
     /// [`MasterKeyStartError`] when the file cannot be written.
     pub fn rotate(&self) -> Result<Held, MasterKeyStartError> {
-        let mut held = self.held.write().unwrap_or_else(PoisonError::into_inner);
+        let mut current = self.held.write().unwrap_or_else(PoisonError::into_inner);
+        let _lock = self.lock_file()?;
+        let mut held = self.read_file()?;
         let text = format!("mk-{}", &UuidIds.item_id().replace('-', "")[..16]);
         let id = MasterKeyId::new(&text).expect("a minted master key name is valid");
         let master = MasterKey::generate();
@@ -390,6 +392,7 @@ impl LocalMasterKeys {
         held.keys.insert(id.clone(), (master, created_unix));
         held.current = id.clone();
         self.save(&held)?;
+        *current = held;
         Ok(Held { id, created_unix })
     }
 
@@ -399,14 +402,49 @@ impl LocalMasterKeys {
     /// # Errors
     /// [`RetireError`] by its name.
     pub fn retire(&self, id: &MasterKeyId) -> Result<(), RetireError> {
-        let mut held = self.held.write().unwrap_or_else(PoisonError::into_inner);
+        let mut current = self.held.write().unwrap_or_else(PoisonError::into_inner);
+        let _lock = self.lock_file().map_err(RetireError::Write)?;
+        let mut held = self.read_file().map_err(RetireError::Write)?;
         if &held.current == id {
             return Err(RetireError::Current);
         }
         if held.keys.remove(id).is_none() {
             return Err(RetireError::Unknown);
         }
-        self.save(&held).map_err(RetireError::Write)
+        self.save(&held).map_err(RetireError::Write)?;
+        *current = held;
+        Ok(())
+    }
+
+    /// The file as it stands now, read fresh from disk.
+    fn read_file(&self) -> Result<HeldKeys, MasterKeyStartError> {
+        let bytes = fs::read(&self.path).map_err(|error| io_error(&self.path, error))?;
+        let fresh = Self::parse(&self.path, &bytes)?;
+        Ok(fresh
+            .held
+            .into_inner()
+            .unwrap_or_else(PoisonError::into_inner))
+    }
+
+    /// Take the lock beside the file that serializes operator commands from
+    /// different processes on it; released when the returned file is
+    /// dropped.
+    fn lock_file(&self) -> Result<fs::File, MasterKeyStartError> {
+        let parent = self.path.parent().unwrap_or_else(|| Path::new("."));
+        fs::create_dir_all(parent).map_err(|error| io_error(parent, error))?;
+        let name = self
+            .path
+            .file_name()
+            .map_or_else(|| "keys".into(), |name| name.to_string_lossy().into_owned());
+        let path = parent.join(format!(".{name}.lock"));
+        let file = OpenOptions::new()
+            .write(true)
+            .create(true)
+            .mode(PRIVATE_FILE)
+            .open(&path)
+            .map_err(|error| io_error(&path, error))?;
+        file.lock().map_err(|error| io_error(&path, error))?;
+        Ok(file)
     }
 
     /// Write what is held to the file whole: a private temporary file
@@ -756,6 +794,38 @@ mod tests {
         let written = LocalMasterKeys::open(&path, AnyKeys::Some).expect("read back");
         assert_eq!(written.listing().len(), 1, "one master is left");
         assert_eq!(written.current(), made.id, "the current one is kept");
+    }
+
+    /// Two operator commands started from the same file must not drop each
+    /// other's master key: the second merges with the file as it now stands.
+    #[test]
+    fn a_rotation_from_a_stale_handle_keeps_the_master_another_process_added() {
+        let dir = tempfile::tempdir().expect("a temporary directory");
+        let path = dir.path().join("data.keys");
+        let first = LocalMasterKeys::open(&path, AnyKeys::None).expect("made");
+        let stale = LocalMasterKeys::open(&path, AnyKeys::Some).expect("read");
+        let added = first.rotate().expect("rotated");
+        let later = stale.rotate().expect("rotated from the stale handle");
+        let written = LocalMasterKeys::open(&path, AnyKeys::Some).expect("read back");
+        let names: Vec<String> = written
+            .listing()
+            .into_iter()
+            .map(|held| held.id.to_string())
+            .collect();
+        assert!(
+            names.contains(&added.id.to_string()),
+            "the first new master stays: {names:?}"
+        );
+        assert!(
+            names.contains(&later.id.to_string()),
+            "the second new master is there: {names:?}"
+        );
+        assert_eq!(
+            names.len(),
+            3,
+            "the first master and both rotations: {names:?}"
+        );
+        assert_eq!(written.current(), later.id);
     }
 
     #[test]

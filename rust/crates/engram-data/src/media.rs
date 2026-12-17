@@ -131,6 +131,25 @@ impl Media {
             .ensure_tenant_key(tenant)
             .await
             .map_err(keyring)?;
+        Self::named_slot(&key, digest)
+    }
+
+    /// The slot of an upload that may exist already: a read or a lookup of an
+    /// upload never makes the tenant's key, and without it no note exists.
+    async fn existing_slot(
+        &self,
+        tenant: &TenantId,
+        digest: &Digest,
+    ) -> Result<Option<UploadSlot>, ContentError> {
+        let key = match self.keyring.content_key(tenant, &KeySubject::Tenant).await {
+            Ok(key) => key,
+            Err(crate::keyring::KeyringError::Missing(_)) => return Ok(None),
+            Err(error) => return Err(keyring(error)),
+        };
+        Self::named_slot(&key, digest).map(Some)
+    }
+
+    fn named_slot(key: &ContentKey, digest: &Digest) -> Result<UploadSlot, ContentError> {
         let name = key.tag(format!("upload|{}", digest.as_str()).as_bytes());
         UploadSlot::new(&name).ok_or_else(|| ContentError::Io("a slot has no name".to_owned()))
     }
@@ -175,7 +194,11 @@ impl Media {
         let Some(kept) = self.blobs.upload_note(tenant, slot).await? else {
             return Ok(None);
         };
-        let key = self.tenant_key(tenant).await?;
+        let key = match self.keyring.content_key(tenant, &KeySubject::Tenant).await {
+            Ok(key) => key,
+            Err(crate::keyring::KeyringError::Missing(_)) => return Ok(None),
+            Err(error) => return Err(keyring(error)),
+        };
         let Some((nonce, sealed)) = kept.split_first_chunk::<12>() else {
             return Err(ContentError::Corrupt(
                 "an upload's note is cut short".to_owned(),
@@ -197,10 +220,15 @@ impl Media {
     }
 
     async fn blob_key(&self, tenant: &TenantId, blob: &BlobId) -> Result<ContentKey, ContentError> {
-        self.keyring
+        match self
+            .keyring
             .content_key(tenant, &KeySubject::Blob(blob.clone()))
             .await
-            .map_err(keyring)
+        {
+            Ok(key) => Ok(key),
+            Err(crate::keyring::KeyringError::Destroyed { .. }) => Err(ContentError::Missing),
+            Err(error) => Err(keyring(error)),
+        }
     }
 
     /// Where the bytes of `digest` are: in a sealed run a record has made
@@ -219,16 +247,26 @@ impl Media {
                 size: raw.size,
             }));
         }
-        let slot = self.slot(tenant, digest).await?;
-        if let Some(note) = self.read_note(tenant, &slot).await?
+        if let Some(slot) = self.existing_slot(tenant, digest).await?
+            && let Some(note) = self.read_note(tenant, &slot).await?
             && matches!(note.standing, Standing::Complete)
         {
             let blob = BlobId::new(&note.blob)
                 .ok_or_else(|| ContentError::Corrupt(format!("`{}` names no run", note.blob)))?;
-            return Ok(Some(Located::Sealed {
-                blob,
-                size: note.size,
-            }));
+            // A run whose key was destroyed by an erasure has no bytes any
+            // reader may have: the note left behind is not an answer.
+            let alive = !matches!(
+                self.keyring
+                    .content_key(tenant, &KeySubject::Blob(blob.clone()))
+                    .await,
+                Err(crate::keyring::KeyringError::Destroyed { .. })
+            );
+            if alive {
+                return Ok(Some(Located::Sealed {
+                    blob,
+                    size: note.size,
+                }));
+            }
         }
         match self.blobs.legacy_len(tenant, digest).await? {
             Some(size) => Ok(Some(Located::Legacy { size })),
@@ -257,7 +295,9 @@ impl Media {
         let Some((digest, size)) = parsed_id(id) else {
             return Ok(None);
         };
-        let slot = self.slot(tenant, &digest).await?;
+        let Some(slot) = self.existing_slot(tenant, &digest).await? else {
+            return Ok(None);
+        };
         let held = self.hold(&slot).await;
         let Some(note) = self.read_note(tenant, &slot).await? else {
             return Ok(None);
