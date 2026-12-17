@@ -31,9 +31,10 @@ use engram_contract::{
 use engram_data::Address;
 use engram_data::authorize::Caller;
 use engram_data::changes::{Asked, changes};
+use engram_data::keyring::KeyringError;
 use engram_data::lineage::item_lineage;
 use engram_data::model::{Apply, Changed, Draft, Governing, LIFETIME_SECONDS, Refused};
-use engram_data::ports::{KeySubject, LogStore};
+use engram_data::ports::{BlobId, KeySubject, LogStore};
 use engram_data::read::{list_items, list_versions, read_text};
 use engram_data::record::{
     LogRecord, RecordedEffect, RecordedEffectKind, RecordedReceipt, RecordedValue,
@@ -1023,11 +1024,25 @@ fn an_erasure_keeps_bytes_another_item_still_references() {
     on_request(&rig);
     let raw = engram_data::keys::raw(&digest);
     let there = |rig: &Rig| rig.snapshot().raw.iter().any(|(key, _)| *key == raw);
+    let destroyed = |rig: &Rig, blob: &str| {
+        matches!(
+            wait(rig.keyring.content_key(
+                &tenant(),
+                &KeySubject::Blob(BlobId::new(blob).expect("a run name")),
+            )),
+            Err(KeyringError::Destroyed { .. })
+        )
+    };
     assert!(there(&rig), "the run is named while both items cite it");
     erased_position(settle(&rig, vec![erase_by_id(&item_id("item-one"))]));
     assert!(there(&rig), "the other item still reads the bytes");
+    assert!(
+        !destroyed(&rig, "bone"),
+        "the run's key stays while another cites it"
+    );
     erased_position(settle(&rig, vec![erase_by_id(&item_id("item-two"))]));
     assert!(!there(&rig), "the last item takes the run with it");
+    assert!(destroyed(&rig, "bone"), "the last item takes the run's key");
 }
 
 /// Erasing a node counts it out of its type once: a node erased after it was

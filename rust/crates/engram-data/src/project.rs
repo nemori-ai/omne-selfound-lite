@@ -106,9 +106,13 @@ impl Projector {
                 collect_ops(tenant, log, keyring, &opened.record, &mut ops).await?;
                 last = opened.record.position;
             }
+            // The backend carries forward how far erasures have been
+            // cleared out of its own files; this mark says only how far the
+            // records have been indexed.
             let mark = IndexMark {
                 watermark: Position::from(last),
                 fingerprint: self.fingerprint.clone(),
+                purged: Position::from(0u64),
             };
             self.index.apply(tenant, &ops, &mark).await?;
             from = last;
@@ -160,12 +164,19 @@ async fn collect_ops(
                 version,
                 value,
             } => (item_id, path, version, value),
-            // A deleted or an erased item has no passages: replacing them
-            // with none drops every one it had.
-            RecordedEffect::DeleteNode { item_id, .. } | RecordedEffect::Erase { item_id, .. } => {
+            // A deleted item has no passages: replacing them with none
+            // drops every one it had. An erased one asks for more than a
+            // deletion: the backend clears its own files of it.
+            RecordedEffect::DeleteNode { item_id, .. } => {
                 ops.push(IndexOp::ReplaceItem {
                     item_id: item_id.clone(),
                     passages: Vec::new(),
+                });
+                continue;
+            }
+            RecordedEffect::Erase { item_id, .. } => {
+                ops.push(IndexOp::EraseItem {
+                    item_id: item_id.clone(),
                 });
                 continue;
             }

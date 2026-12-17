@@ -30,6 +30,7 @@ fn mark(watermark: u64) -> IndexMark {
     IndexMark {
         watermark: Position::from(watermark),
         fingerprint: "test".to_owned(),
+        purged: Position::from(0u64),
     }
 }
 
@@ -246,12 +247,12 @@ pub async fn only_what_the_reader_sees_is_matched_and_counted(index: &dyn Keywor
 pub async fn a_search_matches_only_in_its_domain(index: &dyn KeywordIndex) {
     let a = tenant("tenant-a");
     let in_domain = |item: &str, domain: &str| {
-        let IndexOp::ReplaceItem {
-            item_id,
-            mut passages,
-        } = op(item, "notes/a.md", "tide table");
+        let mut made = op(item, "notes/a.md", "tide table");
+        let IndexOp::ReplaceItem { passages, .. } = &mut made else {
+            unreachable!("the helper makes a replacement")
+        };
         domain.clone_into(&mut passages[0].domain);
-        IndexOp::ReplaceItem { item_id, passages }
+        made
     };
     let ops = [in_domain("d1", "default"), in_domain("r1", "research")];
     index.apply(&a, &ops, &mark(2)).await.unwrap();

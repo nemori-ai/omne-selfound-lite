@@ -231,6 +231,7 @@ fn every_tool_carries_a_fully_inlined_schema() {
             "search",
             "item_move",
             "item_delete",
+            "item_erase",
             "item_history",
             "item_lineage",
             "type_define",
@@ -634,7 +635,15 @@ fn describe_results_round_trip() {
             "sidebands": [{"name": "words", "kind": "tantivy"}],
             "keys": {"name": "main", "kind": "sqlite"}
         },
-        "writer": true
+        "writer": true,
+        "erasure": {
+            "last": 4,
+            "copies": [
+                {"role": "state", "name": "main", "watermark": 4, "done": true},
+                {"role": "sideband", "name": "words", "watermark": 2, "done": false},
+                {"role": "content", "name": "files", "watermark": 4, "done": true}
+            ]
+        }
     });
     let parsed: DescribeResult = serde_json::from_value(served.clone()).unwrap();
     assert_eq!(serde_json::to_value(parsed).unwrap(), served);

@@ -379,8 +379,46 @@
       ],
       "additionalProperties": false
     },
+    "CopyStatus": {
+      "description": "One copy of what the store keeps. role says which: state is the current state, sideband a search index, mirror the materialised files, content the original bytes. name is the backend's. watermark is how far the copy has advanced, or null when it reports none. done says the copy has applied the last erasure.",
+      "type": "object",
+      "properties": {
+        "role": {
+          "type": "string",
+          "enum": ["state", "sideband", "mirror", "content"]
+        },
+        "name": {
+          "type": "string"
+        },
+        "watermark": {
+          "oneOf": [{ "$ref": "common.schema.json#/$defs/Position" }, { "type": "null" }]
+        },
+        "done": {
+          "type": "boolean"
+        }
+      },
+      "required": ["role", "name", "watermark", "done"],
+      "additionalProperties": false
+    },
+    "ErasureInfo": {
+      "description": "Where erasure stands. last is the position of the most recent erasure, or null when none was committed. copies names each copy of the store and whether it has applied that erasure; a copy behind it still answers the erasure through current state, and is catching up.",
+      "type": "object",
+      "properties": {
+        "last": {
+          "oneOf": [{ "$ref": "common.schema.json#/$defs/Position" }, { "type": "null" }]
+        },
+        "copies": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/CopyStatus"
+          }
+        }
+      },
+      "required": ["last", "copies"],
+      "additionalProperties": false
+    },
     "DescribeResult": {
-      "description": "What the store offers this caller now. served lists the service, the caller, the position the answer reflects, every tool on the face, the limits in force and the nine access paths with their status. It carries nothing that was stored. not_caught_up: the store has not reached at_least yet.",
+      "description": "What the store offers this caller now. served lists the service, the caller, the position the answer reflects, every tool on the face, the limits in force, the nine access paths with their status and where the last erasure stands on each copy. It carries nothing that was stored. not_caught_up: the store has not reached at_least yet.",
       "oneOf": [
         {
           "type": "object",
@@ -422,6 +460,10 @@
             "writer": {
               "description": "Whether this process is the caller's tenant's writer now. A process that is not the writer serves reads and refuses writes as not_writer.",
               "type": "boolean"
+            },
+            "erasure": {
+              "description": "Where the last erasure stands on each copy of the store, and whether each copy has applied it.",
+              "$ref": "#/$defs/ErasureInfo"
             }
           },
           "required": [
@@ -434,7 +476,8 @@
             "limits",
             "access_paths",
             "composition",
-            "writer"
+            "writer",
+            "erasure"
           ],
           "additionalProperties": false
         },

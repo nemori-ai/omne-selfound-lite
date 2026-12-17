@@ -264,6 +264,35 @@ impl LogFiles {
         Ok(Position::from(head.unwrap_or(0)))
     }
 
+    /// Where the copies of the texts kept under the tenant's directory
+    /// stand, read from the mark each copy writes beside itself. The least
+    /// of them, or none when no copy exists yet: a copy behind the log is
+    /// catching up, and one erasure is applied when the last of them is.
+    /// Nothing is created here.
+    fn copy_watermark(&self, tenant: &TenantId) -> Result<Option<Position>, LogError> {
+        let dir = self.tenant_dir(tenant)?;
+        let mut bases = vec![dir.clone()];
+        if let Ok(entries) = fs::read_dir(dir.join(DOMAINS)) {
+            bases.extend(
+                entries
+                    .flatten()
+                    .map(|entry| dir.join(DOMAINS).join(entry.file_name())),
+            );
+        }
+        let mut marks = Vec::new();
+        for base in bases {
+            let file = base.join(MIRROR_META).join("mark");
+            let Ok(text) = fs::read_to_string(&file) else {
+                continue;
+            };
+            let Ok(at) = text.trim().parse::<u64>() else {
+                continue;
+            };
+            marks.push(at);
+        }
+        Ok(marks.into_iter().min().map(Position::from))
+    }
+
     /// The tenant's copies of the texts as files, one per domain: the
     /// default domain's in the tenant's directory, and each other one's
     /// under `domains/<name>`. A copy is opened once per handle; those of
@@ -818,6 +847,10 @@ impl LogStore for FileLog {
         self.run(tenant, LogFiles::head).await
     }
 
+    async fn copy_watermark(&self, tenant: &TenantId) -> Result<Option<Position>, LogError> {
+        self.run(tenant, LogFiles::copy_watermark).await
+    }
+
     async fn acquire(
         &self,
         tenant: &TenantId,
@@ -902,6 +935,8 @@ impl LogStore for FileLog {
 /// Where the copies of the other domains than the default one live, under
 /// the tenant's directory.
 const DOMAINS: &str = "domains";
+/// Where a copy of the texts keeps what it knows of itself.
+const MIRROR_META: &str = "files.meta";
 
 /// A path of a domain's copy as a report names it: as it is for the
 /// default domain, after the domain's name for another.

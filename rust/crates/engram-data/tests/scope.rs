@@ -813,6 +813,7 @@ impl engram_data::ports::KeywordIndex for Candidates {
         *self.mark.lock().unwrap() = Some(engram_data::ports::IndexMark {
             watermark: engram_contract::Position::from(0u64),
             fingerprint: fingerprint.to_owned(),
+            purged: engram_contract::Position::from(0u64),
         });
         Ok(())
     }

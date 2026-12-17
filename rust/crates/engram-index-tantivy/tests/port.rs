@@ -34,6 +34,7 @@ fn index_mark(watermark: u64) -> IndexMark {
     IndexMark {
         watermark: Position::from(watermark),
         fingerprint: "test".to_owned(),
+        purged: Position::from(0u64),
     }
 }
 
@@ -212,4 +213,93 @@ fn spans_are_the_closed_byte_ranges_of_the_querys_terms() {
         [(0, 4), (6, 9), (11, 15)]
     );
     assert_eq!(index.spans("gamma", passage), Vec::<(u64, u64)>::new());
+}
+
+/// Where a string is under `root`, as the files that hold it.
+fn found_under(root: &std::path::Path, needle: &[u8]) -> Vec<std::path::PathBuf> {
+    let mut hits = Vec::new();
+    let mut pending = vec![root.to_path_buf()];
+    while let Some(directory) = pending.pop() {
+        let Ok(entries) = std::fs::read_dir(&directory) else {
+            continue;
+        };
+        for entry in entries.flatten() {
+            let path = entry.path();
+            if path.is_dir() {
+                pending.push(path);
+            } else if std::fs::read(&path)
+                .is_ok_and(|bytes| bytes.windows(needle.len()).any(|run| run == needle))
+            {
+                hits.push(path);
+            }
+        }
+    }
+    hits
+}
+
+/// An erasure leaves nothing of the item in the index's own files. A
+/// deletion alone would leave the term and the stored path in the segments
+/// it was written to; this is what finds that.
+#[test]
+fn an_erasure_clears_the_indexs_own_files_and_records_where_it_reached() {
+    let (index, directory) = fresh();
+    let a = tenant("tenant-a");
+    let needle = "purge-needle-7d2a";
+    let path = format!("notes/{needle}.md");
+    wait(index.apply(&a, &[op("gone", &path, needle)], &index_mark(1))).unwrap();
+    // The scan can find the string in the index before the erasure, so a
+    // scan that finds nothing afterwards means something.
+    assert_ne!(
+        found_under(directory.path(), needle.as_bytes()),
+        Vec::<std::path::PathBuf>::new()
+    );
+    assert_ne!(
+        found_under(directory.path(), path.as_bytes()),
+        Vec::<std::path::PathBuf>::new()
+    );
+
+    wait(index.apply(
+        &a,
+        &[IndexOp::EraseItem {
+            item_id: ItemId::try_from("gone").unwrap(),
+        }],
+        &index_mark(2),
+    ))
+    .unwrap();
+
+    assert_eq!(
+        found_under(directory.path(), needle.as_bytes()),
+        Vec::<std::path::PathBuf>::new()
+    );
+    assert_eq!(
+        found_under(directory.path(), path.as_bytes()),
+        Vec::<std::path::PathBuf>::new()
+    );
+    let mark = wait(index.mark(&a)).unwrap().unwrap();
+    assert_eq!(mark.purged.0, 2);
+    let query = KeywordQuery {
+        domain: "default".to_owned(),
+        text: needle.to_owned(),
+        all_terms: true,
+        prefix: None,
+        seen: Seen::Everything,
+        origin: None,
+        offset: 0,
+        limit: 10,
+    };
+    assert_eq!(wait(index.search(&a, &query)).unwrap().total, 0);
+}
+
+/// A commit that is not an erasure does not take back how far erasures were
+/// cleared: the mark it carries says nothing of the purge, and the backend
+/// keeps the one it attained.
+#[test]
+fn a_later_commit_keeps_how_far_erasures_were_cleared() {
+    let (index, _directory) = fresh();
+    let a = tenant("tenant-a");
+    let gone = ItemId::try_from("gone").unwrap();
+    wait(index.apply(&a, &[op("gone", "notes/gone.md", "gone")], &index_mark(1))).unwrap();
+    wait(index.apply(&a, &[IndexOp::EraseItem { item_id: gone }], &index_mark(2))).unwrap();
+    wait(index.apply(&a, &[op("kept", "notes/kept.md", "kept")], &index_mark(3))).unwrap();
+    assert_eq!(wait(index.mark(&a)).unwrap().unwrap().purged.0, 2);
 }

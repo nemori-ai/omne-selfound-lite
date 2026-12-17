@@ -20,14 +20,14 @@ use std::sync::{Arc, Mutex};
 
 use common::mem::{MemLog, Rig, applied, tenant, wait};
 use engram_contract::{
-    AccessPath, AccessPathName, AccessPathStatus, CallerInfo, CallerVerb, DescribeResult, Position,
-    ServiceInfo, ServiceLimits, TenantId, ToolSummary,
+    AccessPath, AccessPathName, AccessPathStatus, CallerInfo, CallerVerb, CopyStatusRole,
+    DescribeResult, ErasureInfo, Position, ServiceInfo, ServiceLimits, TenantId, ToolSummary,
 };
 use engram_data::ReadError;
 use engram_data::composition::{Composition, Plan, validate};
 use engram_data::describe::{TOOLS_NOTE, Wiring, describe};
 use engram_data::ports::{
-    CandidatePage, IndexError, IndexMark, IndexOp, KeywordIndex, KeywordQuery,
+    CandidatePage, IndexError, IndexMark, IndexOp, KeywordIndex, KeywordQuery, StateStore, Write,
 };
 use engram_data::project::{Projector, Readiness, readiness};
 
@@ -43,9 +43,12 @@ struct FakeIndex {
 
 impl FakeIndex {
     fn caught_up_to(&self, watermark: u64) {
+        // This fake clears its own files of every erasure it indexes, so
+        // its purge stands where its watermark does.
         *self.mark.lock().unwrap() = Some(IndexMark {
             watermark: Position::from(watermark),
             fingerprint: "passages-v2:fake".to_owned(),
+            purged: Position::from(watermark),
         });
     }
 }
@@ -75,6 +78,7 @@ impl KeywordIndex for FakeIndex {
         *self.mark.lock().unwrap() = Some(IndexMark {
             watermark: Position::from(0u64),
             fingerprint: fingerprint.to_owned(),
+            purged: Position::from(0u64),
         });
         Ok(())
     }
@@ -222,11 +226,14 @@ fn said_on(
 ) -> Result<DescribeResult, ReadError> {
     let service = service();
     let limits = limits();
+    // This log keeps no copy of the texts, so describe reports none.
+    let log = MemLog::default();
     let wiring = Wiring {
         service: &service,
         limits: &limits,
         plan,
         keyword,
+        log: &log,
         content_base,
         writer: standing == Standing::Writer,
     };
@@ -742,4 +749,61 @@ fn the_group_limit_is_reported() {
         panic!("expected served");
     };
     assert_eq!(limits.group_batches.get(), 77);
+}
+
+/// Where erasure stands, as the description serves it.
+fn erasure_of(store: &Rig, keyword: Option<&Projector>) -> ErasureInfo {
+    let reader = store.reader();
+    let plan = plan_of(Parts::All);
+    let result = said_on(
+        &reader.source(),
+        &plan,
+        keyword,
+        Some(CONTENT),
+        Standing::Writer,
+        None,
+    )
+    .unwrap();
+    let DescribeResult::Served { erasure, .. } = result else {
+        panic!("expected served");
+    };
+    erasure
+}
+
+/// A copy behind the last erasure is not done; one that reached it is. The
+/// position comes from current state, the one place the fold writes it.
+#[test]
+fn a_copy_behind_the_last_erasure_is_not_done_until_it_reaches_it() {
+    let store = rig(2);
+    wait(store.states.apply(
+        &tenant(),
+        Position::from(3u64),
+        Position::from(5u64),
+        &[Write::Put(
+            engram_data::keys::last_erasure(),
+            serde_json::to_vec(&Position::from(5u64)).unwrap(),
+        )],
+    ))
+    .unwrap();
+    let index = Arc::new(FakeIndex::default());
+    let projector = Projector::new(Arc::<FakeIndex>::clone(&index));
+    let copy = |described: &ErasureInfo, role: CopyStatusRole| {
+        described
+            .copies
+            .iter()
+            .find(|copy| copy.role == role)
+            .cloned()
+            .expect("every copy the plan has is reported")
+    };
+
+    index.caught_up_to(3);
+    let behind = erasure_of(&store, Some(&projector));
+    assert_eq!(behind.last.as_ref().map(|at| at.0), Some(5));
+    assert!(copy(&behind, CopyStatusRole::State).done);
+    assert!(!copy(&behind, CopyStatusRole::Sideband).done);
+    assert!(copy(&behind, CopyStatusRole::Content).done);
+
+    index.caught_up_to(5);
+    let reached = erasure_of(&store, Some(&projector));
+    assert!(copy(&reached, CopyStatusRole::Sideband).done);
 }

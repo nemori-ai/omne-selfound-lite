@@ -21,6 +21,7 @@
 //! | ends `e` | domain, type number, from id, to id | the edge of the type between the two |
 //! | adjacent `a` | item id, direction, type number, peer id, edge id | empty |
 //! | erased `z` | item id | where and as what the item was erased |
+//! | erasure `q` | — | the position of the most recent erasure |
 //! | refs `r` | digest, item id | how many versions of the item reference the original |
 
 use engram_contract::{ItemId, Path};
@@ -50,6 +51,9 @@ const RAW: u8 = b'm';
 
 /// The family of items that were erased: where and as what each was erased.
 const ERASED: u8 = b'z';
+
+/// The one key that says where the most recent erasure was committed.
+const ERASURE: u8 = b'q';
 
 /// The family of items that reference an original, by its digest: how many
 /// versions of each item reference it.
@@ -366,6 +370,12 @@ pub fn raws() -> KeyRange {
 }
 
 // --- erased: by item id -------------------------------------------------------
+
+/// Where the most recent erasure was committed: one key, so a copy of the
+/// store can say whether it has applied every erasure.
+pub fn last_erasure() -> Vec<u8> {
+    vec![ERASURE]
+}
 
 pub fn erased(item_id: &ItemId) -> Vec<u8> {
     key(ERASED, &[item_id.as_bytes()])

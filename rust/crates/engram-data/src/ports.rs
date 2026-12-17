@@ -489,6 +489,13 @@ pub trait LogStore: Send + Sync {
     /// Give a backend that keeps a copy of what records hold the means to
     /// open sealed ones. A backend that keeps none has nothing to do.
     fn open_records_with(&self, _opener: Arc<dyn crate::seal::RecordOpener>) {}
+
+    /// Where the copies this backend itself keeps of what records hold
+    /// stand: the least watermark among them, or none when it keeps none.
+    /// A copy behind the log is catching up, never a second authority.
+    async fn copy_watermark(&self, _tenant: &TenantId) -> Result<Option<Position>, LogError> {
+        Ok(None)
+    }
 }
 
 /// The name of an upload's place in the content role: derived by the data
@@ -755,6 +762,13 @@ pub trait StateStore: Send + Sync {
     ) -> Result<Applied, StateError>;
     /// Leave an empty state at watermark 0, to be folded again from the log.
     async fn reset(&self, tenant: &TenantId) -> Result<(), StateError>;
+    /// Put what the state holds where it keeps it, so a copy on disk
+    /// carries every applied write. A backend whose apply is already on
+    /// disk does nothing. It is asked for after an erasure, whose promise
+    /// includes the copy on disk.
+    async fn settle(&self, _tenant: &TenantId) -> Result<(), StateError> {
+        Ok(())
+    }
 }
 
 /// Current state as one read sees it.
@@ -795,6 +809,9 @@ pub enum IndexOp {
         item_id: engram_contract::ItemId,
         passages: Vec<PassageDoc>,
     },
+    /// An item was erased: drop every document of it, and leave nothing of
+    /// it in the backend's own files.
+    EraseItem { item_id: engram_contract::ItemId },
 }
 
 /// The watermark and analysis a keyword index was built under. Both travel
@@ -803,6 +820,10 @@ pub enum IndexOp {
 pub struct IndexMark {
     pub watermark: Position,
     pub fingerprint: String,
+    /// The position through which erasures have been cleared out of the
+    /// backend's own files. An erasure at `position` is done on this copy
+    /// when this is at or past it.
+    pub purged: Position,
 }
 
 /// Where a reader of a keyword search sees. There is no default: whoever

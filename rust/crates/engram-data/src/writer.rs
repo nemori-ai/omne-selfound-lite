@@ -17,12 +17,13 @@
 //! as `not_writer`. Whether a writer still is the writer is never decided
 //! by its own clock: the log checks the lease in the append itself.
 
+use std::collections::BTreeSet;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, PoisonError};
 use std::time::Duration;
 
 use engram_contract::{
-    ErrorCode, OperationId, Position, SubmitResult, TenantId, Warning, WarningCode,
+    ErrorCode, ItemId, OperationId, Position, SubmitResult, TenantId, Warning, WarningCode,
 };
 use engram_kernel::constraint::Covenant;
 use engram_kernel::policy::Policy;
@@ -34,7 +35,7 @@ use tokio::time::Instant;
 use crate::authorize::Caller;
 use crate::commit::{Answer, Asked, Deciding, IdSource, Landed, Settled};
 use crate::domain;
-use crate::fold::catch_up;
+use crate::fold::{self, catch_up};
 use crate::keyring::{Keyring, KeyringError};
 use crate::model::{self, Based};
 use crate::offset;
@@ -608,6 +609,23 @@ impl Task {
         let through = Position::from(head.0 + offset::wire(group.records.len()));
         let mut warnings = Vec::new();
         warnings.extend(self.apply(&head, &through, &group.writes).await);
+        // An erasure is promised of the copy on disk too: the state is
+        // written down before anyone is told the erasure is applied.
+        let erased = group.records.iter().any(|record| {
+            record
+                .effects
+                .iter()
+                .any(|effect| matches!(effect, RecordedEffect::Erase { .. }))
+        });
+        if erased {
+            let settled = self.stores.states.settle(&self.tenant).await;
+            if let Err(error) = settled {
+                warnings.push(Warning {
+                    code: WarningCode::try_from("state_behind").expect("the code is non-empty"),
+                    message: format!("the state was not written down after an erasure: {error:?}"),
+                });
+            }
+        }
         // The state has the group: whoever waits for a change may look now.
         self.landed.send_replace(through.0);
         warnings.extend(self.advance(&through).await);
@@ -677,26 +695,50 @@ impl Task {
     /// destruction is idempotent and names the position of the erasure's
     /// record.
     async fn destroy_erased(&self, records: &[LogRecord]) -> Result<(), Warning> {
+        let erased: BTreeSet<ItemId> = records
+            .iter()
+            .flat_map(|record| record.effects.iter())
+            .filter_map(|effect| match effect {
+                RecordedEffect::Erase { item_id, .. } => Some(item_id.clone()),
+                _ => None,
+            })
+            .collect();
+        if erased.is_empty() {
+            return Ok(());
+        }
+        let behind = |detail: String| Warning {
+            code: WarningCode::try_from("state_behind").expect("the code is non-empty"),
+            message: detail,
+        };
+        // What the erasure leaves to no one, read before the state stops
+        // naming it: the runs of original bytes only these items cite.
+        let view = self
+            .stores
+            .states
+            .view(&self.tenant)
+            .await
+            .map_err(|error| behind(format!("the current state cannot be read: {error:?}")))?;
+        let runs = fold::orphaned_bytes(view.as_ref(), &erased)
+            .await
+            .map_err(|error| behind(format!("the references cannot be read: {error:?}")))?;
+        drop(view);
         for record in records {
             for effect in &record.effects {
-                if let RecordedEffect::Erase { item_id, .. } = effect {
-                    self.stores
-                        .keyring
-                        .destroy(
-                            &self.tenant,
-                            &[KeySubject::Item(item_id.clone())],
-                            Position::from(record.position),
-                        )
-                        .await
-                        .map_err(|error| Warning {
-                            code: WarningCode::try_from("state_behind")
-                                .expect("the code is non-empty"),
-                            message: format!(
-                                "the key of item {} was not destroyed: {error}",
-                                String::from(item_id.clone())
-                            ),
-                        })?;
-                }
+                let RecordedEffect::Erase { item_id, .. } = effect else {
+                    continue;
+                };
+                let mut subjects = vec![KeySubject::Item(item_id.clone())];
+                subjects.extend(runs.iter().cloned().map(KeySubject::Blob));
+                self.stores
+                    .keyring
+                    .destroy(&self.tenant, &subjects, Position::from(record.position))
+                    .await
+                    .map_err(|error| {
+                        behind(format!(
+                            "the key of item {} was not destroyed: {error}",
+                            String::from(item_id.clone())
+                        ))
+                    })?;
             }
         }
         Ok(())

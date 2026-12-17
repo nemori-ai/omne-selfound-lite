@@ -375,6 +375,10 @@ impl StateStore for FileState {
         Ok(Applied::Now)
     }
 
+    async fn settle(&self, tenant: &TenantId) -> Result<(), StateError> {
+        self.checkpoint(tenant).await
+    }
+
     async fn reset(&self, tenant: &TenantId) -> Result<(), StateError> {
         let state = self.tenant(tenant).await?;
         // The table stays write-locked until the checkpoint is gone, so no

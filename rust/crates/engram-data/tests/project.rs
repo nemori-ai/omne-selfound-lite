@@ -53,7 +53,9 @@ impl KeywordIndex for FakeIndex {
         }
         let mut passages = self.passages.lock().unwrap();
         for op in ops {
-            let IndexOp::ReplaceItem { passages: docs, .. } = op;
+            let IndexOp::ReplaceItem { passages: docs, .. } = op else {
+                continue;
+            };
             *passages += docs.len();
         }
         *self.mark.lock().unwrap() = Some(mark.clone());
@@ -64,6 +66,7 @@ impl KeywordIndex for FakeIndex {
         *self.mark.lock().unwrap() = Some(IndexMark {
             watermark: Position::from(0u64),
             fingerprint: fingerprint.to_owned(),
+            purged: Position::from(0u64),
         });
         *self.resets.lock().unwrap() += 1;
         Ok(())
@@ -224,6 +227,7 @@ fn an_index_under_the_previous_passage_rule_is_rebuilt() {
     *index.mark.lock().unwrap() = Some(IndexMark {
         watermark: Position::from(2u64),
         fingerprint: "passages-v2:fake".to_owned(),
+        purged: Position::from(0u64),
     });
     let projector = Projector::new(Arc::<FakeIndex>::clone(&index));
     let log = FakeLog {
@@ -244,6 +248,7 @@ fn a_foreign_fingerprint_resets_before_advancing() {
     *index.mark.lock().unwrap() = Some(IndexMark {
         watermark: Position::from(1u64),
         fingerprint: "another-analysis".to_owned(),
+        purged: Position::from(0u64),
     });
     let projector = Projector::new(Arc::<FakeIndex>::clone(&index));
     let log = FakeLog {
@@ -269,6 +274,7 @@ fn an_index_ahead_of_the_log_is_reset_rather_than_trusted() {
     *index.mark.lock().unwrap() = Some(IndexMark {
         watermark: Position::from(9u64),
         fingerprint: "passages-v3:fake".to_owned(),
+        purged: Position::from(0u64),
     });
     let projector = Projector::new(Arc::<FakeIndex>::clone(&index));
     let log = FakeLog {
@@ -340,6 +346,7 @@ fn readiness_is_stale_exactly_when_the_mark_lags_or_a_strike_stands() {
     *index.mark.lock().unwrap() = Some(IndexMark {
         watermark: Position::from(3u64),
         fingerprint: "passages-v3:fake".to_owned(),
+        purged: Position::from(0u64),
     });
     assert_eq!(
         wait(readiness(&projector, &state, &tenant())).unwrap(),
@@ -348,6 +355,7 @@ fn readiness_is_stale_exactly_when_the_mark_lags_or_a_strike_stands() {
     *index.mark.lock().unwrap() = Some(IndexMark {
         watermark: Position::from(1u64),
         fingerprint: "passages-v3:fake".to_owned(),
+        purged: Position::from(0u64),
     });
     assert_eq!(
         wait(readiness(&projector, &state, &tenant())).unwrap(),
@@ -357,6 +365,7 @@ fn readiness_is_stale_exactly_when_the_mark_lags_or_a_strike_stands() {
     *index.mark.lock().unwrap() = Some(IndexMark {
         watermark: Position::from(3u64),
         fingerprint: "passages-v3:fake".to_owned(),
+        purged: Position::from(0u64),
     });
     *index.failing.lock().unwrap() = true;
     wait(projector.after_commit(

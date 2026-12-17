@@ -173,6 +173,10 @@ async fn erase(
     let mut writes = Vec::new();
     erase_families(view, row.domain, item_id, &mut writes).await?;
     writes.push(Write::Put(
+        keys::last_erasure(),
+        state::encode(&Position::from(row.position)),
+    ));
+    writes.push(Write::Put(
         keys::erased(item_id),
         state::encode(&state::ErasedMark {
             at: Position::from(row.position),
@@ -234,6 +238,63 @@ async fn erase_families(
     Ok(())
 }
 
+/// What the references in current state say of one item: the keys it holds
+/// to original bytes, by digest, and every digest another item holds.
+struct References {
+    mine: std::collections::BTreeMap<String, Vec<Vec<u8>>>,
+    others: BTreeSet<String>,
+}
+
+/// The references in current state, split by whose they are.
+async fn references_of(view: &dyn StateView, item_id: &ItemId) -> Result<References, StateError> {
+    let mut references = References {
+        mine: std::collections::BTreeMap::new(),
+        others: BTreeSet::new(),
+    };
+    for (key, _) in state::scan_all(view, keys::all_refs()).await? {
+        let Some((digest, holder)) = keys::refs_of(&key) else {
+            continue;
+        };
+        if &holder == item_id {
+            references.mine.entry(digest).or_default().push(key);
+        } else {
+            references.others.insert(digest);
+        }
+    }
+    Ok(references)
+}
+
+/// The runs of original bytes an erasure of `items` leaves to no one: each
+/// digest they cite that no other item cites, as current state has it before
+/// the erasure applies. The same reading decides which references the fold
+/// deletes, so a copy and its key cannot disagree about who still holds a
+/// run.
+pub(crate) async fn orphaned_bytes(
+    view: &dyn StateView,
+    items: &BTreeSet<ItemId>,
+) -> Result<Vec<crate::ports::BlobId>, StateError> {
+    let mut runs = Vec::new();
+    for item_id in items {
+        let References { mine, others } = references_of(view, item_id).await?;
+        for digest in mine.keys().filter(|digest| !others.contains(*digest)) {
+            let Some(bytes) = view.get(&keys::raw(digest)).await? else {
+                continue;
+            };
+            let stored: state::RawMedia = state::decode("original bytes", &bytes)?;
+            let Some(blob) = crate::ports::BlobId::new(&stored.blob) else {
+                return Err(StateError::Corrupt(format!(
+                    "a stored run name does not read: {}",
+                    stored.blob
+                )));
+            };
+            if !runs.contains(&blob) {
+                runs.push(blob);
+            }
+        }
+    }
+    Ok(runs)
+}
+
 /// Delete the references an item holds to original bytes, and the original's
 /// run when no other item references it.
 async fn forget_references(
@@ -241,19 +302,7 @@ async fn forget_references(
     item_id: &ItemId,
     writes: &mut Vec<Write>,
 ) -> Result<(), StateError> {
-    let mut mine: std::collections::BTreeMap<String, Vec<Vec<u8>>> =
-        std::collections::BTreeMap::new();
-    let mut others: BTreeSet<String> = BTreeSet::new();
-    for (key, _) in state::scan_all(view, keys::all_refs()).await? {
-        let Some((digest, holder)) = keys::refs_of(&key) else {
-            continue;
-        };
-        if &holder == item_id {
-            mine.entry(digest).or_default().push(key);
-        } else {
-            others.insert(digest);
-        }
-    }
+    let References { mine, others } = references_of(view, item_id).await?;
     for (digest, keys_) in mine {
         for key in keys_ {
             writes.push(Write::Delete(key));
@@ -902,5 +951,16 @@ pub async fn catch_up(
             )
             .await
             .map_err(LoadError::State)?;
+        // A redo that carries an erasure leaves a copy on disk that says
+        // the same, before anything reads it.
+        if records.iter().any(|opened| {
+            opened
+                .record
+                .effects
+                .iter()
+                .any(|effect| matches!(effect, RecordedEffect::Erase { .. }))
+        }) {
+            states.settle(tenant).await.map_err(LoadError::State)?;
+        }
     }
 }

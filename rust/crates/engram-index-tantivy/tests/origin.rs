@@ -37,6 +37,7 @@ fn mark(watermark: u64) -> IndexMark {
     IndexMark {
         watermark: Position::from(watermark),
         fingerprint: "test".to_owned(),
+        purged: Position::from(0u64),
     }
 }
 

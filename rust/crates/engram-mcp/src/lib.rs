@@ -13,12 +13,12 @@ use engram_boundary::{BoundaryError, Principal, Tokens, Verb};
 use engram_contract::{
     CallerInfo, CallerInfoKind, CallerVerb, DerivedFrom, DescribeRequest, EditReceipt, ErrorCode,
     Field, GraphReceipt, GraphWalkRequest, GraphWriteRequest, GraphWriteResult, ItemDeleteRequest,
-    ItemHistoryRequest, ItemId, ItemLineageRequest, ItemListRequest, ItemMoveRequest,
-    MediaPutRequest, MediaRangeRequest, MediaStatRequest, NodeListRequest, NodeReadRequest,
-    NodeRef, Place, PlacedPoint, PlacedRange, SearchRequest, SearchRequestMatch, SearchRequestMode,
-    ServiceInfo, ServiceLimits, TOOL_SCHEMAS, TextAppendRequest, TextEditRequest, TextEditResult,
-    TextPutRequest, TextReadRequest, ToolSummary, TypeDefineRequest, TypeDefineResult,
-    TypeListRequest, TypeReceipt, Written,
+    ItemEraseRequest, ItemHistoryRequest, ItemId, ItemLineageRequest, ItemListRequest,
+    ItemMoveRequest, MediaPutRequest, MediaRangeRequest, MediaStatRequest, NodeListRequest,
+    NodeReadRequest, NodeRef, Place, PlacedPoint, PlacedRange, SearchRequest, SearchRequestMatch,
+    SearchRequestMode, ServiceInfo, ServiceLimits, TOOL_SCHEMAS, TextAppendRequest,
+    TextEditRequest, TextEditResult, TextPutRequest, TextReadRequest, ToolSummary,
+    TypeDefineRequest, TypeDefineResult, TypeListRequest, TypeReceipt, Written,
 };
 use engram_contract::{ChangesRequest, ChangesResult, ItemLocateRequest, ReadSummary};
 use engram_data::bucket::Rejection;
@@ -124,7 +124,7 @@ impl Runtime {
 pub const INSTRUCTIONS: &str = include_str!("../../../../contracts/engram/v1/instructions.md");
 
 /// The agent tools the contract declares, in its order.
-const EXPOSED_TOOLS: [&str; 27] = [
+const EXPOSED_TOOLS: [&str; 28] = [
     "text_write",
     "text_append",
     "text_read",
@@ -135,6 +135,7 @@ const EXPOSED_TOOLS: [&str; 27] = [
     "search",
     "item_move",
     "item_delete",
+    "item_erase",
     "item_history",
     "item_lineage",
     "type_define",
@@ -344,7 +345,8 @@ impl EngramMcp {
             "graph_write" => write_graph(&runtime, principal, domain, arguments).await,
             "text_edit" => edit_text(&runtime, principal, domain, arguments).await,
             "changes" => feed(&runtime, principal, domain, arguments).await,
-            "text_write" | "text_append" | "media_write" | "item_move" | "item_delete" => {
+            "text_write" | "text_append" | "media_write" | "item_move" | "item_delete"
+            | "item_erase" => {
                 let write = write_of(tool, arguments)?;
                 commit_one(&runtime, principal, domain, tool, write).await
             }
@@ -526,6 +528,7 @@ impl EngramMcp {
             limits: &limits,
             plan: &self.runtime.plan,
             keyword: runtime.projector.as_deref(),
+            log: runtime.log.as_ref(),
             content_base: content.map(|face| face.base.as_str()),
             writer: runtime.writer.holds_lease(),
         };
@@ -798,6 +801,27 @@ fn write_of(tool: &str, arguments: Value) -> Result<Write, BoundaryError> {
                 kind: "item_delete",
                 at,
                 payload: naming(json!({ "form": "delete" }), named),
+                based_on: request.based_on,
+                operation_id: request.operation_id,
+            })
+        }
+        "item_erase" => {
+            let request: ItemEraseRequest = parse(arguments)?;
+            // Exactly one address: the item at a path, or the item an
+            // identifier names.
+            let at = match (request.path, request.item_id) {
+                (Some(path), None) => At::Path(path),
+                (None, Some(item_id)) => At::Item(item_id),
+                _ => {
+                    return Err(BoundaryError::InvalidRequest(
+                        "supply exactly one of `path` or `item_id`".to_owned(),
+                    ));
+                }
+            };
+            Ok(Write {
+                kind: "item_erase",
+                at,
+                payload: json!({ "form": "erase" }),
                 based_on: request.based_on,
                 operation_id: request.operation_id,
             })

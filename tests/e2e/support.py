@@ -33,6 +33,7 @@ TOOLS = [
     "search",
     "item_move",
     "item_delete",
+    "item_erase",
     "item_history",
     "item_lineage",
     "type_define",

@@ -196,6 +196,29 @@ impl TenantHandle {
         self.load()
     }
 
+    /// Take the erased items out of the backend's own files: merge every
+    /// segment into one, which drops the deleted documents and the terms
+    /// only they held, collect the files of the segments it replaces, and
+    /// record the mark again with the purge it attained. A merge that fails
+    /// leaves the mark's purge where it was, so the copy reports what is
+    /// true and the next apply tries again.
+    fn purge(&mut self, mark: &IndexMark) -> Result<(), IndexError> {
+        let segments = self.index.searchable_segment_ids().map_err(io)?;
+        if !segments.is_empty() {
+            let mut writer = self.writer()?;
+            writer.merge(&segments).wait().map_err(io)?;
+            writer.wait_merging_threads().map_err(io)?;
+        }
+        let writer = self.writer()?;
+        writer.garbage_collect_files().wait().map_err(io)?;
+        drop(writer);
+        let purged = IndexMark {
+            purged: mark.watermark.clone(),
+            ..mark.clone()
+        };
+        self.commit(self.writer()?, &purged)
+    }
+
     /// Load the reader at the commit the directory holds now.
     fn load(&mut self) -> Result<(), IndexError> {
         let now = commit_of(&self.index)?;
@@ -295,6 +318,8 @@ fn mark_of(index: &Index) -> Result<Option<IndexMark>, IndexError> {
     struct Payload {
         indexed_through: u64,
         fingerprint: String,
+        #[serde(default)]
+        purged: u64,
     }
     let metas = index.load_metas().map_err(io)?;
     let Some(payload) = metas.payload else {
@@ -305,6 +330,7 @@ fn mark_of(index: &Index) -> Result<Option<IndexMark>, IndexError> {
     Ok(Some(IndexMark {
         watermark: Position::from(parsed.indexed_through),
         fingerprint: parsed.fingerprint,
+        purged: Position::from(parsed.purged),
     }))
 }
 
@@ -312,6 +338,7 @@ fn payload(mark: &IndexMark) -> String {
     serde_json::json!({
         "indexed_through": mark.watermark.0,
         "fingerprint": mark.fingerprint,
+        "purged": mark.purged.0,
     })
     .to_string()
 }
@@ -385,6 +412,7 @@ impl Indexes {
         mark: &IndexMark,
     ) -> Result<(), IndexError> {
         self.with_tenant(tenant, |handle| {
+            let erasing = ops.iter().any(|op| matches!(op, IndexOp::EraseItem { .. }));
             let writer = handle.writer()?;
             let schema = handle.index.schema();
             let item = schema.get_field("item_id").map_err(io)?;
@@ -396,7 +424,10 @@ impl Indexes {
             let origin = schema.get_field("origin").map_err(io)?;
             let domain = schema.get_field("domain").map_err(io)?;
             for op in ops {
-                let IndexOp::ReplaceItem { item_id, passages } = op;
+                let (item_id, passages) = match op {
+                    IndexOp::ReplaceItem { item_id, passages } => (item_id, passages.as_slice()),
+                    IndexOp::EraseItem { item_id } => (item_id, &[][..]),
+                };
                 writer.delete_term(Term::from_field_text(item, item_id));
                 for passage in passages {
                     writer
@@ -413,7 +444,18 @@ impl Indexes {
                         .map_err(io)?;
                 }
             }
-            handle.commit(writer, mark)
+            // The commit that lands the deletions claims no purge yet: the
+            // claim is made after the segments have been merged below.
+            let held = mark_of(&handle.index)?.map_or(Position::from(0u64), |last| last.purged);
+            let carried = IndexMark {
+                purged: held,
+                ..mark.clone()
+            };
+            handle.commit(writer, &carried)?;
+            if erasing {
+                handle.purge(mark)?;
+            }
+            Ok(())
         })
     }
 
@@ -448,6 +490,7 @@ impl Indexes {
         let mark = IndexMark {
             watermark: Position::from(0u64),
             fingerprint: fingerprint.to_owned(),
+            purged: Position::from(0u64),
         };
         handle.commit(writer, &mark)?;
         tenants.insert(key, handle);

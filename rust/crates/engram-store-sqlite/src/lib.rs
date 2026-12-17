@@ -670,6 +670,26 @@ fn state_io(error: rusqlite::Error) -> StateError {
 }
 
 impl SqliteState {
+    /// Write the write-ahead log into the database and empty it. The first
+    /// column says a checkpoint was blocked: with TRUNCATE that is a reader
+    /// holding the log, and it is reported rather than left behind.
+    async fn checkpoint(&self) -> Result<(), StateError> {
+        let database = Arc::clone(&self.database);
+        off_thread(StateError::Io, move || {
+            let writer = database.writer();
+            let busy: i64 = writer
+                .query_row("PRAGMA wal_checkpoint(TRUNCATE)", [], |row| row.get(0))
+                .map_err(state_io)?;
+            if busy != 0 {
+                return Err(StateError::Io(
+                    "the write-ahead log was not emptied: a reader holds it".to_owned(),
+                ));
+            }
+            Ok(())
+        })
+        .await
+    }
+
     pub fn new(database: Arc<Database>) -> Self {
         Self { database }
     }
@@ -797,42 +817,54 @@ impl StateStore for SqliteState {
         through: Position,
         writes: &[Write],
     ) -> Result<Applied, StateError> {
+        let sweeping = writes.iter().any(|write| matches!(write, Write::Delete(_)));
         let writes = writes.to_vec();
-        self.write_with(tenant, move |connection, tenant| {
-            let watermark = watermark_of(connection, tenant)?;
-            if through.0 <= watermark {
-                return Ok(Ok(Applied::Before));
-            }
-            if from.0 > watermark + 1 {
-                return Ok(Err(StateError::Gap {
-                    watermark: Position::from(watermark),
-                }));
-            }
-            if from.0 <= watermark {
-                return Ok(Err(StateError::Straddles {
-                    watermark: Position::from(watermark),
-                }));
-            }
-            let mut put = connection.prepare_cached(
-                "INSERT INTO state(tenant, key, value) VALUES(?1, ?2, ?3)
+        let applied = self
+            .write_with(tenant, move |connection, tenant| {
+                let watermark = watermark_of(connection, tenant)?;
+                if through.0 <= watermark {
+                    return Ok(Ok(Applied::Before));
+                }
+                if from.0 > watermark + 1 {
+                    return Ok(Err(StateError::Gap {
+                        watermark: Position::from(watermark),
+                    }));
+                }
+                if from.0 <= watermark {
+                    return Ok(Err(StateError::Straddles {
+                        watermark: Position::from(watermark),
+                    }));
+                }
+                let mut put = connection.prepare_cached(
+                    "INSERT INTO state(tenant, key, value) VALUES(?1, ?2, ?3)
                  ON CONFLICT(tenant, key) DO UPDATE SET value = excluded.value",
-            )?;
-            let mut delete =
-                connection.prepare_cached("DELETE FROM state WHERE tenant = ?1 AND key = ?2")?;
-            for write in &writes {
-                match write {
-                    Write::Put(key, value) => put.execute(params![tenant, key, value])?,
-                    Write::Delete(key) => delete.execute(params![tenant, key])?,
-                };
-            }
-            connection.execute(
-                "INSERT INTO watermark(tenant, position) VALUES(?1, ?2)
+                )?;
+                let mut delete = connection
+                    .prepare_cached("DELETE FROM state WHERE tenant = ?1 AND key = ?2")?;
+                for write in &writes {
+                    match write {
+                        Write::Put(key, value) => put.execute(params![tenant, key, value])?,
+                        Write::Delete(key) => delete.execute(params![tenant, key])?,
+                    };
+                }
+                connection.execute(
+                    "INSERT INTO watermark(tenant, position) VALUES(?1, ?2)
                  ON CONFLICT(tenant) DO UPDATE SET position = excluded.position",
-                params![tenant, stored(through.0)?],
-            )?;
-            Ok(Ok(Applied::Now))
-        })
-        .await
+                    params![tenant, stored(through.0)?],
+                )?;
+                Ok(Ok(Applied::Now))
+            })
+            .await?;
+        // A delete zeroes what it frees in its page, but the page images
+        // before it are still in the write-ahead log. Checkpointing with
+        // TRUNCATE writes the pages out and empties the log, so no copy of
+        // the database keeps what was deleted. A reader holding the log
+        // makes this fail by name rather than pretend: the state stays
+        // where it was and the next apply tries again.
+        if sweeping && applied == Applied::Now {
+            self.checkpoint().await?;
+        }
+        Ok(applied)
     }
 
     async fn reset(&self, tenant: &TenantId) -> Result<(), StateError> {
@@ -842,5 +874,11 @@ impl StateStore for SqliteState {
             Ok(Ok(()))
         })
         .await
+    }
+
+    async fn settle(&self, _tenant: &TenantId) -> Result<(), StateError> {
+        // Every apply is a committed transaction with synchronous FULL: the
+        // database already holds what the state holds.
+        Ok(())
     }
 }
