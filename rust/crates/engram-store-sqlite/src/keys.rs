@@ -46,8 +46,14 @@ fn state_of(
     destroyed: Option<i64>,
 ) -> Result<KeyState, KeyError> {
     match (wrapped, under, destroyed) {
-        (None, None, Some(at)) => Ok(KeyState::Destroyed {
+        (None, under, Some(at)) => Ok(KeyState::Destroyed {
             at: Position::from(position_from(at).map_err(key_io)?),
+            under: under
+                .map(|name| {
+                    MasterKeyId::new(&name)
+                        .ok_or_else(|| KeyError::Corrupt(format!("a key under `{name}`")))
+                })
+                .transpose()?,
         }),
         (Some(bytes), Some(under), None) => {
             let under = MasterKeyId::new(&under)
@@ -150,7 +156,8 @@ impl KeyStore for SqliteKeys {
         let wanted = wanted.to_vec();
         self.write_with(tenant, move |connection, tenant| {
             for (subject, _) in &wanted {
-                if let KeyState::Destroyed { at } = read_state(connection, tenant, &subject.name())?
+                if let KeyState::Destroyed { at, .. } =
+                    read_state(connection, tenant, &subject.name())?
                 {
                     return Err(KeyError::Destroyed {
                         subject: subject.clone(),
@@ -208,18 +215,25 @@ impl KeyStore for SqliteKeys {
         self.write_with(tenant, move |connection, tenant| {
             let at = stored(at.0).map_err(key_io)?;
             for name in &names {
+                // The row's `under` says which master the bytes were under:
+                // for a destroyed key that is what a key-role backup still
+                // holds them by.
+                let under: Option<String> = match read_state(connection, tenant, name)? {
+                    KeyState::Live(key) => Some(key.under.to_string()),
+                    KeyState::Absent | KeyState::Destroyed { .. } => None,
+                };
                 connection
                     .execute(
-                        "UPDATE keys SET wrapped = NULL, under = NULL, destroyed = ?3
+                        "UPDATE keys SET wrapped = NULL, under = ?4, destroyed = ?3
                          WHERE tenant = ?1 AND subject = ?2 AND destroyed IS NULL",
-                        params![tenant, name, at],
+                        params![tenant, name, at, under],
                     )
                     .map_err(key_io)?;
                 connection
                     .execute(
                         "INSERT OR IGNORE INTO keys(tenant, subject, wrapped, under, destroyed)
-                         VALUES(?1, ?2, NULL, NULL, ?3)",
-                        params![tenant, name, at],
+                         VALUES(?1, ?2, NULL, ?4, ?3)",
+                        params![tenant, name, at, under],
                     )
                     .map_err(key_io)?;
             }

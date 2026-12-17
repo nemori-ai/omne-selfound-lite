@@ -21,7 +21,8 @@ use std::sync::{Arc, Mutex};
 use common::mem::{MemLog, Rig, applied, tenant, wait};
 use engram_contract::{
     AccessPath, AccessPathName, AccessPathStatus, CallerInfo, CallerVerb, CopyStatusRole,
-    DescribeResult, ErasureInfo, Position, ServiceInfo, ServiceLimits, TenantId, ToolSummary,
+    DescribeResult, ErasureInfo, KeyStatus, Position, ServiceInfo, ServiceLimits, TenantId,
+    ToolSummary,
 };
 use engram_data::ReadError;
 use engram_data::composition::{Composition, Plan, validate};
@@ -226,6 +227,13 @@ fn said_on(
 ) -> Result<DescribeResult, ReadError> {
     let service = service();
     let limits = limits();
+    let keys = KeyStatus {
+        master: "mk-test".to_owned(),
+        rotated_unix: Some(1_700_000_000),
+        period_days: std::num::NonZeroU64::new(30).expect("thirty is not zero"),
+        rotation_due: false,
+        not_permanent_erasures: 0,
+    };
     // This log keeps no copy of the texts, so describe reports none.
     let log = MemLog::default();
     let wiring = Wiring {
@@ -234,6 +242,7 @@ fn said_on(
         plan,
         keyword,
         log: &log,
+        keys: &keys,
         content_base,
         writer: standing == Standing::Writer,
     };

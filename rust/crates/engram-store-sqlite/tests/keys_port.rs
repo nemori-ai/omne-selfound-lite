@@ -85,7 +85,8 @@ fn a_destroyed_key_leaves_no_bytes_in_the_database() {
     assert_eq!(
         wait(keys.get(&tenant(), &item("gone"))).unwrap(),
         KeyState::Destroyed {
-            at: Position::from(6)
+            at: Position::from(6),
+            under: Some(gone.under),
         },
         "the mark is read back"
     );

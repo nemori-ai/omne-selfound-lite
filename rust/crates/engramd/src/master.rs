@@ -19,7 +19,7 @@ use std::fs::{self, OpenOptions};
 use std::io::{self, Write as _};
 use std::os::unix::fs::OpenOptionsExt;
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex, PoisonError, RwLock};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use async_trait::async_trait;
@@ -185,6 +185,39 @@ pub enum AnyKeys {
 /// The master keys a key file holds.
 pub struct LocalMasterKeys {
     path: PathBuf,
+    /// What the file holds now. An operator's command changes it under a
+    /// running process, so an unwrap of a key naming a master the process
+    /// does not know reads the file again before it gives up.
+    held: RwLock<HeldKeys>,
+    /// Which file `held` was last read from, so a wrap can tell that an
+    /// operator's rotation replaced it.
+    seen: Mutex<Option<Stamp>>,
+}
+
+/// What tells one key file from the file that replaced it: a rename puts a
+/// new file in place, with its own inode.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct Stamp {
+    device: u64,
+    inode: u64,
+    modified: (i64, i64),
+    length: u64,
+}
+
+impl Stamp {
+    fn of(path: &Path) -> Option<Self> {
+        use std::os::unix::fs::MetadataExt as _;
+        let meta = fs::metadata(path).ok()?;
+        Some(Self {
+            device: meta.dev(),
+            inode: meta.ino(),
+            modified: (meta.mtime(), meta.mtime_nsec()),
+            length: meta.len(),
+        })
+    }
+}
+
+struct HeldKeys {
     current: MasterKeyId,
     keys: BTreeMap<MasterKeyId, (MasterKey, u64)>,
 }
@@ -192,10 +225,12 @@ pub struct LocalMasterKeys {
 // The keys are never shown: their names and the file are.
 impl fmt::Debug for LocalMasterKeys {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let held = self.held.read().unwrap_or_else(PoisonError::into_inner);
         f.debug_struct("LocalMasterKeys")
             .field("path", &self.path)
-            .field("current", &self.current)
-            .field("held", &self.keys.len())
+            .field("current", &held.current)
+            .field("held", &held.keys.len())
+            .field("seen", &self.seen.lock().map(|seen| *seen).ok().flatten())
             .finish()
     }
 }
@@ -206,7 +241,7 @@ fn now_unix() -> u64 {
         .map_or(0, |elapsed| elapsed.as_secs())
 }
 
-fn hex(bytes: &[u8]) -> String {
+pub(crate) fn hex(bytes: &[u8]) -> String {
     use std::fmt::Write as _;
     bytes.iter().fold(String::new(), |mut text, byte| {
         let _ = write!(text, "{byte:02x}");
@@ -214,7 +249,7 @@ fn hex(bytes: &[u8]) -> String {
     })
 }
 
-fn unhex(text: &str) -> Option<Vec<u8>> {
+pub(crate) fn unhex(text: &str) -> Option<Vec<u8>> {
     if !text.len().is_multiple_of(2) {
         return None;
     }
@@ -291,8 +326,8 @@ impl LocalMasterKeys {
             })?;
         Ok(Self {
             path: path.to_path_buf(),
-            current,
-            keys,
+            held: RwLock::new(HeldKeys { current, keys }),
+            seen: Mutex::new(None),
         })
     }
 
@@ -302,8 +337,9 @@ impl LocalMasterKeys {
     }
 
     /// The master keys held, current first, without their bytes.
-    pub fn held(&self) -> Vec<Held> {
-        let mut held: Vec<Held> = self
+    pub fn listing(&self) -> Vec<Held> {
+        let held = self.held.read().unwrap_or_else(PoisonError::into_inner);
+        let mut listing: Vec<Held> = held
             .keys
             .iter()
             .map(|(id, (_, created_unix))| Held {
@@ -311,9 +347,122 @@ impl LocalMasterKeys {
                 created_unix: *created_unix,
             })
             .collect();
-        held.sort_by_key(|held| held.id != self.current);
-        held
+        listing.sort_by_key(|entry| entry.id != held.current);
+        listing
     }
+
+    /// Read the file again when it is not the file last read: an operator's
+    /// rotation or retirement replaces it under a running process. A file
+    /// that cannot be read leaves what is held alone, and is tried again
+    /// next time.
+    pub fn follow(&self) {
+        let stamp = Stamp::of(&self.path);
+        let mut seen = self.seen.lock().unwrap_or_else(PoisonError::into_inner);
+        if stamp.is_some() && *seen != stamp && self.reload().is_ok() {
+            *seen = stamp;
+        }
+    }
+
+    /// The file as it stands, read whole, in place of what is held.
+    fn reload(&self) -> Result<(), MasterKeyStartError> {
+        let bytes = fs::read(&self.path).map_err(|error| io_error(&self.path, error))?;
+        let fresh = Self::parse(&self.path, &bytes)?;
+        let keys = fresh
+            .held
+            .into_inner()
+            .unwrap_or_else(PoisonError::into_inner);
+        *self.held.write().unwrap_or_else(PoisonError::into_inner) = keys;
+        Ok(())
+    }
+
+    /// Make a new master key current, keeping the one that was: what a
+    /// rotation starts with. The keys wrapped by the earlier one are
+    /// rewrapped by the caller, one compared replace at a time.
+    ///
+    /// # Errors
+    /// [`MasterKeyStartError`] when the file cannot be written.
+    pub fn rotate(&self) -> Result<Held, MasterKeyStartError> {
+        let mut held = self.held.write().unwrap_or_else(PoisonError::into_inner);
+        let text = format!("mk-{}", &UuidIds.item_id().replace('-', "")[..16]);
+        let id = MasterKeyId::new(&text).expect("a minted master key name is valid");
+        let master = MasterKey::generate();
+        let created_unix = now_unix();
+        held.keys.insert(id.clone(), (master, created_unix));
+        held.current = id.clone();
+        self.save(&held)?;
+        Ok(Held { id, created_unix })
+    }
+
+    /// Take an earlier master key out of the file for good. The current one
+    /// cannot go: nothing would wrap a new key.
+    ///
+    /// # Errors
+    /// [`RetireError`] by its name.
+    pub fn retire(&self, id: &MasterKeyId) -> Result<(), RetireError> {
+        let mut held = self.held.write().unwrap_or_else(PoisonError::into_inner);
+        if &held.current == id {
+            return Err(RetireError::Current);
+        }
+        if held.keys.remove(id).is_none() {
+            return Err(RetireError::Unknown);
+        }
+        self.save(&held).map_err(RetireError::Write)
+    }
+
+    /// Write what is held to the file whole: a private temporary file
+    /// beside it, then a rename over it.
+    fn save(&self, held: &HeldKeys) -> Result<(), MasterKeyStartError> {
+        let file = KeyFile {
+            format: KEY_FILE_FORMAT,
+            current: held.current.to_string(),
+            keys: held
+                .keys
+                .iter()
+                .map(|(id, (key, created_unix))| KeyEntry {
+                    id: id.to_string(),
+                    created_unix: *created_unix,
+                    secret: hex(key.secret_bytes()),
+                })
+                .collect(),
+        };
+        let text = serde_json::to_string(&file).expect("a key file is serializable");
+        let parent = self.path.parent().unwrap_or_else(|| Path::new("."));
+        fs::create_dir_all(parent).map_err(|error| io_error(parent, error))?;
+        let name = self
+            .path
+            .file_name()
+            .map_or_else(|| "keys".into(), |name| name.to_string_lossy().into_owned());
+        let temporary = parent.join(format!(".{name}.{}.tmp", UuidIds.item_id()));
+        let written = (|| -> io::Result<()> {
+            let mut file = OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .mode(PRIVATE_FILE)
+                .open(&temporary)?;
+            file.write_all(text.as_bytes())?;
+            file.sync_all()
+        })();
+        if let Err(error) = written {
+            let _ = fs::remove_file(&temporary);
+            return Err(io_error(&temporary, error));
+        }
+        let renamed = fs::rename(&temporary, &self.path);
+        if let Ok(dir) = fs::File::open(parent) {
+            let _ = dir.sync_all();
+        }
+        renamed.map_err(|error| io_error(&self.path, error))
+    }
+}
+
+/// Why a master key could not be taken out of the file.
+#[derive(Debug)]
+pub enum RetireError {
+    /// The key is the current one.
+    Current,
+    /// The file does not hold it.
+    Unknown,
+    /// The file could not be written.
+    Write(MasterKeyStartError),
 }
 
 /// A new key file with one master key, current.
@@ -366,23 +515,63 @@ fn place_new(path: &Path, text: &str) -> Result<(), MasterKeyStartError> {
 
 #[async_trait]
 impl MasterKeys for LocalMasterKeys {
+    fn refresh(&self) {
+        self.follow();
+    }
+
     fn current(&self) -> MasterKeyId {
-        self.current.clone()
+        self.held
+            .read()
+            .unwrap_or_else(PoisonError::into_inner)
+            .current
+            .clone()
+    }
+
+    fn held(&self) -> Vec<MasterKeyId> {
+        let held = self.held.read().unwrap_or_else(PoisonError::into_inner);
+        let mut ids: Vec<MasterKeyId> = held.keys.keys().cloned().collect();
+        ids.sort_by_key(|id| *id != held.current);
+        ids
+    }
+
+    fn made_unix(&self, id: &MasterKeyId) -> Option<u64> {
+        self.held
+            .read()
+            .unwrap_or_else(PoisonError::into_inner)
+            .keys
+            .get(id)
+            .map(|(_, created_unix)| *created_unix)
     }
 
     async fn wrap(&self, key: &ContentKey) -> Result<WrappedKey, MasterKeyError> {
-        let (master, _) = self
+        // A new key goes under the master the file names now, never under
+        // one an operator has since rotated away from and may destroy.
+        self.follow();
+        let held = self.held.read().unwrap_or_else(PoisonError::into_inner);
+        let (master, _) = held
             .keys
-            .get(&self.current)
-            .ok_or_else(|| MasterKeyError::Missing(self.current.clone()))?;
+            .get(&held.current)
+            .ok_or_else(|| MasterKeyError::Missing(held.current.clone()))?;
         Ok(WrappedKey {
             bytes: master.wrap(key),
-            under: self.current.clone(),
+            under: held.current.clone(),
         })
     }
 
     async fn unwrap(&self, wrapped: &WrappedKey) -> Result<ContentKey, MasterKeyError> {
-        let (master, _) = self
+        {
+            let held = self.held.read().unwrap_or_else(PoisonError::into_inner);
+            if let Some((master, _)) = held.keys.get(&wrapped.under) {
+                return master
+                    .unwrap(&wrapped.bytes)
+                    .map_err(|_| MasterKeyError::Unwrap(wrapped.under.clone()));
+            }
+        }
+        // An operator's rotation may have added the master this key names
+        // since the file was read: read it again before giving up.
+        let _ = self.reload();
+        let held = self.held.read().unwrap_or_else(PoisonError::into_inner);
+        let (master, _) = held
             .keys
             .get(&wrapped.under)
             .ok_or_else(|| MasterKeyError::Missing(wrapped.under.clone()))?;
@@ -459,7 +648,12 @@ impl MasterKeys for NoMasterKeys {
 mod tests {
     use std::collections::BTreeMap;
 
-    use super::{AnyKeys, LocalMasterKeys, MasterKeyStartError, key_file, place_new};
+    use engram_data::ports::MasterKeys as _;
+
+    use super::{
+        AnyKeys, LocalMasterKeys, MasterKeyId, MasterKeyStartError, RetireError, key_file,
+        place_new,
+    };
 
     fn env(pairs: &[(&str, &str)]) -> BTreeMap<String, String> {
         pairs
@@ -504,9 +698,9 @@ mod tests {
         );
         assert_eq!(mode & 0o777, 0o600, "owner only");
         let second = LocalMasterKeys::open(&path, AnyKeys::Some).expect("read back");
-        let held = first.held();
+        let held = first.listing();
         assert_eq!(held.len(), 1, "one key: {held:?}");
-        assert_eq!(held, second.held(), "the same key");
+        assert_eq!(held, second.listing(), "the same key");
         assert!(
             held[0].created_unix > 1_700_000_000,
             "made now: {}",
@@ -517,6 +711,92 @@ mod tests {
             shown.contains("data.keys") && shown.contains("held: 1") && !shown.contains("secret"),
             "Debug shows the file and the count, no key: {shown}"
         );
+    }
+
+    #[test]
+    fn a_rotation_makes_a_new_master_current_and_keeps_the_earlier_one() {
+        let dir = tempfile::tempdir().expect("a temporary directory");
+        let path = dir.path().join("data.keys");
+        let keys = LocalMasterKeys::open(&path, AnyKeys::None).expect("made");
+        let earlier = keys.current();
+        let made = keys.rotate().expect("rotated");
+        assert_eq!(keys.current(), made.id, "the new one is current");
+        assert_eq!(
+            keys.listing()
+                .iter()
+                .map(|held| held.id.as_str().to_owned())
+                .collect::<Vec<_>>(),
+            [made.id.as_str().to_owned(), earlier.as_str().to_owned()],
+            "the current one first, the earlier one kept"
+        );
+        let written = LocalMasterKeys::open(&path, AnyKeys::Some).expect("read back");
+        assert_eq!(written.current(), made.id, "the file names the new one");
+        assert_eq!(written.listing().len(), 2, "both are in the file");
+    }
+
+    #[test]
+    fn only_an_earlier_master_that_is_held_can_be_retired() {
+        let dir = tempfile::tempdir().expect("a temporary directory");
+        let path = dir.path().join("data.keys");
+        let keys = LocalMasterKeys::open(&path, AnyKeys::None).expect("made");
+        let earlier = keys.current();
+        let made = keys.rotate().expect("rotated");
+        assert!(
+            matches!(keys.retire(&made.id), Err(RetireError::Current)),
+            "the current master cannot go"
+        );
+        assert!(
+            matches!(
+                keys.retire(&MasterKeyId::new("mk-nope").expect("a name")),
+                Err(RetireError::Unknown)
+            ),
+            "a name the file does not hold cannot go"
+        );
+        keys.retire(&earlier).expect("an earlier one goes");
+        let written = LocalMasterKeys::open(&path, AnyKeys::Some).expect("read back");
+        assert_eq!(written.listing().len(), 1, "one master is left");
+        assert_eq!(written.current(), made.id, "the current one is kept");
+    }
+
+    #[test]
+    fn a_refresh_takes_in_a_master_another_process_wrote() {
+        let dir = tempfile::tempdir().expect("a temporary directory");
+        let path = dir.path().join("data.keys");
+        let serving = LocalMasterKeys::open(&path, AnyKeys::None).expect("made");
+        let command = LocalMasterKeys::open(&path, AnyKeys::Some).expect("read");
+        let made = command.rotate().expect("rotated");
+        assert_ne!(serving.current(), made.id, "the serving process is behind");
+        let source: &dyn engram_data::ports::MasterKeys = &serving;
+        source.refresh();
+        assert_eq!(
+            source.current(),
+            made.id,
+            "a refresh through the port sees the new file"
+        );
+        assert_eq!(source.made_unix(&made.id), Some(made.created_unix));
+        assert_eq!(source.held().len(), 2, "and holds both masters");
+    }
+
+    #[test]
+    fn a_wrap_after_another_process_rotated_goes_under_the_new_master() {
+        let dir = tempfile::tempdir().expect("a temporary directory");
+        let path = dir.path().join("data.keys");
+        let serving = LocalMasterKeys::open(&path, AnyKeys::None).expect("made");
+        let command = LocalMasterKeys::open(&path, AnyKeys::Some).expect("read");
+        let made = command.rotate().expect("rotated");
+        let wrapped =
+            wait(serving.wrap(&engram_data::cipher::ContentKey::generate())).expect("wrapped");
+        assert_eq!(
+            wrapped.under, made.id,
+            "a key made after the rotation is under the new master"
+        );
+    }
+
+    fn wait<T>(future: impl std::future::Future<Output = T>) -> T {
+        tokio::runtime::Builder::new_current_thread()
+            .build()
+            .expect("a runtime")
+            .block_on(future)
     }
 
     #[test]
@@ -533,7 +813,7 @@ mod tests {
         .expect("written");
         let keys = LocalMasterKeys::open(&path, AnyKeys::Some).expect("read");
         let names: Vec<String> = keys
-            .held()
+            .listing()
             .iter()
             .map(|held| held.id.as_str().to_owned())
             .collect();

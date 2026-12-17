@@ -75,6 +75,101 @@ impl MasterKeys for Source {
     }
 }
 
+/// A master-key source that holds several keys: what a rotation leaves
+/// behind, and what a report on it has to answer from.
+struct Holding {
+    current: std::sync::RwLock<MasterKeyId>,
+    keys: Vec<(MasterKeyId, MasterKey)>,
+    /// What a refresh makes current, when it is there: a source another
+    /// process changed underneath a long lived reader.
+    after_refresh: Option<MasterKeyId>,
+    /// When the first current master was made; no other key's time is kept.
+    made_unix: Option<(MasterKeyId, u64)>,
+}
+
+impl Holding {
+    fn with(current: &str, held: &[&str]) -> Arc<Self> {
+        Self::built(current, held, None, None)
+    }
+
+    fn built(
+        current: &str,
+        held: &[&str],
+        after_refresh: Option<&str>,
+        made_unix: Option<u64>,
+    ) -> Arc<Self> {
+        Arc::new(Self {
+            current: std::sync::RwLock::new(MasterKeyId::new(current).unwrap()),
+            keys: held
+                .iter()
+                .map(|name| (MasterKeyId::new(name).unwrap(), MasterKey::generate()))
+                .collect(),
+            after_refresh: after_refresh.map(|name| MasterKeyId::new(name).unwrap()),
+            made_unix: made_unix.map(|at| (MasterKeyId::new(current).unwrap(), at)),
+        })
+    }
+
+    fn now(&self) -> MasterKeyId {
+        self.current.read().unwrap().clone()
+    }
+
+    fn key(&self, id: &MasterKeyId) -> Option<&MasterKey> {
+        self.keys
+            .iter()
+            .find_map(|(held, key)| (held == id).then_some(key))
+    }
+
+    /// `key` wrapped by the master named `under`, current or not.
+    fn wrap_under(&self, under: &str, key: &ContentKey) -> WrappedKey {
+        let id = MasterKeyId::new(under).unwrap();
+        WrappedKey {
+            bytes: self.key(&id).unwrap().wrap(key),
+            under: id,
+        }
+    }
+}
+
+#[async_trait::async_trait]
+impl MasterKeys for Holding {
+    fn current(&self) -> MasterKeyId {
+        self.now()
+    }
+
+    fn held(&self) -> Vec<MasterKeyId> {
+        self.keys.iter().map(|(id, _)| id.clone()).collect()
+    }
+
+    fn made_unix(&self, id: &MasterKeyId) -> Option<u64> {
+        self.made_unix
+            .as_ref()
+            .and_then(|(made, at)| (made == id).then_some(*at))
+    }
+
+    fn refresh(&self) {
+        if let Some(next) = &self.after_refresh {
+            *self.current.write().unwrap() = next.clone();
+        }
+    }
+
+    async fn wrap(&self, key: &ContentKey) -> Result<WrappedKey, MasterKeyError> {
+        let current = self.now();
+        let master = self
+            .key(&current)
+            .ok_or_else(|| MasterKeyError::Missing(current.clone()))?;
+        Ok(WrappedKey {
+            bytes: master.wrap(key),
+            under: current,
+        })
+    }
+
+    async fn unwrap(&self, wrapped: &WrappedKey) -> Result<ContentKey, MasterKeyError> {
+        self.key(&wrapped.under)
+            .ok_or_else(|| MasterKeyError::Missing(wrapped.under.clone()))?
+            .unwrap(&wrapped.bytes)
+            .map_err(|_| MasterKeyError::Unwrap(wrapped.under.clone()))
+    }
+}
+
 /// Two keys are the same key: each wraps the same bytes the same way.
 fn same(one: &ContentKey, other: &ContentKey, source: &Source) -> bool {
     source.key.wrap(one) == source.key.wrap(other)
@@ -193,7 +288,8 @@ fn the_census_counts_keys_per_master_and_destroyed() {
     assert_eq!(
         wait(keys.get(&tenant(), &item("never"))).unwrap(),
         KeyState::Destroyed {
-            at: Position::from(3)
+            at: Position::from(3),
+            under: None,
         }
     );
 }
@@ -328,5 +424,171 @@ fn the_keyring_shows_its_master_and_never_a_key() {
     assert!(
         shown.contains("mk-shown") && shown.contains("cached: 1"),
         "{shown}"
+    );
+}
+
+#[test]
+fn an_erasure_is_permanent_only_once_the_master_that_wrapped_it_is_gone() {
+    let keys = Arc::new(MemKeys::default());
+    let made = Holding::with("mk-b", &["mk-a", "mk-b"]);
+    for (name, under) in [("under-a", "mk-a"), ("under-b", "mk-b")] {
+        wait(keys.make(
+            &tenant(),
+            &[(item(name), made.wrap_under(under, &ContentKey::generate()))],
+        ))
+        .unwrap();
+    }
+    wait(keys.destroy(
+        &tenant(),
+        &[item("under-a"), item("under-b"), item("never")],
+        Position::from(9),
+    ))
+    .unwrap();
+
+    let both = Keyring::new(
+        Arc::<MemKeys>::clone(&keys),
+        Holding::with("mk-b", &["mk-a", "mk-b"]),
+    );
+    assert_eq!(
+        wait(both.not_permanent(&tenant(), Some(&Position::from(9)))).unwrap(),
+        3,
+        "both masters are held, and a mark that names none cannot be shown either way"
+    );
+    let one = Keyring::new(
+        Arc::<MemKeys>::clone(&keys),
+        Holding::with("mk-b", &["mk-b"]),
+    );
+    assert_eq!(
+        wait(one.not_permanent(&tenant(), Some(&Position::from(9)))).unwrap(),
+        2,
+        "the mark under mk-a is permanent now; the other two are not"
+    );
+}
+
+#[test]
+fn rewrapping_puts_every_live_key_under_the_current_master_and_leaves_marks() {
+    let keys = Arc::new(MemKeys::default());
+    let source = Holding::with("mk-b", &["mk-a", "mk-b"]);
+    for name in ["one", "two"] {
+        wait(keys.make(
+            &tenant(),
+            &[(
+                item(name),
+                source.wrap_under("mk-a", &ContentKey::generate()),
+            )],
+        ))
+        .unwrap();
+    }
+    wait(keys.make(
+        &tenant(),
+        &[(
+            item("gone"),
+            source.wrap_under("mk-a", &ContentKey::generate()),
+        )],
+    ))
+    .unwrap();
+    wait(keys.destroy(&tenant(), &[item("gone")], Position::from(4))).unwrap();
+
+    let keyring = Keyring::new(Arc::<MemKeys>::clone(&keys), Arc::<Holding>::clone(&source));
+    assert_eq!(
+        wait(keyring.rewrap_all(&tenant())).unwrap(),
+        2,
+        "two live keys moved; the mark did not"
+    );
+    let counted = wait(census(keys.as_ref(), &tenant())).unwrap();
+    assert_eq!(
+        counted.under,
+        vec![(MasterKeyId::new("mk-b").unwrap(), 2)],
+        "both items lie under the current master"
+    );
+    assert_eq!(counted.destroyed, 1, "the mark is kept");
+    assert_eq!(
+        wait(keys.get(&tenant(), &item("gone"))).unwrap(),
+        KeyState::Destroyed {
+            at: Position::from(4),
+            under: Some(MasterKeyId::new("mk-a").unwrap()),
+        },
+        "a mark keeps the master that wrapped it: that is what makes it permanent later"
+    );
+    assert_eq!(
+        wait(keyring.rewrap_all(&tenant())).unwrap(),
+        0,
+        "a second pass has nothing to move"
+    );
+}
+
+#[test]
+fn what_the_source_answers_is_what_the_keyring_reports() {
+    let keys = Arc::new(MemKeys::default());
+    let source = Holding::built("mk-b", &["mk-a", "mk-b"], Some("mk-c"), Some(1_700_000_000));
+    let keyring = Keyring::new(Arc::<MemKeys>::clone(&keys), Arc::<Holding>::clone(&source));
+    assert_eq!(keyring.current_master(), MasterKeyId::new("mk-b").unwrap());
+    assert_eq!(
+        keyring.held_masters(),
+        vec![
+            MasterKeyId::new("mk-a").unwrap(),
+            MasterKeyId::new("mk-b").unwrap()
+        ],
+        "every master the source holds"
+    );
+    assert_eq!(
+        keyring.rotated_unix(),
+        Some(1_700_000_000),
+        "when it was made"
+    );
+    keyring.refresh();
+    assert_eq!(
+        keyring.current_master(),
+        MasterKeyId::new("mk-c").unwrap(),
+        "a refresh sees what another process wrote"
+    );
+    assert_eq!(
+        keyring.rotated_unix(),
+        None,
+        "the new current key's time is known only when the source keeps it for it"
+    );
+}
+
+#[test]
+fn the_marks_are_counted_once_per_erasure_not_once_per_report() {
+    let keys = Arc::new(MemKeys::default());
+    let source = Holding::with("mk-a", &["mk-a"]);
+    let keyring = Keyring::new(Arc::<MemKeys>::clone(&keys), Arc::<Holding>::clone(&source));
+    for name in ["one", "two", "three"] {
+        wait(keys.make(
+            &tenant(),
+            &[(
+                item(name),
+                source.wrap_under("mk-a", &ContentKey::generate()),
+            )],
+        ))
+        .unwrap();
+    }
+    let before = keys.scans();
+    assert_eq!(wait(keyring.not_permanent(&tenant(), None)).unwrap(), 0);
+    assert_eq!(keys.scans(), before, "with no erasure the role is not read");
+
+    wait(keys.destroy(&tenant(), &[item("one")], Position::from(5))).unwrap();
+    let first = Position::from(5);
+    assert_eq!(
+        wait(keyring.not_permanent(&tenant(), Some(&first))).unwrap(),
+        1
+    );
+    let counted = keys.scans();
+    assert_eq!(
+        wait(keyring.not_permanent(&tenant(), Some(&first))).unwrap(),
+        1
+    );
+    assert_eq!(keys.scans(), counted, "a second report reads nothing");
+
+    wait(keys.destroy(&tenant(), &[item("two")], Position::from(8))).unwrap();
+    assert_eq!(
+        wait(keyring.not_permanent(&tenant(), Some(&Position::from(8)))).unwrap(),
+        2,
+        "a later erasure is counted"
+    );
+    assert!(
+        keys.scans() > counted,
+        "the later erasure made it read again"
     );
 }

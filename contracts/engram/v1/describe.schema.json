@@ -417,8 +417,33 @@
       "required": ["last", "copies"],
       "additionalProperties": false
     },
+    "KeyStatus": {
+      "description": "Where the key hierarchy stands. master is the current master key's name. rotated_unix is when it was made, in seconds since the Unix epoch, when the source keeps the time. period_days is how long a master key is used before a rotation is due. rotation_due says that is longer ago than the rotation period. not_permanent_erasures counts destroyed keys a backup of the key role could still hold, because the master key that wrapped them is still held; destroying that master key makes them permanent.",
+      "type": "object",
+      "properties": {
+        "master": {
+          "type": "string"
+        },
+        "rotated_unix": {
+          "oneOf": [{ "type": "integer", "minimum": 0 }, { "type": "null" }]
+        },
+        "period_days": {
+          "type": "integer",
+          "minimum": 1
+        },
+        "rotation_due": {
+          "type": "boolean"
+        },
+        "not_permanent_erasures": {
+          "type": "integer",
+          "minimum": 0
+        }
+      },
+      "required": ["master", "rotated_unix", "period_days", "rotation_due", "not_permanent_erasures"],
+      "additionalProperties": false
+    },
     "DescribeResult": {
-      "description": "What the store offers this caller now. served lists the service, the caller, the position the answer reflects, every tool on the face, the limits in force, the nine access paths with their status and where the last erasure stands on each copy. It carries nothing that was stored. not_caught_up: the store has not reached at_least yet.",
+      "description": "What the store offers this caller now. served lists the service, the caller, the position the answer reflects, every tool on the face, the limits in force, the nine access paths with their status, where the last erasure stands on each copy and where the key hierarchy stands. It carries nothing that was stored. not_caught_up: the store has not reached at_least yet.",
       "oneOf": [
         {
           "type": "object",
@@ -464,6 +489,10 @@
             "erasure": {
               "description": "Where the last erasure stands on each copy of the store, and whether each copy has applied it.",
               "$ref": "#/$defs/ErasureInfo"
+            },
+            "keys": {
+              "description": "The key hierarchy: the current master key, when it was last rotated, whether a rotation is due, and how many erasures are not yet permanent.",
+              "$ref": "#/$defs/KeyStatus"
             }
           },
           "required": [
@@ -477,7 +506,8 @@
             "access_paths",
             "composition",
             "writer",
-            "erasure"
+            "erasure",
+            "keys"
           ],
           "additionalProperties": false
         },

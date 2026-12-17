@@ -9,8 +9,8 @@
 
 use engram_contract::{
     AccessPath, AccessPathName, AccessPathStatus, BackendInfo, CallerInfo, CompositionInfo,
-    CopyStatus, CopyStatusRole, DescribeResult, ErasureInfo, Position, ServiceInfo, ServiceLimits,
-    TenantId, ToolSummary,
+    CopyStatus, CopyStatusRole, DescribeResult, ErasureInfo, KeyStatus, Position, ServiceInfo,
+    ServiceLimits, TenantId, ToolSummary,
 };
 
 use crate::composition::{Capability, Plan, Planned};
@@ -19,6 +19,10 @@ use crate::ports::LogStore;
 use crate::project::{Projector, Readiness, readiness};
 use crate::read::{ReadError, Source, not_reached};
 use crate::state;
+
+/// How long a master key serves before a rotation is due, in days, when
+/// the deployment names no period of its own.
+pub const ROTATION_PERIOD_DAYS: u64 = 30;
 
 /// What the description says about reaching its tools. A session whose host
 /// loads tools on demand can hold some of them only; this is said where it
@@ -61,6 +65,9 @@ pub struct Wiring<'a> {
     /// The log, whose backend may keep a copy of the texts as files and say
     /// how far that copy has been folded.
     pub log: &'a dyn LogStore,
+    /// Where the key hierarchy stands, as the face reads it from the
+    /// deployment's master keys and key role.
+    pub keys: &'a KeyStatus,
     /// The base URL `media_read` hands out, when a content endpoint is served.
     pub content_base: Option<&'a str>,
     /// Whether this process is the tenant's writer now.
@@ -119,7 +126,7 @@ pub async fn describe(
     for name in ACCESS_PATHS {
         access_paths.push(access_path(name, wiring, &position, source.tenant).await);
     }
-    let erasure = erasure(source, wiring, &position).await;
+    let erasure = erasure(source, wiring, &position).await?;
     Ok(DescribeResult::Served {
         service: wiring.service.clone(),
         caller: caller.clone(),
@@ -131,18 +138,33 @@ pub async fn describe(
         composition: composition(wiring.plan),
         writer: wiring.writer,
         erasure,
+        keys: wiring.keys.clone(),
     })
+}
+
+/// The position of the tenant's last committed erasure, as the state the
+/// read is answered from says, or `None` when none was committed.
+///
+/// # Errors
+/// [`ReadError`] with `maintenance` when the state cannot be read or the
+/// position does not decode: a report never takes that for "no erasure".
+pub async fn last_erasure(source: &Source<'_>) -> Result<Option<Position>, ReadError> {
+    match source.view.get(&keys::last_erasure()).await? {
+        Some(bytes) => Ok(Some(state::decode::<Position>("erasure", &bytes)?)),
+        None => Ok(None),
+    }
 }
 
 /// Where the last erasure stands on each copy. The last erasure is read from
 /// current state, the one place it is written; each copy reports its own
 /// watermark and whether it has reached that position. A copy that cannot
 /// say is not counted as done.
-async fn erasure(source: &Source<'_>, wiring: &Wiring<'_>, position: &Position) -> ErasureInfo {
-    let last = match source.view.get(&keys::last_erasure()).await {
-        Ok(Some(bytes)) => state::decode::<Position>("erasure", &bytes).ok(),
-        _ => None,
-    };
+async fn erasure(
+    source: &Source<'_>,
+    wiring: &Wiring<'_>,
+    position: &Position,
+) -> Result<ErasureInfo, ReadError> {
+    let last = last_erasure(source).await?;
     let done = |reached: Option<&Position>| match &last {
         None => true,
         Some(erased) => reached.is_some_and(|at| at.0 >= erased.0),
@@ -201,7 +223,7 @@ async fn erasure(source: &Source<'_>, wiring: &Wiring<'_>, position: &Position) 
             done: done(Some(position)),
         });
     }
-    ErasureInfo { last, copies }
+    Ok(ErasureInfo { last, copies })
 }
 
 /// One row of totalization table seven, with the backend that serves it.

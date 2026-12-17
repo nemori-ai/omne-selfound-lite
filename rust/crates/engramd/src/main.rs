@@ -201,9 +201,18 @@ fn parse_grant(text: &str) -> Result<GrantEntry, String> {
 
 /// `engramd keys <action>`.
 async fn keys_command(startup: &Startup, args: &[String]) -> Result<(), String> {
+    let rest = args.get(1..).unwrap_or(&[]);
     match args.first().map(String::as_str) {
         Some("status") => commands::keys_status(startup).await,
-        _ => Err("usage: engramd keys status".to_owned()),
+        Some("rotate") => commands::keys_rotate(startup).await,
+        Some("retire") => commands::keys_retire(startup, rest).await,
+        Some("backup") => commands::keys_backup(startup, rest).await,
+        Some("restore") => commands::keys_restore(startup, rest).await,
+        _ => Err(
+            "usage: engramd keys status | rotate | retire <master-key> | backup --out <file> | \
+             restore --from <file>"
+                .to_owned(),
+        ),
     }
 }
 
@@ -222,6 +231,8 @@ struct Settings {
     /// The largest body of one whole `PUT` to the content endpoint.
     media_put_bytes: u64,
     range_bytes: u64,
+    /// How long a master key is used before a rotation is due.
+    rotation_days: u64,
     keyword_index: bool,
     writer: WriterLimits,
     uploads: UploadLimits,
@@ -252,6 +263,7 @@ impl Settings {
             media_put_bytes: env_u64("ENGRAM_MEDIA_PUT_BYTES", DEFAULT_MEDIA_PUT_BYTES)?
                 .min(media_bytes),
             range_bytes: env_u64("ENGRAM_RANGE_BYTES", DEFAULT_RANGE_BYTES)?,
+            rotation_days: rotation_days()?,
             keyword_index: env_switch("ENGRAM_KEYWORD_INDEX")?.unwrap_or(true),
             writer: writer_limits()?,
             uploads: UploadLimits {
@@ -342,6 +354,7 @@ async fn serve(startup: &Startup, tokens: &Tokens, settings: &Settings) -> Resul
     let mut runtime = Runtime::new(tenants, assembled.plan.clone());
     runtime.range_limit = settings.range_bytes;
     runtime.group_limit = limits.group;
+    runtime.rotation_days = settings.rotation_days;
     let content_routes = content.as_ref().map(|content| {
         runtime.content = Some(ContentFace {
             base: content_base.clone(),
@@ -528,6 +541,19 @@ fn env_switch(name: &str) -> Result<Option<bool>, String> {
         },
         Err(_) => Ok(None),
     }
+}
+
+/// How many days a master key serves before a rotation is due: 30 unless
+/// `ENGRAM_ROTATION_DAYS` says otherwise.
+fn rotation_days() -> Result<u64, String> {
+    let days = env_u64(
+        "ENGRAM_ROTATION_DAYS",
+        engram_data::describe::ROTATION_PERIOD_DAYS,
+    )?;
+    if days == 0 {
+        return Err("ENGRAM_ROTATION_DAYS is 0; a rotation period is at least one day".to_owned());
+    }
+    Ok(days)
 }
 
 fn env_u64(name: &str, default: u64) -> Result<u64, String> {

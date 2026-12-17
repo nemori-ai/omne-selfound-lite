@@ -309,6 +309,11 @@ pub enum KeyState {
     /// Destroyed by the erasure recorded at `at`. The mark is permanent.
     Destroyed {
         at: Position,
+        /// The master key that wrapped the bytes before they were
+        /// destroyed, when the role knows it. A backup of the key role
+        /// still holds them under that master, so the erasure is permanent
+        /// only once that master is gone.
+        under: Option<MasterKeyId>,
     },
 }
 
@@ -317,7 +322,16 @@ impl PartialEq for KeyState {
         match (self, other) {
             (Self::Absent, Self::Absent) => true,
             (Self::Live(one), Self::Live(other)) => one == other,
-            (Self::Destroyed { at: one }, Self::Destroyed { at: other }) => one.0 == other.0,
+            (
+                Self::Destroyed {
+                    at: one,
+                    under: one_under,
+                },
+                Self::Destroyed {
+                    at: other,
+                    under: other_under,
+                },
+            ) => one.0 == other.0 && one_under == other_under,
             _ => false,
         }
     }
@@ -426,6 +440,20 @@ pub enum MasterKeyError {
 pub trait MasterKeys: Send + Sync {
     /// The master key new keys are wrapped by.
     fn current(&self) -> MasterKeyId;
+    /// The master keys the source holds, the current one included. A source
+    /// that knows only the current one says so.
+    fn held(&self) -> Vec<MasterKeyId> {
+        vec![self.current()]
+    }
+    /// When the master key `id` was made, in seconds since the Unix epoch,
+    /// when the source keeps the time.
+    fn made_unix(&self, _id: &MasterKeyId) -> Option<u64> {
+        None
+    }
+    /// Read the source again, for a caller that reports on it from a long
+    /// lived process and an operator's command may have changed it. A
+    /// source that cannot change under the process keeps what it has.
+    fn refresh(&self) {}
     /// `key`, wrapped by the current master key.
     async fn wrap(&self, key: &ContentKey) -> Result<WrappedKey, MasterKeyError>;
     /// The key `wrapped` holds, unwrapped by the master key it names.

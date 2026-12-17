@@ -15,7 +15,8 @@ use engram_contract::{Position, TenantId};
 
 use crate::cipher::ContentKey;
 use crate::ports::{
-    KeyError, KeyState, KeyStore, KeySubject, MasterKeyError, MasterKeyId, MasterKeys, WrappedKey,
+    KeyError, KeyState, KeyStore, KeySubject, MasterKeyError, MasterKeyId, MasterKeys, Rewrapped,
+    WrappedKey,
 };
 
 /// How many unwrapped keys one process keeps. The bound the spec declares.
@@ -111,6 +112,9 @@ impl Keys {
     }
 }
 
+/// How many keys one read of the key role takes.
+const PAGE: usize = 256;
+
 /// What one tenant's keys are, by the master key that wraps them: for the
 /// self-description and for the rotation.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
@@ -128,28 +132,42 @@ pub struct Census {
 /// The key role's failure.
 pub async fn census(keys: &dyn KeyStore, tenant: &TenantId) -> Result<Census, KeyError> {
     let mut census = Census::default();
-    let mut after: Option<KeySubject> = None;
-    loop {
-        let page = keys.scan(tenant, after.as_ref(), 256).await?;
-        let Some((last, _)) = page.last() else {
-            break;
-        };
-        after = Some(last.clone());
-        for (_, state) in &page {
-            match state {
-                KeyState::Live(WrappedKey { under, .. }) => {
-                    match census.under.iter_mut().find(|(master, _)| master == under) {
-                        Some((_, count)) => *count += 1,
-                        None => census.under.push((under.clone(), 1)),
-                    }
-                }
-                KeyState::Destroyed { .. } => census.destroyed += 1,
-                KeyState::Absent => {}
+    each_key(keys, tenant, |_, state| match state {
+        KeyState::Live(WrappedKey { under, .. }) => {
+            match census.under.iter_mut().find(|(master, _)| master == under) {
+                Some((_, count)) => *count += 1,
+                None => census.under.push((under.clone(), 1)),
             }
         }
-    }
+        KeyState::Destroyed { .. } => census.destroyed += 1,
+        KeyState::Absent => {}
+    })
+    .await?;
     census.under.sort();
     Ok(census)
+}
+
+/// Visit every key the tenant's key role holds, in subject order, a page at
+/// a time: what each report on the whole role and the backup read.
+///
+/// # Errors
+/// The key role's failure.
+pub async fn each_key(
+    keys: &dyn KeyStore,
+    tenant: &TenantId,
+    mut visit: impl FnMut(&KeySubject, &KeyState),
+) -> Result<(), KeyError> {
+    let mut after: Option<KeySubject> = None;
+    loop {
+        let page = keys.scan(tenant, after.as_ref(), PAGE).await?;
+        let Some((last, _)) = page.last() else {
+            return Ok(());
+        };
+        after = Some(last.clone());
+        for (subject, state) in &page {
+            visit(subject, state);
+        }
+    }
 }
 
 /// Whether the tenant's key role holds anything at all: asked before there
@@ -166,6 +184,16 @@ pub struct Keyring {
     keys: Arc<dyn KeyStore>,
     master: Arc<dyn MasterKeys>,
     cache: Mutex<Cache>,
+    marks: Mutex<HashMap<String, Marks>>,
+}
+
+/// A tenant's destruction marks counted by the master that wrapped each
+/// key, and the erasure the count was taken after. Marks are made only by
+/// erasures, so the count stands until a later erasure is committed.
+#[derive(Clone)]
+struct Marks {
+    after: u64,
+    under: Vec<(Option<MasterKeyId>, u64)>,
 }
 
 // The ports are trait objects with no Debug of their own, and the cache
@@ -192,7 +220,133 @@ impl Keyring {
             keys,
             master,
             cache: Mutex::new(Cache::default()),
+            marks: Mutex::new(HashMap::new()),
         }
+    }
+
+    /// The master key new wrappings are made under.
+    pub fn current_master(&self) -> MasterKeyId {
+        self.master.current()
+    }
+
+    /// The master keys the source holds.
+    pub fn held_masters(&self) -> Vec<MasterKeyId> {
+        self.master.held()
+    }
+
+    /// Read the master key source again, for a report to a caller of a
+    /// long lived process.
+    pub fn refresh(&self) {
+        self.master.refresh();
+    }
+
+    /// When the current master key was made, when the source keeps the
+    /// time: the last rotation, as the description reports it.
+    pub fn rotated_unix(&self) -> Option<u64> {
+        self.master.made_unix(&self.master.current())
+    }
+
+    /// Keys destroyed under a master the source still holds: a backup of
+    /// the key role still holds their wrapped bytes by that master, so the
+    /// erasure is not permanent until that master is gone. A mark that
+    /// names no master counts as not permanent: it cannot be shown either
+    /// way.
+    ///
+    /// `last_erasure` is the position of the tenant's last committed
+    /// erasure, as its current state says. With none there are no marks
+    /// and the key role is not read. The marks are counted once per
+    /// erasure, by reading the whole role, and the count is kept until a
+    /// later erasure moves the position; rotating and retiring masters
+    /// change which marks count, not the marks.
+    ///
+    /// # Errors
+    /// The key role's failure.
+    pub async fn not_permanent(
+        &self,
+        tenant: &TenantId,
+        last_erasure: Option<&Position>,
+    ) -> Result<u64, KeyringError> {
+        let Some(after) = last_erasure else {
+            return Ok(0);
+        };
+        let name = tenant.to_string();
+        let kept = self
+            .marks
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .get(&name)
+            .filter(|marks| marks.after == after.0)
+            .cloned();
+        let marks = match kept {
+            Some(marks) => marks,
+            None => self.recount(tenant, after.0).await?,
+        };
+        let held = self.master.held();
+        Ok(marks
+            .under
+            .iter()
+            .filter(|(master, _)| master.as_ref().is_none_or(|master| held.contains(master)))
+            .map(|(_, count)| count)
+            .sum())
+    }
+
+    /// Count the tenant's marks by master, reading the whole key role, and
+    /// keep the count as taken after the erasure at `after`.
+    async fn recount(&self, tenant: &TenantId, after: u64) -> Result<Marks, KeyError> {
+        let mut under: Vec<(Option<MasterKeyId>, u64)> = Vec::new();
+        each_key(self.keys.as_ref(), tenant, |_, state| {
+            if let KeyState::Destroyed { under: master, .. } = state {
+                match under.iter_mut().find(|(held, _)| held == master) {
+                    Some((_, count)) => *count += 1,
+                    None => under.push((master.clone(), 1)),
+                }
+            }
+        })
+        .await?;
+        let marks = Marks { after, under };
+        self.marks
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .insert(tenant.to_string(), marks.clone());
+        Ok(marks)
+    }
+
+    /// Rewrap every live key not under the current master under it: one
+    /// compared replace per key, idempotent, and a run that stops continues
+    /// from where it got to. Answers how many it replaced. It pages the role
+    /// itself rather than through [`each_key`], because each key it visits
+    /// is written back before the next page is read.
+    ///
+    /// # Errors
+    /// [`KeyringError::Store`] when the key role refuses or fails, and
+    /// [`KeyringError::Missing`] when a key names a master the source does
+    /// not hold.
+    pub async fn rewrap_all(&self, tenant: &TenantId) -> Result<u64, KeyringError> {
+        let current = self.master.current();
+        let mut after: Option<KeySubject> = None;
+        let mut done = 0;
+        loop {
+            let page = self.keys.scan(tenant, after.as_ref(), PAGE).await?;
+            let Some((last, _)) = page.last() else {
+                break;
+            };
+            after = Some(last.clone());
+            for (subject, state) in &page {
+                let KeyState::Live(key) = state else {
+                    continue;
+                };
+                if key.under == current {
+                    continue;
+                }
+                let opened = self.unwrap(tenant, subject, key).await?;
+                let to = self.master.wrap(&opened).await?;
+                if self.keys.rewrap(tenant, subject, &key.under, to).await? == Rewrapped::Rewrapped
+                {
+                    done += 1;
+                }
+            }
+        }
+        Ok(done)
     }
 
     /// The tenant's key, made when there is none: what its writer's batches
@@ -208,7 +362,7 @@ impl Keyring {
         }
         let wrapped = match self.keys.get(tenant, &subject).await? {
             KeyState::Live(key) => key,
-            KeyState::Destroyed { at } => return Err(KeyringError::Destroyed { subject, at }),
+            KeyState::Destroyed { at, .. } => return Err(KeyringError::Destroyed { subject, at }),
             KeyState::Absent => {
                 let made = self.master.wrap(&ContentKey::generate()).await?;
                 let answered = self.keys.make(tenant, &[(subject.clone(), made)]).await?;
@@ -255,7 +409,9 @@ impl Keyring {
                     let opened = self.unwrap(tenant, &subject, &key).await?;
                     found.insert(name, opened);
                 }
-                KeyState::Destroyed { at } => return Err(KeyringError::Destroyed { subject, at }),
+                KeyState::Destroyed { at, .. } => {
+                    return Err(KeyringError::Destroyed { subject, at });
+                }
                 KeyState::Absent => missing.push(subject),
             }
         }
@@ -310,7 +466,7 @@ impl Keyring {
         }
         match self.keys.get(tenant, subject).await? {
             KeyState::Live(key) => self.unwrap(tenant, subject, &key).await,
-            KeyState::Destroyed { at } => Err(KeyringError::Destroyed {
+            KeyState::Destroyed { at, .. } => Err(KeyringError::Destroyed {
                 subject: subject.clone(),
                 at,
             }),

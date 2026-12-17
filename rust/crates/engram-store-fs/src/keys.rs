@@ -88,15 +88,16 @@ struct Entry {
 #[derive(Clone, Debug)]
 enum Held {
     Live(WrappedKey),
-    Destroyed(u64),
+    Destroyed { at: u64, under: Option<MasterKeyId> },
 }
 
 impl Held {
     fn state(&self) -> KeyState {
         match self {
             Self::Live(key) => KeyState::Live(key.clone()),
-            Self::Destroyed(at) => KeyState::Destroyed {
+            Self::Destroyed { at, under } => KeyState::Destroyed {
                 at: Position::from(*at),
+                under: under.clone(),
             },
         }
     }
@@ -166,7 +167,19 @@ impl Table {
             .map_err(|error| KeyError::Corrupt(format!("a line at byte {at}: {error}")))?;
         let entry = self.entries.entry(parsed.subject.clone()).or_default();
         if let Some(destroyed) = parsed.destroyed {
-            entry.state = Some(Held::Destroyed(destroyed));
+            let under = parsed
+                .under
+                .as_deref()
+                .map(|name| {
+                    MasterKeyId::new(name).ok_or_else(|| {
+                        KeyError::Corrupt(format!("a line at byte {at} names no master key"))
+                    })
+                })
+                .transpose()?;
+            entry.state = Some(Held::Destroyed {
+                at: destroyed,
+                under,
+            });
             return Ok(());
         }
         let (Some(key), Some(under)) = (parsed.key, parsed.under) else {
@@ -189,7 +202,7 @@ impl Table {
             offset: at + u64::try_from(offset + "\"key\":\"".len()).unwrap_or(u64::MAX),
             len: key.len(),
         });
-        if !matches!(entry.state, Some(Held::Destroyed(_))) {
+        if !matches!(entry.state, Some(Held::Destroyed { .. })) {
             entry.state = Some(Held::Live(WrappedKey { bytes, under }));
         }
         Ok(())
@@ -333,7 +346,7 @@ impl KeyStore for FileKeys {
         let wanted = wanted.to_vec();
         self.with(tenant, move |table| {
             for (subject, _) in &wanted {
-                if let KeyState::Destroyed { at } = table.state(&subject.name()) {
+                if let KeyState::Destroyed { at, .. } = table.state(&subject.name()) {
                     return Err(KeyError::Destroyed {
                         subject: subject.clone(),
                         at,
@@ -379,11 +392,19 @@ impl KeyStore for FileKeys {
             let marks: Vec<Line> = names
                 .iter()
                 .filter(|name| !matches!(table.state(name), KeyState::Destroyed { .. }))
-                .map(|name| Line {
-                    subject: name.clone(),
-                    key: None,
-                    under: None,
-                    destroyed: Some(at.0),
+                .map(|name| {
+                    // The master the bytes were wrapped under is what a
+                    // key-role backup still holds them by.
+                    let under = match table.state(name) {
+                        KeyState::Live(key) => Some(key.under.to_string()),
+                        KeyState::Absent | KeyState::Destroyed { .. } => None,
+                    };
+                    Line {
+                        subject: name.clone(),
+                        key: None,
+                        under,
+                        destroyed: Some(at.0),
+                    }
                 })
                 .collect();
             // The mark first: once it is down, what was destroyed reads as

@@ -173,14 +173,14 @@ pub async fn copy_keys(
                         .map_err(|error| format!("cannot write the key `{name}`: {error}"))?;
                     carried += 1;
                 }
-                (KeyState::Destroyed { at }, KeyState::Absent | KeyState::Live(_)) => {
+                (KeyState::Destroyed { at, .. }, KeyState::Absent | KeyState::Live(_)) => {
                     to.destroy(tenant, &[subject], at)
                         .await
                         .map_err(|error| format!("cannot write the mark `{name}`: {error}"))?;
                     carried += 1;
                 }
                 (KeyState::Live(key), KeyState::Live(held)) if key == held => {}
-                (KeyState::Destroyed { at }, KeyState::Destroyed { at: held })
+                (KeyState::Destroyed { at, .. }, KeyState::Destroyed { at: held, .. })
                     if at.0 == held.0 => {}
                 (KeyState::Absent, _) => {}
                 _ => return Err(differs()),

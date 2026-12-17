@@ -88,6 +88,8 @@ pub struct Runtime {
     pub range_limit: u64,
     /// The most writes a writer commits together.
     pub group_limit: usize,
+    /// How long a master key is used before a rotation is due.
+    pub rotation_days: u64,
 }
 
 /// The content endpoint as this process serves it.
@@ -109,6 +111,7 @@ impl Runtime {
             content: None,
             range_limit: 0,
             group_limit: 1,
+            rotation_days: engram_data::describe::ROTATION_PERIOD_DAYS,
         }
     }
 
@@ -480,6 +483,41 @@ impl EngramMcp {
             })
     }
 
+    /// Where the key hierarchy stands, as the description reports it: the
+    /// current master, when it was made, the period in force, and how many
+    /// erasures the held masters still keep from being permanent.
+    async fn key_status(
+        &self,
+        runtime: &TenantRuntime,
+        tenant: &engram_contract::TenantId,
+        source: &Source<'_>,
+    ) -> Result<engram_contract::KeyStatus, ReadError> {
+        let last_erasure = engram_data::describe::last_erasure(source).await?;
+        runtime.keyring.refresh();
+        let rotated_unix = runtime.keyring.rotated_unix();
+        let now_unix = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map_or(0, |elapsed| elapsed.as_secs());
+        let rotation_due = rotated_unix
+            .is_some_and(|at| now_unix.saturating_sub(at) > self.runtime.rotation_days * 86_400);
+        let not_permanent_erasures = runtime
+            .keyring
+            .not_permanent(tenant, last_erasure.as_ref())
+            .await
+            .map_err(|error| ReadError {
+                code: ErrorCode::Maintenance,
+                message: format!("the key role cannot be read: {error:?}"),
+            })?;
+        Ok(engram_contract::KeyStatus {
+            master: runtime.keyring.current_master().to_string(),
+            rotated_unix,
+            period_days: std::num::NonZeroU64::new(self.runtime.rotation_days.max(1))
+                .expect("one day is not zero"),
+            rotation_due,
+            not_permanent_erasures,
+        })
+    }
+
     /// The self-description, from what this process actually assembled: the
     /// committer's limits, the tenant's projector, the content endpoint and
     /// the very tool list `tools/list` serves.
@@ -523,12 +561,14 @@ impl EngramMcp {
             version: env!("CARGO_PKG_VERSION").to_owned(),
             contract: "engram/v1".to_owned(),
         };
+        let keys = self.key_status(runtime, &principal.tenant, source).await?;
         let wiring = Wiring {
             service: &service,
             limits: &limits,
             plan: &self.runtime.plan,
             keyword: runtime.projector.as_deref(),
             log: runtime.log.as_ref(),
+            keys: &keys,
             content_base: content.map(|face| face.base.as_str()),
             writer: runtime.writer.holds_lease(),
         };

@@ -115,7 +115,8 @@ pub async fn making_a_destroyed_key_is_refused(keys: &dyn KeyStore) {
     assert_eq!(
         get(keys, &subject).await,
         KeyState::Destroyed {
-            at: Position::from(7)
+            at: Position::from(7),
+            under: Some(master("mk-a"))
         }
     );
 }
@@ -147,7 +148,8 @@ pub async fn getting_a_destroyed_key_answers_its_position(keys: &dyn KeyStore) {
     assert_eq!(
         get(keys, &subject).await,
         KeyState::Destroyed {
-            at: Position::from(42)
+            at: Position::from(42),
+            under: Some(master("mk-a")),
         }
     );
 }
@@ -160,7 +162,8 @@ pub async fn destroying_an_absent_key_leaves_a_mark(keys: &dyn KeyStore) {
     assert_eq!(
         get(keys, &subject).await,
         KeyState::Destroyed {
-            at: Position::from(5)
+            at: Position::from(5),
+            under: None,
         }
     );
 }
@@ -174,7 +177,8 @@ pub async fn destroying_a_live_key_leaves_a_mark_in_its_place(keys: &dyn KeyStor
     assert_eq!(
         get(keys, &subject).await,
         KeyState::Destroyed {
-            at: Position::from(9)
+            at: Position::from(9),
+            under: Some(master("mk-a")),
         }
     );
     assert_eq!(get(keys, &kept).await, KeyState::Live(wrapped(2, "mk-a")));
@@ -189,7 +193,8 @@ pub async fn destroying_a_destroyed_key_is_idempotent(keys: &dyn KeyStore) {
     assert_eq!(
         get(keys, &subject).await,
         KeyState::Destroyed {
-            at: Position::from(9)
+            at: Position::from(9),
+            under: Some(master("mk-a")),
         }
     );
 }
@@ -248,7 +253,8 @@ pub async fn rewrapping_a_destroyed_key_does_nothing(keys: &dyn KeyStore) {
     assert_eq!(
         get(keys, &subject).await,
         KeyState::Destroyed {
-            at: Position::from(3)
+            at: Position::from(3),
+            under: Some(master("mk-a")),
         }
     );
 }
@@ -304,7 +310,8 @@ pub async fn a_scan_runs_in_subject_order_and_is_bounded(keys: &dyn KeyStore) {
     assert_eq!(
         first[1].1,
         KeyState::Destroyed {
-            at: Position::from(4)
+            at: Position::from(4),
+            under: Some(master("mk-a"))
         }
     );
     let rest = keys.scan(&tenant(), Some(&first[1].0), 10).await.unwrap();
@@ -341,7 +348,8 @@ pub async fn tenants_hold_separate_keys(keys: &dyn KeyStore) {
         vec![(
             subject,
             KeyState::Destroyed {
-                at: Position::from(2)
+                at: Position::from(2),
+                under: None
             }
         )]
     );

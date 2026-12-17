@@ -8,9 +8,16 @@
 use std::io::Write as _;
 use std::sync::Arc;
 
+use serde::{Deserialize, Serialize};
+
+use engram_contract::Position;
+use engram_data::cipher::ContentKey;
 use engram_data::composition::Composition;
 use engram_data::keyring::{self, Keyring};
-use engram_data::ports::{AcquireError, LogStore, MasterKeys as _};
+use engram_data::ports::{
+    AcquireError, KeyState, KeySubject, LogStore, MasterKeyError, MasterKeyId, MasterKeys as _,
+    WrappedKey,
+};
 use engram_data::seal::BlockingOpener;
 use engram_data::{Projector, WriterLimits};
 use engram_store_fs::{FileKeys, FileLog};
@@ -18,7 +25,7 @@ use engram_store_fs::{FileKeys, FileLog};
 use crate::assemble;
 use crate::home::{self, ProcessEnv, Startup};
 use crate::import::lease_holder;
-use crate::master::{self, AnyKeys, LocalMasterKeys, Making, MasterKeyStartError};
+use crate::master::{self, AnyKeys, LocalMasterKeys, Making, MasterKeyStartError, hex, unhex};
 
 /// Carry every tenant's log from the file backend at the data root into
 /// the log this deployment's composition names, record for record. The
@@ -360,7 +367,7 @@ pub async fn keys_status(startup: &Startup) -> Result<(), String> {
     match LocalMasterKeys::open(&path, AnyKeys::Some) {
         Ok(master) => {
             println!("master key file: {}", master.path().display());
-            for held in master.held() {
+            for held in master.listing() {
                 let current = if held.id == master.current() {
                     "current"
                 } else {
@@ -411,4 +418,407 @@ fn served_tenants(
     }
     let tokens = home::load_tokens(&startup.tokens).map_err(|error| error.to_string())?;
     Ok(tokens.tenants())
+}
+
+/// What one key-role backup file holds. The rows are sealed under a key
+/// made for the backup and wrapped by the current master key; the master
+/// key itself is never in the file. Opening it takes that master.
+const BACKUP_FORMAT: u32 = 1;
+const BACKUP_BOUND: &[u8] = b"engram keys backup v1";
+
+#[derive(Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct BackupFile {
+    format: u32,
+    master: String,
+    under: String,
+    key: String,
+    nonce: String,
+    sealed: String,
+    digest: String,
+}
+
+#[derive(Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct BackupRow {
+    tenant: String,
+    subject: String,
+    state: BackupState,
+}
+
+#[derive(Serialize, Deserialize)]
+#[serde(tag = "state", rename_all = "snake_case")]
+enum BackupState {
+    Live {
+        key: String,
+        under: String,
+    },
+    Destroyed {
+        at: u64,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        under: Option<String>,
+    },
+}
+
+#[expect(
+    clippy::needless_pass_by_value,
+    reason = "the signature `map_err` calls with an owned error"
+)]
+fn backup_unreadable(why: String) -> String {
+    format!("BackupCorrupt: {why}")
+}
+
+/// `engramd keys rotate`: make a new master key current and rewrap every
+/// live key not under it, one compared replace at a time. A run that stops
+/// continues where it got to. The file key role takes one writer at a time,
+/// so on that backend a running service is asked to stop first.
+pub async fn keys_rotate(startup: &Startup) -> Result<(), String> {
+    let tokens = home::load_tokens(&startup.tokens).map_err(|error| error.to_string())?;
+    let composition = assemble::load(
+        &assemble::source(&ProcessEnv, startup),
+        Composition::minimal(),
+    )?;
+    let plan = assemble::plan(&composition)?;
+    let keys = assemble::keys_only(&plan, &startup.data_root)?;
+    let path =
+        master::key_file(&ProcessEnv, &startup.data_root).map_err(|error| error.to_string())?;
+    let tenants: std::collections::BTreeSet<_> = tokens.tenants().into_iter().collect();
+    if plan.keys.kind() == "file" {
+        refuse_while_served(
+            &plan,
+            startup,
+            &tenants,
+            "keys-rotate",
+            "rotating the master key on this backend",
+        )
+        .await?;
+    }
+    let master = LocalMasterKeys::open_or_absent(&path, AnyKeys::Some)
+        .map_err(|error| error.to_string())?
+        .ok_or_else(|| format!("there is no master key file at {}", path.display()))?;
+    let mut pending = 0u64;
+    for tenant in &tenants {
+        let census = keyring::census(keys.as_ref(), tenant)
+            .await
+            .map_err(|error| error.to_string())?;
+        pending += census
+            .under
+            .iter()
+            .filter(|(under, _)| *under != master.current())
+            .map(|(_, count)| count)
+            .sum::<u64>();
+    }
+    if pending == 0 {
+        let made = master.rotate().map_err(|error| error.to_string())?;
+        println!(
+            "master key {} is current, made unix:{}",
+            made.id, made.created_unix
+        );
+    } else {
+        let current = master.current();
+        println!(
+            "master key {current} is current; finishing a rotation an earlier run did not \
+             complete ({pending} keys under an earlier master)"
+        );
+    }
+    let keyring = Keyring::new(Arc::clone(&keys), Arc::new(master));
+    for tenant in &tenants {
+        let rewrapped = keyring
+            .rewrap_all(tenant)
+            .await
+            .map_err(|error| format!("cannot rewrap the keys of {tenant:?}: {error:?}"))?;
+        println!("{tenant:?}: {rewrapped} keys rewrapped");
+    }
+    Ok(())
+}
+
+/// Refuse by name when a service holds any of `tenants`' leases: what an
+/// operator's command that must not run beside a writer checks first. The
+/// lease is taken and given back at once.
+async fn refuse_while_served(
+    plan: &engram_data::composition::Plan,
+    startup: &Startup,
+    tenants: &std::collections::BTreeSet<engram_contract::TenantId>,
+    holder: &str,
+    doing: &str,
+) -> Result<(), String> {
+    let log = assemble::log_only(plan, &startup.data_root)?;
+    for tenant in tenants {
+        match log
+            .acquire(tenant, &lease_holder(holder), WriterLimits::default().lease)
+            .await
+        {
+            Ok(lease) => {
+                let _ = log.release(tenant, &lease).await;
+            }
+            Err(AcquireError::Held { .. }) => {
+                return Err(format!(
+                    "the service is running for {tenant:?}; stop it before {doing}"
+                ));
+            }
+            Err(error) => {
+                return Err(format!("cannot take the lease for {tenant:?}: {error:?}"));
+            }
+        }
+    }
+    Ok(())
+}
+
+/// `engramd keys retire <master-key>`: take an earlier master key out of
+/// the file. The current one cannot go, and one that still wraps live keys
+/// cannot go: rotating first is what frees it. A running service may be
+/// wrapping a key by it at this moment, so the service is stopped first.
+pub async fn keys_retire(startup: &Startup, args: &[String]) -> Result<(), String> {
+    let named = args
+        .first()
+        .ok_or_else(|| "usage: engramd keys retire <master-key>".to_owned())?;
+    let id =
+        MasterKeyId::new(named).ok_or_else(|| format!("`{named}` is not a master key name"))?;
+    let composition = assemble::load(
+        &assemble::source(&ProcessEnv, startup),
+        Composition::minimal(),
+    )?;
+    let plan = assemble::plan(&composition)?;
+    let keys = assemble::keys_only(&plan, &startup.data_root)?;
+    let path =
+        master::key_file(&ProcessEnv, &startup.data_root).map_err(|error| error.to_string())?;
+    let master = LocalMasterKeys::open_or_absent(&path, AnyKeys::Some)
+        .map_err(|error| error.to_string())?
+        .ok_or_else(|| format!("there is no master key file at {}", path.display()))?;
+    if master.current() == id {
+        return Err(format!(
+            "KeyIsCurrent: {id} is the current master key; rotate to a new one first"
+        ));
+    }
+    let tenants = served_tenants(startup)?;
+    refuse_while_served(
+        &plan,
+        startup,
+        &tenants,
+        "keys-retire",
+        "destroying a master key",
+    )
+    .await?;
+    let mut wrapped = 0u64;
+    for tenant in tenants {
+        let census = keyring::census(keys.as_ref(), &tenant)
+            .await
+            .map_err(|error| error.to_string())?;
+        wrapped += census
+            .under
+            .iter()
+            .filter(|(under, _)| under == &id)
+            .map(|(_, count)| count)
+            .sum::<u64>();
+    }
+    if wrapped > 0 {
+        return Err(format!(
+            "KeysStillWrapped: {wrapped} keys are still wrapped by {id}; rotate them first"
+        ));
+    }
+    master.retire(&id).map_err(|error| match error {
+        master::RetireError::Current => {
+            format!("KeyIsCurrent: {id} is the current master key; rotate to a new one first")
+        }
+        master::RetireError::Unknown => format!("{id} is not in the master key file"),
+        master::RetireError::Write(error) => error.to_string(),
+    })?;
+    println!("master key {id} is destroyed; erasures wrapped by it are now permanent");
+    Ok(())
+}
+
+/// `engramd keys backup --out <file>`: every tenant's key role, sealed
+/// under a key made for the backup and wrapped by the current master key.
+/// Only reads the key role, so it runs beside a serving process.
+pub async fn keys_backup(startup: &Startup, args: &[String]) -> Result<(), String> {
+    let out = flag_value(args, "--out")
+        .ok_or_else(|| "usage: engramd keys backup --out <file>".to_owned())?;
+    let composition = assemble::load(
+        &assemble::source(&ProcessEnv, startup),
+        Composition::minimal(),
+    )?;
+    let plan = assemble::plan(&composition)?;
+    let keys = assemble::keys_only(&plan, &startup.data_root)?;
+    let path =
+        master::key_file(&ProcessEnv, &startup.data_root).map_err(|error| error.to_string())?;
+    let master = LocalMasterKeys::open_or_absent(&path, AnyKeys::Some)
+        .map_err(|error| error.to_string())?
+        .ok_or_else(|| format!("there is no master key file at {}", path.display()))?;
+    let mut rows = Vec::new();
+    for tenant in served_tenants(startup)? {
+        keyring::each_key(keys.as_ref(), &tenant, |subject, state| {
+            let state = match state {
+                KeyState::Live(key) => BackupState::Live {
+                    key: hex(&key.bytes),
+                    under: key.under.to_string(),
+                },
+                KeyState::Destroyed { at, under } => BackupState::Destroyed {
+                    at: at.0,
+                    under: under.as_ref().map(ToString::to_string),
+                },
+                KeyState::Absent => return,
+            };
+            rows.push(BackupRow {
+                tenant: tenant.to_string(),
+                subject: subject.name(),
+                state,
+            });
+        })
+        .await
+        .map_err(|error| format!("cannot read the key role: {error:?}"))?;
+    }
+    let payload = serde_json::to_vec(&rows).map_err(|error| error.to_string())?;
+    let digest = engram_data::record::sha256_hex(&payload);
+    let fresh = ContentKey::generate();
+    let wrapped = master
+        .wrap(&fresh)
+        .await
+        .map_err(|error| format!("cannot wrap the backup key: {error:?}"))?;
+    let (nonce, sealed) = fresh.seal(&payload, BACKUP_BOUND);
+    let file = BackupFile {
+        format: BACKUP_FORMAT,
+        master: master.current().to_string(),
+        under: wrapped.under.to_string(),
+        key: hex(&wrapped.bytes),
+        nonce: hex(&nonce),
+        sealed: hex(&sealed),
+        digest,
+    };
+    let text = serde_json::to_vec_pretty(&file).map_err(|error| error.to_string())?;
+    let out = std::path::PathBuf::from(out);
+    if let Some(parent) = out.parent().filter(|parent| !parent.as_os_str().is_empty()) {
+        std::fs::create_dir_all(parent)
+            .map_err(|error| format!("cannot make {}: {error}", parent.display()))?;
+    }
+    let mut options = std::fs::OpenOptions::new();
+    options.write(true).create(true).truncate(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt as _;
+        options.mode(0o600);
+    }
+    let mut handle = options
+        .open(&out)
+        .map_err(|error| format!("cannot write {}: {error}", out.display()))?;
+    handle
+        .write_all(&text)
+        .and_then(|()| handle.sync_all())
+        .map_err(|error| format!("cannot write {}: {error}", out.display()))?;
+    println!(
+        "{} keys of {} tenant(s) backed up to {} under master key {}",
+        rows.len(),
+        served_tenants(startup)?.len(),
+        out.display(),
+        master.current()
+    );
+    Ok(())
+}
+
+/// `engramd keys restore --from <file>`: put a backup into an empty key
+/// role. The backup must be opened by the master key it was wrapped under;
+/// a key file that no longer holds that master cannot open any of it.
+pub async fn keys_restore(startup: &Startup, args: &[String]) -> Result<(), String> {
+    let from = flag_value(args, "--from")
+        .ok_or_else(|| "usage: engramd keys restore --from <file>".to_owned())?;
+    let bytes = std::fs::read(&from).map_err(|error| format!("cannot read {from}: {error}"))?;
+    let file: BackupFile = serde_json::from_slice(&bytes)
+        .map_err(|error| backup_unreadable(format!("it does not parse: {error}")))?;
+    if file.format != BACKUP_FORMAT {
+        return Err(backup_unreadable(format!(
+            "it is of format {}; this program reads format {BACKUP_FORMAT}",
+            file.format
+        )));
+    }
+    let composition = assemble::load(
+        &assemble::source(&ProcessEnv, startup),
+        Composition::minimal(),
+    )?;
+    let plan = assemble::plan(&composition)?;
+    let keys = assemble::keys_only(&plan, &startup.data_root)?;
+    let path =
+        master::key_file(&ProcessEnv, &startup.data_root).map_err(|error| error.to_string())?;
+    let master = LocalMasterKeys::open_or_absent(&path, AnyKeys::Some)
+        .map_err(|error| error.to_string())?
+        .ok_or_else(|| format!("there is no master key file at {}", path.display()))?;
+    let unavailable = |why: &str| {
+        format!(
+            "KeysUnavailable: the backup was wrapped under {}, which {why}; it cannot be opened \
+             with this key file",
+            file.under
+        )
+    };
+    let under = MasterKeyId::new(&file.under)
+        .ok_or_else(|| backup_unreadable("its master name is not one".to_owned()))?;
+    let wrapped = WrappedKey {
+        bytes: unhex(&file.key)
+            .ok_or_else(|| backup_unreadable("its key is not hex".to_owned()))?,
+        under,
+    };
+    let fresh = master.unwrap(&wrapped).await.map_err(|error| match error {
+        MasterKeyError::Missing(_) => unavailable("the key file no longer holds"),
+        MasterKeyError::Unwrap(_) => unavailable("does not open the backup's key"),
+    })?;
+    let nonce: [u8; 12] = unhex(&file.nonce)
+        .and_then(|bytes| bytes.try_into().ok())
+        .ok_or_else(|| backup_unreadable("its nonce is not twelve bytes".to_owned()))?;
+    let sealed =
+        unhex(&file.sealed).ok_or_else(|| backup_unreadable("its body is not hex".to_owned()))?;
+    let payload = fresh
+        .open(&nonce, &sealed, BACKUP_BOUND)
+        .map_err(|_| backup_unreadable("its body does not open under its key".to_owned()))?;
+    if engram_data::record::sha256_hex(&payload) != file.digest {
+        return Err(backup_unreadable("its digest does not match".to_owned()));
+    }
+    let rows: Vec<BackupRow> = serde_json::from_slice(&payload)
+        .map_err(|error| backup_unreadable(format!("its rows do not parse: {error}")))?;
+    let mut tenants = std::collections::BTreeSet::new();
+    for row in &rows {
+        tenants.insert(
+            engram_contract::TenantId::try_from(row.tenant.as_str())
+                .map_err(|error| backup_unreadable(format!("a tenant name: {error}")))?,
+        );
+    }
+    for tenant in &tenants {
+        if keyring::holds_keys(keys.as_ref(), tenant)
+            .await
+            .map_err(|error| format!("cannot read the key role: {error:?}"))?
+        {
+            return Err(format!(
+                "NotEmpty: the key role of {tenant:?} already holds keys; restore into an empty one"
+            ));
+        }
+    }
+    for row in &rows {
+        let tenant = engram_contract::TenantId::try_from(row.tenant.as_str())
+            .map_err(|error| backup_unreadable(format!("a tenant name: {error}")))?;
+        let subject = KeySubject::from_name(&row.subject)
+            .ok_or_else(|| backup_unreadable(format!("`{}` is not a key subject", row.subject)))?;
+        match &row.state {
+            BackupState::Live { key, under } => {
+                let under = MasterKeyId::new(under)
+                    .ok_or_else(|| backup_unreadable("a row names no master key".to_owned()))?;
+                let wrapped = WrappedKey {
+                    bytes: unhex(key)
+                        .ok_or_else(|| backup_unreadable("a row's key is not hex".to_owned()))?,
+                    under,
+                };
+                keys.make(&tenant, &[(subject, wrapped)])
+                    .await
+                    .map_err(|error| format!("cannot put a key back: {error:?}"))?;
+            }
+            BackupState::Destroyed { at, .. } => {
+                keys.destroy(&tenant, &[subject], Position::from(*at))
+                    .await
+                    .map_err(|error| format!("cannot put a mark back: {error:?}"))?;
+            }
+        }
+    }
+    println!("{} keys restored into the key role", rows.len());
+    Ok(())
+}
+
+/// The value after `flag` in `args`, when the flag is there.
+fn flag_value(args: &[String], flag: &str) -> Option<String> {
+    let at = args.iter().position(|arg| arg == flag)?;
+    args.get(at + 1).cloned()
 }

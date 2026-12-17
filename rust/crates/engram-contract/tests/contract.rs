@@ -643,6 +643,10 @@ fn describe_results_round_trip() {
                 {"role": "sideband", "name": "words", "watermark": 2, "done": false},
                 {"role": "content", "name": "files", "watermark": 4, "done": true}
             ]
+        },
+        "keys": {
+            "master": "mk-a", "rotated_unix": 1_700_000_000_u64, "period_days": 30,
+            "rotation_due": false, "not_permanent_erasures": 1
         }
     });
     let parsed: DescribeResult = serde_json::from_value(served.clone()).unwrap();

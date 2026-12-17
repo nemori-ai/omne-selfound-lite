@@ -34,20 +34,24 @@ pub(crate) enum KeyFault {
 pub(crate) struct MemKeys {
     tenants: Mutex<BTreeMap<String, BTreeMap<String, Held>>>,
     fault: Option<KeyFault>,
+    /// How many pages were read: what a reader that should not read the
+    /// whole role is held to.
+    scans: std::sync::atomic::AtomicUsize,
 }
 
 #[derive(Clone, Debug)]
 enum Held {
     Live(WrappedKey),
-    Destroyed(u64),
+    Destroyed { at: u64, under: Option<MasterKeyId> },
 }
 
 impl Held {
     fn state(&self) -> KeyState {
         match self {
             Self::Live(key) => KeyState::Live(key.clone()),
-            Self::Destroyed(at) => KeyState::Destroyed {
+            Self::Destroyed { at, under } => KeyState::Destroyed {
                 at: Position::from(*at),
+                under: under.clone(),
             },
         }
     }
@@ -59,6 +63,12 @@ impl MemKeys {
             fault: Some(fault),
             ..Self::default()
         }
+    }
+
+    /// How many pages of the role have been read.
+    #[cfg_attr(not(test), allow(dead_code))]
+    pub(crate) fn scans(&self) -> usize {
+        self.scans.load(std::sync::atomic::Ordering::Relaxed)
     }
 
     /// Remove a subject's key without leaving a destroyed mark, as a
@@ -87,7 +97,7 @@ impl KeyStore for MemKeys {
         self.with(tenant, |held| {
             if fault != Some(KeyFault::DestroyedRemade) {
                 for (subject, _) in wanted {
-                    if let Some(Held::Destroyed(at)) = held.get(&subject.name()) {
+                    if let Some(Held::Destroyed { at, .. }) = held.get(&subject.name()) {
                         return Err(KeyError::Destroyed {
                             subject: subject.clone(),
                             at: Position::from(*at),
@@ -133,8 +143,12 @@ impl KeyStore for MemKeys {
                     held.remove(&name);
                     continue;
                 }
-                if !matches!(held.get(&name), Some(Held::Destroyed(_))) {
-                    held.insert(name, Held::Destroyed(at.0));
+                if !matches!(held.get(&name), Some(Held::Destroyed { .. })) {
+                    let under = match held.get(&name) {
+                        Some(Held::Live(key)) => Some(key.under.clone()),
+                        Some(Held::Destroyed { .. }) | None => None,
+                    };
+                    held.insert(name, Held::Destroyed { at: at.0, under });
                 }
             }
         });
@@ -169,6 +183,8 @@ impl KeyStore for MemKeys {
         after: Option<&KeySubject>,
         limit: usize,
     ) -> Result<Vec<(KeySubject, KeyState)>, KeyError> {
+        self.scans
+            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         let after = after.map(KeySubject::name);
         Ok(self.with(tenant, |held| {
             held.iter()
