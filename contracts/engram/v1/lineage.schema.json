@@ -83,12 +83,13 @@
       "additionalProperties": false
     },
     "CitationState": {
-      "description": "What happened to a cited source after the cited version. current: nothing, or it was only moved; for a citation of a byte range of a text, also when the text was written again and no version touched that range. stale: its content was written again; for a citation of a byte range of a text, a version touched the range, or more versions lie between than one read checks. source_deleted: it was deleted; the cited version is still readable by item id and version.",
+      "description": "What happened to a cited source after the cited version. current: nothing, or it was only moved; for a citation of a byte range of a text, also when the text was written again and no version touched that range. stale: its content was written again; for a citation of a byte range of a text, a version touched the range, or more versions lie between than one read checks. source_deleted: it was deleted; the cited version is still readable by item id and version. lost_grounding: it was erased; the cited version is no longer readable and the source is not named by path.",
       "type": "string",
       "enum": [
         "current",
         "stale",
-        "source_deleted"
+        "source_deleted",
+        "lost_grounding"
       ]
     },
     "SourceEntry": {

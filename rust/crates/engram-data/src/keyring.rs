@@ -43,7 +43,7 @@ impl std::fmt::Display for KeyringError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
             Self::Missing(subject) => {
-                write!(f, "no key was made for {}", subject.name())
+                write!(f, "KeyMissing: no key was made for {}", subject.name())
             }
             Self::Destroyed { subject, at } => write!(
                 f,
@@ -272,6 +272,27 @@ impl Keyring {
             found.insert(subject.name(), opened);
         }
         Ok(Keys(found))
+    }
+
+    /// Destroy the keys of `subjects` for the erasure recorded at `at`,
+    /// and forget any of them the cache held. The key role keeps a mark for
+    /// each; destroying one again changes nothing.
+    ///
+    /// # Errors
+    /// [`KeyringError::Store`] when the key role refuses or fails.
+    pub async fn destroy(
+        &self,
+        tenant: &TenantId,
+        subjects: &[KeySubject],
+        at: Position,
+    ) -> Result<(), KeyringError> {
+        self.keys.destroy(tenant, subjects, at).await?;
+        let mut cache = self.cache.lock().unwrap_or_else(PoisonError::into_inner);
+        for subject in subjects {
+            let name = (tenant.to_string(), subject.name());
+            cache.entries.remove(&name);
+        }
+        Ok(())
     }
 
     /// The live key of a subject; no key is made here.

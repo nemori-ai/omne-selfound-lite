@@ -373,7 +373,8 @@ impl Mirror {
                 | RecordedEffect::PutKeyedNode { .. }
                 | RecordedEffect::PutEdge { .. }
                 | RecordedEffect::DeleteStructure { .. } => {}
-                RecordedEffect::DeleteNode { item_id, .. } => self.remove(item_id.as_str())?,
+                RecordedEffect::DeleteNode { item_id, .. }
+                | RecordedEffect::Erase { item_id, .. } => self.remove(item_id.as_str())?,
             }
         }
         self.put(&self.meta("mark"), record.position.to_string().as_bytes())?;

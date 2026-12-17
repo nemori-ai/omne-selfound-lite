@@ -338,7 +338,9 @@ impl EngramMcp {
         let domain = domain.as_str();
         match tool {
             "type_define" => declare_type(&runtime, principal, domain, arguments).await,
-            "model_change" => model::change(&runtime, principal, domain, arguments).await,
+            "model_change" => {
+                model::change(&runtime, &self.runtime.plan, principal, domain, arguments).await
+            }
             "graph_write" => write_graph(&runtime, principal, domain, arguments).await,
             "text_edit" => edit_text(&runtime, principal, domain, arguments).await,
             "changes" => feed(&runtime, principal, domain, arguments).await,
@@ -1621,6 +1623,8 @@ mod tests {
                 capabilities: &[],
                 shared_across_processes: false,
                 conformance: &[],
+                purges: &[],
+                baseline: false,
             },
         };
         let plan = Plan {

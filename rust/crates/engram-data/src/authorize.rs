@@ -22,8 +22,8 @@ use engram_access::{
 };
 use engram_contract::{ErrorCode, ItemId, Path, TenantId};
 use engram_kernel::{
-    AtomicOp, BOUNDARY_TYPE, BUILT_IN, Batch, DOMAIN_TYPE, FieldValue, GRANT_TYPE, ItemValue, Ref,
-    SYSTEM_DOMAIN, Schema, Target as EnvelopeTarget, reserved_name,
+    AtomicOp, BOUNDARY_TYPE, BUILT_IN, Batch, DOMAIN_TYPE, Envelope, FieldValue, GRANT_TYPE,
+    ItemValue, Ref, SYSTEM_DOMAIN, Schema, Target as EnvelopeTarget, reserved_name,
 };
 use serde_json::{Value, json};
 use sha2::{Digest as _, Sha256};
@@ -31,6 +31,7 @@ use sha2::{Digest as _, Sha256};
 use crate::commit::{Answer, on_the_wire};
 use crate::ports::{StateError, StateView};
 use crate::record::RecordedFieldValue;
+use crate::scope::ReadScope;
 use crate::state;
 use crate::structure;
 
@@ -557,6 +558,7 @@ async fn wanted(
         ));
     }
     match effect {
+        AtomicOp::Erase { item_id } => erase_need(view, &context, item_id).await,
         AtomicOp::PutNode(node) => {
             let kind = value_kind_name(&node.value);
             let mut needs = vec![context.item(
@@ -673,6 +675,41 @@ impl Needs<'_> {
         let (verb, at) = self.judged.on_type(&name)?;
         Ok(vec![self.item(act(verb, at), Some(item_id))])
     }
+}
+
+/// What an erasure asks: the erase verb at the address the item has now,
+/// or nothing when no item of this domain has the identifier.
+async fn erase_need(
+    view: &dyn StateView,
+    context: &Needs<'_>,
+    item_id: &ItemId,
+) -> Result<Vec<Need>, Answer> {
+    let domain = context.judged.domain;
+    if let Some(entry) = state::item(view, item_id)
+        .await
+        .map_err(|error| unreadable(&error))?
+    {
+        return Ok(vec![context.item(
+            act(
+                Verb::Erase,
+                address(domain, kind_name(entry.kind), Some(&entry.path)),
+            ),
+            Some(item_id),
+        )]);
+    }
+    let Some(entry) = structure::entry(view, item_id)
+        .await
+        .map_err(|error| unreadable(&error))?
+    else {
+        return Ok(Vec::new());
+    };
+    let Some(name) = type_name(context.schema, entry.type_number) else {
+        return Ok(Vec::new());
+    };
+    Ok(vec![context.item(
+        act(Verb::Erase, address(domain, &name, None)),
+        Some(item_id),
+    )])
 }
 
 /// What it takes to have found an item already as asked: the write that
@@ -846,97 +883,243 @@ pub(crate) async fn targets(
     let grants = in_force(view, caller)
         .await
         .map_err(|error| unreadable(&error))?;
-    let judge = |verb: Verb, at: Target| decide(&caller.identity, &act(verb, at), &grants);
-    let refuse = |missing: &Missing| Answer::NoGrant {
-        message: no_grant(&caller.identity, missing, &grants),
-    };
     let schema = state::schema(view, domain)
         .await
         .map_err(|error| unreadable(&error))?;
+    let judging = Judging {
+        view,
+        judged,
+        caller,
+        grants: &grants,
+        schema: &schema,
+    };
+    let mut scope: Option<ReadScope> = None;
     for (index, envelope) in batch.envelopes.iter().enumerate() {
-        let wanted = match &envelope.target {
-            EnvelopeTarget::Item { item_id } => {
-                match current_address(view, &schema, domain, item_id).await? {
-                    Found::Nothing => continue,
-                    Found::Hidden => return Err(not_found(batch, index)),
-                    Found::At(at) => {
-                        if judge(Verb::Read, at.clone()) != Decision::Allowed {
-                            return Err(not_found(batch, index));
-                        }
-                        vec![(Verb::Write, at)]
-                    }
+        let erasing = envelope.kind == "item_erase";
+        if erasing && let EnvelopeTarget::Item { item_id } = &envelope.target {
+            judging.erase_grant(item_id).await?;
+            continue;
+        }
+        for (verb, at) in judging.target(envelope, index, batch, &mut scope).await? {
+            if let Decision::Refused(missing) = judging.judge(verb, at) {
+                return Err(judging.refuse(&missing));
+            }
+        }
+    }
+    Ok(())
+}
+
+/// One batch's targets judged against the caller's grants: what each kind
+/// of address asks for, before the kernel sees the batch.
+struct Judging<'a> {
+    view: &'a dyn StateView,
+    judged: Judged<'a>,
+    caller: &'a Caller,
+    grants: &'a GrantSet,
+    schema: &'a Schema,
+}
+
+impl Judging<'_> {
+    fn judge(&self, verb: Verb, at: Target) -> Decision {
+        decide(&self.caller.identity, &act(verb, at), self.grants)
+    }
+
+    fn refuse(&self, missing: &Missing) -> Answer {
+        Answer::NoGrant {
+            message: no_grant(&self.caller.identity, missing, self.grants),
+        }
+    }
+
+    fn domain(&self) -> &str {
+        self.judged.domain
+    }
+
+    /// The erase grant of an identifier's address is judged before whether
+    /// the item is there: a caller with no erase grant anywhere in the
+    /// domain is refused as such even for an identifier nothing has.
+    async fn erase_grant(&self, item_id: &ItemId) -> Result<(), Answer> {
+        match current_address(self.view, self.schema, self.domain(), item_id).await? {
+            Found::At(at) => {
+                if let Decision::Refused(missing) = self.judge(Verb::Erase, at) {
+                    return Err(self.refuse(&missing));
                 }
             }
-            EnvelopeTarget::Path { path, .. } => {
-                let text = judge(Verb::Write, address(domain, "text", Some(path)));
-                let media = judge(Verb::Write, address(domain, "media", Some(path)));
-                match (text, media) {
-                    (Decision::Refused(missing), Decision::Refused(_)) => {
-                        return Err(refuse(&missing));
-                    }
-                    _ => Vec::new(),
+            Found::Nothing | Found::Hidden => {
+                let mut types: Vec<&str> = vec!["text", "media"];
+                types.extend(self.schema.types.iter().map(|decl| decl.name.as_str()));
+                let held = match reach(
+                    &self.caller.identity,
+                    Verb::Erase,
+                    self.domain(),
+                    &types,
+                    self.grants,
+                ) {
+                    Reach::All => true,
+                    Reach::Prefixes(prefixes) => !prefixes.is_empty(),
+                };
+                if !held
+                    && let Decision::Refused(missing) =
+                        self.judge(Verb::Erase, address(self.domain(), "text", None))
+                {
+                    return Err(self.refuse(&missing));
                 }
             }
-            EnvelopeTarget::Type { .. } => vec![(
-                Verb::Define,
-                Target::Scope(Scope::Domain(domain.to_owned())),
-            )],
-            EnvelopeTarget::Key { node_type, .. } => vec![judged.on_type(node_type)?],
+        }
+        Ok(())
+    }
+
+    /// What one envelope's target asks of the caller: the verbs and
+    /// addresses judged before it is settled.
+    async fn target(
+        &self,
+        envelope: &Envelope,
+        index: usize,
+        batch: &Batch,
+        scope: &mut Option<ReadScope>,
+    ) -> Result<Vec<(Verb, Target)>, Answer> {
+        let verb = if envelope.kind == "item_erase" {
+            Verb::Erase
+        } else {
+            Verb::Write
+        };
+        match &envelope.target {
+            EnvelopeTarget::Item { item_id } => self.item(item_id, index, batch).await,
+            EnvelopeTarget::Path { path, .. } => self.path(path, verb, index, batch, scope).await,
+            EnvelopeTarget::Type { name } => self.type_target(name, verb),
+            EnvelopeTarget::Key { node_type, .. } => Ok(vec![self.judged.on_type(node_type)?]),
             EnvelopeTarget::Ends {
                 edge_type,
                 from,
                 to,
                 ..
-            } => {
-                // An end the caller may not read is not there; one named by
-                // type and key is refused unless that type is read.
-                for end in [from, to] {
-                    match end {
-                        Ref::Item(item_id) => {
-                            match current_address(view, &schema, domain, item_id).await? {
-                                Found::Nothing => {}
-                                Found::Hidden => {
-                                    // An end of another domain the caller
-                                    // reads there is named; one it does not
-                                    // read is not there.
-                                    if let Some((other, at)) = home(view, item_id).await?
-                                        && other != domain
-                                        && judge(Verb::Read, at) == Decision::Allowed
-                                    {
-                                        return Err(invalid(format!(
-                                            "the end `{}` is in domain `{other}`: an edge joins \
-                                             two nodes of one domain",
-                                            item_id.as_str()
-                                        )));
-                                    }
-                                    return Err(not_found(batch, index));
-                                }
-                                Found::At(at) => {
-                                    if judge(Verb::Read, at) != Decision::Allowed {
-                                        return Err(not_found(batch, index));
-                                    }
-                                }
-                            }
-                        }
-                        Ref::Key { node_type, .. } => {
-                            if let Decision::Refused(missing) =
-                                judge(Verb::Read, address(domain, node_type, None))
+            } => self.ends(edge_type, from, to, index, batch).await,
+        }
+    }
+
+    async fn item(
+        &self,
+        item_id: &ItemId,
+        index: usize,
+        batch: &Batch,
+    ) -> Result<Vec<(Verb, Target)>, Answer> {
+        Ok(
+            match current_address(self.view, self.schema, self.domain(), item_id).await? {
+                Found::Nothing => Vec::new(),
+                Found::Hidden => return Err(not_found(batch, index)),
+                Found::At(at) => {
+                    if self.judge(Verb::Read, at.clone()) != Decision::Allowed {
+                        return Err(not_found(batch, index));
+                    }
+                    vec![(Verb::Write, at)]
+                }
+            },
+        )
+    }
+
+    async fn path(
+        &self,
+        path: &Path,
+        verb: Verb,
+        index: usize,
+        batch: &Batch,
+        scope: &mut Option<ReadScope>,
+    ) -> Result<Vec<(Verb, Target)>, Answer> {
+        let text = self.judge(verb, address(self.domain(), "text", Some(path)));
+        let media = self.judge(verb, address(self.domain(), "media", Some(path)));
+        if let (Decision::Refused(missing), Decision::Refused(_)) = (text, media) {
+            return Err(self.refuse(&missing));
+        }
+        // An erase by path names an item the caller may read: one it may
+        // not read is not there.
+        if matches!(verb, Verb::Erase) {
+            let scope = match &scope {
+                Some(scope) => scope,
+                None => scope.insert(
+                    ReadScope::of(self.view, self.caller, self.domain())
+                        .await
+                        .map_err(|error| unreadable(&error))?,
+                ),
+            };
+            if let Some(reference) = state::at_path(self.view, self.domain(), path)
+                .await
+                .map_err(|error| unreadable(&error))?
+                && let Some(entry) = state::item(self.view, &reference.item_id)
+                    .await
+                    .map_err(|error| unreadable(&error))?
+                && !scope.sees_item(entry.kind, path)
+            {
+                return Err(not_found(batch, index));
+            }
+        }
+        Ok(Vec::new())
+    }
+
+    fn type_target(&self, name: &str, verb: Verb) -> Result<Vec<(Verb, Target)>, Answer> {
+        if matches!(verb, Verb::Erase) {
+            // A type is not an item: the erase grant is judged where the
+            // type's items would be, and the kernel answers not_found.
+            if let Decision::Refused(missing) =
+                self.judge(Verb::Erase, address(self.domain(), name, None))
+            {
+                return Err(self.refuse(&missing));
+            }
+            return Ok(Vec::new());
+        }
+        Ok(vec![(
+            Verb::Define,
+            Target::Scope(Scope::Domain(self.domain().to_owned())),
+        )])
+    }
+
+    async fn ends(
+        &self,
+        edge_type: &str,
+        from: &Ref,
+        to: &Ref,
+        index: usize,
+        batch: &Batch,
+    ) -> Result<Vec<(Verb, Target)>, Answer> {
+        // An end the caller may not read is not there; one named by type
+        // and key is refused unless that type is read.
+        for end in [from, to] {
+            match end {
+                Ref::Item(item_id) => {
+                    match current_address(self.view, self.schema, self.domain(), item_id).await? {
+                        Found::Nothing => {}
+                        Found::Hidden => {
+                            // An end of another domain the caller reads
+                            // there is named; one it does not read is not
+                            // there.
+                            if let Some((other, at)) = home(self.view, item_id).await?
+                                && other != self.domain()
+                                && self.judge(Verb::Read, at) == Decision::Allowed
                             {
-                                return Err(refuse(&missing));
+                                return Err(invalid(format!(
+                                    "the end `{}` is in domain `{other}`: an edge joins \
+                                     two nodes of one domain",
+                                    item_id.as_str()
+                                )));
+                            }
+                            return Err(not_found(batch, index));
+                        }
+                        Found::At(at) => {
+                            if self.judge(Verb::Read, at) != Decision::Allowed {
+                                return Err(not_found(batch, index));
                             }
                         }
                     }
                 }
-                vec![(Verb::Write, address(domain, edge_type, None))]
-            }
-        };
-        for (verb, at) in wanted {
-            if let Decision::Refused(missing) = judge(verb, at) {
-                return Err(refuse(&missing));
+                Ref::Key { node_type, .. } => {
+                    if let Decision::Refused(missing) =
+                        self.judge(Verb::Read, address(self.domain(), node_type, None))
+                    {
+                        return Err(self.refuse(&missing));
+                    }
+                }
             }
         }
+        Ok(vec![(Verb::Write, address(self.domain(), edge_type, None))])
     }
-    Ok(())
 }
 
 /// What an identifier names, for a write by identifier.

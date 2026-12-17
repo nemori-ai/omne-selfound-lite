@@ -40,10 +40,11 @@ use crate::model::{self, Based};
 use crate::offset;
 use crate::overlay::Overlay;
 use crate::ports::{
-    AcquireError, ContentStore, Lease, LogError, LogStore, StateError, StateStore, StateView, Write,
+    AcquireError, ContentStore, KeySubject, Lease, LogError, LogStore, StateError, StateStore,
+    StateView, Write,
 };
 use crate::project::Projector;
-use crate::record::LogRecord;
+use crate::record::{LogRecord, RecordedEffect};
 use crate::seal::{BlockingOpener, owners, seal};
 
 /// The bounds a writer keeps.
@@ -598,6 +599,12 @@ impl Task {
         crate::crash::hold_at("after_append").await;
 
         // The records are durable: from here on a failure is a warning.
+        // An erasure destroys the item's key before the state's watermark
+        // passes the erasure; a failure leaves the state behind the log so
+        // the next catch-up redoes the destruction.
+        if let Err(warning) = self.destroy_erased(&group.records).await {
+            return Ok(group.landed(&[warning]));
+        }
         let through = Position::from(head.0 + offset::wire(group.records.len()));
         let mut warnings = Vec::new();
         warnings.extend(self.apply(&head, &through, &group.writes).await);
@@ -664,6 +671,35 @@ impl Task {
                 format!("cannot append the record: {error:?}"),
             )),
         }
+    }
+
+    /// Destroy the key of every item a record of the group erases. Each
+    /// destruction is idempotent and names the position of the erasure's
+    /// record.
+    async fn destroy_erased(&self, records: &[LogRecord]) -> Result<(), Warning> {
+        for record in records {
+            for effect in &record.effects {
+                if let RecordedEffect::Erase { item_id, .. } = effect {
+                    self.stores
+                        .keyring
+                        .destroy(
+                            &self.tenant,
+                            &[KeySubject::Item(item_id.clone())],
+                            Position::from(record.position),
+                        )
+                        .await
+                        .map_err(|error| Warning {
+                            code: WarningCode::try_from("state_behind")
+                                .expect("the code is non-empty"),
+                            message: format!(
+                                "the key of item {} was not destroyed: {error}",
+                                String::from(item_id.clone())
+                            ),
+                        })?;
+                }
+            }
+        }
+        Ok(())
     }
 
     /// Apply the group's writes and its last position as the watermark. A

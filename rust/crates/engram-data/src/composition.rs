@@ -148,6 +148,11 @@ pub struct BackendDeclaration {
     pub shared_across_processes: bool,
     /// The roles whose conformance suite it passes.
     pub conformance: &'static [Role],
+    /// The roles whose content it can purge: delete what it holds and clear
+    /// any residue, or destroy the keys that seal it.
+    pub purges: &'static [Role],
+    /// Whether, as the log role, it declares a baseline it can keep and load.
+    pub baseline: bool,
 }
 
 /// One backend a composition uses.
@@ -337,6 +342,35 @@ pub struct Plan {
 }
 
 impl Plan {
+    /// The backends that hold content or derived copies and declare no way
+    /// to purge it, by the name the composition gives them.
+    pub fn without_purge(&self) -> Vec<String> {
+        let mut names: Vec<String> = Vec::new();
+        let mut check = |planned: &Planned, role: Role| {
+            if !planned.declaration.purges.contains(&role) && !names.contains(&planned.name) {
+                names.push(planned.name.clone());
+            }
+        };
+        check(&self.state, Role::State);
+        if let Some(content) = &self.content {
+            check(content, Role::Content);
+        }
+        for sideband in &self.sidebands {
+            check(sideband, Role::Sideband);
+        }
+        names
+    }
+
+    /// What the deployment can keep of a policy's promises, less what only
+    /// a tenant's log says.
+    pub fn policy_facts(&self) -> engram_kernel::policy::Facts {
+        engram_kernel::policy::Facts {
+            without_purge: self.without_purge(),
+            plaintext_at: None,
+            baseline: self.log.declaration.baseline,
+        }
+    }
+
     /// The backend that provides a side-band capability: the first in the
     /// composition's order that declares it.
     pub fn provider(&self, capability: Capability) -> Option<&Planned> {

@@ -61,6 +61,15 @@ impl MemKeys {
         }
     }
 
+    /// Remove a subject's key without leaving a destroyed mark, as a
+    /// lost key store row would.
+    #[cfg_attr(not(test), allow(dead_code))]
+    pub(crate) fn forget(&self, tenant: &TenantId, subject: &KeySubject) {
+        self.with(tenant, |held| {
+            held.remove(&subject.name());
+        });
+    }
+
     fn with<T>(&self, tenant: &TenantId, work: impl FnOnce(&mut BTreeMap<String, Held>) -> T) -> T {
         let mut tenants = self.tenants.lock().unwrap();
         work(tenants.entry(tenant.to_string()).or_default())

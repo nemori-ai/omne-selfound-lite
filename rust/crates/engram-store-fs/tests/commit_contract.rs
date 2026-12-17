@@ -916,10 +916,10 @@ fn a_move_and_a_delete_land_and_survive_a_restart() {
         &keyring_at(harness.dir.path()),
     ))
     .unwrap();
-    assert_eq!(records[0].batch[0].kind, "item_move");
-    assert_eq!(records[1].batch[0].kind, "item_delete");
+    assert_eq!(records[0].record.batch[0].kind, "item_move");
+    assert_eq!(records[1].record.batch[0].kind, "item_delete");
     assert!(matches!(
-        records[1].effects.as_slice(),
+        records[1].record.effects.as_slice(),
         [engram_data::RecordedEffect::DeleteNode { .. }]
     ));
 

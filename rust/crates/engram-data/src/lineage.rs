@@ -23,7 +23,7 @@ use engram_kernel::Schema;
 use crate::graph::type_name_of;
 use crate::locate::{Address, Located, locate};
 use crate::offset;
-use crate::place::{Whereabouts, closed, span_of, whereabouts};
+use crate::place::{Whereabouts, closed, erased_answer, span_of, whereabouts};
 use crate::ports::StateView;
 use crate::read::{
     DEFAULT_LIMIT, MAX_LIMIT, ReadError, Source, not_reached, past_derivations, past_structure,
@@ -85,6 +85,7 @@ fn severity(state: CitationState) -> u8 {
         CitationState::Current => 0,
         CitationState::Stale => 1,
         CitationState::SourceDeleted => 2,
+        CitationState::LostGrounding => 3,
     }
 }
 
@@ -312,6 +313,9 @@ async fn locate_for(
             }
             Address::Path(_) => Found::Absent,
         },
+        Located::Erased { item_id, mark } => {
+            return Err(erased_answer(&item_id, &mark));
+        }
         Located::Tombstone { item_id, row, .. } => Found::Tombstone(Tombstoned {
             item_id: item_id.clone(),
             version: row.version.clone(),
@@ -519,7 +523,7 @@ async fn cited(
             judged = Some(match state {
                 CitationState::Stale => by_range(view, citation, range, &source.version).await?,
                 CitationState::Current => (state, Some(range)),
-                CitationState::SourceDeleted => (state, None),
+                CitationState::SourceDeleted | CitationState::LostGrounding => (state, None),
             });
         }
         judged.map(|(cited_state, range_now)| {
@@ -551,6 +555,21 @@ async fn cited(
                     },
                 )
             })
+    } else if let Some(mark) = state::erased(view, &citation.item_id).await? {
+        Some((
+            CitationState::LostGrounding,
+            CitedSource {
+                kind: match mark.kind {
+                    state::ErasedKind::Text => SourceKind::Item(ItemKind::Text),
+                    state::ErasedKind::Media => SourceKind::Item(ItemKind::Media),
+                    state::ErasedKind::Node => SourceKind::Structure(StructKind::Node),
+                    state::ErasedKind::Edge => SourceKind::Structure(StructKind::Edge),
+                },
+                path: None,
+                latest: mark.version,
+                range_now: None,
+            },
+        ))
     } else {
         None
     };

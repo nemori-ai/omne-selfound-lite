@@ -316,7 +316,7 @@ impl Present {
 ///
 /// # Errors
 /// A receipt that names fewer items than there are such envelopes.
-fn settled_items(record: &Value) -> Result<Vec<Option<ItemId>>, String> {
+pub(super) fn settled_items(record: &Value) -> Result<Vec<Option<ItemId>>, String> {
     let mut items = array(
         record
             .get("receipt")

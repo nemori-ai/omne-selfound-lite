@@ -395,7 +395,8 @@ pub fn entry_of<'a>(effect: &'a RecordedEffect, domain: &str) -> Option<(&'a Ite
         RecordedEffect::PutNode { .. }
         | RecordedEffect::DeleteNode { .. }
         | RecordedEffect::PutType { .. }
-        | RecordedEffect::DeleteStructure { .. } => None,
+        | RecordedEffect::DeleteStructure { .. }
+        | RecordedEffect::Erase { .. } => None,
     }
 }
 

@@ -25,12 +25,12 @@ use crate::edit;
 use crate::kinds::{self, Kind, Read};
 use crate::policy;
 use crate::schema::{Change, Evolving, declare};
-use crate::shape::{Reach, Search};
+use crate::shape::{self, Reach, Search};
 use crate::{
     ActiveModel, Adjacent, AtomicOp, Batch, ByteSpan, Citation, CitationClaim, Derivation,
-    DerivationClaim, ItemValue, ItemView, MutationKind, Need, Node, NodeValue, Payload, RangeUnit,
-    Resolved, Schema, Settled, SourceRange, Step, Supplied, TypeDecl, TypeStanding, Verdict,
-    Violation, Way,
+    DerivationClaim, EraseKind, EraseView, ErasedAt, ItemValue, ItemView, MutationKind, Need, Node,
+    NodeValue, Payload, RangeUnit, Resolved, Schema, Settled, SourceRange, Step, Supplied,
+    TypeDecl, TypeStanding, Verdict, Violation, Way,
 };
 
 /// Open a decision session over a batch.
@@ -70,6 +70,9 @@ fn begin(model: &ActiveModel, envelopes: Vec<Result<Readable, Violation>>) -> Se
         searches: RefCell::new(BTreeMap::new()),
         steps: BTreeMap::new(),
         made: BTreeMap::new(),
+        erased: BTreeMap::new(),
+        erase_views: BTreeMap::new(),
+        now: None,
         // The system domain's types are fixed; the host is not asked.
         schema: (model.domain == crate::schema::SYSTEM_DOMAIN).then(Schema::system),
         effects: Vec::new(),
@@ -126,6 +129,12 @@ pub struct Session {
     /// What each version of a text this batch itself wrote changed. Kept
     /// apart from the host's answer, which knows committed versions only.
     made: BTreeMap<ItemId, Vec<edit::Step>>,
+    /// The erasure mark of each item the host was asked about.
+    erased: BTreeMap<ItemId, Option<ErasedAt>>,
+    /// What each identifier names for an erase, as the host answered.
+    erase_views: BTreeMap<ItemId, Option<EraseView>>,
+    /// The time the host gave for judging a legal hold's end.
+    now: Option<u64>,
     /// The domain's types: the host's answer first, then what this batch's
     /// own declarations made of it.
     schema: Option<Schema>,
@@ -177,6 +186,14 @@ pub(crate) enum Settles {
         value: ItemValue,
         findings: Vec<Violation>,
     },
+    /// Erase an item and all its versions; `findings` are what the
+    /// covenant's shape rules say of erasing it.
+    Erase {
+        item_id: ItemId,
+        path: Option<Path>,
+        version: Version,
+        findings: Vec<Violation>,
+    },
     /// Replace parts of a text: the edits as placed on the current body,
     /// where each edit of the request landed, and what they leave.
     Edit {
@@ -202,6 +219,9 @@ pub(crate) enum Wanted {
     Count(ItemId),
     Steps(ItemId, Version),
     Adjacent(ItemId, Way, u64),
+    Erased(ItemId),
+    EraseTarget(ItemId),
+    Now,
 }
 
 impl Wanted {
@@ -244,6 +264,13 @@ impl Wanted {
                 way: *way,
                 type_number: *type_number,
             },
+            Self::Erased(item_id) => Need::Erased {
+                item_id: item_id.clone(),
+            },
+            Self::EraseTarget(item_id) => Need::EraseTarget {
+                item_id: item_id.clone(),
+            },
+            Self::Now => Need::Now,
         }
     }
 }
@@ -299,89 +326,122 @@ pub(crate) type Attempt = Result<Result<Settles, Violation>, Wanted>;
 impl Session {
     /// Advance the session. Returns one more need, or the final verdict.
     pub fn step(&mut self, supplied: Supplied) -> Step {
-        if let Some(wanted) = self.awaiting.take() {
-            let refusal = match (supplied, wanted) {
-                (Supplied::Item(view), Wanted::Path(path)) => {
-                    self.views.insert(path, view);
-                    None
-                }
-                (Supplied::Item(view), Wanted::Version(item_id, version)) => {
-                    self.cited.insert((item_id, version.get()), view);
-                    None
-                }
-                (Supplied::Schema(schema), Wanted::Schema) => {
-                    self.schema = Some(schema);
-                    None
-                }
-                (Supplied::Item(view), Wanted::Key(type_number, key)) => {
-                    self.by_key.insert((type_number, key), view);
-                    None
-                }
-                (Supplied::Item(view), Wanted::Ends(type_number, from, to)) => {
-                    self.by_ends.insert((type_number, from, to), view);
-                    None
-                }
-                (Supplied::Item(view), Wanted::Id(item_id)) => {
-                    self.by_id.insert(item_id, view);
-                    None
-                }
-                (Supplied::Count(count), Wanted::Count(item_id)) => {
-                    self.edge_counts.insert(item_id, count);
-                    None
-                }
-                (Supplied::Steps(steps), Wanted::Steps(item_id, after)) => {
-                    self.steps.insert((item_id, after.get()), steps);
-                    None
-                }
-                (Supplied::Adjacent(edges), Wanted::Adjacent(item_id, way, type_number)) => {
-                    self.adjacency.insert((item_id, way, type_number), edges);
-                    None
-                }
-                (
-                    Supplied::Missing
-                    | Supplied::Schema(_)
-                    | Supplied::Count(_)
-                    | Supplied::Steps(_)
-                    | Supplied::Adjacent(_),
-                    _,
-                )
-                | (
-                    Supplied::Item(_),
-                    Wanted::Schema | Wanted::Count(_) | Wanted::Steps(..) | Wanted::Adjacent(..),
-                ) => Some((
-                    ErrorCode::Internal,
-                    "the host could not supply what this write depends on".to_owned(),
-                )),
-                (Supplied::Unreadable(reason), _) => Some((
-                    ErrorCode::Maintenance,
-                    format!("the store could not read what this write depends on: {reason}"),
-                )),
-            };
-            if let Some((code, message)) = refusal {
-                let path = match &self.envelopes[self.index] {
-                    Ok((_, Read::Item(envelope))) => Some(envelope.path.clone()),
-                    Ok((
-                        _,
-                        Read::Type(_)
-                        | Read::Node(_)
-                        | Read::Edge(_)
-                        | Read::Drop(_)
-                        | Read::Edit(_),
-                    )) => None,
-                    Err(refused) => refused.path.clone(),
-                };
-                self.violations.push(Violation {
-                    index: self.index,
-                    code,
-                    path,
-                    message,
-                    details: Vec::new(),
-                    rule: None,
-                });
-                self.index += 1;
-            }
+        if let Some(wanted) = self.awaiting.take()
+            && let Some((code, message)) = self.take_supply(supplied, wanted)
+        {
+            self.refuse(code, message);
         }
         self.advance()
+    }
+
+    /// Take what the host supplied for the need this session awaits, or say
+    /// why it does not answer it.
+    fn take_supply(&mut self, supplied: Supplied, wanted: Wanted) -> Option<(ErrorCode, String)> {
+        match (supplied, wanted) {
+            (Supplied::Item(view), Wanted::Path(path)) => {
+                self.views.insert(path, view);
+                None
+            }
+            (Supplied::Item(view), Wanted::Version(item_id, version)) => {
+                self.cited.insert((item_id, version.get()), view);
+                None
+            }
+            (Supplied::Schema(schema), Wanted::Schema) => {
+                self.schema = Some(schema);
+                None
+            }
+            (Supplied::Item(view), Wanted::Key(type_number, key)) => {
+                self.by_key.insert((type_number, key), view);
+                None
+            }
+            (Supplied::Item(view), Wanted::Ends(type_number, from, to)) => {
+                self.by_ends.insert((type_number, from, to), view);
+                None
+            }
+            (Supplied::Item(view), Wanted::Id(item_id)) => {
+                self.by_id.insert(item_id, view);
+                None
+            }
+            (Supplied::Count(count), Wanted::Count(item_id)) => {
+                self.edge_counts.insert(item_id, count);
+                None
+            }
+            (Supplied::Steps(steps), Wanted::Steps(item_id, after)) => {
+                self.steps.insert((item_id, after.get()), steps);
+                None
+            }
+            (Supplied::Adjacent(edges), Wanted::Adjacent(item_id, way, type_number)) => {
+                self.adjacency.insert((item_id, way, type_number), edges);
+                None
+            }
+            (Supplied::Erased(mark), Wanted::Erased(item_id)) => {
+                self.erased.insert(item_id, mark);
+                None
+            }
+            (Supplied::EraseTarget(view), Wanted::EraseTarget(item_id)) => {
+                self.erase_views.insert(item_id, view);
+                None
+            }
+            (Supplied::Now(at), Wanted::Now) => {
+                self.now = Some(at);
+                None
+            }
+            (
+                Supplied::Missing
+                | Supplied::Schema(_)
+                | Supplied::Count(_)
+                | Supplied::Steps(_)
+                | Supplied::Adjacent(_)
+                | Supplied::Erased(_)
+                | Supplied::EraseTarget(_)
+                | Supplied::Now(_),
+                _,
+            )
+            | (
+                Supplied::Item(_),
+                Wanted::Schema
+                | Wanted::Count(_)
+                | Wanted::Steps(..)
+                | Wanted::Adjacent(..)
+                | Wanted::Erased(_)
+                | Wanted::EraseTarget(_)
+                | Wanted::Now,
+            ) => Some((
+                ErrorCode::Internal,
+                "the host could not supply what this write depends on".to_owned(),
+            )),
+            (Supplied::Unreadable(reason), _) => Some((
+                ErrorCode::Maintenance,
+                format!("the store could not read what this write depends on: {reason}"),
+            )),
+        }
+    }
+
+    /// Note a write the host could not be answered about as refused, at the
+    /// envelope's place.
+    fn refuse(&mut self, code: ErrorCode, message: String) {
+        let path = match &self.envelopes[self.index] {
+            Ok((_, Read::Item(envelope))) => Some(envelope.path.clone()),
+            Ok((
+                _,
+                Read::Type(_)
+                | Read::Node(_)
+                | Read::Edge(_)
+                | Read::Drop(_)
+                | Read::Edit(_)
+                | Read::Erase(_),
+            )) => None,
+            Err(refused) => refused.path.clone(),
+        };
+        self.violations.push(Violation {
+            index: self.index,
+            code,
+            path,
+            message,
+            details: Vec::new(),
+            rule: None,
+        });
+        self.index += 1;
     }
 
     fn advance(&mut self) -> Step {
@@ -451,6 +511,16 @@ impl Session {
     ) -> Result<Result<(), (ErrorCode, String)>, Wanted> {
         for source in &claim.sources {
             let Some(view) = self.committed(&source.item_id, &source.version)? else {
+                if let Some(mark) = self.erased_mark(&source.item_id)? {
+                    return Ok(Err((
+                        ErrorCode::Erased,
+                        format!(
+                            "item {} was erased at position {}",
+                            String::from(source.item_id.clone()),
+                            mark.at
+                        ),
+                    )));
+                }
                 return Ok(Err((
                     ErrorCode::SourceNotFound,
                     format!(
@@ -515,6 +585,27 @@ impl Session {
             Some(view) => Ok(view.as_ref()),
             None => Err(Wanted::Id(item_id.clone())),
         }
+    }
+
+    /// The erasure mark of an item, or the need for it.
+    pub(crate) fn erased_mark(&self, item_id: &ItemId) -> Result<Option<&ErasedAt>, Wanted> {
+        match self.erased.get(item_id) {
+            Some(mark) => Ok(mark.as_ref()),
+            None => Err(Wanted::Erased(item_id.clone())),
+        }
+    }
+
+    /// What an identifier names for an erase, or the need for it.
+    fn erase_target(&self, item_id: &ItemId) -> Result<Option<&EraseView>, Wanted> {
+        match self.erase_views.get(item_id) {
+            Some(view) => Ok(view.as_ref()),
+            None => Err(Wanted::EraseTarget(item_id.clone())),
+        }
+    }
+
+    /// The current time the host gave, or the need for it.
+    fn now(&self) -> Result<u64, Wanted> {
+        self.now.ok_or(Wanted::Now)
     }
 
     /// What each version of a text after `after` changed, oldest first, or
@@ -932,7 +1023,36 @@ impl Session {
                 self.effects
                     .push(AtomicOp::DeleteStruct { item_id, version });
             }
+            Settles::Erase {
+                item_id,
+                path,
+                version,
+                findings,
+            } => self.settle_erase(item_id, path, version, findings),
         }
+    }
+
+    /// Leave an erased item as the batch leaves it: its path free, its
+    /// identifier naming nothing, and an effect that carries no content.
+    fn settle_erase(
+        &mut self,
+        item_id: ItemId,
+        path: Option<Path>,
+        version: Version,
+        findings: Vec<Violation>,
+    ) {
+        if !self.found(findings) {
+            return;
+        }
+        if let Some(path) = path {
+            self.views.insert(path, None);
+        }
+        self.by_id.insert(item_id.clone(), None);
+        self.settled.push(Settled {
+            item_id: item_id.clone(),
+            version,
+        });
+        self.effects.push(AtomicOp::Erase { item_id });
     }
 }
 
@@ -984,6 +1104,245 @@ pub(crate) fn misread() -> Violation {
         message: "an envelope was read as another kind's".to_owned(),
         details: Vec::new(),
         rule: None,
+    }
+}
+
+/// Erase the item an address names, with all its versions.
+///
+/// The grant is judged before the writer sees the batch and the read scope
+/// hides what the caller may not read, so what is left here is the order of
+/// the rows the writer can answer: an item already erased is answered again
+/// with where it was erased; a legal hold that still holds refuses naming
+/// its basis and end; an effective retention other than erasure on request
+/// refuses naming the value and where it comes from; an item that is a
+/// shape's center or has edges still at it refuses as a delete does; the
+/// rest is erased, whether its history is immutable or not.
+pub(crate) fn erase_item(session: &Session, read: &Read) -> Attempt {
+    if session.model.domain == crate::schema::SYSTEM_DOMAIN {
+        return Ok(Err(no_item()));
+    }
+    let view = match erase_asked(session, read)? {
+        Ok(EraseAsked::View(view)) => view,
+        Ok(EraseAsked::Again { item_id, version }) => {
+            return Ok(Ok(Settles::Unchanged { item_id, version }));
+        }
+        Ok(EraseAsked::Nothing) => return Ok(Err(no_item())),
+        Err(violation) => return Ok(Err(violation)),
+    };
+    judge_the_erasure(session, view)
+}
+
+/// What an erase's address names: an item as it stands, an item that was
+/// already erased, or nothing this batch may erase.
+enum EraseAsked {
+    View(EraseView),
+    Again { item_id: ItemId, version: Version },
+    Nothing,
+}
+
+/// What an erase's address names, as the host answered it.
+fn erase_asked(session: &Session, read: &Read) -> Result<Result<EraseAsked, Violation>, Wanted> {
+    Ok(match read {
+        Read::Item(envelope) if matches!(envelope.payload, Payload::Erase) => {
+            let Some(found) = session.known(&envelope.path)? else {
+                return Ok(Ok(EraseAsked::Nothing));
+            };
+            let kind = match &found.value {
+                ItemValue::Text { .. } => EraseKind::Text,
+                ItemValue::Media { .. } => EraseKind::Media,
+                ItemValue::Node { .. } | ItemValue::Edge { .. } => return Ok(Err(misread())),
+            };
+            Ok(EraseAsked::View(EraseView {
+                item_id: found.item_id.clone(),
+                kind,
+                path: Some(envelope.path.clone()),
+                version: found.version.clone(),
+                deleted: false,
+                key: None,
+                from: None,
+                to: None,
+            }))
+        }
+        Read::Erase(write) => match session.erase_target(&write.item_id)? {
+            Some(found) => Ok(EraseAsked::View(found.clone())),
+            None => Ok(match session.erased_mark(&write.item_id)? {
+                Some(mark) => EraseAsked::Again {
+                    item_id: write.item_id.clone(),
+                    version: mark.version.clone(),
+                },
+                None => EraseAsked::Nothing,
+            }),
+        },
+        _ => Err(misread()),
+    })
+}
+
+/// Judge an item's erasure: the retention that holds, the edges that keep
+/// it, and what the covenant's shapes say of it.
+fn judge_the_erasure(session: &Session, view: EraseView) -> Attempt {
+    let Some(type_name) = erase_type_name(session, &view)? else {
+        return Ok(Err(misread()));
+    };
+    if let Some(refused) = retention_refusal(session, &view, &type_name)? {
+        return Ok(Err(refused));
+    }
+    if !matches!(view.kind, EraseKind::Edge { .. }) {
+        let edges = session.edge_count(&view.item_id)?;
+        if edges > 0 {
+            return Ok(Err(held_by_edges(view.path.as_ref(), edges)));
+        }
+    }
+    let findings = match erase_findings(session, &view)? {
+        Ok(findings) => findings,
+        Err(refused) => return Ok(Err(refused)),
+    };
+    Ok(Ok(Settles::Erase {
+        item_id: view.item_id,
+        path: view.path,
+        version: view.version,
+        findings,
+    }))
+}
+
+/// The name of the type an erasure is judged under: `text` and `media`, or
+/// the name the domain gives a node's or an edge's type. `None` when the
+/// domain declares no type of that number.
+fn erase_type_name(session: &Session, view: &EraseView) -> Result<Option<String>, Wanted> {
+    Ok(match view.kind {
+        EraseKind::Text => Some("text".to_owned()),
+        EraseKind::Media => Some("media".to_owned()),
+        EraseKind::Node { type_number } | EraseKind::Edge { type_number } => session
+            .schema()?
+            .types
+            .iter()
+            .find(|decl| decl.number == type_number)
+            .map(|decl| decl.name.clone()),
+    })
+}
+
+/// The refusal of a retention that does not let this item be erased: a
+/// legal hold that still holds, or an effective retention other than
+/// erasure on request.
+fn retention_refusal(
+    session: &Session,
+    view: &EraseView,
+    type_name: &str,
+) -> Result<Option<Violation>, Wanted> {
+    let path = view.path.as_ref().map(|path| path.as_str());
+    let first = session
+        .model
+        .policy
+        .effective_at(type_name, path, None)
+        .retention;
+    let (retention, source) = match &first.0 {
+        policy::Retention::LegalHold { basis, until } => {
+            let now = match until {
+                Some(_) => Some(session.now()?),
+                None => None,
+            };
+            let expired = matches!((until, now), (Some(end), Some(at)) if at >= *end);
+            if expired {
+                session
+                    .model
+                    .policy
+                    .effective_at(type_name, path, now)
+                    .retention
+            } else {
+                let mut details = vec![("basis".to_owned(), basis.clone())];
+                let when = match (until, now) {
+                    (Some(end), _) => format!("until {end}"),
+                    (None, _) => "with no end".to_owned(),
+                };
+                if let Some(end) = until {
+                    details.push(("until".to_owned(), end.to_string()));
+                }
+                return Ok(Some(Violation {
+                    index: 0,
+                    code: ErrorCode::UnderLegalHold,
+                    path: view.path.clone(),
+                    message: format!(
+                        "the policy holds this item under legal hold: {basis}, {when}"
+                    ),
+                    details,
+                    rule: None,
+                }));
+            }
+        }
+        _ => first,
+    };
+    if matches!(retention, policy::Retention::OnRequest) {
+        return Ok(None);
+    }
+    let value = serde_json::to_string(&retention).unwrap_or_default();
+    let from = policy_origin(&source);
+    Ok(Some(Violation {
+        index: 0,
+        code: ErrorCode::ErasureNotDeclared,
+        path: view.path.clone(),
+        message: format!(
+            "erasure on request is not declared here: the effective retention is {value} \
+             from {from}"
+        ),
+        details: vec![
+            ("retention".to_owned(), value),
+            ("retention_from".to_owned(), from),
+        ],
+        rule: None,
+    }))
+}
+
+/// What the covenant's shapes say of erasing this item, or the refusal a
+/// shape makes of it.
+fn erase_findings(
+    session: &Session,
+    view: &EraseView,
+) -> Result<Result<Vec<Violation>, Violation>, Wanted> {
+    Ok(match view.kind {
+        EraseKind::Text | EraseKind::Media => Ok(Vec::new()),
+        EraseKind::Node { type_number } => {
+            let key = view.key.as_deref().unwrap_or("");
+            Ok(shape::on_drop_node(session, type_number, key))
+        }
+        EraseKind::Edge { type_number } => {
+            let schema = session.schema()?;
+            match schema.types.iter().find(|decl| decl.number == type_number) {
+                Some(decl) => {
+                    let from = view.from.as_ref();
+                    let to = view.to.as_ref();
+                    match (from, to) {
+                        (Some(from), Some(to)) => {
+                            Ok(shape::on_drop_edge(session, decl, &view.item_id, from, to)?)
+                        }
+                        _ => Err(misread()),
+                    }
+                }
+                None => Err(misread()),
+            }
+        }
+    })
+}
+
+fn no_item() -> Violation {
+    Violation {
+        index: 0,
+        code: ErrorCode::NotFound,
+        path: None,
+        message: "the address holds no item".to_owned(),
+        details: Vec::new(),
+        rule: None,
+    }
+}
+
+/// Where an effective retention comes from, said for a refusal.
+fn policy_origin(source: &policy::Source) -> String {
+    match source {
+        policy::Source::Default => "the default".to_owned(),
+        policy::Source::Rule(on) => match on.parts() {
+            ("domain", _) => "the domain".to_owned(),
+            ("type", Some(name)) => format!("type `{name}`"),
+            ("prefix", Some(prefix)) => format!("prefix `{prefix}`"),
+            (layer, _) => layer.to_owned(),
+        },
     }
 }
 
@@ -1185,7 +1544,7 @@ fn claim_of(payload: &Payload) -> Option<&DerivationClaim> {
         Payload::Text { derivation, .. } | Payload::TextAppend { derivation, .. } => {
             derivation.as_ref()
         }
-        Payload::Media { .. } | Payload::Move { .. } | Payload::Delete => None,
+        Payload::Media { .. } | Payload::Move { .. } | Payload::Delete | Payload::Erase => None,
     }
 }
 

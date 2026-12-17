@@ -17,8 +17,9 @@ use engram_contract::{
 };
 use engram_kernel::constraint::Severity;
 use engram_kernel::{
-    ActiveModel, AtomicOp, Batch, ContentNeed, ItemValue, ItemView, Need, NodeValue, SYSTEM_DOMAIN,
-    Schema, Step, Supplied, TypeStanding, Verdict, content_needs, start, start_governed,
+    ActiveModel, AtomicOp, Batch, ContentNeed, EraseKind, EraseView, ItemValue, ItemView, Need,
+    NodeValue, SYSTEM_DOMAIN, Schema, Step, Supplied, TypeStanding, Verdict, content_needs, start,
+    start_governed,
 };
 
 use crate::authorize::{self, Caller};
@@ -31,13 +32,14 @@ use crate::ports::{ContentError, ContentStore, LogError, LogStore, StateError, S
 use crate::read::{ReadError, current_value, past_structure, past_value_among};
 use crate::record::{
     AttributionRecord, AttributionRecordActorKind, LogRecord, RecordedDerivation, RecordedEdit,
-    RecordedEffect, RecordedReceipt, RecordedSettled, RecordedValue, canonical_batch, fingerprint,
-    recorded_type,
+    RecordedEffect, RecordedEffectKind, RecordedReceipt, RecordedSettled, RecordedValue,
+    canonical_batch, fingerprint, recorded_type,
 };
 use crate::revision::{EDIT_WINDOW, Gathered, added_by, hunks_of};
+use crate::scope::ReadScope;
 use crate::seal::read_opened;
 use crate::state::{self, Change, ItemKind, VersionRow};
-use crate::structure;
+use crate::structure::{self, StructKind};
 
 /// Mints the item ids the kernel refuses to invent.
 pub trait IdSource: Send + Sync {
@@ -186,6 +188,22 @@ impl From<Answer> for SubmitResult {
     }
 }
 
+/// Where the item a batch erases by identifier was erased, when it was.
+async fn erased_position(
+    state: &dyn StateView,
+    batch: &Batch,
+) -> Result<Option<Position>, StateError> {
+    for envelope in &batch.envelopes {
+        if envelope.kind == "item_erase"
+            && let engram_kernel::Target::Item { item_id } = &envelope.target
+            && let Some(mark) = state::erased(state, item_id).await?
+        {
+            return Ok(Some(mark.at));
+        }
+    }
+    Ok(None)
+}
+
 /// What became of one batch before anything is written.
 pub(crate) enum Settled {
     /// Answered from what is durable already: it stands whatever becomes of
@@ -247,7 +265,7 @@ impl Deciding<'_> {
             Err(answered) => return *answered,
         };
 
-        let (effects, settled, warnings) = match self.decide(batch, state, pending).await {
+        let (effects, settled, warnings) = match self.decide(batch, state, pending, caller).await {
             Verdict::Accept {
                 effects,
                 settled,
@@ -281,11 +299,14 @@ impl Deciding<'_> {
         let stands_at = state.watermark().0 + offset::wire(pending.len());
         if effects.is_empty() {
             // Already in the target state: no record, and the operation id
-            // stays off the books.
-            return Settled::Decided(Answer::Unchanged {
-                settled,
-                position: Position::from(stands_at),
-            });
+            // stays off the books. An erase answered again carries where the
+            // item was erased.
+            let position = match erased_position(state, batch).await {
+                Ok(Some(at)) => at,
+                Ok(None) => Position::from(stands_at),
+                Err(error) => return unavailable("cannot read the erasure mark", &error),
+            };
+            return Settled::Decided(Answer::Unchanged { settled, position });
         }
         let receipt = RecordedReceipt {
             position: Position::from(stands_at + 1),
@@ -435,7 +456,13 @@ impl Deciding<'_> {
 
     /// The kernel's verdict on a batch, every need answered from committed
     /// state: the current state, and the log for older versions.
-    async fn decide(&self, batch: &Batch, state: &dyn StateView, pending: &[LogRecord]) -> Verdict {
+    async fn decide(
+        &self,
+        batch: &Batch,
+        state: &dyn StateView,
+        pending: &[LogRecord],
+        caller: &Caller,
+    ) -> Verdict {
         let committed = Committed {
             view: state,
             domain: &self.model.domain,
@@ -443,6 +470,7 @@ impl Deciding<'_> {
             keyring: self.keyring,
             tenant: self.tenant,
             pending,
+            caller,
         };
         // Only the batch that activates a changeset may tighten a type; what
         // stands is checked against what it leaves before it commits.
@@ -492,6 +520,21 @@ impl Deciding<'_> {
                             way,
                             type_number,
                         }) => committed.adjacent(item_id, *way, *type_number).await,
+                        Some(Need::Erased { item_id }) => {
+                            match state::erased(state, item_id).await {
+                                Ok(mark) => {
+                                    Supplied::Erased(mark.map(|mark| engram_kernel::ErasedAt {
+                                        at: mark.at.0,
+                                        version: mark.version,
+                                    }))
+                                }
+                                Err(error) => unreadable(&error),
+                            }
+                        }
+                        Some(Need::EraseTarget { item_id }) => {
+                            committed.erase_target(item_id).await
+                        }
+                        Some(Need::Now) => Supplied::Now(unix_now()),
                         None => Supplied::Missing,
                     };
                     reply = session.step(supplied);
@@ -526,6 +569,7 @@ impl Deciding<'_> {
             .await?
             .into_iter()
             .next()
+            .map(|opened| opened.record)
             .filter(|record| record.operation_id.as_ref() == Some(operation))
             .ok_or_else(|| {
                 LogError::Maintenance(format!(
@@ -660,7 +704,8 @@ fn unchanged_items(settled: &[RecordedSettled], effects: &[AtomicOp]) -> Vec<Ite
             AtomicOp::EditText { item_id, .. }
             | AtomicOp::DeleteNode { item_id, .. }
             | AtomicOp::PutStruct { item_id, .. }
-            | AtomicOp::DeleteStruct { item_id, .. } => Some(item_id),
+            | AtomicOp::DeleteStruct { item_id, .. }
+            | AtomicOp::Erase { item_id } => Some(item_id),
             AtomicOp::PutType { .. } => None,
         })
         .collect();
@@ -805,6 +850,14 @@ struct Committed<'a> {
     keyring: &'a Keyring,
     tenant: &'a TenantId,
     pending: &'a [LogRecord],
+    caller: &'a Caller,
+}
+
+/// The current time in seconds since the Unix epoch.
+fn unix_now() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |since| since.as_secs())
 }
 
 impl Committed<'_> {
@@ -832,6 +885,75 @@ impl Committed<'_> {
             ),
             Err(error) => unreadable(&error),
         }
+    }
+
+    /// What an erase finds at an identifier: a current or deleted item of
+    /// this domain the caller may see, as the kernel sees it.
+    async fn erase_target(&self, item_id: &ItemId) -> Supplied {
+        let scope = match ReadScope::of(self.view, self.caller, self.domain).await {
+            Ok(scope) => scope,
+            Err(error) => return unreadable(&error),
+        };
+        if let Some(entry) = match state::item(self.view, item_id).await {
+            Ok(entry) => entry,
+            Err(error) => return unreadable(&error),
+        } {
+            if entry.domain != self.domain || !scope.sees_item(entry.kind, &entry.path) {
+                return Supplied::EraseTarget(None);
+            }
+            return Supplied::EraseTarget(Some(EraseView {
+                item_id: item_id.clone(),
+                kind: match entry.kind {
+                    ItemKind::Text => EraseKind::Text,
+                    ItemKind::Media => EraseKind::Media,
+                },
+                path: Some(entry.path),
+                version: entry.version,
+                deleted: entry.deleted,
+                key: None,
+                from: None,
+                to: None,
+            }));
+        }
+        let entry = match structure::entry(self.view, item_id).await {
+            Ok(Some(entry)) => entry,
+            Ok(None) => return Supplied::EraseTarget(None),
+            Err(error) => return unreadable(&error),
+        };
+        if entry.domain != self.domain {
+            return Supplied::EraseTarget(None);
+        }
+        let schema = match state::schema(self.view, self.domain).await {
+            Ok(schema) => schema,
+            Err(error) => return unreadable(&error),
+        };
+        let declared = schema
+            .types
+            .iter()
+            .find(|decl| decl.number == entry.type_number);
+        let Some(decl) = declared else {
+            return Supplied::EraseTarget(None);
+        };
+        if engram_kernel::reserved_name(&decl.name) || !scope.sees_type(&decl.name) {
+            return Supplied::EraseTarget(None);
+        }
+        Supplied::EraseTarget(Some(EraseView {
+            item_id: item_id.clone(),
+            kind: match entry.kind {
+                StructKind::Node => EraseKind::Node {
+                    type_number: entry.type_number,
+                },
+                StructKind::Edge => EraseKind::Edge {
+                    type_number: entry.type_number,
+                },
+            },
+            path: None,
+            version: entry.version,
+            deleted: entry.deleted,
+            key: entry.key,
+            from: entry.from,
+            to: entry.to,
+        }))
     }
 
     /// The current item at a path.
@@ -1249,6 +1371,32 @@ impl Texts<'_> {
         Ok(value)
     }
 
+    /// An erase as the record keeps it: the item, the version it had and
+    /// what kind it was, with no content.
+    async fn erased(&self, item_id: &ItemId) -> Result<Option<RecordedEffect>, StateError> {
+        if let Some(entry) = state::item(self.view, item_id).await? {
+            return Ok(Some(RecordedEffect::Erase {
+                item_id: item_id.clone(),
+                version: entry.version,
+                kind: match entry.kind {
+                    ItemKind::Text => RecordedEffectKind::Text,
+                    ItemKind::Media => RecordedEffectKind::Media,
+                },
+            }));
+        }
+        let Some(entry) = structure::entry(self.view, item_id).await? else {
+            return Ok(None);
+        };
+        Ok(Some(RecordedEffect::Erase {
+            item_id: item_id.clone(),
+            version: entry.version,
+            kind: match entry.kind {
+                StructKind::Node => RecordedEffectKind::Node,
+                StructKind::Edge => RecordedEffectKind::Edge,
+            },
+        }))
+    }
+
     /// An effect as the record keeps it. `None` for an effect no record
     /// can keep: a node or an edge put at a path is not something this
     /// program writes.
@@ -1283,6 +1431,7 @@ impl Texts<'_> {
                 self.standing.remove(item_id);
                 recorded_effect(effect, self.blobs)
             }
+            AtomicOp::Erase { item_id } => self.erased(item_id).await?,
             _ => recorded_effect(effect, self.blobs),
         })
     }
@@ -1379,6 +1528,6 @@ fn recorded_effect(effect: &AtomicOp, blobs: &HashMap<String, String>) -> Option
             item_id: item_id.clone(),
             version: version.clone(),
         },
-        AtomicOp::EditText { .. } => return None,
+        AtomicOp::Erase { .. } | AtomicOp::EditText { .. } => return None,
     })
 }

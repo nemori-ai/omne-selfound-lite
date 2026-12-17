@@ -16,7 +16,7 @@
 
 use engram_data::composition::{
     Assignments, BackendDeclaration, BackendUse, Capability, Composition, Cost, Guarantee,
-    InvalidComposition, Plan, Role, validate,
+    InvalidComposition, Plan, Planned, Role, validate,
 };
 
 /// What the adapters of this program declare.
@@ -84,6 +84,64 @@ fn taken(plan: &Plan) -> [Option<(&str, &str)>; 4] {
         Some(&plan.keys),
     ]
     .map(|planned| planned.map(|planned| (planned.name.as_str(), planned.kind())))
+}
+
+/// A plan names each backend that holds content or derived copies and
+/// declares no way to purge, once per backend, in the order the plan holds
+/// them: the state, the content, then the side-bands. The log and the keys
+/// keep no copies of content.
+#[test]
+fn a_plan_names_each_backend_that_cannot_purge_once() {
+    let purging = BackendDeclaration {
+        kind: "purging",
+        roles: &[Role::State, Role::Content],
+        guarantees: &[],
+        capabilities: &[],
+        shared_across_processes: false,
+        conformance: &[],
+        purges: &[Role::State, Role::Content],
+        baseline: false,
+    };
+    let keeping = BackendDeclaration {
+        purges: &[],
+        ..purging
+    };
+    let planned = |name: &str, declaration: BackendDeclaration| Planned {
+        name: name.to_owned(),
+        path: None,
+        declaration,
+    };
+
+    // Every backend purges: nothing is named.
+    let all_purging = Plan {
+        log: planned("files", purging),
+        state: planned("files", purging),
+        content: Some(planned("files", purging)),
+        sidebands: Vec::new(),
+        keys: planned("files", purging),
+    };
+    assert_eq!(all_purging.without_purge(), Vec::<String>::new());
+
+    // A state and a side-band that keep their copies are named; a content
+    // backend that purges is not.
+    let mixed = Plan {
+        log: planned("files", purging),
+        state: planned("sqlite", keeping),
+        content: Some(planned("files", purging)),
+        sidebands: vec![planned("keywords", keeping)],
+        keys: planned("files", purging),
+    };
+    assert_eq!(mixed.without_purge(), names(&["sqlite", "keywords"]));
+
+    // One backend that takes two roles is named once.
+    let twice = Plan {
+        log: planned("files", purging),
+        state: planned("sqlite", keeping),
+        content: Some(planned("sqlite", keeping)),
+        sidebands: vec![planned("sqlite", keeping)],
+        keys: planned("files", purging),
+    };
+    assert_eq!(twice.without_purge(), names(&["sqlite"]));
 }
 
 // --- rows that execute ---------------------------------------------------------
@@ -318,6 +376,8 @@ fn declared(guarantees: &'static [Guarantee], conformance: &'static [Role]) -> B
         capabilities: &[],
         shared_across_processes: true,
         conformance,
+        purges: &[],
+        baseline: false,
     }
 }
 

@@ -111,6 +111,8 @@ pub(crate) enum MutationKind {
     /// Write the edge of a declared type between two ends.
     EdgePut,
     TextEdit,
+    /// Erase an item and all its versions, leaving only where it was erased.
+    ItemErase,
 }
 
 #[derive(Clone, Debug)]
@@ -133,6 +135,7 @@ pub(crate) enum Payload {
         to: Path,
     },
     Delete,
+    Erase,
 }
 
 /// What a write says its text came from, as the request frames it. It is
@@ -334,6 +337,18 @@ pub enum Need {
         way: Way,
         type_number: u64,
     },
+    /// Where an item was erased and the last version it had; none when it
+    /// was not erased.
+    Erased {
+        item_id: ItemId,
+    },
+    /// What an erase finds at an identifier: a current or deleted item, or
+    /// nothing.
+    EraseTarget {
+        item_id: ItemId,
+    },
+    /// The current time, in seconds since the Unix epoch.
+    Now,
 }
 
 /// Which way an edge stands at an item.
@@ -365,12 +380,54 @@ pub enum Supplied {
     Steps(Option<Vec<edit::Step>>),
     /// The edges asked about, in any order.
     Adjacent(Vec<Adjacent>),
+    /// The erasure mark asked about; `None` when the item was not erased.
+    Erased(Option<ErasedAt>),
+    /// What the identifier names for an erase; `None` when nothing does.
+    EraseTarget(Option<EraseView>),
+    /// The current time in seconds since the Unix epoch.
+    Now(u64),
     /// The host could not produce the answer. The session refuses rather
     /// than guessing.
     Missing,
     /// The store failed while reading the answer. The session refuses with
     /// `maintenance`, naming the failure.
     Unreadable(String),
+}
+
+/// What an erased item leaves behind: where its erasure was recorded and
+/// the last version it had.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ErasedAt {
+    /// The position of the record that erased it.
+    pub at: u64,
+    pub version: Version,
+}
+
+/// What kind of thing an erase addresses, and the number of its declared
+/// type for a node or an edge.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum EraseKind {
+    Text,
+    Media,
+    Node { type_number: u64 },
+    Edge { type_number: u64 },
+}
+
+/// What an erase needs to know of the item an address names.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct EraseView {
+    pub item_id: ItemId,
+    pub kind: EraseKind,
+    /// Where a text or a media item is, or was when deleted.
+    pub path: Option<Path>,
+    /// The latest version, which is a tombstone when `deleted`.
+    pub version: Version,
+    pub deleted: bool,
+    /// A node's key, for the shape constraints that name it.
+    pub key: Option<String>,
+    /// An edge's two ends, for the shape constraints that read them.
+    pub from: Option<ItemId>,
+    pub to: Option<ItemId>,
 }
 
 /// The host's view of one item at one version.
@@ -527,6 +584,10 @@ pub enum AtomicOp {
     DeleteStruct {
         item_id: ItemId,
         version: Version,
+    },
+    /// Erase an item and all its versions: no content, only the identifier.
+    Erase {
+        item_id: ItemId,
     },
 }
 

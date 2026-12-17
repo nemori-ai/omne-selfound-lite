@@ -35,7 +35,9 @@
 //! members that hold nothing, and format 4 says of each attribution what
 //! kind of party acted and for whom.
 
-use engram_contract::{Digest, OperationId, Position, TenantId};
+use std::collections::BTreeMap;
+
+use engram_contract::{Digest, ItemId, OperationId, Position, TenantId, Version};
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
 
@@ -43,8 +45,8 @@ use crate::cipher::{ContentKey, NONCE_BYTES};
 use crate::keyring::{Keyring, KeyringError, Keys};
 use crate::ports::{KeySubject, LogError, LogStore};
 use crate::record::{
-    CanonicalEnvelope, LogRecord, RecordV1, SealedLogRecord, Sha256Hex, recorded_fingerprint,
-    sha256_hex, upcast,
+    CanonicalEnvelope, LogRecord, RecordV1, RecordedEffect, SealedLogRecord, Sha256Hex,
+    recorded_fingerprint, sha256_hex, upcast,
 };
 
 mod base64;
@@ -321,6 +323,25 @@ impl SealedRecord {
         }
     }
 
+    /// The record opened for folding or reading: an item whose key was
+    /// destroyed leaves its effects out instead of failing the whole
+    /// record, and the format number and the left-out effects are kept
+    /// beside it.
+    ///
+    /// # Errors
+    /// As [`SealedRecord::open`], except that a destroyed item's key is
+    /// what this opening expects.
+    pub async fn open_opened(
+        &self,
+        tenant: &TenantId,
+        keyring: &Keyring,
+    ) -> Result<OpenedRecord, OpenError> {
+        match self.check()? {
+            Checked::Opened(record) => drop_clear_destroyed(record, tenant, keyring).await,
+            Checked::Sealed(skeleton) => open_record_dropped(self, skeleton, tenant, keyring).await,
+        }
+    }
+
     /// The record as its line would show it, opened: `format`, `position`,
     /// `operation_id` when there is one, `checksum`, and `record` with its
     /// content in place and the members a record of format 4 has: a record
@@ -381,6 +402,31 @@ impl SealedRecord {
 pub enum Checked {
     Opened(LogRecord),
     Sealed(SealedLogRecord),
+}
+
+/// A record opened for folding or reading, with what opening could not
+/// put back: effects of items whose keys were destroyed are left out of
+/// the record and kept here as what stays in the clear.
+#[derive(Clone, Debug)]
+pub struct OpenedRecord {
+    pub record: LogRecord,
+    /// For each effect kept in `record.effects`, its index in the record as
+    /// written.
+    pub effect_indices: Vec<usize>,
+    /// The effects left out because the key of their item was destroyed.
+    pub erased: Vec<ErasedEffect>,
+}
+
+/// One effect left out of an opened record because the key of its item
+/// was destroyed: what the record still says about it in the clear.
+#[derive(Clone, Debug)]
+pub struct ErasedEffect {
+    /// The effect's index in the record as written.
+    pub index: usize,
+    pub item_id: ItemId,
+    /// The effect's operation name.
+    pub op: String,
+    pub version: Option<Version>,
 }
 
 /// Why a record could not be opened.
@@ -445,7 +491,8 @@ impl RecordOpener for BlockingOpener {
             )
         })?;
         runtime
-            .block_on(sealed.open(tenant, &self.keyring))
+            .block_on(sealed.open_opened(tenant, &self.keyring))
+            .map(|opened| opened.record)
             .map_err(|error| error.to_string())
     }
 }
@@ -617,6 +664,237 @@ async fn open_record(
     sealed.vouches(record).map_err(OpenError::Seal)
 }
 
+/// What one effect is about: the item, its version and the operation's
+/// name in the record.
+fn effect_subject(effect: &RecordedEffect) -> Option<(&ItemId, Option<&Version>, &'static str)> {
+    Some(match effect {
+        RecordedEffect::PutNode {
+            item_id, version, ..
+        } => (item_id, Some(version), "put_node"),
+        RecordedEffect::DeleteNode {
+            item_id, version, ..
+        } => (item_id, Some(version), "delete_node"),
+        RecordedEffect::PutKeyedNode {
+            item_id, version, ..
+        } => (item_id, Some(version), "put_keyed_node"),
+        RecordedEffect::PutEdge {
+            item_id, version, ..
+        } => (item_id, Some(version), "put_edge"),
+        RecordedEffect::DeleteStructure { item_id, version } => {
+            (item_id, Some(version), "delete_structure")
+        }
+        RecordedEffect::Erase {
+            item_id, version, ..
+        } => (item_id, Some(version), "erase"),
+        RecordedEffect::PutType { .. } => return None,
+    })
+}
+
+/// A record of an older format has no sealed content: an item whose key was
+/// destroyed later still has its effects left out, so a fold from the
+/// beginning sees the same state as the one that ran before the erasure.
+async fn drop_clear_destroyed(
+    record: LogRecord,
+    tenant: &TenantId,
+    keyring: &Keyring,
+) -> Result<OpenedRecord, OpenError> {
+    let mut states: BTreeMap<String, bool> = BTreeMap::new();
+    let mut effect_indices = Vec::new();
+    let mut erased = Vec::new();
+    let mut kept = Vec::with_capacity(record.effects.len());
+    for (index, effect) in record.effects.into_iter().enumerate() {
+        if let Some((item_id, version, op)) = effect_subject(&effect)
+            && op != "erase"
+        {
+            let name = item_id.as_str().to_owned();
+            let destroyed = if let Some(destroyed) = states.get(&name) {
+                *destroyed
+            } else {
+                let destroyed = match keyring
+                    .content_key(tenant, &KeySubject::Item(item_id.clone()))
+                    .await
+                {
+                    Err(KeyringError::Destroyed { .. }) => true,
+                    Ok(_) | Err(KeyringError::Missing(_)) => false,
+                    Err(error) => return Err(error.into()),
+                };
+                states.insert(name, destroyed);
+                destroyed
+            };
+            if destroyed {
+                erased.push(ErasedEffect {
+                    index,
+                    item_id: item_id.clone(),
+                    op: op.to_owned(),
+                    version: version.cloned(),
+                });
+                continue;
+            }
+        }
+        effect_indices.push(index);
+        kept.push(effect);
+    }
+    let record = LogRecord {
+        effects: kept,
+        ..record
+    };
+    Ok(OpenedRecord {
+        record,
+        effect_indices,
+        erased,
+    })
+}
+
+/// Open a record of format 5 whose content is partly under destroyed keys:
+/// effects of an item whose key was destroyed are dropped, its envelopes
+/// keep only their identifier and nothing is opened for them.
+async fn open_record_dropped(
+    sealed: &SealedRecord,
+    skeleton: SealedLogRecord,
+    tenant: &TenantId,
+    keyring: &Keyring,
+) -> Result<OpenedRecord, OpenError> {
+    let position = skeleton.position;
+    let (mut record, erased_pieces) =
+        open_pieces(skeleton, tenant, keyring, Destroyed::Dropped).await?;
+    let destroyed = destroyed_items(&erased_pieces)?;
+    if destroyed.is_empty() {
+        let record: LogRecord = serde_json::from_value(record).map_err(|error| {
+            SealError::Corrupt(format!("record {position} does not read opened: {error}"))
+        })?;
+        let count = record.effects.len();
+        let record = sealed.vouches(record).map_err(OpenError::Seal)?;
+        return Ok(OpenedRecord {
+            record,
+            effect_indices: (0..count).collect(),
+            erased: Vec::new(),
+        });
+    }
+    leave_out_dropped(&mut record, &destroyed)
+        .map_err(|why| SealError::Corrupt(format!("record {position} {why}")))?;
+    let (effect_indices, erased) = drop_destroyed_effects(&mut record, &destroyed);
+    let record: LogRecord = serde_json::from_value(record).map_err(|error| {
+        SealError::Corrupt(format!("record {position} does not read opened: {error}"))
+    })?;
+    let record = sealed.vouches(record).map_err(OpenError::Seal)?;
+    Ok(OpenedRecord {
+        record,
+        effect_indices,
+        erased,
+    })
+}
+
+/// The items whose keys opening this record found destroyed, by identifier.
+fn destroyed_items(erased_pieces: &[(String, u64)]) -> Result<BTreeMap<String, ItemId>, OpenError> {
+    let mut destroyed = BTreeMap::new();
+    for (name, at) in erased_pieces {
+        match KeySubject::from_name(name) {
+            Some(KeySubject::Item(item)) => {
+                destroyed.insert(item.as_str().to_owned(), item);
+            }
+            _ => {
+                return Err(SealError::Erased {
+                    subject: name.clone(),
+                    at: *at,
+                }
+                .into());
+            }
+        }
+    }
+    Ok(destroyed)
+}
+
+/// What opening leaves of an envelope or an attribution whose item's key
+/// was destroyed: no target but the identifier, no payload, no intent.
+fn leave_out_dropped(
+    record: &mut Value,
+    destroyed: &BTreeMap<String, ItemId>,
+) -> Result<(), String> {
+    let settled = members::settled_items(record)?;
+    let Some(map) = record.as_object_mut() else {
+        return Err("is not an object".to_owned());
+    };
+    if let Some(Value::Array(batch)) = map.get_mut("batch") {
+        for (index, envelope) in batch.iter_mut().enumerate() {
+            let Some(Some(item)) = settled.get(index) else {
+                continue;
+            };
+            if !destroyed.contains_key(item.as_str()) {
+                continue;
+            }
+            if let Some(entry) = envelope.as_object_mut() {
+                entry.insert(
+                    "target".to_owned(),
+                    serde_json::json!({"by": "item", "item_id": item.as_str()}),
+                );
+                entry.insert("payload".to_owned(), Value::Null);
+            }
+        }
+    }
+    if let Some(Value::Array(attributions)) = map.get_mut("attribution") {
+        for (index, attribution) in attributions.iter_mut().enumerate() {
+            let Some(Some(item)) = settled.get(index) else {
+                continue;
+            };
+            if !destroyed.contains_key(item.as_str()) {
+                continue;
+            }
+            if let Some(entry) = attribution.as_object_mut() {
+                entry.insert("intent".to_owned(), Value::String(String::new()));
+            }
+        }
+    }
+    Ok(())
+}
+
+/// The effects a record keeps, and the ones left out because the key of
+/// their item was destroyed.
+fn drop_destroyed_effects(
+    record: &mut Value,
+    destroyed: &BTreeMap<String, ItemId>,
+) -> (Vec<usize>, Vec<ErasedEffect>) {
+    let mut effect_indices = Vec::new();
+    let mut erased = Vec::new();
+    let Some(Value::Array(effects)) = record
+        .as_object_mut()
+        .and_then(|map| map.get_mut("effects"))
+    else {
+        return (effect_indices, erased);
+    };
+    let mut kept = Vec::with_capacity(effects.len());
+    for (index, effect) in std::mem::take(effects).into_iter().enumerate() {
+        let item = effect.get("item_id").and_then(Value::as_str);
+        let op = effect
+            .get("op")
+            .and_then(Value::as_str)
+            .unwrap_or_default()
+            .to_owned();
+        if let Some(item) = item.filter(|item| destroyed.contains_key(*item))
+            && op != "erase"
+        {
+            let version = effect
+                .get("version")
+                .and_then(|value| serde_json::from_value::<Version>(value.clone()).ok());
+            erased.push(ErasedEffect {
+                index,
+                item_id: destroyed[item].clone(),
+                op,
+                version,
+            });
+            continue;
+        }
+        effect_indices.push(index);
+        kept.push(effect);
+    }
+    if let Some(Value::Array(effects)) = record
+        .as_object_mut()
+        .and_then(|map| map.get_mut("effects"))
+    {
+        *effects = kept;
+    }
+    (effect_indices, erased)
+}
+
 /// What opening does with a piece whose key was destroyed.
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Destroyed {
@@ -624,6 +902,8 @@ enum Destroyed {
     Refused,
     /// Each member the piece held reads `{"erased": <position>}`.
     Marked,
+    /// The piece is left out: its owner's effects are dropped by the caller.
+    Dropped,
 }
 
 /// The record of `skeleton` as JSON, every piece opened and its members put
@@ -658,6 +938,10 @@ async fn open_pieces(
                     members::put_back(&mut record, slot, erased_mark(at.0))
                         .map_err(SealError::Corrupt)?;
                 }
+                erased.push((name, at.0));
+                continue;
+            }
+            Err(KeyringError::Destroyed { at, .. }) if destroyed == Destroyed::Dropped => {
                 erased.push((name, at.0));
                 continue;
             }
@@ -758,7 +1042,7 @@ pub async fn read_opened(
     from: Position,
     limit: usize,
     keyring: &Keyring,
-) -> Result<Vec<LogRecord>, LogError> {
+) -> Result<Vec<OpenedRecord>, LogError> {
     let first = from.0.max(1);
     let mut records = Vec::new();
     for (sealed, expected) in log
@@ -775,7 +1059,7 @@ pub async fn read_opened(
         }
         records.push(
             sealed
-                .open(tenant, keyring)
+                .open_opened(tenant, keyring)
                 .await
                 .map_err(|error| match error {
                     OpenError::Seal(SealError::Corrupt(detail)) => LogError::Corrupt(detail),

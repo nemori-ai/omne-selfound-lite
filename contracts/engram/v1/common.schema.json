@@ -99,7 +99,11 @@
         "policy_conflict",
         "lineage_needs_history",
         "as_of_exceeds_retention",
-        "erasure_unsupported"
+        "erasure_unsupported",
+        "erased",
+        "history_expired",
+        "under_legal_hold",
+        "erasure_not_declared"
       ]
     },
     "Origin": {

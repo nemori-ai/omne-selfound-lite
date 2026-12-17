@@ -49,6 +49,8 @@ pub const DECLARATION: BackendDeclaration = BackendDeclaration {
     capabilities: &[(Capability::KeywordSearch, Cost::Index)],
     shared_across_processes: true,
     conformance: &[Role::Sideband],
+    purges: &[Role::Sideband],
+    baseline: false,
 };
 
 const WRITER_BUDGET_BYTES: usize = 20_000_000;

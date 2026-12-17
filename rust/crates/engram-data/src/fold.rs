@@ -22,15 +22,17 @@ use engram_kernel::SYSTEM_DOMAIN;
 use crate::keyring::Keyring;
 use crate::keys::{self, Way};
 use crate::overlay::Overlay;
-use crate::ports::{LoadError, LogError, LogStore, StateError, StateStore, StateView, Write};
+use crate::ports::{
+    KeySubject, LoadError, LogError, LogStore, StateError, StateStore, StateView, Write,
+};
 use crate::record::{
-    AttributionRecord, LogRecord, RecordedDerivation, RecordedEdit, RecordedEffect, RecordedHunk,
-    RecordedValue,
+    AttributionRecord, LogRecord, RecordedDerivation, RecordedEdit, RecordedEffect,
+    RecordedEffectKind, RecordedHunk, RecordedValue,
 };
 use crate::revision::{Gathered, added_by, hunks_of, patched};
-use crate::seal::read_opened;
+use crate::seal::{OpenedRecord, read_opened};
 use crate::state::{
-    self, Change, Changed, ItemEntry, ItemKind, PathEntry, StoredMedia, VersionRow,
+    self, Change, Changed, ErasedKind, ItemEntry, ItemKind, PathEntry, StoredMedia, VersionRow,
 };
 use crate::structure::{self, StructEntry, StructKind, StructRow};
 
@@ -56,12 +58,32 @@ impl From<StateError> for FoldError {
 /// The writes one committed record makes, read against `view`: the state
 /// just before the record. A record's later effects see its earlier ones.
 pub async fn fold(view: &dyn StateView, record: &LogRecord) -> Result<Vec<Write>, FoldError> {
+    let count = record.effects.len();
+    let effect_indices: Vec<usize> = (0..count).collect();
+    fold_indexed(view, record, &effect_indices).await
+}
+
+/// The writes one record opened from the log makes, with the original index
+/// of each effect it kept.
+pub(crate) async fn fold_opened(
+    view: &dyn StateView,
+    opened: &OpenedRecord,
+) -> Result<Vec<Write>, FoldError> {
+    fold_indexed(view, &opened.record, &opened.effect_indices).await
+}
+
+async fn fold_indexed(
+    view: &dyn StateView,
+    record: &LogRecord,
+    effect_indices: &[usize],
+) -> Result<Vec<Write>, FoldError> {
     // A record writes the keys of the domain it was judged in. The system
     // domain holds only its own nodes.
     let system = record.domain == SYSTEM_DOMAIN;
     let mut overlay = Overlay::new(view);
     let mut writes = Vec::new();
-    for (index, effect) in record.effects.iter().enumerate() {
+    for (kept, effect) in record.effects.iter().enumerate() {
+        let index = effect_indices.get(kept).copied().unwrap_or(kept);
         if system
             && !matches!(
                 effect,
@@ -107,6 +129,11 @@ pub async fn fold(view: &dyn StateView, record: &LogRecord) -> Result<Vec<Write>
             RecordedEffect::DeleteStructure { item_id, version } => {
                 delete_structure(&overlay, &row, item_id, version).await?
             }
+            RecordedEffect::Erase {
+                item_id,
+                version,
+                kind,
+            } => erase(&overlay, &row, item_id, version, *kind).await?,
             RecordedEffect::PutType {
                 type_,
                 schema_version,
@@ -131,6 +158,111 @@ pub async fn fold(view: &dyn StateView, record: &LogRecord) -> Result<Vec<Write>
         writes.extend(step);
     }
     Ok(writes)
+}
+
+/// Erase an item with all its versions: every family that holds something
+/// of it is cleared in one place, and the mark of where and as what it was
+/// erased is left.
+async fn erase(
+    view: &dyn StateView,
+    row: &RowSource<'_>,
+    item_id: &ItemId,
+    version: &Version,
+    kind: RecordedEffectKind,
+) -> Result<Vec<Write>, FoldError> {
+    let mut writes = Vec::new();
+    erase_families(view, row.domain, item_id, &mut writes).await?;
+    writes.push(Write::Put(
+        keys::erased(item_id),
+        state::encode(&state::ErasedMark {
+            at: Position::from(row.position),
+            version: version.clone(),
+            kind: match kind {
+                RecordedEffectKind::Text => ErasedKind::Text,
+                RecordedEffectKind::Media => ErasedKind::Media,
+                RecordedEffectKind::Node => ErasedKind::Node,
+                RecordedEffectKind::Edge => ErasedKind::Edge,
+            },
+            domain: row.domain.to_owned(),
+        }),
+    ));
+    Ok(writes)
+}
+
+/// The families an erasure deletes for one item: its body, entry, path,
+/// version rows, structure, address keys, type count and citations. This
+/// list lives here and nowhere else.
+async fn erase_families(
+    view: &dyn StateView,
+    domain: &str,
+    item_id: &ItemId,
+    writes: &mut Vec<Write>,
+) -> Result<(), FoldError> {
+    if let Some(entry) = state::item(view, item_id).await? {
+        let home = if entry.domain.is_empty() {
+            domain
+        } else {
+            &entry.domain
+        };
+        writes.push(Write::Delete(keys::body(item_id)));
+        writes.push(Write::Delete(keys::item(item_id)));
+        free_path(view, home, &entry.path, item_id, writes).await?;
+        for number in 1..=entry.version.get() {
+            writes.push(Write::Delete(keys::version(item_id, number)));
+        }
+        recite(item_id, &entry.derivations, &[], writes);
+    }
+    if let Some(entry) = structure::entry(view, item_id).await? {
+        let home = if entry.domain.is_empty() {
+            domain
+        } else {
+            &entry.domain
+        };
+        if !entry.deleted {
+            for key in address_keys(home, item_id, &entry)? {
+                writes.push(Write::Delete(key));
+            }
+            recount(view, home, entry.type_number, Tally::Fewer, writes).await?;
+        }
+        writes.push(Write::Delete(keys::structure(item_id)));
+        for number in 1..=entry.version.get() {
+            writes.push(Write::Delete(keys::version(item_id, number)));
+        }
+        recite(item_id, &entry.derivations, &[], writes);
+    }
+    forget_references(view, item_id, writes).await?;
+    Ok(())
+}
+
+/// Delete the references an item holds to original bytes, and the original's
+/// run when no other item references it.
+async fn forget_references(
+    view: &dyn StateView,
+    item_id: &ItemId,
+    writes: &mut Vec<Write>,
+) -> Result<(), StateError> {
+    let mut mine: std::collections::BTreeMap<String, Vec<Vec<u8>>> =
+        std::collections::BTreeMap::new();
+    let mut others: BTreeSet<String> = BTreeSet::new();
+    for (key, _) in state::scan_all(view, keys::all_refs()).await? {
+        let Some((digest, holder)) = keys::refs_of(&key) else {
+            continue;
+        };
+        if &holder == item_id {
+            mine.entry(digest).or_default().push(key);
+        } else {
+            others.insert(digest);
+        }
+    }
+    for (digest, keys_) in mine {
+        for key in keys_ {
+            writes.push(Write::Delete(key));
+        }
+        if !others.contains(&digest) {
+            writes.push(Write::Delete(keys::raw(&digest)));
+        }
+    }
+    Ok(())
 }
 
 /// What a version row takes from its record.
@@ -315,46 +447,8 @@ async fn put(
         Some(_) => Change::Written,
         None => Change::Created,
     };
-    let (kind, media, derivations, text) = match value {
-        RecordedValue::Text {
-            body,
-            derivations,
-            changed,
-        } => {
-            let kept = whole_text(view, item_id, old.as_ref(), body, changed).await?;
-            (ItemKind::Text, None, derivations.clone(), Some(kept))
-        }
-        RecordedValue::TextPatch {
-            base,
-            edits,
-            derivations,
-        } => {
-            let kept = patched_text(view, row, item_id, old.as_ref(), base.get(), edits).await?;
-            (ItemKind::Text, None, derivations.clone(), Some(kept))
-        }
-        RecordedValue::Media {
-            media_type,
-            size,
-            digest,
-            title,
-            blob,
-        } => {
-            if let Some(write) = note_run(view, digest, *size, blob.as_deref()).await? {
-                writes.push(write);
-            }
-            (
-                ItemKind::Media,
-                Some(StoredMedia {
-                    media_type: media_type.clone(),
-                    size: *size,
-                    digest: digest.clone(),
-                    title: title.clone(),
-                }),
-                Vec::new(),
-                None,
-            )
-        }
-    };
+    let (kind, media, derivations, text) =
+        value_kept(view, row, item_id, old.as_ref(), value, &mut writes).await?;
     let gathered = text
         .as_ref()
         .map_or_else(Gathered::default, |text| text.gathered);
@@ -401,6 +495,72 @@ async fn put(
         state::encode(&row.row(version, change, path, changed)),
     ));
     Ok(writes)
+}
+
+/// What a value leaves on an item beside its row: its kind, its media and
+/// its provenance, and the text it takes. A media value also names the run
+/// its bytes are kept in and counts the item among its referrers.
+async fn value_kept(
+    view: &dyn StateView,
+    row: &RowSource<'_>,
+    item_id: &ItemId,
+    old: Option<&ItemEntry>,
+    value: &RecordedValue,
+    writes: &mut Vec<Write>,
+) -> Result<
+    (
+        ItemKind,
+        Option<StoredMedia>,
+        Vec<RecordedDerivation>,
+        Option<TextKept>,
+    ),
+    FoldError,
+> {
+    Ok(match value {
+        RecordedValue::Text {
+            body,
+            derivations,
+            changed,
+        } => {
+            let kept = whole_text(view, item_id, old, body, changed).await?;
+            (ItemKind::Text, None, derivations.clone(), Some(kept))
+        }
+        RecordedValue::TextPatch {
+            base,
+            edits,
+            derivations,
+        } => {
+            let kept = patched_text(view, row, item_id, old, base.get(), edits).await?;
+            (ItemKind::Text, None, derivations.clone(), Some(kept))
+        }
+        RecordedValue::Media {
+            media_type,
+            size,
+            digest,
+            title,
+            blob,
+        } => {
+            if let Some(write) = note_run(view, digest, *size, blob.as_deref()).await? {
+                writes.push(write);
+            }
+            let held = state::refs(view, digest, item_id).await?.saturating_add(1);
+            writes.push(Write::Put(
+                keys::refs(digest, item_id),
+                state::encode(&held),
+            ));
+            (
+                ItemKind::Media,
+                Some(StoredMedia {
+                    media_type: media_type.clone(),
+                    size: *size,
+                    digest: digest.clone(),
+                    title: title.clone(),
+                }),
+                Vec::new(),
+                None,
+            )
+        }
+    })
 }
 
 /// Name the run that holds a digest in current state, once: the first
@@ -515,10 +675,14 @@ async fn recount(
         Tally::More => count.saturating_add(1),
         Tally::Fewer => count.saturating_sub(1),
     };
-    writes.push(Write::Put(
-        keys::type_count(domain, type_number),
-        state::encode(&count),
-    ));
+    if count == 0 {
+        writes.push(Write::Delete(keys::type_count(domain, type_number)));
+    } else {
+        writes.push(Write::Put(
+            keys::type_count(domain, type_number),
+            state::encode(&count),
+        ));
+    }
     Ok(())
 }
 
@@ -694,14 +858,34 @@ pub async fn catch_up(
                 "the log has a hole at position {from}"
             )));
         };
-        let through = last.position;
+        let through = last.record.position;
+        // Key destruction is redone before the state's watermark passes the
+        // erasure that asked for it: a crash between the append and the
+        // destruction leaves the mark only in the log, and redoing it is
+        // idempotent.
+        for opened in &records {
+            for effect in &opened.record.effects {
+                if let RecordedEffect::Erase { item_id, .. } = effect {
+                    keyring
+                        .destroy(
+                            tenant,
+                            &[KeySubject::Item(item_id.clone())],
+                            Position::from(opened.record.position),
+                        )
+                        .await
+                        .map_err(|error| LoadError::Maintenance(error.to_string()))?;
+                }
+            }
+        }
         let mut overlay = Overlay::new(view.as_ref());
         let mut writes = Vec::new();
-        for record in &records {
-            let step = fold(&overlay, record).await.map_err(|error| match error {
-                FoldError::Refused(reason) => LoadError::Maintenance(reason),
-                FoldError::State(error) => LoadError::State(error),
-            })?;
+        for opened in &records {
+            let step = fold_opened(&overlay, opened)
+                .await
+                .map_err(|error| match error {
+                    FoldError::Refused(reason) => LoadError::Maintenance(reason),
+                    FoldError::State(error) => LoadError::State(error),
+                })?;
             overlay.stage(&step);
             writes.extend(step);
         }

@@ -69,6 +69,7 @@ impl Fixture {
             caller,
             attribution: attribution("owner", "tool:model_change"),
             now,
+            facts: engram_kernel::policy::Facts::default(),
         }
     }
 

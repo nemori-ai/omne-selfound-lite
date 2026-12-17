@@ -301,7 +301,7 @@ fn reading_opened_records_answers_the_positions_asked_for() {
         ))
         .unwrap()
         .iter()
-        .map(|record| record.position)
+        .map(|opened| opened.record.position)
         .collect();
         assert_eq!(positions, expected, "from {from} limit {limit}");
     }

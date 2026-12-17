@@ -21,6 +21,19 @@ use crate::state::{self, Change, ItemKind};
 /// The most versions one location carries a range across.
 pub const LOCATE_VERSIONS: u64 = 256;
 
+/// The answer a read gives for an item that was erased: the position it was
+/// erased at is part of it, and every read names it the same way.
+pub fn erased_answer(item_id: &ItemId, mark: &state::ErasedMark) -> ReadError {
+    ReadError::new(
+        ErrorCode::Erased,
+        format!(
+            "item {} was erased at position {}",
+            String::from(item_id.clone()),
+            mark.at.0
+        ),
+    )
+}
+
 /// What became of a range between two versions of a text.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Whereabouts {
@@ -113,10 +126,22 @@ pub async fn item_locate(
         item_id: item_id.clone(),
         version: Some(version.clone()),
     };
-    // An item the caller may not read is not there.
+    // An item the caller may not read is not there; an item that was erased
+    // is answered as erased, by every read of its bytes.
     let entry = match state::item(source.view, item_id).await? {
         Some(entry) if source.scope.sees_item(entry.kind, &entry.path) => entry,
-        Some(_) | None => {
+        Some(_) => {
+            return Ok(ItemLocateResult::NotFound {
+                item_id: item_id.clone(),
+                version: None,
+            });
+        }
+        None => {
+            if let Some(mark) = state::erased(source.view, item_id).await?
+                && mark.domain == source.scope.domain()
+            {
+                return Err(erased_answer(item_id, &mark));
+            }
             return Ok(ItemLocateResult::NotFound {
                 item_id: item_id.clone(),
                 version: None,

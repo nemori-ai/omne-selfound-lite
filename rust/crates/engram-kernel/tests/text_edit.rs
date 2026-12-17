@@ -249,6 +249,9 @@ impl World {
                     .find(|(_, text)| text.path == at.as_str() && !text.deleted)
                     .and_then(|(item, _)| self.current(item)),
             ),
+            // Nothing here was erased: an item nobody has is simply not
+            // there.
+            Need::Erased { .. } => Supplied::Erased(None),
             other => panic!("these tests answer no {other:?}"),
         }
     }

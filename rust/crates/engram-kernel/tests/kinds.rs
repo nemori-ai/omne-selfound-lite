@@ -90,7 +90,8 @@ fn the_registry_holds_every_kind_by_name() {
             "type_declare",
             "node_put",
             "edge_put",
-            "text_edit"
+            "text_edit",
+            "item_erase"
         ]
     );
 }

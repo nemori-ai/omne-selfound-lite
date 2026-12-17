@@ -152,6 +152,8 @@ pub(crate) struct MemLog {
     /// The deployment's keys: they travel with the log, so every rig over
     /// this log takes its keys from the same key role and master key.
     keyring: std::sync::OnceLock<Arc<Keyring>>,
+    /// The key role behind `keyring`, for a test that removes a key.
+    keys: std::sync::OnceLock<Arc<MemKeys>>,
     /// How many renewals were granted.
     pub renewals: AtomicU64,
 }
@@ -221,11 +223,17 @@ impl MemLog {
         );
     }
 
+    /// The key role of the deployment this log belongs to.
+    pub(crate) fn keys(&self) -> Arc<MemKeys> {
+        Arc::clone(self.keys.get_or_init(|| Arc::new(MemKeys::default())))
+    }
+
     /// The keyring of the deployment this log belongs to.
     pub(crate) fn keyring(&self) -> Arc<Keyring> {
+        let keys = self.keys();
         Arc::clone(
             self.keyring
-                .get_or_init(|| engram_conformance::master::keyring(Arc::new(MemKeys::default()))),
+                .get_or_init(|| engram_conformance::master::keyring(keys)),
         )
     }
 
@@ -899,6 +907,31 @@ impl Rig {
         )
     }
 
+    /// A rig whose domain model is `model` and whose items may cite up to
+    /// the limit it declares.
+    pub(crate) fn with_model(model: ActiveModel) -> Self {
+        let log = Arc::new(MemLog::default());
+        let states = Arc::new(MemStates::default());
+        let driver = Driver::start_with(
+            Stores {
+                log: Arc::<MemLog>::clone(&log),
+                states: Arc::<MemStates>::clone(&states),
+                content: Some(Arc::new(MemContent::with_fixtures(super::MEDIA_COUNT))),
+                projector: None,
+                keyring: log.keyring(),
+            },
+            model,
+            WriterLimits::default(),
+            0,
+        );
+        Self {
+            keyring: log.keyring(),
+            log,
+            states,
+            driver,
+        }
+    }
+
     /// A rig whose writer advances a keyword side-band after each group.
     pub(crate) fn indexed(projector: Arc<Projector>) -> Self {
         Self::build(
@@ -963,6 +996,15 @@ impl Driver {
         limits: WriterLimits,
         first_id: u64,
     ) -> Self {
+        Self::start_with(stores, model_with_limit(sources_per_item), limits, first_id)
+    }
+
+    pub(crate) fn start_with(
+        stores: Stores,
+        model: ActiveModel,
+        limits: WriterLimits,
+        first_id: u64,
+    ) -> Self {
         let writer = wait(async {
             let (log, states, keyring) = (
                 Arc::clone(&stores.log),
@@ -972,7 +1014,7 @@ impl Driver {
             let writer = Writer::start(
                 tenant(),
                 stores,
-                model_with_limit(sources_per_item),
+                model,
                 Arc::new(SeqIds(AtomicU64::new(first_id))),
                 limits,
             )

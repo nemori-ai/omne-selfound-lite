@@ -68,6 +68,8 @@ pub const DECLARATION: BackendDeclaration = BackendDeclaration {
     capabilities: &[],
     shared_across_processes: true,
     conformance: &[Role::Log, Role::State, Role::Keys],
+    purges: &[Role::State],
+    baseline: false,
 };
 
 /// How long a statement waits for another process's write lock.

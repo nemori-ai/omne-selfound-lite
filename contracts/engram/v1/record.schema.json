@@ -452,7 +452,7 @@
       ]
     },
     "RecordedEffect": {
-      "description": "One effect of an accepted batch. A put writes a whole item; a move is a put that gives an item another path. A delete leaves the item's tombstone version and names the path it had. A type put leaves a declared type as it stands, with the schema version and the counters after it. A keyed node put and an edge put write a whole node or edge of a declared type, by the numbers of the type and of its fields; a structure delete leaves the tombstone version of a node or an edge.",
+      "description": "One effect of an accepted batch. A put writes a whole item; a move is a put that gives an item another path. A delete leaves the item's tombstone version and names the path it had. A type put leaves a declared type as it stands, with the schema version and the counters after it. A keyed node put and an edge put write a whole node or edge of a declared type, by the numbers of the type and of its fields; a structure delete leaves the tombstone version of a node or an edge. An erase removes an item and all its versions: it names the item, the last version it had and what kind it was, and carries no content.",
       "oneOf": [
         {
           "type": "object",
@@ -535,6 +535,16 @@
             "version": { "$ref": "common.schema.json#/$defs/Version" }
           },
           "required": ["op", "item_id", "version"]
+        },
+        {
+          "type": "object",
+          "properties": {
+            "op": { "const": "erase" },
+            "item_id": { "$ref": "common.schema.json#/$defs/ItemId" },
+            "version": { "$ref": "common.schema.json#/$defs/Version" },
+            "kind": { "type": "string", "enum": ["text", "media", "node", "edge"] }
+          },
+          "required": ["op", "item_id", "version", "kind"]
         }
       ]
     },

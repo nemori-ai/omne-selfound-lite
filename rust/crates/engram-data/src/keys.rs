@@ -20,6 +20,8 @@
 //! | node key `k` | domain, type number, key | the node the type and key name |
 //! | ends `e` | domain, type number, from id, to id | the edge of the type between the two |
 //! | adjacent `a` | item id, direction, type number, peer id, edge id | empty |
+//! | erased `z` | item id | where and as what the item was erased |
+//! | refs `r` | digest, item id | how many versions of the item reference the original |
 
 use engram_contract::{ItemId, Path};
 
@@ -45,6 +47,13 @@ const ADJACENT: u8 = b'a';
 /// The family of the bytes of one original: digest to the run that holds
 /// them and its size.
 const RAW: u8 = b'm';
+
+/// The family of items that were erased: where and as what each was erased.
+const ERASED: u8 = b'z';
+
+/// The family of items that reference an original, by its digest: how many
+/// versions of each item reference it.
+const REFS: u8 = b'r';
 
 /// Which way an edge runs from the item an adjacency entry stands at.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -354,4 +363,40 @@ pub fn raw_of(key: &[u8]) -> Option<String> {
 
 pub fn raws() -> KeyRange {
     starting_with(key(RAW, &[b""]))
+}
+
+// --- erased: by item id -------------------------------------------------------
+
+pub fn erased(item_id: &ItemId) -> Vec<u8> {
+    key(ERASED, &[item_id.as_bytes()])
+}
+
+/// The item a key of the erased family names.
+pub fn erased_of(key: &[u8]) -> Option<ItemId> {
+    text(key.strip_prefix(&[ERASED, SEP])?).and_then(|id| ItemId::try_from(id).ok())
+}
+
+/// Every erased item.
+pub fn all_erased() -> KeyRange {
+    starting_with(key(ERASED, &[b""]))
+}
+
+// --- refs: by digest and item id ----------------------------------------------
+
+/// How many versions of `item_id` reference the original bytes of `digest`.
+pub fn refs(digest: &str, item_id: &ItemId) -> Vec<u8> {
+    key(REFS, &[digest.as_bytes(), item_id.as_bytes()])
+}
+
+/// Every item's reference count to an original.
+pub fn all_refs() -> KeyRange {
+    starting_with(key(REFS, &[b""]))
+}
+
+/// The digest and item id a refs key names.
+pub fn refs_of(key: &[u8]) -> Option<(String, ItemId)> {
+    let rest = key.strip_prefix(&[REFS, SEP])?;
+    let split = rest.iter().position(|byte| *byte == SEP)?;
+    let (digest, item) = (&rest[..split], &rest[split + 1..]);
+    Some((text(digest)?, ItemId::try_from(text(item)?).ok()?))
 }

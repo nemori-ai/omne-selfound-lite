@@ -2421,7 +2421,7 @@
           "ownership": {},
           "policy": {
             "additionalProperties": false,
-            "description": "A domain's knowledge policy: rules, each at one layer (the domain, a type, or a path prefix as target) naming some of five facets. For each facet the most specific rule holds: the longest prefix a path starts with, then the type, then the domain, then the defaults (history versioned, attributes with_value, lineage none, retention forever, as_of unsupported). Two rules for one target that give a facet two values are policy_conflict. history immutable refuses replacing, editing, moving and deleting a value, and lets it be appended to. A promise this deployment cannot keep is refused when proposed: lineage full where history is latest (lineage_needs_history), an as_of window longer than a retention period (as_of_exceeds_retention), retention on_request (erasure_unsupported), and attributes latest_only, a retention period or an as_of window (unsupported).",
+            "description": "A domain's knowledge policy: rules, each at one layer (the domain, a type, or a path prefix as target) naming some of five facets. For each facet the most specific rule holds: the longest prefix a path starts with, then the type, then the domain, then the defaults (history versioned, attributes with_value, lineage none, retention forever, as_of unsupported). Two rules for one target that give a facet two values are policy_conflict. history immutable refuses replacing, editing, moving and deleting a value, and lets it be appended to. A promise this deployment cannot keep is refused when proposed: lineage full where history is latest (lineage_needs_history), an as_of window longer than a retention period (as_of_exceeds_retention), retention on_request where some backend holding content or derived copies declares no way to purge (erasure_unsupported, naming the backend) or where the log still holds a record of an older format that keeps content in the clear (erasure_unsupported, naming the last such position), and attributes latest_only, a retention period without a log role that declares a baseline or an as_of window (unsupported).",
             "properties": {
               "rules": {
                 "items": {
@@ -2480,7 +2480,12 @@
                     },
                     "retention": {
                       "additionalProperties": false,
+                      "description": "How long an item is kept and who can make it go. forever: never removed. period: old versions past the days are reclaimed. legal_hold: nothing may be erased or reclaimed where it holds while it lasts; it carries its basis and optionally an end in seconds since the Unix epoch. on_request: a holder of the erase verb may erase the item whole.",
                       "properties": {
+                        "basis": {
+                          "minLength": 1,
+                          "type": "string"
+                        },
                         "days": {
                           "minimum": 1,
                           "type": "integer"
@@ -2493,6 +2498,10 @@
                             "on_request"
                           ],
                           "type": "string"
+                        },
+                        "until": {
+                          "minimum": 0,
+                          "type": "integer"
                         }
                       },
                       "required": [

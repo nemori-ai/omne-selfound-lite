@@ -98,6 +98,7 @@ fn governing<'a>(
         caller,
         attribution: attribution("owner", "tool:model_change"),
         now: NOW,
+        facts: engram_kernel::policy::Facts::default(),
     }
 }
 

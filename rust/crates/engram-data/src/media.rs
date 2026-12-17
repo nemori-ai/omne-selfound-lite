@@ -965,6 +965,8 @@ pub const CONTENT_ROLE: BackendDeclaration = BackendDeclaration {
     capabilities: &[],
     shared_across_processes: false,
     conformance: &[Role::Content],
+    purges: &[Role::Content],
+    baseline: false,
 };
 
 impl std::fmt::Debug for Media {

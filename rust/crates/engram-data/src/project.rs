@@ -102,9 +102,9 @@ impl Projector {
             }
             let mut ops = Vec::new();
             let mut last = from;
-            for record in &records {
-                collect_ops(tenant, log, keyring, record, &mut ops).await?;
-                last = record.position;
+            for opened in &records {
+                collect_ops(tenant, log, keyring, &opened.record, &mut ops).await?;
+                last = opened.record.position;
             }
             let mark = IndexMark {
                 watermark: Position::from(last),
@@ -160,9 +160,9 @@ async fn collect_ops(
                 version,
                 value,
             } => (item_id, path, version, value),
-            // A deleted item has no passages: replacing them with none drops
-            // every one it had.
-            RecordedEffect::DeleteNode { item_id, .. } => {
+            // A deleted or an erased item has no passages: replacing them
+            // with none drops every one it had.
+            RecordedEffect::DeleteNode { item_id, .. } | RecordedEffect::Erase { item_id, .. } => {
                 ops.push(IndexOp::ReplaceItem {
                     item_id: item_id.clone(),
                     passages: Vec::new(),

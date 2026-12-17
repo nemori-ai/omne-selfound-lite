@@ -217,7 +217,12 @@ impl World {
                         }
                         Need::EdgeCount { item_id } => Supplied::Count(self.edges_at(item_id)),
                         Need::Steps { .. } => panic!("these tests edit no text"),
-                        Need::Adjacent { .. } => panic!("these tests declare no shapes"),
+                        // Nothing here was erased: an item that is not
+                        // there is simply not there.
+                        Need::Erased { .. } => Supplied::Erased(None),
+                        Need::Adjacent { .. } | Need::EraseTarget { .. } | Need::Now => {
+                            panic!("these tests do not erase");
+                        }
                         Need::ItemByPath { path, .. } => Supplied::Item(
                             self.paths
                                 .get(path.as_str())
@@ -284,9 +289,9 @@ impl World {
                             self.items.remove(item_id.as_str());
                             self.paths.remove(path.as_str());
                         }
-                        AtomicOp::PutNode(_) | AtomicOp::EditText { .. } => {
-                            panic!("these tests write no text")
-                        }
+                        AtomicOp::PutNode(_)
+                        | AtomicOp::EditText { .. }
+                        | AtomicOp::Erase { .. } => panic!("these tests write no text"),
                     }
                 }
                 (effects, settled)

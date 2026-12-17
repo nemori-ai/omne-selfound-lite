@@ -11,7 +11,7 @@
 use engram_contract::{ItemId, Path, Version};
 
 use crate::ports::{StateError, StateView};
-use crate::state::{self, ItemEntry, ItemKind, VersionRow};
+use crate::state::{self, ErasedMark, ItemEntry, ItemKind, VersionRow};
 
 #[derive(Clone, Debug)]
 pub enum Address {
@@ -41,6 +41,8 @@ pub enum Located {
         row: VersionRow,
         kind: ItemKind,
     },
+    /// The item was erased; its mark says where and what it was.
+    Erased { item_id: ItemId, mark: ErasedMark },
     /// Nothing in this tenant answers to the address.
     Absent,
 }
@@ -66,12 +68,18 @@ pub async fn locate(
             })
         }
         Address::Item { item_id, version } => {
-            let Some(entry) = state::item(view, item_id)
-                .await?
-                .filter(|entry| entry.domain == domain)
-            else {
-                return Ok(Located::Absent);
+            let Some(entry) = state::item(view, item_id).await? else {
+                return Ok(match state::erased(view, item_id).await? {
+                    Some(mark) if mark.domain == domain => Located::Erased {
+                        item_id: item_id.clone(),
+                        mark,
+                    },
+                    Some(_) | None => Located::Absent,
+                });
             };
+            if entry.domain != domain {
+                return Ok(Located::Absent);
+            }
             let wanted = version.as_ref().unwrap_or(&entry.version);
             if wanted.get() == entry.version.get() && !entry.deleted {
                 return Ok(Located::Live {

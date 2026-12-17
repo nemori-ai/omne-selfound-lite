@@ -82,6 +82,7 @@ fn the_earlier_logs_carry_every_variant_of_the_schema() {
                     | RecordedEffect::PutKeyedNode { .. }
                     | RecordedEffect::PutEdge { .. }
                     | RecordedEffect::DeleteStructure { .. } => "structure",
+                    RecordedEffect::Erase { .. } => "erase",
                 });
             }
         }

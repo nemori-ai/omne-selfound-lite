@@ -1016,6 +1016,7 @@ fn governing<'a>(rig: &'a Rig, tenant: &'a TenantId, owner: &'a Caller) -> Gover
         caller: owner,
         attribution: attribution("owner", "tool:model_change"),
         now: 1_000,
+        facts: engram_kernel::policy::Facts::default(),
     }
 }
 

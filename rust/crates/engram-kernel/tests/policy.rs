@@ -19,7 +19,7 @@ use std::num::NonZeroU64;
 
 use engram_contract::{ErrorCode, ItemId, Path, Version};
 use engram_kernel::constraint::Covenant;
-use engram_kernel::policy::{History, Layer, Lineage, Policy, Source};
+use engram_kernel::policy::{Facts, History, Layer, Lineage, Policy, Source};
 use engram_kernel::{
     ActiveModel, Attribution, Batch, Envelope, ItemValue, ItemView, Limits, Need, Schema, Step,
     Supplied, Target, Verdict, start,
@@ -31,8 +31,12 @@ fn policy(rules: &Value) -> Policy {
 }
 
 fn checked(rules: &Value) -> Result<(), ErrorCode> {
+    checked_with(rules, &Facts::default())
+}
+
+fn checked_with(rules: &Value, facts: &Facts) -> Result<(), ErrorCode> {
     policy(rules)
-        .check(&["task"])
+        .check(&["task"], facts)
         .map_err(|refusal| refusal.code)
 }
 
@@ -83,7 +87,7 @@ fn each_row_of_the_declaration_table_is_answered_as_it_says() {
         ),
         (
             "retention forever and legal hold",
-            json!([{"layer": "domain", "retention": {"kind": "forever"}}, {"layer": "prefix", "target": "case/", "retention": {"kind": "legal_hold"}}]),
+            json!([{"layer": "domain", "retention": {"kind": "forever"}}, {"layer": "prefix", "target": "case/", "retention": {"kind": "legal_hold", "basis": "litigation"}}]),
             Ok(()),
         ),
         (
@@ -94,7 +98,7 @@ fn each_row_of_the_declaration_table_is_answered_as_it_says() {
         (
             "erasure on request",
             json!([{"layer": "domain", "retention": {"kind": "on_request"}}]),
-            Err(ErrorCode::ErasureUnsupported),
+            Ok(()),
         ),
         (
             "as of unsupported",
@@ -115,6 +119,55 @@ fn each_row_of_the_declaration_table_is_answered_as_it_says() {
     for (row, rules, answer) in rows {
         assert_eq!(checked(&rules), answer, "{row}");
     }
+}
+
+#[test]
+fn the_declaration_checks_read_the_deployment_and_the_log() {
+    let on_request = json!([{"layer": "domain", "retention": {"kind": "on_request"}}]);
+    let with_backend = Facts {
+        without_purge: vec!["files".to_owned()],
+        ..Facts::default()
+    };
+    let refused = policy(&on_request)
+        .check(&["task"], &with_backend)
+        .unwrap_err();
+    assert_eq!(refused.code, ErrorCode::ErasureUnsupported);
+    assert!(refused.message.contains("`files`"), "{}", refused.message);
+
+    let with_plaintext = Facts {
+        plaintext_at: Some(42),
+        ..Facts::default()
+    };
+    let refused = policy(&on_request)
+        .check(&["task"], &with_plaintext)
+        .unwrap_err();
+    assert_eq!(refused.code, ErrorCode::ErasureUnsupported);
+    assert!(refused.message.contains("42"), "{}", refused.message);
+
+    let period = json!([{"layer": "domain", "retention": {"kind": "period", "days": 30}}]);
+    assert_eq!(
+        checked_with(&period, &Facts::default()),
+        Err(ErrorCode::Unsupported)
+    );
+    let with_baseline = Facts {
+        baseline: true,
+        ..Facts::default()
+    };
+    assert_eq!(checked_with(&period, &with_baseline), Ok(()));
+
+    let hold = json!([{
+        "layer": "domain",
+        "retention": {"kind": "legal_hold", "basis": "case 12", "until": 1_900_000_000u64}
+    }]);
+    assert_eq!(checked_with(&hold, &Facts::default()), Ok(()));
+    let missing_basis = json!([{"layer": "domain", "retention": {"kind": "legal_hold"}}]);
+    assert!(serde_json::from_value::<Policy>(json!({"rules": missing_basis})).is_err());
+    let empty_basis =
+        json!([{"layer": "domain", "retention": {"kind": "legal_hold", "basis": "  "}}]);
+    let refused = policy(&empty_basis)
+        .check(&["task"], &Facts::default())
+        .unwrap_err();
+    assert_eq!(refused.code, ErrorCode::InvalidRequest);
 }
 
 #[test]
@@ -297,6 +350,8 @@ fn judge(declared: &Policy, written: Envelope) -> Verdict {
                             .find(|path| format!("item-{path}") == item_id.as_str())
                             .map(|path| standing(path)),
                     ),
+                    // No item here was erased.
+                    Need::Erased { .. } => Supplied::Erased(None),
                     other => panic!("not asked here: {other:?}"),
                 };
                 step = session.step(supplied);
@@ -442,7 +497,9 @@ fn an_empty_target_is_refused_as_no_target() {
         json!([{"layer": "type", "target": "", "history": "latest"}]),
         json!([{"layer": "prefix", "target": "", "history": "latest"}]),
     ] {
-        let refused = policy(&rules).check(&["task"]).unwrap_err();
+        let refused = policy(&rules)
+            .check(&["task"], &Facts::default())
+            .unwrap_err();
         assert_eq!(
             (refused.code, refused.message.as_str()),
             (
@@ -471,7 +528,9 @@ fn a_conflict_names_the_target_it_is_on() {
             "prefix `law/`",
         ),
     ] {
-        let refused = policy(&rules).check(&["task"]).unwrap_err();
+        let refused = policy(&rules)
+            .check(&["task"], &Facts::default())
+            .unwrap_err();
         assert_eq!(refused.code, ErrorCode::PolicyConflict, "{rules}");
         assert!(
             refused

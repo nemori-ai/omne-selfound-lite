@@ -17,6 +17,7 @@ use crate::keyring::Keyring;
 use crate::lineage;
 use crate::locate::{Address, Located, locate};
 use crate::offset;
+use crate::place;
 use crate::ports::{LogStore, StateError, StateView};
 use crate::record::{AttributionRecordActorKind, LogRecord, RecordedDerivation, RecordedValue};
 use crate::revision::{Replay, Replayed, held};
@@ -200,6 +201,9 @@ async fn admit(
     }
     let target = match located {
         Located::Absent => return Ok(Admitted::Absent),
+        Located::Erased { item_id, mark } => {
+            return Err(place::erased_answer(&item_id, &mark));
+        }
         Located::Tombstone { item_id, row, kind } => {
             return Ok(Admitted::Tombstone(Tombstone {
                 item_id,
@@ -246,7 +250,7 @@ async fn seen_at(
     located: &Located,
 ) -> Result<Option<(ItemKind, Path)>, ReadError> {
     Ok(match located {
-        Located::Absent => None,
+        Located::Absent | Located::Erased { .. } => None,
         Located::Tombstone { row, kind, .. } => Some((*kind, row.path.clone())),
         Located::Live { entry, .. } => Some((entry.kind, entry.path.clone())),
         // An item whose entry is missing is judged where this version was,
@@ -273,6 +277,7 @@ async fn record_at(
         .map_err(|error| maintenance(format!("cannot read the log at {at}: {error:?}")))?
         .into_iter()
         .next()
+        .map(|opened| opened.record)
         .ok_or_else(|| maintenance(format!("the log has no record at {at}")))
 }
 
@@ -392,6 +397,7 @@ pub async fn past_structure(
         .map_err(|error| maintenance(format!("cannot read the log at {at}: {error:?}")))?
         .into_iter()
         .next()
+        .map(|opened| opened.record)
         .ok_or_else(|| maintenance(format!("the log has no record at {at}")))?;
     structure::entry_in(&record, item_id, &row.version).ok_or_else(|| {
         maintenance(format!(
@@ -869,6 +875,12 @@ pub async fn list_versions(
             ErrorCode::LimitTooLarge,
             format!("the limit is {limit}; it must be between 1 and {MAX_LIMIT}"),
         ));
+    }
+    if let Address::Item { item_id, .. } = address
+        && let Some(mark) = state::erased(view, item_id).await?
+        && mark.domain == scope.domain()
+    {
+        return Err(place::erased_answer(item_id, &mark));
     }
     let item_id = match address {
         Address::Path(path) => {

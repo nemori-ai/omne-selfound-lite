@@ -17,6 +17,7 @@ use engram_kernel::{BUILT_IN, FieldType, Schema, TypeDecl, TypeKind, reserved_na
 
 use crate::lineage;
 use crate::offset;
+use crate::place;
 use crate::ports::StateView;
 use crate::read::{DEFAULT_LIMIT, MAX_LIMIT, ReadError, Source, not_reached, past_structure};
 use crate::record::{RecordedFieldValue, RecordedType, kernel_type};
@@ -351,6 +352,11 @@ pub async fn read_node(
         NodeRef::ItemRef(by_id) => {
             // A node or an edge the caller may not read is not there.
             let Some(latest) = structure::entry(view, &by_id.id).await? else {
+                if let Some(mark) = state::erased(view, &by_id.id).await?
+                    && mark.domain == source.scope.domain()
+                {
+                    return Err(place::erased_answer(&by_id.id, &mark));
+                }
                 return Ok(not_found());
             };
             if !source.scope.sees(view, &by_id.id).await? {

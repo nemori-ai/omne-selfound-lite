@@ -459,14 +459,17 @@ fn paths_that_differ_only_in_case_do_not_share_a_file() {
     served.write("notes/other.md", "no collision", None);
     served.delete("Notes/Plan.md");
     served.write("notes/plan.md", "the second, again", Some(1));
-    let records = wait(read_opened(
+    let records: Vec<_> = wait(read_opened(
         served.log.as_ref(),
         &tenant(),
         Position::from(1),
         100,
         &keyring_at(served.dir.path()),
     ))
-    .unwrap();
+    .unwrap()
+    .into_iter()
+    .map(|opened| opened.record)
+    .collect();
     assert_eq!(records.len(), 5);
 
     let base = tempfile::tempdir().unwrap();
