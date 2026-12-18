@@ -123,6 +123,56 @@ macro_rules! log_port {
     }};
 }
 
+/// The suite of the log role's service state and baseline: [`log`]'s
+/// maintenance mark, backup hold and baseline cases. `$again` makes a
+/// second handle on the same log from the first handle and what must
+/// outlive it, as a process opened afresh would have.
+#[macro_export]
+macro_rules! log_service_port {
+    ($mode:ident; $new:expr; $again:expr) => {
+        $crate::__service_cases! {
+            $mode; $new; $again;
+            a_maintenance_mark_stands_and_is_taken_away,
+            a_maintenance_mark_survives_a_log_opened_afresh,
+            a_backup_hold_stands_until_its_time_runs_out,
+            a_backup_hold_released_leaves_none,
+            a_baseline_replaces_the_prefix_and_the_tail_follows,
+            a_prefix_deleted_leaves_the_tail_as_it_was,
+            a_prefix_deleted_drops_the_record_at_its_reach,
+            a_baseline_replaces_the_one_before
+        }
+    };
+}
+
+#[doc(hidden)]
+#[macro_export]
+macro_rules! __service_cases {
+    (tests; $new:expr; $again:expr; $($case:ident),* $(,)?) => {
+        $(
+            #[test]
+            fn $case() {
+                let (subject, kept) = $new;
+                let reopened = $again(&subject, &kept);
+                $crate::wait($crate::log::$case(&subject, reopened.as_ref()));
+            }
+        )*
+    };
+    (failures; $new:expr; $again:expr; $($case:ident),* $(,)?) => {{
+        let mut failed: ::std::vec::Vec<&'static str> = ::std::vec::Vec::new();
+        $(
+            let (subject, kept) = $new;
+            let reopened = $again(&subject, &kept);
+            let run = ::std::panic::AssertUnwindSafe(|| {
+                $crate::wait($crate::log::$case(&subject, reopened.as_ref()));
+            });
+            if ::std::panic::catch_unwind(run).is_err() {
+                failed.push(stringify!($case));
+            }
+        )*
+        failed
+    }};
+}
+
 #[doc(hidden)]
 #[macro_export]
 macro_rules! __log_records {

@@ -17,7 +17,7 @@ use axum::routing::put;
 use engram_contract::{Digest, Error, ErrorCode};
 use engram_data::authorize::{Caller, may_write_media};
 use engram_data::keys::DEFAULT_DOMAIN;
-use engram_data::ports::{ContentError, ContentStore, StateStore};
+use engram_data::ports::{ContentError, ContentStore, LogStore, StateStore};
 use engram_data::scope::ReadScope;
 
 use crate::{BoundaryError, Principal, Tokens};
@@ -29,6 +29,8 @@ pub struct ContentState {
     /// The tenants' current state, where the grants and the media items are
     /// that decide who may fetch and upload bytes.
     pub states: Arc<dyn StateStore>,
+    /// The tenants' logs, where a maintenance mark stands.
+    pub log: Arc<dyn LogStore>,
     /// The largest body one whole `PUT` may carry, and the largest range
     /// one `GET` answers with.
     pub max_bytes: u64,
@@ -77,6 +79,28 @@ fn caller(principal: &Principal) -> Caller {
     Caller {
         identity: principal.identity.clone(),
         initial: principal.initial.clone(),
+    }
+}
+
+/// Refuse a request while the tenant's log carries a maintenance mark: the
+/// answer names the reason the mark was put on. `None` when it stands under
+/// none.
+pub(crate) async fn under_maintenance(
+    state: &ContentState,
+    principal: &Principal,
+) -> Option<Response> {
+    match state.log.maintenance(&principal.tenant).await {
+        Ok(None) => None,
+        Ok(Some(reason)) => Some(error_response(
+            StatusCode::SERVICE_UNAVAILABLE,
+            ErrorCode::Maintenance,
+            reason,
+        )),
+        Err(error) => Some(error_response(
+            StatusCode::SERVICE_UNAVAILABLE,
+            ErrorCode::Maintenance,
+            format!("the maintenance mark cannot be read: {error:?}"),
+        )),
     }
 }
 
@@ -150,6 +174,9 @@ async fn put_content(
             );
         }
     };
+    if let Some(refused) = under_maintenance(&state, &principal).await {
+        return refused;
+    }
     if let Err(refused) = may_upload(&state, &principal).await {
         return refused;
     }
@@ -243,6 +270,9 @@ async fn admit_fetch(
             error.to_error().message,
         )
     })?;
+    if let Some(refused) = under_maintenance(state, &principal).await {
+        return Err(refused);
+    }
     let digest = Digest::try_from(digest).map_err(|error| {
         error_response(
             StatusCode::BAD_REQUEST,

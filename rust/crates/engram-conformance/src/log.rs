@@ -20,9 +20,9 @@
 
 use std::time::Duration;
 
-use engram_contract::{ItemId, OperationId, Position, TenantId, Version};
-use engram_data::ports::{Lease, LogError, LogStore};
-use engram_data::record::LogRecord;
+use engram_contract::{Digest, ItemId, OperationId, Position, TenantId, Version};
+use engram_data::ports::{Baseline, BaselineInfo, Lease, LogError, LogStore};
+use engram_data::record::{LogRecord, sha256_hex};
 use engram_data::seal::SealedRecord;
 
 use crate::master::sealed;
@@ -256,4 +256,329 @@ pub async fn tenants_hold_separate_logs(log: &dyn LogStore) {
     );
     let found = log.position_of(&other, &operation("op-2")).await;
     assert!(matches!(found, Ok(None)), "{found:?}");
+}
+
+// --- the service state: the maintenance mark and the backup hold ---------------
+
+fn other_tenant() -> TenantId {
+    TenantId::try_from("tenant-b").unwrap()
+}
+
+/// A maintenance mark stands with its reason until it is taken away; a new
+/// one replaces the reason; another tenant is not marked; taking away a mark
+/// that is not there changes nothing.
+pub async fn a_maintenance_mark_stands_and_is_taken_away(
+    log: &dyn LogStore,
+    _again: &dyn LogStore,
+) {
+    assert_eq!(log.maintenance(&tenant()).await.unwrap(), None);
+    log.mark_maintenance(&tenant(), "reclaim committed")
+        .await
+        .unwrap();
+    assert_eq!(
+        log.maintenance(&tenant()).await.unwrap(),
+        Some("reclaim committed".to_owned())
+    );
+    log.mark_maintenance(&tenant(), "restore under way")
+        .await
+        .unwrap();
+    assert_eq!(
+        log.maintenance(&tenant()).await.unwrap(),
+        Some("restore under way".to_owned())
+    );
+    assert_eq!(
+        log.maintenance(&other_tenant()).await.unwrap(),
+        None,
+        "another tenant is not marked"
+    );
+    log.clear_maintenance(&tenant()).await.unwrap();
+    assert_eq!(log.maintenance(&tenant()).await.unwrap(), None);
+    log.clear_maintenance(&tenant()).await.unwrap();
+    assert_eq!(
+        log.maintenance(&tenant()).await.unwrap(),
+        None,
+        "taking away what is not there changes nothing"
+    );
+}
+
+/// A maintenance mark is durable: a handle opened afresh over the same log
+/// reads it, and takes it away for both.
+pub async fn a_maintenance_mark_survives_a_log_opened_afresh(
+    log: &dyn LogStore,
+    again: &dyn LogStore,
+) {
+    log.mark_maintenance(&tenant(), "reclaim committed")
+        .await
+        .unwrap();
+    assert_eq!(
+        again.maintenance(&tenant()).await.unwrap(),
+        Some("reclaim committed".to_owned())
+    );
+    again.clear_maintenance(&tenant()).await.unwrap();
+    assert_eq!(log.maintenance(&tenant()).await.unwrap(), None);
+}
+
+/// A backup hold stands while its time has not run out, runs out when it
+/// has, and belongs to one tenant.
+pub async fn a_backup_hold_stands_until_its_time_runs_out(
+    log: &dyn LogStore,
+    _again: &dyn LogStore,
+) {
+    assert!(!log.backup_held(&tenant()).await.unwrap());
+    log.hold_backup(&tenant(), "backup-1", Duration::from_secs(600))
+        .await
+        .unwrap();
+    assert!(log.backup_held(&tenant()).await.unwrap());
+    assert!(
+        !log.backup_held(&other_tenant()).await.unwrap(),
+        "another tenant's log is not held"
+    );
+    log.hold_backup(&tenant(), "backup-2", Duration::from_millis(30))
+        .await
+        .unwrap();
+    std::thread::sleep(Duration::from_millis(80));
+    assert!(
+        !log.backup_held(&tenant()).await.unwrap(),
+        "a hold runs out when its time has passed"
+    );
+}
+
+/// A hold is released by its holder; a release by someone else leaves it.
+pub async fn a_backup_hold_released_leaves_none(log: &dyn LogStore, _again: &dyn LogStore) {
+    log.hold_backup(&tenant(), "backup-1", Duration::from_secs(600))
+        .await
+        .unwrap();
+    log.release_backup(&tenant(), "not-the-holder")
+        .await
+        .unwrap();
+    assert!(
+        log.backup_held(&tenant()).await.unwrap(),
+        "a release by someone else leaves the hold standing"
+    );
+    log.release_backup(&tenant(), "backup-1").await.unwrap();
+    assert!(!log.backup_held(&tenant()).await.unwrap());
+    log.release_backup(&tenant(), "backup-1").await.unwrap();
+    assert!(!log.backup_held(&tenant()).await.unwrap());
+}
+
+// --- the baseline ---------------------------------------------------------------
+
+/// Two runs of records are the same when each stands at the same position
+/// with the same bytes.
+fn assert_records(found: &[SealedRecord], wanted: &[SealedRecord]) {
+    assert_eq!(found.len(), wanted.len(), "the number of records");
+    for (found, wanted) in found.iter().zip(wanted) {
+        assert_eq!(found.position().0, wanted.position().0);
+        assert_eq!(found.bytes(), wanted.bytes());
+    }
+}
+
+/// A baseline whose records are `records`, reaching through `through`: the
+/// checksum is taken over their stored lines, one after another.
+fn baseline(id: &str, through: u64, records: Vec<SealedRecord>) -> Baseline {
+    let mut bytes = Vec::new();
+    for record in &records {
+        bytes.extend_from_slice(&record.line());
+        bytes.push(b'\n');
+    }
+    let digest = Digest::try_from(format!("sha256:{}", sha256_hex(&bytes))).unwrap();
+    Baseline {
+        id: id.to_owned(),
+        through: Position::from(through),
+        digest,
+        records,
+    }
+}
+
+/// A baseline replaces the prefix through its position: a read by position
+/// answers its records first, then those after it; the head does not move
+/// and an append continues after it.
+pub async fn a_baseline_replaces_the_prefix_and_the_tail_follows(
+    log: &dyn LogStore,
+    _again: &dyn LogStore,
+) {
+    let stored = records(1..=5);
+    assert_eq!(append(log, 0, &stored).await.unwrap().0, 5);
+    assert!(log.baseline(&tenant()).await.unwrap().is_none());
+    let kept = vec![stored[0].clone(), stored[2].clone()];
+    let installed = baseline("base-1", 3, kept.clone());
+    log.install_baseline(&tenant(), &installed).await.unwrap();
+    let info: BaselineInfo = log.baseline(&tenant()).await.unwrap().unwrap();
+    assert_eq!(info.id, "base-1");
+    assert_eq!(info.through.0, 3);
+    assert_eq!(info.digest, installed.digest);
+    let back = log
+        .baseline_records(&tenant(), "base-1")
+        .await
+        .unwrap()
+        .unwrap();
+    assert_records(&back, &kept);
+    assert!(
+        log.baseline_records(&tenant(), "base-other")
+            .await
+            .unwrap()
+            .is_none()
+    );
+    assert!(
+        log.baseline(&other_tenant()).await.unwrap().is_none(),
+        "another tenant has no baseline"
+    );
+    assert_eq!(positions(log, 1, 10).await, vec![1, 3, 4, 5]);
+    assert_eq!(positions(log, 2, 10).await, vec![3, 4, 5]);
+    assert_eq!(positions(log, 4, 10).await, vec![4, 5]);
+    assert_eq!(positions(log, 1, 2).await, vec![1, 3]);
+    assert_eq!(head(log).await, 5);
+    let back = read(log, 1, 10).await;
+    assert_eq!(back[0].bytes(), stored[0].bytes());
+    assert_eq!(back[1].bytes(), stored[2].bytes());
+    assert_eq!(back[2].bytes(), stored[3].bytes());
+    let more = vec![record(6, None, 0)];
+    assert_eq!(append(log, 5, &more).await.unwrap().0, 6);
+    assert_eq!(positions(log, 1, 10).await, vec![1, 3, 4, 5, 6]);
+}
+
+/// Deleting the prefix takes the original records away, in steps and again;
+/// the records after keep their bytes and positions, the baseline still
+/// answers before them, and the head stays where it was.
+pub async fn a_prefix_deleted_leaves_the_tail_as_it_was(log: &dyn LogStore, _again: &dyn LogStore) {
+    let stored = records(1..=5);
+    append(log, 0, &stored).await.unwrap();
+    assert!(
+        log.delete_prefix(&tenant(), Position::from(2))
+            .await
+            .is_err(),
+        "without a baseline reaching there nothing is deleted"
+    );
+    let kept = vec![stored[0].clone(), stored[2].clone()];
+    log.install_baseline(&tenant(), &baseline("base-1", 3, kept.clone()))
+        .await
+        .unwrap();
+    assert!(
+        log.delete_prefix(&tenant(), Position::from(4))
+            .await
+            .is_err(),
+        "a delete past the baseline is refused"
+    );
+    log.delete_prefix(&tenant(), Position::from(2))
+        .await
+        .unwrap();
+    log.delete_prefix(&tenant(), Position::from(3))
+        .await
+        .unwrap();
+    log.delete_prefix(&tenant(), Position::from(3))
+        .await
+        .unwrap();
+    assert_eq!(positions(log, 1, 10).await, vec![1, 3, 4, 5]);
+    assert_eq!(head(log).await, 5);
+    let tail = read(log, 4, 10).await;
+    assert_eq!(tail.len(), 2);
+    assert_eq!(tail[0].position().0, 4);
+    assert_eq!(tail[0].bytes(), stored[3].bytes());
+    assert_eq!(tail[1].position().0, 5);
+    assert_eq!(tail[1].bytes(), stored[4].bytes());
+    let more = vec![record(6, None, 0)];
+    assert_eq!(append(log, 5, &more).await.unwrap().0, 6);
+    assert_eq!(positions(log, 1, 10).await, vec![1, 3, 4, 5, 6]);
+    // A baseline reaching the whole log, with the prefix deleted after
+    // it, leaves the baseline answering and the head where it was.
+    let third = vec![stored[0].clone(), stored[2].clone(), record(6, None, 0)];
+    log.install_baseline(&tenant(), &baseline("base-2", 6, third))
+        .await
+        .unwrap();
+    log.delete_prefix(&tenant(), Position::from(6))
+        .await
+        .unwrap();
+    assert_eq!(positions(log, 1, 10).await, vec![1, 3, 6]);
+    assert_eq!(head(log).await, 6);
+}
+
+/// A record standing at the position the prefix is deleted through is gone
+/// with the rest of the prefix: its operation id is found nowhere unless
+/// the baseline holds it. Keeping the record at the edge turns this red.
+pub async fn a_prefix_deleted_drops_the_record_at_its_reach(
+    log: &dyn LogStore,
+    _again: &dyn LogStore,
+) {
+    let stored = records(1..=5);
+    append(log, 0, &stored).await.unwrap();
+    // The baseline reaches position 3 and holds only the record at 1.
+    log.install_baseline(&tenant(), &baseline("base-1", 3, vec![stored[0].clone()]))
+        .await
+        .unwrap();
+    log.delete_prefix(&tenant(), Position::from(3))
+        .await
+        .unwrap();
+    assert_eq!(positions(log, 1, 10).await, vec![1, 4, 5]);
+    assert_eq!(
+        log.position_of(&tenant(), &operation("op-2"))
+            .await
+            .unwrap()
+            .map(|at| at.0),
+        None
+    );
+    assert_eq!(
+        log.position_of(&tenant(), &operation("op-3"))
+            .await
+            .unwrap()
+            .map(|at| at.0),
+        None
+    );
+    assert_eq!(
+        log.position_of(&tenant(), &operation("op-1"))
+            .await
+            .unwrap()
+            .map(|at| at.0),
+        Some(1)
+    );
+    let tail = read(log, 4, 10).await;
+    assert_eq!(tail.len(), 2);
+    assert_eq!(tail[0].bytes(), stored[3].bytes());
+    assert_eq!(tail[1].bytes(), stored[4].bytes());
+    let more = vec![record(6, None, 0)];
+    assert_eq!(append(log, 5, &more).await.unwrap().0, 6);
+    assert_eq!(positions(log, 1, 10).await, vec![1, 4, 5, 6]);
+}
+
+/// A second baseline replaces the one before: the older one is no longer
+/// held, the new one answers, and the tail after it follows.
+pub async fn a_baseline_replaces_the_one_before(log: &dyn LogStore, _again: &dyn LogStore) {
+    let stored = records(1..=5);
+    append(log, 0, &stored).await.unwrap();
+    log.install_baseline(
+        &tenant(),
+        &baseline("base-1", 3, vec![stored[0].clone(), stored[2].clone()]),
+    )
+    .await
+    .unwrap();
+    log.delete_prefix(&tenant(), Position::from(3))
+        .await
+        .unwrap();
+    let second = vec![stored[1].clone(), stored[4].clone()];
+    let installed = baseline("base-2", 5, second.clone());
+    log.install_baseline(&tenant(), &installed).await.unwrap();
+    let info: BaselineInfo = log.baseline(&tenant()).await.unwrap().unwrap();
+    assert_eq!(info.id, "base-2");
+    assert_eq!(info.through.0, 5);
+    assert_eq!(info.digest, installed.digest);
+    assert!(
+        log.baseline_records(&tenant(), "base-1")
+            .await
+            .unwrap()
+            .is_none()
+    );
+    let back = log
+        .baseline_records(&tenant(), "base-2")
+        .await
+        .unwrap()
+        .unwrap();
+    assert_records(&back, &second);
+    assert_eq!(positions(log, 1, 10).await, vec![2, 5]);
+    log.delete_prefix(&tenant(), Position::from(5))
+        .await
+        .unwrap();
+    assert_eq!(positions(log, 1, 10).await, vec![2, 5]);
+    assert_eq!(head(log).await, 5);
+    let more = vec![record(6, None, 0)];
+    assert_eq!(append(log, 5, &more).await.unwrap().0, 6);
+    assert_eq!(positions(log, 1, 10).await, vec![2, 5, 6]);
 }

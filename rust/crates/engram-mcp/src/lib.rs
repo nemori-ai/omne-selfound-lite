@@ -330,6 +330,16 @@ impl EngramMcp {
         }
         let tenant = principal.tenant.clone();
         let runtime = self.runtime.tenant(&tenant).ok_or(BoundaryError::NoGrant)?;
+        // A tenant under maintenance is not served: every tool answers
+        // `maintenance` with the reason, and nothing is read or written.
+        if let Some(reason) = runtime.log.maintenance(&tenant).await.map_err(|error| {
+            BoundaryError::Named(
+                ErrorCode::Maintenance,
+                format!("the maintenance mark cannot be read: {error:?}"),
+            )
+        })? {
+            return Err(BoundaryError::Named(ErrorCode::Maintenance, reason));
+        }
         match tool {
             "access_grant" => {
                 return access::grant(&runtime, &self.tokens, principal, arguments).await;

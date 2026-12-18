@@ -569,6 +569,22 @@ impl Task {
     /// of the group gets when the group could not even be settled.
     async fn commit(&mut self, jobs: &[Job]) -> Result<Vec<Answer>, Answer> {
         let lease = self.standing().await?;
+        // A tenant under maintenance is not served: neither a write nor an
+        // erasure, and the refusal says why.
+        if let Some(reason) = self
+            .stores
+            .log
+            .maintenance(&self.tenant)
+            .await
+            .map_err(|error| {
+                not_servable(
+                    ErrorCode::Maintenance,
+                    format!("cannot read the maintenance mark: {error:?}"),
+                )
+            })?
+        {
+            return Err(not_servable(ErrorCode::Maintenance, reason));
+        }
         let head = self.stores.log.head(&self.tenant).await.map_err(|error| {
             not_servable(
                 ErrorCode::Maintenance,

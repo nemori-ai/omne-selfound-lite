@@ -18,8 +18,8 @@ use common::mem::wait;
 use engram_contract::{ItemId, OperationId, Position, TenantId, Version};
 use engram_data::keyring::Keyring;
 use engram_data::ports::{
-    AcquireError, CandidatePage, IndexError, IndexMark, IndexOp, KeySubject, KeywordIndex,
-    KeywordQuery, Lease, LogError, LogStore,
+    AcquireError, Baseline, BaselineInfo, CandidatePage, IndexError, IndexMark, IndexOp,
+    KeySubject, KeywordIndex, KeywordQuery, Lease, LogError, LogStore,
 };
 use engram_data::project::{Projector, Readiness, readiness};
 use engram_data::record::LogRecord;
@@ -207,6 +207,40 @@ impl LogStore for FakeLog {
         _o: &OperationId,
     ) -> Result<Option<Position>, LogError> {
         Ok(None)
+    }
+    async fn maintenance(&self, _t: &TenantId) -> Result<Option<String>, LogError> {
+        Ok(None)
+    }
+    async fn mark_maintenance(&self, _t: &TenantId, _r: &str) -> Result<(), LogError> {
+        Ok(())
+    }
+    async fn clear_maintenance(&self, _t: &TenantId) -> Result<(), LogError> {
+        Ok(())
+    }
+    async fn hold_backup(&self, _t: &TenantId, _h: &str, _ttl: Duration) -> Result<(), LogError> {
+        Ok(())
+    }
+    async fn release_backup(&self, _t: &TenantId, _h: &str) -> Result<(), LogError> {
+        Ok(())
+    }
+    async fn backup_held(&self, _t: &TenantId) -> Result<bool, LogError> {
+        Ok(false)
+    }
+    async fn install_baseline(&self, _t: &TenantId, _b: &Baseline) -> Result<(), LogError> {
+        Ok(())
+    }
+    async fn baseline(&self, _t: &TenantId) -> Result<Option<BaselineInfo>, LogError> {
+        Ok(None)
+    }
+    async fn baseline_records(
+        &self,
+        _t: &TenantId,
+        _id: &str,
+    ) -> Result<Option<Vec<SealedRecord>>, LogError> {
+        Ok(None)
+    }
+    async fn delete_prefix(&self, _t: &TenantId, _through: Position) -> Result<(), LogError> {
+        Ok(())
     }
 }
 

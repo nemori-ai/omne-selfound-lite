@@ -48,6 +48,11 @@ fn fresh() -> (FileLog, TempDir) {
 
 engram_conformance::log_port!(tests; fresh());
 
+engram_conformance::log_service_port!(tests; fresh(); |_: &FileLog, dir: &TempDir| {
+    let log: Box<dyn LogStore> = Box::new(FileLog::new(dir.path()));
+    log
+});
+
 const LONG: Duration = Duration::from_secs(600);
 
 fn tenant() -> TenantId {

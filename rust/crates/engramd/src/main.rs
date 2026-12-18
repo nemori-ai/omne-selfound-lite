@@ -370,6 +370,7 @@ async fn serve(startup: &Startup, tokens: &Tokens, settings: &Settings) -> Resul
             tokens: tokens.clone(),
             content: Arc::clone(content),
             states: Arc::clone(&assembled.states),
+            log: Arc::clone(&assembled.log),
             max_bytes: settings.media_put_bytes,
         })
     });

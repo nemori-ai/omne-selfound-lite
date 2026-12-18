@@ -30,7 +30,9 @@ use engram_contract::{
 };
 use engram_data::ports::{Begun, ContentError, Upload, UploadId};
 
-use crate::content::{ContentState, authenticated, declared_length, error_response, may_upload};
+use crate::content::{
+    ContentState, authenticated, declared_length, error_response, may_upload, under_maintenance,
+};
 
 /// The largest body a request to begin an upload may carry: a digest and a
 /// size.
@@ -115,6 +117,9 @@ async fn begin(State(state): State<ContentState>, headers: HeaderMap, body: Body
         Ok(principal) => principal,
         Err(error) => return unauthorized(&error),
     };
+    if let Some(refused) = under_maintenance(&state, &principal).await {
+        return refused;
+    }
     if let Err(refused) = may_upload(&state, &principal).await {
         return refused;
     }
@@ -175,6 +180,9 @@ async fn put_part(
         Ok(principal) => principal,
         Err(error) => return unauthorized(&error),
     };
+    if let Some(refused) = under_maintenance(&state, &principal).await {
+        return refused;
+    }
     if let Err(refused) = may_upload(&state, &principal).await {
         return refused;
     }
@@ -224,6 +232,9 @@ async fn complete(
         Ok(principal) => principal,
         Err(error) => return unauthorized(&error),
     };
+    if let Some(refused) = under_maintenance(&state, &principal).await {
+        return refused;
+    }
     if let Err(refused) = may_upload(&state, &principal).await {
         return refused;
     }
@@ -243,6 +254,9 @@ async fn abort(
         Ok(principal) => principal,
         Err(error) => return unauthorized(&error),
     };
+    if let Some(refused) = under_maintenance(&state, &principal).await {
+        return refused;
+    }
     if let Err(refused) = may_upload(&state, &principal).await {
         return refused;
     }

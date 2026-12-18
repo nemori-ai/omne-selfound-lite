@@ -40,9 +40,11 @@ ROWS = [
         None,
     ),
     (
+        # Exception 6: with the second integration both log backends declare
+        # a baseline, so a domain may keep by period.
         "retention period",
         [{"layer": "domain", "retention": {"kind": "period", "days": 30}}],
-        "unsupported",
+        None,
     ),
     (
         # Exception 6: after the first integration, a domain may declare

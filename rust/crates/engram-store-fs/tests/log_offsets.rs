@@ -15,10 +15,10 @@
 use std::fs::OpenOptions;
 use std::path::Path as FsPath;
 
-use engram_contract::{Position, TenantId};
-use engram_data::ports::{Lease, LogStore};
-use engram_data::record::LogRecord;
-use engram_data::seal::Checked;
+use engram_contract::{Digest, Position, TenantId};
+use engram_data::ports::{Baseline, Lease, LogStore};
+use engram_data::record::{LogRecord, sha256_hex};
+use engram_data::seal::{Checked, SealedRecord};
 use engram_store_fs::FileLog;
 
 /// Run a future to its end on this thread. The tests stay synchronous; only
@@ -576,4 +576,101 @@ fn a_damaged_last_line_is_dropped_and_a_damaged_earlier_one_is_refused() {
         "{taken:?}"
     );
     assert_eq!(std::fs::read(log_file(dir.path())).unwrap(), before);
+}
+
+/// A baseline over `records` reaching `through`, with the digest the log
+/// checks when it is installed.
+fn baseline(id: &str, through: u64, records: Vec<SealedRecord>) -> Baseline {
+    let mut bytes = Vec::new();
+    for record in &records {
+        bytes.extend_from_slice(&record.line());
+        bytes.push(b'\n');
+    }
+    let digest = Digest::try_from(format!("sha256:{}", sha256_hex(&bytes))).unwrap();
+    Baseline {
+        id: id.to_owned(),
+        through: Position::from(through),
+        digest,
+        records,
+    }
+}
+
+/// Deleting a prefix when the log file is gone is not an error: the
+/// baseline still answers and the head stays where it was. Treating a
+/// missing file as a failure turns this red.
+#[test]
+fn a_prefix_deleted_when_the_log_file_is_gone_answers_from_the_baseline() {
+    let dir = tempfile::tempdir().unwrap();
+    let log = FileLog::new(dir.path());
+    append(&log, 3);
+    let kept = vec![sealed(&record(1, 13)), sealed(&record(3, 0))];
+    wait(log.install_baseline(&tenant(), &baseline("base-1", 3, kept))).unwrap();
+    std::fs::remove_file(log_file(dir.path())).unwrap();
+    wait(log.delete_prefix(&tenant(), Position::from(3))).unwrap();
+    assert_eq!(positions(&log, 1, 10), vec![1, 3]);
+    assert_eq!(wait(log.head(&tenant())).unwrap().0, 3);
+}
+
+/// A log that cannot be read is an error, not an empty log: deleting a
+/// prefix swallows only a missing file. Treating every read failure as
+/// nothing to delete turns this red.
+#[test]
+fn a_prefix_deleted_when_the_log_cannot_be_read_is_an_error() {
+    let dir = tempfile::tempdir().unwrap();
+    let log = FileLog::new(dir.path());
+    append(&log, 3);
+    let kept = vec![sealed(&record(1, 13)), sealed(&record(3, 0))];
+    wait(log.install_baseline(&tenant(), &baseline("base-1", 3, kept))).unwrap();
+    let file = log_file(dir.path());
+    std::fs::remove_file(&file).unwrap();
+    std::fs::create_dir(&file).unwrap();
+    let refused = wait(log.delete_prefix(&tenant(), Position::from(3)));
+    assert!(
+        refused.is_err(),
+        "a log that cannot be read is an error: {refused:?}"
+    );
+}
+
+/// A log file shortened to nothing still reaches the baseline that covers
+/// its prefix: the head is the baseline's reach and an append continues
+/// after it. Dropping the baseline's reach when the table is rebuilt turns
+/// this red.
+#[test]
+fn a_log_shortened_to_nothing_still_reaches_its_baseline() {
+    let dir = tempfile::tempdir().unwrap();
+    let log = FileLog::new(dir.path());
+    append(&log, 5);
+    let kept = vec![sealed(&record(1, 13)), sealed(&record(3, 0))];
+    wait(log.install_baseline(&tenant(), &baseline("base-1", 3, kept))).unwrap();
+    assert_eq!(positions(&log, 1, 10), vec![1, 3, 4, 5]);
+    std::fs::write(log_file(dir.path()), b"").unwrap();
+    assert_eq!(wait(log.head(&tenant())).unwrap().0, 3);
+    assert_eq!(positions(&log, 1, 10), vec![1, 3]);
+    let next = sealed(&record(4, 52));
+    let landed = wait(log.append(&tenant(), &lease(&log), Position::from(3), &[next])).unwrap();
+    assert_eq!(landed.0, 4);
+}
+
+/// A torn write at the end of the log is left out of the rewrite that
+/// deletes a prefix, as it is left out of every read. Taking every byte
+/// after a newline into the rewrite turns this red.
+#[test]
+fn a_prefix_deleted_leaves_a_torn_tail_out_of_the_rewrite() {
+    let dir = tempfile::tempdir().unwrap();
+    let log = FileLog::new(dir.path());
+    append(&log, 5);
+    let kept = vec![sealed(&record(1, 13)), sealed(&record(3, 0))];
+    wait(log.install_baseline(&tenant(), &baseline("base-1", 3, kept))).unwrap();
+    let mut bytes = std::fs::read(log_file(dir.path())).unwrap();
+    bytes.extend_from_slice(b"{\"position\":6,\"torn");
+    std::fs::write(log_file(dir.path()), bytes).unwrap();
+    let reopened = FileLog::new(dir.path());
+    wait(reopened.delete_prefix(&tenant(), Position::from(3))).unwrap();
+    assert_eq!(wait(reopened.head(&tenant())).unwrap().0, 5);
+    assert_eq!(positions(&reopened, 4, 10), vec![4, 5]);
+    let written = std::fs::read(log_file(dir.path())).unwrap();
+    assert!(
+        !written.windows(4).any(|window| window == b"torn"),
+        "the torn write is not kept"
+    );
 }
