@@ -35,11 +35,11 @@ use engram_data::WriterLimits;
 use engram_data::authorize::Caller;
 use engram_data::changes::{Asked, changes};
 use engram_data::model::{Apply, Changed, Draft, Governing, LIFETIME_SECONDS};
-use engram_data::ports::LogStore;
+use engram_data::ports::{LogStore, StateStore, Write};
 use engram_data::read::{ReadError, read_text};
 use engram_data::reclaim::{Outcome, Reclaim, ReclaimError, Replaced, no_longer_promised};
 use engram_kernel::policy::{Facts, History, Retention};
-use engram_kernel::{Envelope, Target};
+use engram_kernel::{Batch, Envelope, Target};
 use serde_json::{Map, Value, json};
 
 const DAY: u64 = 86_400;
@@ -480,4 +480,157 @@ fn a_batch_from_before_the_reclaim_is_not_refused_for_it() {
     ));
     let written = applied(rig.write("latest/c.md", "c three", Some(2)));
     assert_eq!(written.version.get(), 3);
+}
+
+#[test]
+fn a_finish_clears_the_mark_only_over_the_state_its_baseline_folds_to() {
+    // A run that finds its own baseline installed only clears the mark once
+    // the state is what that baseline folds to; a state at the reclaim
+    // record that holds anything else is reported, and the mark stays.
+    let rig = Rig::new();
+    declare(&rig);
+    put(&rig, 0, "latest/d.md", "d one");
+    put(&rig, 1, "latest/d.md", "d two");
+    assert!(matches!(
+        reclaim(&rig, NOW).unwrap(),
+        Outcome::Reclaimed { .. }
+    ));
+    let tenant = tenant();
+    let baseline = wait(rig.log.baseline(&tenant)).unwrap().unwrap();
+    let at = wait(rig.states.view(&tenant)).unwrap().watermark();
+
+    // Run again over the state it left, the reclaim only finishes.
+    let reason = format!("{}: a reclaim is under way", baseline.id);
+    wait(rig.log.mark_maintenance(&tenant, &reason)).unwrap();
+    assert!(matches!(
+        reclaim(&rig, NOW).unwrap(),
+        Outcome::Finished { .. }
+    ));
+    assert!(wait(rig.log.maintenance(&tenant)).unwrap().is_none());
+
+    wait(rig.states.reset(&tenant)).unwrap();
+    wait(rig.states.apply(
+        &tenant,
+        Position::from(1),
+        at.clone(),
+        &[Write::Put(b"stray".to_vec(), b"key".to_vec())],
+    ))
+    .unwrap();
+    wait(rig.log.mark_maintenance(&tenant, &reason)).unwrap();
+
+    let refused = reclaim(&rig, NOW);
+    assert!(
+        matches!(refused, Err(ReclaimError::Differs(_))),
+        "a finish over a state at {at:?} that is not the baseline's: {refused:?}"
+    );
+    assert_eq!(
+        wait(rig.log.maintenance(&tenant)).unwrap().as_deref(),
+        Some(reason.as_str()),
+        "the mark stays while the state differs"
+    );
+}
+
+/// A change made to the state behind the log's back.
+type Damage = fn(&Rig, &ItemId);
+
+#[test]
+fn a_state_the_log_does_not_fold_to_is_refused_and_nothing_is_written() {
+    // The baseline's fold is compared with the state key by key before
+    // anything is written: a changed row, or a version row of an item none
+    // of whose versions is removed, is reported by name.
+    let damages: [(&str, Damage); 2] = [
+        ("a changed row", |rig, kept| {
+            rig.states
+                .rewrite(&engram_data::keys::version(kept, 1), |value| {
+                    let mut changed = value.to_vec();
+                    changed.push(b' ');
+                    changed
+                });
+        }),
+        ("a row the log never wrote", |rig, kept| {
+            rig.states
+                .insert(engram_data::keys::version(kept, 9), b"{}".to_vec());
+        }),
+    ];
+    for (damage, apply) in damages {
+        let rig = Rig::new();
+        declare(&rig);
+        let kept = put(&rig, 0, "kept/k.md", "k one");
+        put(&rig, 0, "latest/a.md", "a one");
+        put(&rig, 1, "latest/a.md", "a two");
+        apply(&rig, &kept);
+        let refused = reclaim(&rig, NOW);
+        assert!(
+            matches!(refused, Err(ReclaimError::Differs(_))),
+            "{damage}: {refused:?}"
+        );
+        assert!(
+            wait(rig.log.baseline(&tenant())).unwrap().is_none(),
+            "{damage}: no baseline is installed"
+        );
+        assert!(
+            wait(rig.log.maintenance(&tenant())).unwrap().is_none(),
+            "{damage}: no mark is left"
+        );
+    }
+}
+
+#[test]
+fn a_record_that_also_wrote_an_erased_item_is_kept_as_it_was() {
+    let rig = Rig::new();
+    declare(&rig);
+    let together = Batch {
+        envelopes: vec![
+            on(0, rig.text("erase/x.md", "x one", None)),
+            on(0, rig.text("kept/y.md", "y one", None)),
+        ],
+    };
+    applied(wait(rig.writer.submit(None, &together, &owner())));
+    put(&rig, 0, "latest/z.md", "z one");
+    put(&rig, 1, "latest/z.md", "z two");
+    erase(&rig, "erase/x.md");
+    let outcome = reclaim(&rig, NOW).unwrap();
+    assert!(
+        matches!(outcome, Outcome::Reclaimed { versions: 1, .. }),
+        "{outcome:?}"
+    );
+    let at_path = Address::Path(path("kept/y.md"));
+    match wait(read_text(&rig.reader().source(), &at_path, None)).unwrap() {
+        TextReadResult::Served { item, .. } => assert_eq!(item.body, "y one"),
+        other => panic!("the other item of the kept record reads: {other:?}"),
+    }
+    assert_eq!(rig.snapshot().raw, rig.refold().raw);
+}
+
+#[test]
+fn a_removed_version_leaves_none_of_its_content_in_the_baseline() {
+    let rig = Rig::new();
+    declare(&rig);
+    put(&rig, 0, "latest/a.md", "a removed body");
+    put(&rig, 1, "latest/a.md", "a kept body");
+    assert!(matches!(
+        reclaim(&rig, NOW).unwrap(),
+        Outcome::Reclaimed { versions: 1, .. }
+    ));
+    let tenant = tenant();
+    let baseline = wait(rig.log.baseline(&tenant)).unwrap().unwrap();
+    let records = wait(rig.log.baseline_records(&tenant, &baseline.id))
+        .unwrap()
+        .unwrap();
+    let opened: Vec<String> = records
+        .iter()
+        .map(|sealed| {
+            let record = wait(sealed.open(&tenant, &rig.keyring)).unwrap();
+            serde_json::to_string(&record).unwrap()
+        })
+        .collect();
+    assert!(
+        opened.iter().any(|record| record.contains("a kept body")),
+        "the kept version is read back"
+    );
+    let left: Vec<&String> = opened
+        .iter()
+        .filter(|record| record.contains("a removed body"))
+        .collect();
+    assert!(left.is_empty(), "{left:?}");
 }

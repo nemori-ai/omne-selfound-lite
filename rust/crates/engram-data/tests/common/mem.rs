@@ -760,6 +760,14 @@ impl MemStates {
         self.table(&tenant()).blocking_write().watermark = watermark;
     }
 
+    /// Put a key the log never wrote, as a damaged store would.
+    pub(crate) fn insert(&self, key: Vec<u8>, value: Vec<u8>) {
+        self.table(&tenant())
+            .blocking_write()
+            .entries
+            .insert(key, value);
+    }
+
     /// Change the value under `key` in place, as a damaged store would.
     pub(crate) fn rewrite(&self, key: &[u8], change: impl FnOnce(&[u8]) -> Vec<u8>) {
         let table = self.table(&tenant());

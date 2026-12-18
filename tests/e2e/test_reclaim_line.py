@@ -106,6 +106,27 @@ def log_bytes(home: pathlib.Path) -> int:
     return int(held[0])
 
 
+def positions(home: pathlib.Path) -> list[int]:
+    """The positions of the records the tenant's log keeps outside its
+    baseline, in order."""
+    import json
+
+    data = home / "data"
+    if COMPOSITION == "file":
+        log = data / TENANT / "log.jsonl"
+        if not log.exists():
+            return []
+        return [json.loads(line)["position"] for line in log.read_text().splitlines()]
+    connection = sqlite3.connect(f"file:{data / 'engram.db'}?mode=rw", uri=True, timeout=5)
+    try:
+        rows = connection.execute(
+            "SELECT position FROM log WHERE tenant = ? ORDER BY position", (TENANT,)
+        ).fetchall()
+    finally:
+        connection.close()
+    return [row[0] for row in rows]
+
+
 def has_baseline(home: pathlib.Path) -> bool:
     data = home / "data"
     if COMPOSITION == "file":
@@ -280,9 +301,16 @@ def test_a_reclaim_stopped_between_steps_is_left_or_finished(home, point):
     finally:
         daemon.stop()
     bytes_before = log_bytes(home)
+    head = positions(home)[-1]
 
     ran = reclaim(home, crash_at=point)
     assert ran.returncode == STOPPED, (point, ran.returncode, ran.stderr)
+    # The prefix goes in two deletions: stopped between them, the log keeps
+    # the records after the first half; before the sweep, none of them.
+    if point == "reclaim_mid_prefix":
+        assert positions(home)[0] == head // 2 + 1, positions(home)
+    if point == "reclaim_before_sweep":
+        assert positions(home) == [], positions(home)
     time.sleep(float(LEASE_SECONDS) + 0.5)
 
     daemon, client = started(home)
