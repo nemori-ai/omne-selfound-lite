@@ -437,6 +437,8 @@ pub struct ErasedEffect {
     /// The effect's operation name.
     pub op: String,
     pub version: Option<Version>,
+    /// The erasure that destroyed the item's key.
+    pub at: Position,
 }
 
 /// Why a record could not be opened.
@@ -761,7 +763,7 @@ async fn drop_clear_destroyed(
     tenant: &TenantId,
     keyring: &Keyring,
 ) -> Result<OpenedRecord, OpenError> {
-    let mut states: BTreeMap<String, bool> = BTreeMap::new();
+    let mut states: BTreeMap<String, Option<Position>> = BTreeMap::new();
     let mut effect_indices = Vec::new();
     let mut erased = Vec::new();
     let mut kept = Vec::with_capacity(record.effects.len());
@@ -771,25 +773,26 @@ async fn drop_clear_destroyed(
         {
             let name = item_id.as_str().to_owned();
             let destroyed = if let Some(destroyed) = states.get(&name) {
-                *destroyed
+                destroyed.clone()
             } else {
                 let destroyed = match keyring
                     .content_key(tenant, &KeySubject::Item(item_id.clone()))
                     .await
                 {
-                    Err(KeyringError::Destroyed { .. }) => true,
-                    Ok(_) | Err(KeyringError::Missing(_)) => false,
+                    Err(KeyringError::Destroyed { at, .. }) => Some(at),
+                    Ok(_) | Err(KeyringError::Missing(_)) => None,
                     Err(error) => return Err(error.into()),
                 };
-                states.insert(name, destroyed);
+                states.insert(name, destroyed.clone());
                 destroyed
             };
-            if destroyed {
+            if let Some(at) = destroyed {
                 erased.push(ErasedEffect {
                     index,
                     item_id: item_id.clone(),
                     op: op.to_owned(),
                     version: version.cloned(),
+                    at,
                 });
                 continue;
             }
@@ -847,13 +850,16 @@ async fn open_record_dropped(
     })
 }
 
-/// The items whose keys opening this record found destroyed, by identifier.
-fn destroyed_items(erased_pieces: &[(String, u64)]) -> Result<BTreeMap<String, ItemId>, OpenError> {
+/// The items whose keys opening this record found destroyed, by
+/// identifier, with the erasure that destroyed each.
+fn destroyed_items(
+    erased_pieces: &[(String, u64)],
+) -> Result<BTreeMap<String, (ItemId, Position)>, OpenError> {
     let mut destroyed = BTreeMap::new();
     for (name, at) in erased_pieces {
         match KeySubject::from_name(name) {
             Some(KeySubject::Item(item)) => {
-                destroyed.insert(item.as_str().to_owned(), item);
+                destroyed.insert(item.as_str().to_owned(), (item, Position::from(*at)));
             }
             _ => {
                 return Err(SealError::Erased {
@@ -871,7 +877,7 @@ fn destroyed_items(erased_pieces: &[(String, u64)]) -> Result<BTreeMap<String, I
 /// was destroyed: no target but the identifier, no payload, no intent.
 fn leave_out_dropped(
     record: &mut Value,
-    destroyed: &BTreeMap<String, ItemId>,
+    destroyed: &BTreeMap<String, (ItemId, Position)>,
 ) -> Result<(), String> {
     let settled = members::settled_items(record)?;
     let Some(map) = record.as_object_mut() else {
@@ -914,7 +920,7 @@ fn leave_out_dropped(
 /// their item was destroyed.
 fn drop_destroyed_effects(
     record: &mut Value,
-    destroyed: &BTreeMap<String, ItemId>,
+    destroyed: &BTreeMap<String, (ItemId, Position)>,
 ) -> (Vec<usize>, Vec<ErasedEffect>) {
     let mut effect_indices = Vec::new();
     let mut erased = Vec::new();
@@ -938,11 +944,13 @@ fn drop_destroyed_effects(
             let version = effect
                 .get("version")
                 .and_then(|value| serde_json::from_value::<Version>(value.clone()).ok());
+            let (item_id, at) = destroyed[item].clone();
             erased.push(ErasedEffect {
                 index,
-                item_id: destroyed[item].clone(),
+                item_id,
                 op,
                 version,
+                at,
             });
             continue;
         }

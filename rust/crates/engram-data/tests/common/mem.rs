@@ -203,6 +203,26 @@ impl MemLog {
         self.clone()
     }
 
+    /// A log that holds the records before `position` and shares this
+    /// one's key role: what an older backup of this log restores to beside
+    /// the key role as it is now.
+    pub(crate) fn cut_before(&self, position: u64) -> Arc<Self> {
+        let kept: Vec<SealedRecord> = self
+            .sealed
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|record| record.position().0 < position)
+            .cloned()
+            .collect();
+        Arc::new(Self {
+            sealed: Arc::new(Mutex::new(kept)),
+            keyring: Arc::clone(&self.keyring),
+            keys: Arc::clone(&self.keys),
+            ..Self::default()
+        })
+    }
+
     /// The head: the last record's position, or the baseline's reach when
     /// the tail is empty.
     fn head_now(&self) -> u64 {
@@ -622,7 +642,7 @@ impl LogStore for MemLog {
                 .records
                 .last()
                 .is_some_and(|record| record.position().0 == head + 1);
-        if baseline.through.0 > head && !carries_next {
+        if baseline.through.0 > head && !carries_next && head > 0 {
             return Err(LogError::Corrupt(format!(
                 "the baseline reaches {} past the head {head}",
                 baseline.through.0

@@ -27,7 +27,7 @@ use crate::ports::{
 };
 use crate::record::{
     AttributionRecord, LogRecord, RecordedDerivation, RecordedEdit, RecordedEffect,
-    RecordedEffectKind, RecordedHunk, RecordedValue,
+    RecordedEffectKind, RecordedHunk, RecordedTarget, RecordedValue,
 };
 use crate::revision::{Gathered, added_by, hunks_of, patched};
 use crate::seal::{OpenedRecord, read_opened};
@@ -64,12 +64,88 @@ pub async fn fold(view: &dyn StateView, record: &LogRecord) -> Result<Vec<Write>
 }
 
 /// The writes one record opened from the log makes, with the original index
-/// of each effect it kept.
+/// of each effect it kept. An item whose effects were left out because its
+/// key was destroyed is erased in this state too: it leaves the mark an
+/// erasure leaves, at the erasure that destroyed the key, so a log that
+/// stops before that erasure still answers `erased` for it.
 pub(crate) async fn fold_opened(
     view: &dyn StateView,
     opened: &OpenedRecord,
 ) -> Result<Vec<Write>, FoldError> {
-    fold_indexed(view, &opened.record, &opened.effect_indices).await
+    let mut writes = dropped_marks(view, opened).await?;
+    writes.extend(fold_indexed(view, &opened.record, &opened.effect_indices).await?);
+    Ok(writes)
+}
+
+/// The erased marks of the items an opened record left out, one for each,
+/// at the last version the record names. An item the record also erases
+/// takes its mark from that erasure. The last erasure's position is left to
+/// the erasures the log holds.
+async fn dropped_marks(
+    view: &dyn StateView,
+    opened: &OpenedRecord,
+) -> Result<Vec<Write>, FoldError> {
+    let record = &opened.record;
+    let erasing: BTreeSet<&ItemId> = record
+        .effects
+        .iter()
+        .filter_map(|effect| match effect {
+            RecordedEffect::Erase { item_id, .. } => Some(item_id),
+            _ => None,
+        })
+        .collect();
+    let mut marks: Vec<(ItemId, state::ErasedMark)> = Vec::new();
+    for dropped in &opened.erased {
+        let Some(version) = dropped.version.clone() else {
+            continue;
+        };
+        if erasing.contains(&dropped.item_id) {
+            continue;
+        }
+        let earlier = match marks.iter().find(|(item, _)| *item == dropped.item_id) {
+            Some((_, mark)) => Some(mark.kind),
+            None => state::erased(view, &dropped.item_id)
+                .await?
+                .map(|mark| mark.kind),
+        };
+        let kind = match dropped.op.as_str() {
+            "put_node" if asked_as_media(record, &dropped.item_id) => ErasedKind::Media,
+            "put_node" => earlier.unwrap_or(ErasedKind::Text),
+            "put_keyed_node" => ErasedKind::Node,
+            "put_edge" => ErasedKind::Edge,
+            "delete_structure" => earlier.unwrap_or(ErasedKind::Node),
+            _ => earlier.unwrap_or(ErasedKind::Text),
+        };
+        let mark = state::ErasedMark {
+            at: dropped.at.clone(),
+            version,
+            kind,
+            domain: record.domain.clone(),
+        };
+        match marks.iter_mut().find(|(item, _)| *item == dropped.item_id) {
+            Some((_, held)) => *held = mark,
+            None => marks.push((dropped.item_id.clone(), mark)),
+        }
+    }
+    Ok(marks
+        .into_iter()
+        .map(|(item_id, mark)| Write::Put(keys::erased(&item_id), state::encode(&mark)))
+        .collect())
+}
+
+/// Whether the record asked for media under `item_id`: what stays in the
+/// clear of a put whose value was sealed under a destroyed key.
+fn asked_as_media(record: &LogRecord, item_id: &ItemId) -> bool {
+    record.batch.iter().any(|envelope| {
+        envelope.kind == "media_put"
+            && match &envelope.target {
+                RecordedTarget::Item { item_id: id }
+                | RecordedTarget::Path { item_id: id, .. }
+                | RecordedTarget::Key { item_id: id, .. }
+                | RecordedTarget::Ends { item_id: id, .. } => id == item_id,
+                RecordedTarget::Type { .. } => false,
+            }
+    })
 }
 
 async fn fold_indexed(

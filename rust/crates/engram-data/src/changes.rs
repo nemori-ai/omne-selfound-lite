@@ -779,6 +779,7 @@ mod tests {
                     item_id: id.clone(),
                     op: "delete_structure".to_owned(),
                     version: Some(version()),
+                    at: engram_contract::Position::from(9),
                 })
                 .collect();
             let mut kept = kept_ids.iter().copied().zip(kept_effects.iter()).peekable();

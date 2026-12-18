@@ -19,9 +19,12 @@
 mod common;
 
 use std::collections::BTreeSet;
+use std::sync::Arc;
 
 use common::graph::{drop_item, edge, envelope, keyed, node, seeded, settle};
-use common::mem::{Rig, applied, attribution, everything, item_id, path, tenant, version, wait};
+use common::mem::{
+    MemStates, Rig, applied, attribution, everything, item_id, path, tenant, version, wait,
+};
 use engram_access::{Grant, Holder, Identity, Kind, Party, Scope, Verb};
 use engram_conformance::writes::{CitationClaim, DerivationClaim};
 use engram_contract::{
@@ -41,7 +44,7 @@ use engram_data::record::{
 };
 use engram_data::seal::SealedRecord;
 use engram_data::state;
-use engram_data::{Answer, catch_up};
+use engram_data::{Answer, WriterLimits, catch_up};
 use engram_kernel::policy::Facts;
 use engram_kernel::{Batch, Envelope, Target};
 use serde_json::{Map, Value, json};
@@ -403,6 +406,67 @@ fn a_crash_after_the_erase_record_landed_destroys_the_key_on_the_next_start() {
         assert_eq!(mark.at.0, at);
     }
     assert_eq!(rig.refold().raw, rig.snapshot().raw);
+}
+
+/// A log that stops before the erasure, read with the key role as it is
+/// after it, as a restore of an older data backup with the current key
+/// role reads it: the item's effects are dropped and it answers `erased`,
+/// at the position its key was destroyed, as it did before the restore.
+#[test]
+fn a_log_that_stops_before_the_erasure_still_answers_erased_with_the_key_destroyed() {
+    let rig = Rig::new();
+    on_request(&rig);
+    let id = text(&rig, "a.md", "before");
+    applied(rig.append("a.md", " and after"));
+    let kept = text(&rig, "b.md", "kept");
+    let erased_at = erased_position(settle(&rig, vec![erase_by_id(&id)]));
+    let before = {
+        let view = rig.view();
+        wait(state::erased(view.as_ref(), &id)).unwrap().unwrap()
+    };
+    // The log as it stood before the erasure, folded with the keys as they
+    // are now.
+    let older = Rig::over(
+        rig.log.cut_before(erased_at),
+        Arc::new(MemStates::default()),
+        1024,
+        WriterLimits::default(),
+    );
+    let view = older.view();
+    let mark = wait(state::erased(view.as_ref(), &id))
+        .unwrap()
+        .expect("an item whose key was destroyed leaves the erased mark");
+    assert_eq!(mark.at.0, erased_at);
+    assert_eq!(mark.version, before.version);
+    assert_eq!(mark.kind, before.kind);
+    assert_eq!(mark.domain, before.domain);
+    assert!(wait(state::item(view.as_ref(), &id)).unwrap().is_none());
+    assert_eq!(
+        refusal_of_read(&older, &id),
+        ErrorCode::Erased,
+        "a read of the item answers erased"
+    );
+    assert!(
+        wait(state::item(view.as_ref(), &kept)).unwrap().is_some(),
+        "the other item reads as before"
+    );
+    // A fold from the start of that log reaches the same state.
+    assert_eq!(older.refold().raw, older.snapshot().raw);
+}
+
+fn refusal_of_read(rig: &Rig, item: &ItemId) -> ErrorCode {
+    let reader = rig.reader();
+    match wait(read_text(
+        &reader.source(),
+        &Address::Item {
+            item_id: item.clone(),
+            version: None,
+        },
+        None,
+    )) {
+        Err(error) => error.code,
+        Ok(answer) => panic!("the erased item was read: {answer:?}"),
+    }
 }
 
 /// Removing a key without a destroyed mark is a maintenance failure naming

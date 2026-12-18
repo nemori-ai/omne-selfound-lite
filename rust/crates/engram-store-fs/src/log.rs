@@ -650,13 +650,14 @@ impl LogFiles {
         }
         let head = self.head(tenant)?.0;
         // A baseline may carry the record after the head, which becomes the
-        // head with it.
+        // head with it. An empty log takes one of any reach: a restore puts
+        // a log back from its baseline.
         let carries_next = baseline.through.0 == head + 1
             && baseline
                 .records
                 .last()
                 .is_some_and(|record| record.position().0 == head + 1);
-        if baseline.through.0 > head && !carries_next {
+        if baseline.through.0 > head && !carries_next && head > 0 {
             return Err(LogError::Corrupt(format!(
                 "the baseline reaches {} past the head {head}",
                 baseline.through.0

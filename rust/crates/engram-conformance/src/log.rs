@@ -578,6 +578,34 @@ pub async fn a_baseline_may_carry_the_next_record(log: &dyn LogStore, _again: &d
     assert_eq!(positions(log, 1, 10).await, vec![1, 4, 5]);
 }
 
+/// An empty log takes a baseline of any reach, as a restore installs one:
+/// the head moves to its reach, its records read back and an append goes on
+/// after it. A log that holds a record does not.
+pub async fn an_empty_log_takes_a_baseline_of_any_reach(log: &dyn LogStore, again: &dyn LogStore) {
+    let kept = vec![record(2, Some("op-2"), 0), record(5, None, 0)];
+    let installed = baseline("base-restored", 7, kept.clone());
+    log.install_baseline(&tenant(), &installed).await.unwrap();
+    assert_eq!(head(log).await, 7);
+    assert_eq!(head(again).await, 7);
+    assert_eq!(positions(log, 1, 10).await, vec![2, 5]);
+    assert_eq!(
+        log.position_of(&tenant(), &operation("op-2"))
+            .await
+            .unwrap()
+            .map(|at| at.0),
+        Some(2)
+    );
+    let info = log.baseline(&tenant()).await.unwrap().unwrap();
+    assert_eq!((info.id.as_str(), info.through.0), ("base-restored", 7));
+    assert_eq!(append(log, 7, &[record(8, None, 0)]).await.unwrap().0, 8);
+    assert_eq!(positions(log, 1, 10).await, vec![2, 5, 8]);
+    let far = baseline("base-far", 20, vec![kept[0].clone()]);
+    assert!(
+        log.install_baseline(&tenant(), &far).await.is_err(),
+        "a log that holds records takes no baseline past its head"
+    );
+}
+
 /// A second baseline replaces the one before: the older one is no longer
 /// held, the new one answers, and the tail after it follows.
 pub async fn a_baseline_replaces_the_one_before(log: &dyn LogStore, _again: &dyn LogStore) {
