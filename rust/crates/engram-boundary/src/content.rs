@@ -226,9 +226,11 @@ pub(crate) fn declared_length(headers: &HeaderMap) -> Option<u64> {
         .ok()
 }
 
-/// A fetch admitted: who asks, the digest, and the size of its stored,
-/// intact bytes. Bytes the caller may not fetch are answered as bytes that
-/// are not stored.
+/// A fetch admitted: who asks, the digest, and the size of its stored
+/// bytes. Bytes the caller may not fetch are answered as bytes that are
+/// not stored. Whether the bytes opened are the ones sealed is settled by
+/// the chunks the range covers, each bound to the digest and the length:
+/// checking the whole run here would open every chunk on every read.
 async fn admit_fetch(
     state: &ContentState,
     headers: &HeaderMap,
@@ -270,15 +272,6 @@ async fn admit_fetch(
             ));
         }
     };
-    if let Err(ContentError::Corrupt(detail)) =
-        state.content.verify(&principal.tenant, &digest).await
-    {
-        return Err(error_response(
-            StatusCode::CONFLICT,
-            ErrorCode::ContentCorrupt,
-            detail,
-        ));
-    }
     Ok((principal, digest, size))
 }
 
@@ -327,6 +320,9 @@ async fn get_content(
                     ErrorCode::ContentMissing,
                     "the digest has no bytes",
                 );
+            }
+            Err(ContentError::Corrupt(detail)) => {
+                return error_response(StatusCode::CONFLICT, ErrorCode::ContentCorrupt, detail);
             }
             Err(error) => {
                 return error_response(

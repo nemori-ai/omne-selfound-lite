@@ -165,7 +165,22 @@ fn a_patch_laid_on_a_record_of_an_earlier_format_folds_and_reads_back() {
         let sealed = rig.log.sealed.lock().unwrap();
         sealed.iter().map(SealedRecord::format).collect()
     };
-    assert_eq!(formats, [1, 1, 1, 1, 1, 1, 1, 1, 2, 4, 4]);
+    assert_eq!(
+        formats,
+        [
+            1,
+            1,
+            1,
+            1,
+            1,
+            1,
+            1,
+            1,
+            2,
+            engram_data::seal::WRITTEN_FORMAT,
+            engram_data::seal::WRITTEN_FORMAT
+        ]
+    );
     let bases: Vec<u64> = rig.log.records()[9..]
         .iter()
         .map(|record| match &record.effects[0] {
@@ -449,7 +464,7 @@ fn a_small_change_to_a_large_text_adds_a_small_record() {
     // What the three small records come to, so a change in them is seen.
     assert_eq!(
         &sizes[1..],
-        [742, 774, 792],
+        [725, 773, 797],
         "the sizes of the three records"
     );
 }
@@ -578,7 +593,7 @@ fn a_patch_that_does_not_fit_the_version_before_is_refused_by_name() {
             damage(base, edits);
         });
         let fresh = MemStates::default();
-        match wait(catch_up(&tenant(), rig.log.as_ref(), &fresh)) {
+        match wait(catch_up(&tenant(), rig.log.as_ref(), &fresh, &rig.keyring)) {
             Err(LoadError::Maintenance(reason)) => {
                 assert!(
                     reason.starts_with("record 3 patches") && reason.contains(why),

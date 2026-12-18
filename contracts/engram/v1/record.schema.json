@@ -3,14 +3,17 @@
   "$id": "https://omne.selfound/contracts/engram/v1/record.schema.json",
   "$defs": {
     "LogRecord": {
-      "description": "A log record of format 2, 3 or 4: one accepted batch. It names the domain the batch was judged in and the schema version it was judged against; the checksum over its bytes is kept beside the bytes, not inside them. Format 3 keeps a text version whole or as the parts it changed, and leaves out the members that hold nothing: an absent operation id, base version or warning list reads as none. Format 4 says in each attribution what kind of party acted and the party it acted for.",
+      "description": "A log record of format 2, 3 or 4, and a record of format 5 once it is opened: one accepted batch. It names the domain the batch was judged in and the schema version it was judged against; the checksum over its bytes is kept beside the bytes, not inside them. Format 3 keeps a text version whole or as the parts it changed, and leaves out the members that hold nothing: an absent operation id, base version or warning list reads as none. Format 4 says in each attribution what kind of party acted and the party it acted for.",
       "type": "object",
       "properties": {
         "position": { "type": "integer", "minimum": 0 },
         "operation_id": {
           "oneOf": [{ "$ref": "common.schema.json#/$defs/OperationId" }, { "type": "null" }]
         },
-        "fingerprint": { "type": "string" },
+        "fingerprint": {
+          "description": "The fingerprint of the request, which a repeat of its operation id is compared with. A record of format 5 keeps it only when the batch was asked under an operation id; earlier formats always kept it.",
+          "type": "string"
+        },
         "domain": { "type": "string" },
         "schema_version": { "type": "integer", "minimum": 0 },
         "batch": {
@@ -29,13 +32,58 @@
       },
       "required": [
         "position",
-        "fingerprint",
         "domain",
         "schema_version",
         "batch",
         "attribution",
         "effects",
         "receipt"
+      ]
+    },
+    "SealedLogRecord": {
+      "description": "A log record of format 5 as it is written: a LogRecord from which every member that carries content has been taken out and sealed into `sealed`, one piece for each owner of such members: the tenant, or one item. What stays in the clear is the position, the operation id, the domain, the schema version, what kind of change each envelope asks and of which item, the attribution but its intent, the kind, item, version and type number of each effect, an edge's two ends by item, declared types, and the receipt. Which members were taken out, and whose each is, follow from what stays in the clear, so no piece names them. The checksum beside the record covers these bytes, so it is checked without a key.",
+      "type": "object",
+      "properties": {
+        "position": { "type": "integer", "minimum": 0 },
+        "operation_id": {
+          "oneOf": [{ "$ref": "common.schema.json#/$defs/OperationId" }, { "type": "null" }]
+        },
+        "domain": { "type": "string" },
+        "schema_version": { "type": "integer", "minimum": 0 },
+        "batch": {
+          "description": "Each envelope with its target's path or key, the key of an end named by key, and its payload taken out.",
+          "type": "array",
+          "items": { "type": "object" }
+        },
+        "attribution": {
+          "description": "Each attribution with its intent taken out, and its parent transaction when it has none.",
+          "type": "array",
+          "items": { "type": "object" }
+        },
+        "effects": {
+          "description": "Each effect with its path, key, value, fields and derivations taken out.",
+          "type": "array",
+          "items": { "type": "object" }
+        },
+        "receipt": {
+          "description": "The receipt without its position, which is the record's.",
+          "type": "object"
+        },
+        "sealed": {
+          "description": "One piece for each owner, in the order of the owners' names: `item:` and the item id, or `tenant`. A piece is a 12-byte nonce followed by the AES-256-GCM ciphertext and tag, under that owner's key, of a JSON array of the owner's members in the order sealing walks them; in base64 with the standard alphabet and no padding. The associated data binds the format, the tenant, the owner, the record's position and the members, so a piece moved to another record, owner or tenant does not open.",
+          "type": "array",
+          "items": { "type": "string" }
+        }
+      },
+      "required": [
+        "position",
+        "domain",
+        "schema_version",
+        "batch",
+        "attribution",
+        "effects",
+        "receipt",
+        "sealed"
       ]
     },
     "CanonicalEnvelope": {
@@ -393,14 +441,18 @@
             "media_type": { "type": "string" },
             "size": { "type": "integer", "minimum": 0 },
             "digest": { "type": "string" },
-            "title": { "type": ["string", "null"] }
+            "title": { "type": ["string", "null"] },
+            "blob": {
+              "description": "The name the content role keeps the sealed bytes under. An earlier program wrote no name: its bytes are in the clear under their digest.",
+              "type": "string"
+            }
           },
           "required": ["kind", "media_type", "size", "digest", "title"]
         }
       ]
     },
     "RecordedEffect": {
-      "description": "One effect of an accepted batch. A put writes a whole item; a move is a put that gives an item another path. A delete leaves the item's tombstone version and names the path it had. A type put leaves a declared type as it stands, with the schema version and the counters after it. A keyed node put and an edge put write a whole node or edge of a declared type, by the numbers of the type and of its fields; a structure delete leaves the tombstone version of a node or an edge.",
+      "description": "One effect of an accepted batch. A put writes a whole item; a move is a put that gives an item another path. A delete leaves the item's tombstone version and names the path it had. A type put leaves a declared type as it stands, with the schema version and the counters after it. A keyed node put and an edge put write a whole node or edge of a declared type, by the numbers of the type and of its fields; a structure delete leaves the tombstone version of a node or an edge. An erase removes an item and all its versions: it names the item, the last version it had and what kind it was, and carries no content.",
       "oneOf": [
         {
           "type": "object",
@@ -483,6 +535,16 @@
             "version": { "$ref": "common.schema.json#/$defs/Version" }
           },
           "required": ["op", "item_id", "version"]
+        },
+        {
+          "type": "object",
+          "properties": {
+            "op": { "const": "erase" },
+            "item_id": { "$ref": "common.schema.json#/$defs/ItemId" },
+            "version": { "$ref": "common.schema.json#/$defs/Version" },
+            "kind": { "type": "string", "enum": ["text", "media", "node", "edge"] }
+          },
+          "required": ["op", "item_id", "version", "kind"]
         }
       ]
     },

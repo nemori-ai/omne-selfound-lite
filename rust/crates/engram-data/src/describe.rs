@@ -9,12 +9,20 @@
 
 use engram_contract::{
     AccessPath, AccessPathName, AccessPathStatus, BackendInfo, CallerInfo, CompositionInfo,
-    DescribeResult, Position, ServiceInfo, ServiceLimits, TenantId, ToolSummary,
+    CopyStatus, CopyStatusRole, DescribeResult, ErasureInfo, KeyStatus, Position, ServiceInfo,
+    ServiceLimits, TenantId, ToolSummary,
 };
 
 use crate::composition::{Capability, Plan, Planned};
+use crate::keys;
+use crate::ports::LogStore;
 use crate::project::{Projector, Readiness, readiness};
 use crate::read::{ReadError, Source, not_reached};
+use crate::state;
+
+/// How long a master key serves before a rotation is due, in days, when
+/// the deployment names no period of its own.
+pub const ROTATION_PERIOD_DAYS: u64 = 30;
 
 /// What the description says about reaching its tools. A session whose host
 /// loads tools on demand can hold some of them only; this is said where it
@@ -46,7 +54,7 @@ const ACCESS_PATHS: [AccessPathName; 18] = [
 ];
 
 /// What the running service assembled, as the face knows it.
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Copy)]
 pub struct Wiring<'a> {
     pub service: &'a ServiceInfo,
     pub limits: &'a ServiceLimits,
@@ -54,10 +62,30 @@ pub struct Wiring<'a> {
     pub plan: &'a Plan,
     /// The keyword index, when the plan has a provider for it.
     pub keyword: Option<&'a Projector>,
+    /// The log, whose backend may keep a copy of the texts as files and say
+    /// how far that copy has been folded.
+    pub log: &'a dyn LogStore,
+    /// Where the key hierarchy stands, as the face reads it from the
+    /// deployment's master keys and key role.
+    pub keys: &'a KeyStatus,
     /// The base URL `media_read` hands out, when a content endpoint is served.
     pub content_base: Option<&'a str>,
     /// Whether this process is the tenant's writer now.
     pub writer: bool,
+}
+
+// The log is a trait object with no Debug of its own.
+impl std::fmt::Debug for Wiring<'_> {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Wiring")
+            .field("service", &self.service)
+            .field("limits", &self.limits)
+            .field("plan", &self.plan)
+            .field("keyword", &self.keyword.is_some())
+            .field("content_base", &self.content_base)
+            .field("writer", &self.writer)
+            .finish_non_exhaustive()
+    }
 }
 
 fn backend(planned: &Planned) -> BackendInfo {
@@ -74,6 +102,7 @@ fn composition(plan: &Plan) -> CompositionInfo {
         state: backend(&plan.state),
         content: plan.content.as_ref().map(backend),
         sidebands: plan.sidebands.iter().map(backend).collect(),
+        keys: backend(&plan.keys),
     }
 }
 
@@ -97,6 +126,7 @@ pub async fn describe(
     for name in ACCESS_PATHS {
         access_paths.push(access_path(name, wiring, &position, source.tenant).await);
     }
+    let erasure = erasure(source, wiring, &position).await?;
     Ok(DescribeResult::Served {
         service: wiring.service.clone(),
         caller: caller.clone(),
@@ -107,7 +137,93 @@ pub async fn describe(
         access_paths,
         composition: composition(wiring.plan),
         writer: wiring.writer,
+        erasure,
+        keys: wiring.keys.clone(),
     })
+}
+
+/// The position of the tenant's last committed erasure, as the state the
+/// read is answered from says, or `None` when none was committed.
+///
+/// # Errors
+/// [`ReadError`] with `maintenance` when the state cannot be read or the
+/// position does not decode: a report never takes that for "no erasure".
+pub async fn last_erasure(source: &Source<'_>) -> Result<Option<Position>, ReadError> {
+    match source.view.get(&keys::last_erasure()).await? {
+        Some(bytes) => Ok(Some(state::decode::<Position>("erasure", &bytes)?)),
+        None => Ok(None),
+    }
+}
+
+/// Where the last erasure stands on each copy. The last erasure is read from
+/// current state, the one place it is written; each copy reports its own
+/// watermark and whether it has reached that position. A copy that cannot
+/// say is not counted as done.
+async fn erasure(
+    source: &Source<'_>,
+    wiring: &Wiring<'_>,
+    position: &Position,
+) -> Result<ErasureInfo, ReadError> {
+    let last = last_erasure(source).await?;
+    let done = |reached: Option<&Position>| match &last {
+        None => true,
+        Some(erased) => reached.is_some_and(|at| at.0 >= erased.0),
+    };
+    let mut copies = vec![CopyStatus {
+        role: CopyStatusRole::State,
+        name: wiring.plan.state.name.clone(),
+        watermark: Some(position.clone()),
+        done: done(Some(position)),
+    }];
+    if let Some(projector) = wiring.keyword {
+        let name = wiring.plan.provider(Capability::KeywordSearch).map_or_else(
+            || projector.index().analysis(),
+            |provider| provider.name.clone(),
+        );
+        // The copy is clean of the erasure when it has both indexed every
+        // record up to it and cleared its own files through it.
+        let (watermark, reached) = match projector.mark(source.tenant).await {
+            Ok(Some(mark)) => {
+                let reached = Position::from(mark.watermark.0.min(mark.purged.0));
+                (Some(mark.watermark), Some(reached))
+            }
+            _ => (None, None),
+        };
+        copies.push(CopyStatus {
+            role: CopyStatusRole::Sideband,
+            name,
+            watermark,
+            done: done(reached.as_ref()),
+        });
+    }
+    match wiring.log.copy_watermark(source.tenant).await {
+        Ok(Some(at)) => copies.push(CopyStatus {
+            role: CopyStatusRole::Mirror,
+            name: wiring.plan.log.name.clone(),
+            watermark: Some(at.clone()),
+            done: done(Some(&at)),
+        }),
+        // The backend keeps no copy of the texts: there is nothing to catch
+        // up, and nothing was left behind.
+        Ok(None) => {}
+        Err(_) => copies.push(CopyStatus {
+            role: CopyStatusRole::Mirror,
+            name: wiring.plan.log.name.clone(),
+            watermark: None,
+            done: done(None),
+        }),
+    }
+    if let Some(content) = &wiring.plan.content {
+        // What the content role answers is decided by current state: it
+        // names no run for a digest once the state stops naming it.
+        copies.push(CopyStatus {
+            role: CopyStatusRole::Content,
+            name: content.name.clone(),
+            watermark: Some(position.clone()),
+            done: done(Some(position)),
+        });
+    }
+    Ok(ErasureInfo { last, copies })
 }
 
 /// One row of totalization table seven, with the backend that serves it.

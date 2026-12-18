@@ -333,6 +333,8 @@ fn decide(
                     Need::NodeByKey { key, .. } => Supplied::Item(nodes.get(key).cloned()),
                     Need::EdgeByEnds { .. } | Need::ItemById { .. } => Supplied::Item(None),
                     Need::EdgeCount { .. } => Supplied::Count(0),
+                    // No item here was erased.
+                    Need::Erased { .. } => Supplied::Erased(None),
                     other => panic!("not asked here: {other:?}"),
                 };
                 step = session.step(supplied);

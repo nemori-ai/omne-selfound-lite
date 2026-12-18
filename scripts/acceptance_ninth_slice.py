@@ -82,6 +82,25 @@ EIGHTH_HEAD = "1ccb7dd"
 FORMAT_LINE = re.compile(
     r"        and formats.*\n(?:        and all\(written >= 3 for written in formats\)\n)?"
 )
+# The eleventh run made the eighth run's script read a record's content the
+# way it is now kept, through `engramd records`, and taught the seventh
+# run's script to compare the sixth run's script across later runs. Both
+# are taken out before comparing that script with the text its run ended
+# with.
+RECORDS_OF = re.compile(
+    r"^def records_of\(.*?(?=^def keyframes_and_patches)", re.MULTILINE | re.DOTALL
+)
+OPENED_IMPORT = re.compile(r"^    opened_records,\n", re.MULTILINE)
+JSON_IMPORT = re.compile(r"^import json\n", re.MULTILINE)
+SEVENTH_LATER_BLOCK = re.compile(
+    r"^# The eleventh run taught the seventh run's script.*?(?=^def seventh_script_as_it_was)",
+    re.MULTILINE | re.DOTALL,
+)
+SEVENTH_LATER_LINE = re.compile(
+    r"^        text = SIXTH_CHANGED_LOOP\.sub\(\"\", SIXTH_CHANGED_BLOCK\.sub\(\"\", text\)\)\n",
+    re.MULTILINE,
+)
+# --- the eleventh run's additions end ---
 # What that script prints when every criterion holds: C28 and C29 print once
 # per composition.
 EIGHTH_PASSES = "C27 C30 C31 C32 C28 C28 C29 C29 C33 C34 C35"
@@ -346,7 +365,7 @@ def face() -> tuple[bool, str]:
     unnamed = [tool for tool in TOOLS if not re.search(rf"\b{re.escape(tool)}\b", instructions)]
     plugin = ran([sys.executable, "scripts/check_plugin.py"])
     size = len(instructions.encode())
-    held = len(TOOLS) == 27 and not unnamed and size <= 2048 and plugin.returncode == 0
+    held = len(TOOLS) == 28 and not unnamed and size <= 2048 and plugin.returncode == 0
     return held, (
         f"{len(TOOLS)} tools; instructions {size} bytes leave unnamed: {unnamed or 'none'}; "
         f"plugin check exit {plugin.returncode}"
@@ -376,6 +395,8 @@ def decision() -> tuple[bool, str]:
 
 def eighth_script_as_it_was() -> bool:
     def comparable(text: str) -> str:
+        text = JSON_IMPORT.sub("", RECORDS_OF.sub("", OPENED_IMPORT.sub("", text)))
+        text = SEVENTH_LATER_BLOCK.sub("", SEVENTH_LATER_LINE.sub("", text))
         return FORMAT_LINE.sub("", text)
 
     then = ran(["git", "show", f"{EIGHTH_HEAD}:scripts/acceptance_eighth_slice.py"])

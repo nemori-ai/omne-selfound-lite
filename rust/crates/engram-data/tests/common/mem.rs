@@ -25,6 +25,7 @@ use std::time::{Duration, SystemTime};
 use async_trait::async_trait;
 use tokio::sync::{OwnedRwLockReadGuard, RwLock};
 
+use super::keys::MemKeys;
 use super::lineage::{Claim, Unit};
 use super::picture::{Picture, picture};
 use super::{Model, Op, PATHS, wire};
@@ -32,6 +33,7 @@ use engram_conformance::writes::{CitationClaim, DerivationClaim, MutationKind, P
 use engram_contract::{
     Digest, ItemId, OperationId, Path, Position, Receipt, SubmitResult, TenantId, Version,
 };
+use engram_data::keyring::Keyring;
 use engram_data::ports::{
     AcquireError, Applied, Begun, ContentError, ContentStore, Direction, KeyRange, Lease, LogError,
     LogStore, StateError, StateStore, StateView, Upload, UploadId, Write,
@@ -147,6 +149,11 @@ pub(crate) struct MemLog {
     /// The holder whose renewals do not reach the log, as those of a
     /// process cut off from its store would not.
     cut_off: Mutex<Option<String>>,
+    /// The deployment's keys: they travel with the log, so every rig over
+    /// this log takes its keys from the same key role and master key.
+    keyring: std::sync::OnceLock<Arc<Keyring>>,
+    /// The key role behind `keyring`, for a test that removes a key.
+    keys: std::sync::OnceLock<Arc<MemKeys>>,
     /// How many renewals were granted.
     pub renewals: AtomicU64,
 }
@@ -168,12 +175,21 @@ impl MemLog {
 
     /// Every record, opened. A test that damaged one sees the failure here.
     pub(crate) fn records(&self) -> Vec<LogRecord> {
-        self.sealed
-            .lock()
-            .unwrap()
+        let sealed = self.sealed.lock().unwrap().clone();
+        let keyring = self.keyring();
+        sealed
             .iter()
-            .map(|sealed| sealed.open().unwrap())
+            .map(|sealed| wait(sealed.open(&tenant(), &keyring)).unwrap())
             .collect()
+    }
+
+    /// `record` sealed as the tests' tenant's writer seals it, with keys
+    /// from this log's key role.
+    pub(crate) fn seal(&self, record: &LogRecord) -> SealedRecord {
+        let keyring = self.keyring();
+        let owners = engram_data::seal::owners(std::slice::from_ref(record)).unwrap();
+        let keys = wait(keyring.keys(&tenant(), &owners)).unwrap();
+        engram_data::seal(record, &tenant(), &keys).unwrap()
     }
 
     pub(crate) fn len(&self) -> usize {
@@ -184,10 +200,10 @@ impl MemLog {
     /// wrote something else would have: every checksum still holds, so what
     /// a test sees is how the content is judged.
     pub(crate) fn tamper(&self, index: usize, change: impl FnOnce(&mut LogRecord)) {
-        let mut sealed = self.sealed.lock().unwrap();
-        let mut record = sealed[index].open().unwrap();
+        let mut record = self.records().swap_remove(index);
         change(&mut record);
-        sealed[index] = engram_data::seal(&record);
+        let resealed = self.seal(&record);
+        self.sealed.lock().unwrap()[index] = resealed;
     }
 
     /// Change one byte of the record at `index` and leave its checksum as
@@ -207,9 +223,24 @@ impl MemLog {
         );
     }
 
+    /// The key role of the deployment this log belongs to.
+    pub(crate) fn keys(&self) -> Arc<MemKeys> {
+        Arc::clone(self.keys.get_or_init(|| Arc::new(MemKeys::default())))
+    }
+
+    /// The keyring of the deployment this log belongs to.
+    pub(crate) fn keyring(&self) -> Arc<Keyring> {
+        let keys = self.keys();
+        Arc::clone(
+            self.keyring
+                .get_or_init(|| engram_conformance::master::keyring(keys)),
+        )
+    }
+
     /// Append a record a test crafted, sealed as a writer would seal it.
     pub(crate) fn push(&self, record: &LogRecord) {
-        self.sealed.lock().unwrap().push(engram_data::seal(record));
+        let sealed = self.seal(record);
+        self.sealed.lock().unwrap().push(sealed);
     }
 
     /// The epoch of the lease the log last granted; 0 before the first.
@@ -757,6 +788,14 @@ impl ContentStore for MemContent {
     ) -> Result<u64, ContentError> {
         Err(no_uploads())
     }
+    // What this store holds is in the clear, as an earlier program kept it.
+    async fn blob_of(
+        &self,
+        _tenant: &TenantId,
+        _digest: &Digest,
+    ) -> Result<Option<engram_data::ports::BlobId>, ContentError> {
+        Ok(None)
+    }
 }
 
 fn no_uploads() -> ContentError {
@@ -805,6 +844,7 @@ pub(crate) struct Reader {
     tenant: TenantId,
     view: Box<dyn StateView>,
     log: Arc<MemLog>,
+    keyring: Arc<Keyring>,
 }
 
 impl Reader {
@@ -813,6 +853,7 @@ impl Reader {
             tenant: &self.tenant,
             view: self.view.as_ref(),
             log: self.log.as_ref(),
+            keyring: self.keyring.as_ref(),
             scope: everything(),
         }
     }
@@ -828,6 +869,8 @@ pub(crate) struct Driver {
 pub(crate) struct Rig {
     pub log: Arc<MemLog>,
     pub states: Arc<MemStates>,
+    /// The keys the rig's records are sealed with.
+    pub keyring: Arc<Keyring>,
     driver: Driver,
 }
 
@@ -862,6 +905,31 @@ impl Rig {
             sources_per_item,
             WriterLimits::default(),
         )
+    }
+
+    /// A rig whose domain model is `model` and whose items may cite up to
+    /// the limit it declares.
+    pub(crate) fn with_model(model: ActiveModel) -> Self {
+        let log = Arc::new(MemLog::default());
+        let states = Arc::new(MemStates::default());
+        let driver = Driver::start_with(
+            Stores {
+                log: Arc::<MemLog>::clone(&log),
+                states: Arc::<MemStates>::clone(&states),
+                content: Some(Arc::new(MemContent::with_fixtures(super::MEDIA_COUNT))),
+                projector: None,
+                keyring: log.keyring(),
+            },
+            model,
+            WriterLimits::default(),
+            0,
+        );
+        Self {
+            keyring: log.keyring(),
+            log,
+            states,
+            driver,
+        }
     }
 
     /// A rig whose writer advances a keyword side-band after each group.
@@ -902,12 +970,14 @@ impl Rig {
                 states: Arc::<MemStates>::clone(&states),
                 content: Some(Arc::new(MemContent::with_fixtures(super::MEDIA_COUNT))),
                 projector,
+                keyring: log.keyring(),
             },
             sources_per_item,
             limits,
             first_id,
         );
         Self {
+            keyring: log.keyring(),
             log,
             states,
             driver,
@@ -926,12 +996,25 @@ impl Driver {
         limits: WriterLimits,
         first_id: u64,
     ) -> Self {
+        Self::start_with(stores, model_with_limit(sources_per_item), limits, first_id)
+    }
+
+    pub(crate) fn start_with(
+        stores: Stores,
+        model: ActiveModel,
+        limits: WriterLimits,
+        first_id: u64,
+    ) -> Self {
         let writer = wait(async {
-            let (log, states) = (Arc::clone(&stores.log), Arc::clone(&stores.states));
+            let (log, states, keyring) = (
+                Arc::clone(&stores.log),
+                Arc::clone(&stores.states),
+                Arc::clone(&stores.keyring),
+            );
             let writer = Writer::start(
                 tenant(),
                 stores,
-                model_with_limit(sources_per_item),
+                model,
                 Arc::new(SeqIds(AtomicU64::new(first_id))),
                 limits,
             )
@@ -939,7 +1022,7 @@ impl Driver {
             .unwrap();
             // What a start does before it serves; a state the log cannot be
             // folded into is the next write's business to report.
-            let _ = catch_up(&tenant(), log.as_ref(), states.as_ref()).await;
+            let _ = catch_up(&tenant(), log.as_ref(), states.as_ref(), &keyring).await;
             writer
         });
         Self { writer }
@@ -1176,6 +1259,7 @@ impl Rig {
             tenant: tenant(),
             view: self.view(),
             log: Arc::clone(&self.log),
+            keyring: self.log.keyring(),
         }
     }
 
@@ -1187,7 +1271,13 @@ impl Rig {
     /// The state a restarted process would fold from this log alone.
     pub(crate) fn refold(&self) -> Picture {
         let fresh = MemStates::default();
-        wait(catch_up(&tenant(), self.log.as_ref(), &fresh)).unwrap();
+        wait(catch_up(
+            &tenant(),
+            self.log.as_ref(),
+            &fresh,
+            &self.log.keyring(),
+        ))
+        .unwrap();
         let view = wait(fresh.view(&tenant())).unwrap();
         wait(picture(view.as_ref()))
     }

@@ -358,7 +358,7 @@
       ]
     },
     "ChangeVerb": {
-      "description": "How a thing changed. created and written give an item a value; appended adds to the end of a text and edited changes parts of it; moved changes a path; deleted leaves a tombstone; declared is a type declaration.",
+      "description": "How a thing changed. created and written give an item a value; appended adds to the end of a text and edited changes parts of it; moved changes a path; deleted leaves a tombstone; erased removes an item and all its versions; declared is a type declaration.",
       "type": "string",
       "enum": [
         "created",
@@ -367,6 +367,7 @@
         "edited",
         "moved",
         "deleted",
+        "erased",
         "declared"
       ]
     },
@@ -413,6 +414,10 @@
         },
         "change": {
           "$ref": "#/$defs/ChangeVerb"
+        },
+        "erased": {
+          "description": "Present and true on a change of an item that has since been erased: its path, intent and ranges are left out.",
+          "type": "boolean"
         },
         "item_id": {
           "$ref": "common.schema.json#/$defs/ItemId"

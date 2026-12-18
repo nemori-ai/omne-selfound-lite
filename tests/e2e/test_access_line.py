@@ -183,7 +183,7 @@ def test_an_agent_acting_for_a_person_writes_where_both_may(home_daemon):
     log = pathlib.Path(home_daemon.env["ENGRAM_HOME"]) / "data" / "default" / "log.jsonl"
     lines = [json.loads(line) for line in log.read_text(encoding="utf-8").splitlines() if line]
     last = lines[-1]
-    assert last["format"] == 4, last
+    assert last["format"] == 5, last
     attribution = last["record"]["attribution"][0]
     assert (attribution["actor_kind"], attribution["on_behalf_of"]) == ("agent", "bob"), attribution
 

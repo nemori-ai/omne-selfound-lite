@@ -228,7 +228,7 @@ fn a_state_behind_the_log_is_caught_up_from_its_watermark() {
     applied(rig.write("notes/a.md", "one", None));
     let behind = MemStates::default();
     assert_eq!(
-        wait(catch_up(&tenant(), rig.log.as_ref(), &behind))
+        wait(catch_up(&tenant(), rig.log.as_ref(), &behind, &rig.keyring))
             .unwrap()
             .0,
         1
@@ -237,7 +237,7 @@ fn a_state_behind_the_log_is_caught_up_from_its_watermark() {
     applied(rig.media_write("media/a.bin", 0, None));
 
     assert_eq!(
-        wait(catch_up(&tenant(), rig.log.as_ref(), &behind))
+        wait(catch_up(&tenant(), rig.log.as_ref(), &behind, &rig.keyring))
             .unwrap()
             .0,
         3
@@ -305,9 +305,14 @@ fn a_state_at_the_log_head_is_not_folded_again() {
     let applies = rig.states.applies.load(Ordering::SeqCst);
     let before = rig.snapshot().raw;
     assert_eq!(
-        wait(catch_up(&tenant(), rig.log.as_ref(), rig.states.as_ref()))
-            .unwrap()
-            .0,
+        wait(catch_up(
+            &tenant(),
+            rig.log.as_ref(),
+            rig.states.as_ref(),
+            &rig.keyring
+        ))
+        .unwrap()
+        .0,
         3
     );
     assert_eq!(rig.states.applies.load(Ordering::SeqCst), applies);
@@ -321,7 +326,12 @@ fn a_state_ahead_of_the_log_is_refused() {
     let rig = written_rig();
     rig.states.set_watermark(99);
     assert!(matches!(
-        wait(catch_up(&tenant(), rig.log.as_ref(), rig.states.as_ref())),
+        wait(catch_up(
+            &tenant(),
+            rig.log.as_ref(),
+            rig.states.as_ref(),
+            &rig.keyring
+        )),
         Err(LoadError::Maintenance(_))
     ));
 }
@@ -342,7 +352,13 @@ fn a_record_that_skips_a_version_stops_the_fold() {
             }
         }
     });
-    let error = wait(catch_up(&tenant(), rig.log.as_ref(), &MemStates::default())).unwrap_err();
+    let error = wait(catch_up(
+        &tenant(),
+        rig.log.as_ref(),
+        &MemStates::default(),
+        &rig.keyring,
+    ))
+    .unwrap_err();
     match error {
         LoadError::Maintenance(message) => assert!(message.contains("version"), "{message}"),
         other => panic!("expected maintenance, got {other:?}"),
@@ -422,7 +438,7 @@ fn push(rig: &Rig, effect: engram_data::RecordedEffect, intent: &str) {
     let record = engram_data::LogRecord {
         position,
         operation_id: None,
-        fingerprint: format!("crafted-{position}"),
+        fingerprint: None,
         domain: "default".to_owned(),
         schema_version: 0,
         batch: Vec::new(),
@@ -561,7 +577,12 @@ fn records_that_break_the_version_list_stop_the_fold() {
         for (effect, intent) in records(&id) {
             push(&rig, effect, intent);
         }
-        let error = wait(catch_up(&tenant(), rig.log.as_ref(), &MemStates::default()));
+        let error = wait(catch_up(
+            &tenant(),
+            rig.log.as_ref(),
+            &MemStates::default(),
+            &rig.keyring,
+        ));
         assert!(
             matches!(error, Err(LoadError::Maintenance(_))),
             "{name}: {error:?}"

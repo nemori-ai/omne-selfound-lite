@@ -8,7 +8,6 @@ use std::collections::BTreeMap;
 use std::path::PathBuf;
 
 use engram_data::composition::{Capability, Composition};
-use engram_data::ports::UploadLimits;
 use engramd::assemble::{self, Source};
 use engramd::home::{Startup, TokenSource};
 
@@ -30,7 +29,7 @@ fn startup(home: Option<&str>) -> Startup {
 const SQLITE: &str = r#"{
     "backends": [{"name": "main", "kind": "sqlite", "path": "db/main.db"},
                  {"name": "files", "kind": "file"}],
-    "roles": {"log": ["main"], "state": ["main"], "content": ["files"]}
+    "roles": {"log": ["main"], "state": ["main"], "content": ["files"], "keys": ["main"]}
 }"#;
 
 /// `ENGRAM_COMPOSITION` names the file; without it a home's
@@ -100,30 +99,39 @@ fn the_backends_the_plan_names_are_the_ones_opened() {
     let dir = tempfile::tempdir().unwrap();
     let composition: Composition = serde_json::from_str(SQLITE).unwrap();
     let plan = assemble::plan(&composition).unwrap();
-    let assembled = assemble::assemble(plan, dir.path(), UploadLimits::default()).unwrap();
+    let assembled = assemble::assemble(plan, dir.path()).unwrap();
     assert!(
         dir.path().join("db/main.db").is_file(),
         "the database is where it was put"
     );
-    assert!(assembled.content.is_some());
+    assert!(assembled.blobs.is_some());
     assert!(assembled.keyword.is_none(), "no side-band was named");
     assert!(assembled.plan.provider(Capability::KeywordSearch).is_none());
     assert!(!dir.path().join("engram.db").exists());
 
     let minimal = assemble::plan(&Composition::minimal().with_keyword_index()).unwrap();
     let dir = tempfile::tempdir().unwrap();
-    let assembled = assemble::assemble(minimal, dir.path(), UploadLimits::default()).unwrap();
+    let assembled = assemble::assemble(minimal, dir.path()).unwrap();
     assert!(assembled.keyword.is_some());
     assert!(
         !dir.path().join("engram.db").exists(),
         "no database for a file composition"
     );
 
-    let mut invalid = composition;
+    let mut invalid = composition.clone();
     invalid.roles.state.clear();
     let refused = assemble::plan(&invalid).unwrap_err();
     assert!(
         refused.contains("not valid") && refused.contains("state role"),
+        "{refused}"
+    );
+    // A composition that names no key role is refused by name: it is one
+    // written before the key role, and it does not start.
+    let mut without_keys = composition;
+    without_keys.roles.keys.clear();
+    let refused = assemble::plan(&without_keys).unwrap_err();
+    assert!(
+        refused.contains("not valid") && refused.contains("keys role"),
         "{refused}"
     );
 }

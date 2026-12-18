@@ -30,6 +30,7 @@ fn mark(watermark: u64) -> IndexMark {
     IndexMark {
         watermark: Position::from(watermark),
         fingerprint: "test".to_owned(),
+        purged: Position::from(0u64),
     }
 }
 
@@ -45,8 +46,24 @@ fn op(item: &str, path: &str, text: &str) -> IndexOp {
             end: u64::try_from(text.len()).unwrap() - 1,
             text: text.to_owned(),
             origin: Origin::Original,
+            // The cases that use this helper do not depend on the order of
+            // equal scores; the one that does builds its own passages.
+            written_at: Position::from(1u64),
+            effect_index: 0,
         }],
     }
+}
+
+/// Replace an item's passages with one passage holding `text`, written by
+/// the record at `position` and the effect `effect_index` of it.
+fn written(item: &str, path: &str, text: &str, position: u64, effect_index: u64) -> IndexOp {
+    let mut made = op(item, path, text);
+    let IndexOp::ReplaceItem { passages, .. } = &mut made else {
+        unreachable!("the helper makes a replacement")
+    };
+    passages[0].written_at = Position::from(position);
+    passages[0].effect_index = effect_index;
+    made
 }
 
 fn query(text: &str) -> KeywordQuery {
@@ -246,12 +263,12 @@ pub async fn only_what_the_reader_sees_is_matched_and_counted(index: &dyn Keywor
 pub async fn a_search_matches_only_in_its_domain(index: &dyn KeywordIndex) {
     let a = tenant("tenant-a");
     let in_domain = |item: &str, domain: &str| {
-        let IndexOp::ReplaceItem {
-            item_id,
-            mut passages,
-        } = op(item, "notes/a.md", "tide table");
+        let mut made = op(item, "notes/a.md", "tide table");
+        let IndexOp::ReplaceItem { passages, .. } = &mut made else {
+            unreachable!("the helper makes a replacement")
+        };
         domain.clone_into(&mut passages[0].domain);
-        IndexOp::ReplaceItem { item_id, passages }
+        made
     };
     let ops = [in_domain("d1", "default"), in_domain("r1", "research")];
     index.apply(&a, &ops, &mark(2)).await.unwrap();
@@ -313,4 +330,104 @@ pub async fn a_filter_does_not_make_the_terms_optional(index: &dyn KeywordIndex)
             .collect();
         assert_eq!((page.total, found), (1, vec!["i1".to_owned()]), "{asked:?}");
     }
+}
+
+/// Passages of equal score are answered in the order they were written: by
+/// the record that wrote them, then by the effect in that record, then by
+/// where the passage starts in the body. The backend may be given them in
+/// any order and over any number of commits, and a page taken at an offset
+/// goes on in that order. Ordering equal scores by the backend's own layout
+/// turns this red.
+pub async fn equal_scores_are_answered_in_written_order(index: &dyn KeywordIndex) {
+    let a = tenant("tenant-a");
+    let text = "tide table";
+    // One commit, the later passage first. `i3` is the second effect of its
+    // record and `i4` the first of a later one, so the record decides before
+    // the effect does.
+    index
+        .apply(
+            &a,
+            &[
+                written("i3", "notes/c.md", text, 3, 1),
+                written("i1", "notes/a.md", text, 1, 0),
+            ],
+            &mark(3),
+        )
+        .await
+        .unwrap();
+    // Two effects of one record, the later one given first: a backend that
+    // answers what it was given in order has them backwards, so the effect
+    // index is what puts them right.
+    index
+        .apply(
+            &a,
+            &[
+                written("i5", "notes/e.md", text, 5, 1),
+                written("i4", "notes/d.md", text, 5, 0),
+            ],
+            &mark(6),
+        )
+        .await
+        .unwrap();
+    // One effect with two passages of equal score, the later one first.
+    let mut two = written("i2", "notes/b.md", text, 2, 0);
+    let IndexOp::ReplaceItem { passages, .. } = &mut two else {
+        unreachable!("the helper makes a replacement")
+    };
+    let later = PassageDoc {
+        start: 11,
+        end: 20,
+        ..passages[0].clone()
+    };
+    passages.insert(0, later);
+    index.apply(&a, &[two], &mark(7)).await.unwrap();
+
+    let page = async |offset: u64| {
+        let asked = KeywordQuery {
+            offset,
+            limit: 1,
+            ..query(text)
+        };
+        let found = index.search(&a, &asked).await.unwrap();
+        (
+            found.total,
+            found
+                .candidates
+                .iter()
+                .map(|candidate| (candidate.item_id.to_string(), candidate.start))
+                .collect::<Vec<_>>(),
+        )
+    };
+    for (offset, wanted) in [
+        (0, ("i1", 0)),
+        (1, ("i2", 0)),
+        (2, ("i2", 11)),
+        (3, ("i3", 0)),
+        (4, ("i4", 0)),
+        (5, ("i5", 0)),
+    ] {
+        assert_eq!(
+            page(offset).await,
+            (6, vec![(wanted.0.to_owned(), wanted.1)]),
+            "the page at offset {offset}"
+        );
+    }
+
+    // A version written again stands where the new record wrote it.
+    index
+        .apply(&a, &[written("i1", "notes/a.md", text, 9, 0)], &mark(8))
+        .await
+        .unwrap();
+    let all = KeywordQuery {
+        limit: 10,
+        ..query(text)
+    };
+    let found = index.search(&a, &all).await.unwrap();
+    let order: Vec<String> = found
+        .candidates
+        .iter()
+        .map(|candidate| candidate.item_id.to_string())
+        .collect();
+    assert_eq!(found.total, 6);
+    assert_eq!(order, ["i2", "i2", "i3", "i4", "i5", "i1"]);
 }

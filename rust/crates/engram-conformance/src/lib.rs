@@ -19,10 +19,13 @@
 //! fails, for a test that breaks a backend on purpose to see the suite
 //! notice.
 
+pub mod blob;
 pub mod content;
+pub mod keys;
 pub mod keyword;
 pub mod lease;
 pub mod log;
+pub mod master;
 pub mod state;
 pub mod writes;
 
@@ -183,6 +186,46 @@ macro_rules! content_port {
     };
 }
 
+/// The suite of the content backend port: [`blob`].
+#[macro_export]
+macro_rules! blob_port {
+    ($mode:ident; $new:expr) => {
+        $crate::__cases! {
+            $mode; blob; $new;
+            a_run_reads_back_and_a_missing_one_is_absent,
+            a_slot_keeps_its_note_and_drops_its_parts_and_whole_self,
+            a_slot_is_stale_only_before_it_was_touched
+        }
+    };
+}
+
+/// The suite of the key role: [`keys`].
+#[macro_export]
+macro_rules! keys_port {
+    ($mode:ident; $new:expr) => {
+        $crate::__cases! {
+            $mode; keys; $new;
+            making_an_absent_key_stores_it_durably,
+            making_a_live_key_answers_the_one_there,
+            making_a_destroyed_key_is_refused,
+            getting_an_absent_key_answers_absent,
+            getting_a_live_key_answers_its_bytes_and_master,
+            getting_a_destroyed_key_answers_its_position,
+            destroying_an_absent_key_leaves_a_mark,
+            destroying_a_live_key_leaves_a_mark_in_its_place,
+            destroying_a_destroyed_key_is_idempotent,
+            keeping_a_mark_names_its_master,
+            rewrapping_an_absent_key_does_nothing,
+            rewrapping_a_key_under_the_old_master_replaces_it,
+            rewrapping_a_key_already_under_the_new_master_does_nothing,
+            rewrapping_a_destroyed_key_does_nothing,
+            a_group_is_made_together,
+            a_scan_runs_in_subject_order_and_is_bounded,
+            tenants_hold_separate_keys
+        }
+    };
+}
+
 /// The suite of the keyword side-band role: [`keyword`].
 #[macro_export]
 macro_rules! keyword_port {
@@ -196,7 +239,8 @@ macro_rules! keyword_port {
             an_empty_passage_list_only_drops_the_item,
             only_what_the_reader_sees_is_matched_and_counted,
             a_filter_does_not_make_the_terms_optional,
-            a_search_matches_only_in_its_domain
+            a_search_matches_only_in_its_domain,
+            equal_scores_are_answered_in_written_order
         }
     };
 }

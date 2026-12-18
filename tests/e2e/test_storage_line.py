@@ -189,12 +189,14 @@ def test_describe_names_the_backends_this_run_is_assembled_from(tmp_path):
             "state": {"name": "files", "kind": "file"},
             "content": {"name": "files", "kind": "file"},
             "sidebands": [{"name": "keywords", "kind": "tantivy"}],
+            "keys": {"name": "files", "kind": "file"},
         },
         "sqlite": {
             "log": {"name": "main", "kind": "sqlite"},
             "state": {"name": "main", "kind": "sqlite"},
             "content": {"name": "files", "kind": "file"},
             "sidebands": [{"name": "keywords", "kind": "tantivy"}],
+            "keys": {"name": "main", "kind": "sqlite"},
         },
     }[COMPOSITION]
     assert description["composition"] == expected
@@ -368,7 +370,12 @@ def test_a_composition_without_a_content_role_refuses_media_by_name(tmp_path):
     build_binary()
     file = tmp_path.parent / f"{tmp_path.name}.no-content.json"
     file.write_text(
-        json.dumps({"backends": [SQLITE, WORDS], "roles": {"log": ["main"], "state": ["main"]}})
+        json.dumps(
+            {
+                "backends": [SQLITE, WORDS],
+                "roles": {"log": ["main"], "state": ["main"], "keys": ["main"]},
+            }
+        )
     )
     server = Daemon(tmp_path, {"ENGRAM_COMPOSITION": str(file)})
     try:
@@ -447,7 +454,7 @@ def test_one_changed_byte_in_the_log_stops_the_start_and_names_the_record(tmp_pa
     log = data / "tenant-a" / "log.jsonl"
     intact = log.read_bytes()
     lines = intact.decode().splitlines()
-    marker = '"intent":"'
+    marker = '"initiated_by":"'
     at = lines[1].index(marker) + len(marker)
     lines[1] = lines[1][:at] + "x" + lines[1][at + 1 :]
     log.write_text("\n".join(lines) + "\n")

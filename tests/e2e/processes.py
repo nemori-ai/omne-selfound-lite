@@ -342,6 +342,7 @@ FILE_COMPOSITION = {
         "state": ["files"],
         "content": ["files"],
         "sideband": ["keywords"],
+        "keys": ["files"],
     },
 }
 

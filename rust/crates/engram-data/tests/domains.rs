@@ -122,6 +122,7 @@ fn the_same_path_in_two_domains_is_two_items() {
             tenant: &tenant(),
             view,
             log: rig.log.as_ref(),
+            keyring: rig.keyring.as_ref(),
             scope: &scope,
         };
         let asked = Asked {
@@ -500,4 +501,94 @@ fn settled(answer: &Answer) -> ItemId {
         },
         other => panic!("{other:?}"),
     }
+}
+
+/// An erased mark belongs to the domain it was made in: another domain reads
+/// the identifier as absent, and the same domain answers it as erased.
+#[test]
+fn an_erased_item_is_erased_only_in_its_own_domain() {
+    use engram_contract::{Position, Version};
+    use engram_data::graph::read_node;
+    use engram_data::ports::{StateStore, Write};
+    use engram_data::state::ErasedMark;
+    use std::num::NonZeroU64;
+
+    let rig = Rig::new();
+    applied(&create(&rig, "research"));
+    let text = rig.text("notes/a.md", "gone in research", None);
+    applied(&wait(rig.writer.settle_in(
+        "research",
+        None,
+        &one(text),
+        &owner(),
+    )));
+    let id = {
+        let view = rig.view();
+        wait(state::at_path(
+            view.as_ref(),
+            "research",
+            &path("notes/a.md"),
+        ))
+        .unwrap()
+        .unwrap()
+        .item_id
+    };
+    let mark = ErasedMark {
+        at: Position::from(2u64),
+        version: Version::from(NonZeroU64::new(1).unwrap()),
+        kind: state::ErasedKind::Text,
+        domain: "research".to_owned(),
+    };
+    wait(rig.states.apply(
+        &tenant(),
+        Position::from(3u64),
+        Position::from(3u64),
+        &[
+            Write::Delete(keys::item(&id)),
+            Write::Delete(keys::body(&id)),
+            Write::Delete(keys::structure(&id)),
+            Write::Put(keys::erased(&id), serde_json::to_vec(&mark).unwrap()),
+        ],
+    ))
+    .unwrap();
+
+    let view = rig.view();
+    let by_id = |item_id: &ItemId| Address::Item {
+        item_id: item_id.clone(),
+        version: None,
+    };
+    assert!(matches!(
+        wait(locate(view.as_ref(), "default", &by_id(&id))).unwrap(),
+        Located::Absent
+    ));
+    assert!(matches!(
+        wait(locate(view.as_ref(), "research", &by_id(&id))).unwrap(),
+        Located::Erased { .. }
+    ));
+
+    let default_scope = ReadScope::initial(&owner(), "default");
+    let research_scope = ReadScope::initial(&owner(), "research");
+    let tenant = tenant();
+    let default_source = Source {
+        tenant: &tenant,
+        view: view.as_ref(),
+        log: rig.log.as_ref(),
+        keyring: rig.keyring.as_ref(),
+        scope: &default_scope,
+    };
+    let research_source = Source {
+        tenant: &tenant,
+        view: view.as_ref(),
+        log: rig.log.as_ref(),
+        keyring: rig.keyring.as_ref(),
+        scope: &research_scope,
+    };
+    let node = engram_contract::NodeRef::ItemRef(engram_contract::ItemRef { id });
+    let absent = wait(read_node(&default_source, &node, None, None)).unwrap();
+    assert!(
+        matches!(absent, engram_contract::NodeReadResult::NotFound { .. }),
+        "{absent:?}"
+    );
+    let erased = wait(read_node(&research_source, &node, None, None)).unwrap_err();
+    assert_eq!(erased.code, ErrorCode::Erased);
 }

@@ -267,7 +267,9 @@ def test_a_log_that_cannot_be_opened_is_not_reported_as_a_tenant_in_use(tmp_path
     log = tmp_path / "tenant-a" / "log.jsonl"
     first, second = log.read_text(encoding="utf-8").splitlines()
     # One changed character inside the first record: damage before the tail.
-    log.write_text(first.replace("alpha", "alphA") + "\n" + second + "\n", encoding="utf-8")
+    damaged = first.replace('"domain":"default"', '"domain":"defaulT"', 1)
+    assert damaged != first
+    log.write_text(damaged + "\n" + second + "\n", encoding="utf-8")
     for command in ("check-files", "rebuild-files"):
         code, _, err = processes.engramd_once(tmp_path, FILE_ENV, command)
         assert code not in (0, None), command

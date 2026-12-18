@@ -56,7 +56,6 @@ from __future__ import annotations
 
 import argparse
 import ast
-import json
 import pathlib
 import re
 import sqlite3
@@ -77,6 +76,7 @@ from support import (  # noqa: E402  # pyright: ignore[reportMissingImports]
     Mcp,
     build_binary,
     composition_env,
+    opened_records,
     split_log_line,
 )
 
@@ -341,25 +341,34 @@ def two_writers(root: pathlib.Path, env: dict) -> tuple:
 
 def records_of(root: pathlib.Path, composition: str) -> list:
     """Every record of the tenant's log: its format, how many bytes it takes
-    where the composition keeps it, and the record itself."""
+    where the composition keeps it, and the record as `engramd records` opens
+    it. What a record holds is sealed in the log, so the record is read
+    through the command that opens it; the format and the size are read
+    where the log keeps them."""
     if composition == "file":
-        found = []
+        kept = []
         for line in (root / "tenant-a" / "log.jsonl").read_text(encoding="utf-8").splitlines():
-            header, text = split_log_line(line)
-            found.append((header["format"], len(line.encode()) + 1, json.loads(text)))
-        return found
-    database = sqlite3.connect(f"file:{root / 'engram.db'}?mode=rw", uri=True, timeout=5)
-    try:
-        rows = database.execute(
-            "SELECT format, bytes, checksum, operation FROM log WHERE tenant = ? ORDER BY position",
-            ("tenant-a",),
-        ).fetchall()
-    finally:
-        database.close()
-    return [
-        (kept, len(record) + len(checksum) + len(operation or ""), json.loads(record))
-        for kept, record, checksum, operation in rows
-    ]
+            header, _ = split_log_line(line)
+            kept.append((header["position"], header["format"], len(line.encode()) + 1))
+    else:
+        database = sqlite3.connect(f"file:{root / 'engram.db'}?mode=rw", uri=True, timeout=5)
+        try:
+            rows = database.execute(
+                "SELECT position, format, bytes, checksum, operation FROM log "
+                "WHERE tenant = ? ORDER BY position",
+                ("tenant-a",),
+            ).fetchall()
+        finally:
+            database.close()
+        kept = [
+            (position, written, len(record) + len(checksum) + len(operation or ""))
+            for position, written, record, checksum, operation in rows
+        ]
+    opened = {
+        entry["position"]: entry["record"]
+        for entry in opened_records(root, "tenant-a", without_index(root, composition))
+    }
+    return [(written, size, opened[position]) for position, written, size in kept]
 
 
 def keyframes_and_patches(root: pathlib.Path, composition: str) -> tuple:
@@ -504,11 +513,26 @@ def real_agents(out: pathlib.Path | None) -> tuple:
 # --- C35: the face, and nothing else moved -------------------------------------------
 
 
+# The eleventh run taught the seventh run's script to compare the sixth
+# run's script across the changes of later runs; what it added is taken
+# out before comparing that script with the text the run ended with.
+SIXTH_CHANGED_BLOCK = re.compile(
+    r"^# The eleventh run split the content role.*?(?=^def sixth_script_as_it_was)",
+    re.MULTILINE | re.DOTALL,
+)
+SIXTH_CHANGED_LOOP = re.compile(
+    r"^        for stands, was in SIXTH_CHANGED:\n"
+    r"^            text = text\.replace\(stands, was\)\n",
+    re.MULTILINE,
+)
+
+
 def seventh_script_as_it_was() -> bool:
     """Whether the seventh run's script is the one that run ended with, but
     for the tool count and its C23 section."""
 
     def comparable(text: str) -> str:
+        text = SIXTH_CHANGED_LOOP.sub("", SIXTH_CHANGED_BLOCK.sub("", text))
         outside = text[: text.index(C23_STARTS)] + text[text.index(C23_ENDS) :]
         return TOOL_COUNT.sub("", outside)
 

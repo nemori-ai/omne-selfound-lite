@@ -16,7 +16,7 @@ use engram_contract::{
 };
 use serde_json::{Value, json};
 
-const ERROR_CODES: [&str; 48] = [
+const ERROR_CODES: [&str; 52] = [
     "invalid_request",
     "no_grant",
     "not_found",
@@ -65,6 +65,10 @@ const ERROR_CODES: [&str; 48] = [
     "lineage_needs_history",
     "as_of_exceeds_retention",
     "erasure_unsupported",
+    "erased",
+    "history_expired",
+    "under_legal_hold",
+    "erasure_not_declared",
 ];
 
 const COMMON_SCHEMA: &str = include_str!("../../../../contracts/engram/v1/common.schema.json");
@@ -227,6 +231,7 @@ fn every_tool_carries_a_fully_inlined_schema() {
             "search",
             "item_move",
             "item_delete",
+            "item_erase",
             "item_history",
             "item_lineage",
             "type_define",
@@ -627,9 +632,22 @@ fn describe_results_round_trip() {
             "log": {"name": "main", "kind": "sqlite"},
             "state": {"name": "main", "kind": "sqlite"},
             "content": {"name": "files", "kind": "file"},
-            "sidebands": [{"name": "words", "kind": "tantivy"}]
+            "sidebands": [{"name": "words", "kind": "tantivy"}],
+            "keys": {"name": "main", "kind": "sqlite"}
         },
-        "writer": true
+        "writer": true,
+        "erasure": {
+            "last": 4,
+            "copies": [
+                {"role": "state", "name": "main", "watermark": 4, "done": true},
+                {"role": "sideband", "name": "words", "watermark": 2, "done": false},
+                {"role": "content", "name": "files", "watermark": 4, "done": true}
+            ]
+        },
+        "keys": {
+            "master": "mk-a", "rotated_unix": 1_700_000_000_u64, "period_days": 30,
+            "rotation_due": false, "not_permanent_erasures": 1
+        }
     });
     let parsed: DescribeResult = serde_json::from_value(served.clone()).unwrap();
     assert_eq!(serde_json::to_value(parsed).unwrap(), served);

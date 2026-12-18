@@ -8,6 +8,9 @@
 
 use std::sync::Arc;
 
+use engram_conformance::wait;
+use engram_contract::{Position, TenantId};
+use engram_data::ports::{Applied, StateStore, Write};
 use engram_store_sqlite::{Database, SqliteLog, SqliteState};
 use tempfile::TempDir;
 
@@ -40,6 +43,94 @@ mod log {
     engram_conformance::log_port!(tests; fresh_log());
 }
 
+/// Whether the database file or its write-ahead log holds `needle`.
+fn found(file: &std::path::Path, needle: &[u8]) -> bool {
+    let mut paths = vec![file.to_path_buf()];
+    let mut wal = file.as_os_str().to_owned();
+    wal.push("-wal");
+    paths.push(wal.into());
+    for path in paths {
+        if path.exists() {
+            let held = std::fs::read(&path).unwrap();
+            if held.windows(needle.len()).any(|window| window == needle) {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+/// A state that has kept a value and then committed deleting it while a
+/// reader held the write-ahead log: the delete landed, the checkpoint did
+/// not. Returns what a retry needs beside the secret the log still holds.
+fn a_blocked_erasure() -> (
+    SqliteState,
+    TempDir,
+    std::path::PathBuf,
+    TenantId,
+    &'static [u8],
+) {
+    let dir = tempfile::tempdir().unwrap();
+    let file = dir.path().join("engram.db");
+    let state = SqliteState::new(Database::open(&file).unwrap());
+    let tenant = TenantId::try_from("tenant-a").unwrap();
+    let secret: &'static [u8] = b"a value that must leave the log";
+    wait(state.apply(
+        &tenant,
+        Position::from(1u64),
+        Position::from(1u64),
+        &[Write::Put(b"k".to_vec(), secret.to_vec())],
+    ))
+    .unwrap();
+    let reader = rusqlite::Connection::open(&file).unwrap();
+    reader
+        .execute_batch("BEGIN; SELECT count(*) FROM state;")
+        .unwrap();
+    let failed = wait(state.apply(
+        &tenant,
+        Position::from(2u64),
+        Position::from(2u64),
+        &[Write::Delete(b"k".to_vec())],
+    ));
+    assert!(failed.is_err(), "a reader holds the log: {failed:?}");
+    assert!(
+        found(&file, secret),
+        "the old page image is still in the log"
+    );
+    drop(reader);
+    (state, dir, file, tenant, secret)
+}
+
+#[test]
+fn a_blocked_erasure_checkpoint_is_retried_by_the_next_apply() {
+    let (state, _dir, file, tenant, secret) = a_blocked_erasure();
+    let retried = wait(state.apply(
+        &tenant,
+        Position::from(2u64),
+        Position::from(2u64),
+        &[Write::Delete(b"k".to_vec())],
+    ))
+    .unwrap();
+    assert!(
+        matches!(retried, Applied::Before),
+        "the state already holds the delete: {retried:?}"
+    );
+    assert!(
+        !found(&file, secret),
+        "the retry folds the log out of its files"
+    );
+}
+
+#[test]
+fn a_blocked_erasure_checkpoint_is_retried_by_settle() {
+    let (state, _dir, file, tenant, secret) = a_blocked_erasure();
+    wait(state.settle(&tenant)).unwrap();
+    assert!(
+        !found(&file, secret),
+        "settle folds the log out of its files"
+    );
+}
+
 #[test]
 fn the_database_names_the_sqlite_it_runs() {
     assert!(Database::sqlite_version().starts_with("3."));
@@ -59,7 +150,7 @@ mod two_handles {
         AcquireError, Direction, KeyRange, LogError, LogStore, StateStore, Write,
     };
     use engram_data::record::LogRecord;
-    use engram_data::seal::{SealedRecord, seal};
+    use engram_data::seal::SealedRecord;
     use engram_store_sqlite::{Database, OpenError, SqliteLog, SqliteState};
 
     fn tenant() -> TenantId {
@@ -70,7 +161,7 @@ mod two_handles {
         let record = LogRecord {
             position,
             operation_id: None,
-            fingerprint: String::new(),
+            fingerprint: None,
             domain: "default".to_owned(),
             schema_version: 0,
             batch: Vec::new(),
@@ -83,7 +174,7 @@ mod two_handles {
                 Version::from(std::num::NonZeroU64::new(1).unwrap()),
             ),
         };
-        seal(&record)
+        engram_conformance::master::sealed(&record, &tenant())
     }
 
     fn put(key: &[u8], value: &[u8]) -> Write {
@@ -236,7 +327,7 @@ mod two_handles {
         );
         let said = refused.to_string();
         assert!(
-            said.contains("layout 7") && said.contains("layout 1"),
+            said.contains("layout 7") && said.contains("layout 2"),
             "{said}"
         );
 

@@ -34,6 +34,14 @@ pub struct StoredMedia {
     pub title: Option<String>,
 }
 
+/// The run of sealed bytes the content role holds the bytes of one
+/// original in, and how many bytes they are.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RawMedia {
+    pub blob: String,
+    pub size: u64,
+}
+
 /// How a version came to be.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -129,6 +137,26 @@ pub struct VersionRow {
     pub changed: Option<Vec<Changed>>,
 }
 
+/// What kind of item an erase removed.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ErasedKind {
+    Text,
+    Media,
+    Node,
+    Edge,
+}
+
+/// What an erased item leaves in current state: where the erasure was
+/// recorded, the last version it had and what kind of item it was.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct ErasedMark {
+    pub at: Position,
+    pub version: Version,
+    pub kind: ErasedKind,
+    pub domain: String,
+}
+
 /// Who made one version and why, as a row keeps it.
 #[derive(Clone, Copy, Debug)]
 pub struct Who<'a> {
@@ -156,7 +184,7 @@ pub(crate) fn encode<T: Serialize>(value: &T) -> Vec<u8> {
     serde_json::to_vec(value).expect("a state entry is serializable")
 }
 
-fn decode<T: DeserializeOwned>(family: &str, bytes: &[u8]) -> Result<T, StateError> {
+pub(crate) fn decode<T: DeserializeOwned>(family: &str, bytes: &[u8]) -> Result<T, StateError> {
     serde_json::from_slice(bytes)
         .map_err(|error| StateError::Corrupt(format!("a stored {family} does not decode: {error}")))
 }
@@ -165,6 +193,25 @@ pub async fn item(view: &dyn StateView, item_id: &ItemId) -> Result<Option<ItemE
     match view.get(&keys::item(item_id)).await? {
         Some(bytes) => item_entry(&bytes).map(Some),
         None => Ok(None),
+    }
+}
+
+/// Whether an item was erased, and where it was erased.
+pub async fn erased(
+    view: &dyn StateView,
+    item_id: &ItemId,
+) -> Result<Option<ErasedMark>, StateError> {
+    match view.get(&keys::erased(item_id)).await? {
+        Some(bytes) => decode("erased mark", &bytes).map(Some),
+        None => Ok(None),
+    }
+}
+
+/// How many versions of an item reference the original bytes of a digest.
+pub async fn refs(view: &dyn StateView, digest: &str, item_id: &ItemId) -> Result<u64, StateError> {
+    match view.get(&keys::refs(digest, item_id)).await? {
+        Some(bytes) => decode("refs count", &bytes),
+        None => Ok(0),
     }
 }
 

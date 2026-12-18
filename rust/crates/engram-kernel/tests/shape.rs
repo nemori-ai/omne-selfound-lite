@@ -390,6 +390,8 @@ impl World {
                             self.asked += 1;
                             Supplied::Adjacent(self.adjacent(item_id, *way, *type_number))
                         }
+                        // No item here was erased.
+                        Need::Erased { .. } => Supplied::Erased(None),
                         other => panic!("not asked here: {other:?}"),
                     };
                     step = session.step(supplied);

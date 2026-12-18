@@ -16,7 +16,7 @@
 
 use engram_data::composition::{
     Assignments, BackendDeclaration, BackendUse, Capability, Composition, Cost, Guarantee,
-    InvalidComposition, Plan, Role, validate,
+    InvalidComposition, Plan, Planned, Role, validate,
 };
 
 /// What the adapters of this program declare.
@@ -40,8 +40,9 @@ fn names(names: &[&str]) -> Vec<String> {
     names.iter().map(|name| (*name).to_owned()).collect()
 }
 
-/// A valid composition to change one thing in: SQLite for the log and the
-/// state, files for the content, the keyword index as the side-band.
+/// A valid composition to change one thing in: SQLite for the log, the
+/// state and the keys, files for the content, the keyword index as the
+/// side-band.
 fn valid() -> Composition {
     Composition {
         backends: vec![
@@ -54,6 +55,7 @@ fn valid() -> Composition {
             state: names(&["main"]),
             content: names(&["files"]),
             sideband: names(&["words"]),
+            keys: names(&["main"]),
         },
     }
 }
@@ -72,21 +74,105 @@ fn refusal(composition: &Composition) -> InvalidComposition {
     validate(composition, &adapters()).unwrap_err()
 }
 
-/// Who takes each role of a plan, by name and kind.
-fn taken(plan: &Plan) -> [Option<(&str, &str)>; 3] {
-    [Some(&plan.log), Some(&plan.state), plan.content.as_ref()]
-        .map(|planned| planned.map(|planned| (planned.name.as_str(), planned.kind())))
+/// Who takes each role of a plan, by name and kind: the log, the state,
+/// the content and the keys.
+fn taken(plan: &Plan) -> [Option<(&str, &str)>; 4] {
+    [
+        Some(&plan.log),
+        Some(&plan.state),
+        plan.content.as_ref(),
+        Some(&plan.keys),
+    ]
+    .map(|planned| planned.map(|planned| (planned.name.as_str(), planned.kind())))
+}
+
+/// A plan names each backend that holds content or derived copies and
+/// declares no way to purge, once per backend, in the order the plan holds
+/// them: the state, the content, then the side-bands. The log and the keys
+/// keep no copies of content.
+#[test]
+fn a_plan_names_each_backend_that_cannot_purge_once() {
+    let purging = BackendDeclaration {
+        kind: "purging",
+        roles: &[Role::State, Role::Content],
+        guarantees: &[],
+        capabilities: &[],
+        shared_across_processes: false,
+        conformance: &[],
+        purges: &[Role::State, Role::Content],
+        baseline: false,
+    };
+    let keeping = BackendDeclaration {
+        purges: &[],
+        ..purging
+    };
+    let planned = |name: &str, declaration: BackendDeclaration| Planned {
+        name: name.to_owned(),
+        path: None,
+        declaration,
+    };
+
+    // Every backend purges: nothing is named.
+    let all_purging = Plan {
+        log: planned("files", purging),
+        state: planned("files", purging),
+        content: Some(planned("files", purging)),
+        sidebands: Vec::new(),
+        keys: planned("files", purging),
+    };
+    assert_eq!(all_purging.without_purge(), Vec::<String>::new());
+
+    // A state and a side-band that keep their copies are named; a content
+    // backend that purges is not.
+    let mixed = Plan {
+        log: planned("files", purging),
+        state: planned("sqlite", keeping),
+        content: Some(planned("files", purging)),
+        sidebands: vec![planned("keywords", keeping)],
+        keys: planned("files", purging),
+    };
+    assert_eq!(mixed.without_purge(), names(&["sqlite", "keywords"]));
+
+    // One backend that takes two roles is named once.
+    let twice = Plan {
+        log: planned("files", purging),
+        state: planned("sqlite", keeping),
+        content: Some(planned("sqlite", keeping)),
+        sidebands: vec![planned("sqlite", keeping)],
+        keys: planned("files", purging),
+    };
+    assert_eq!(twice.without_purge(), names(&["sqlite"]));
+
+    // The policy facts carry the same names and the log role's baseline
+    // capability; a tenant's log adds the plaintext position separately.
+    let facts = mixed.policy_facts();
+    assert_eq!(facts.without_purge, names(&["sqlite", "keywords"]));
+    assert!(facts.plaintext_at.is_none());
+    assert!(!facts.baseline);
+    let baselined = BackendDeclaration {
+        baseline: true,
+        ..purging
+    };
+    let with_baseline = Plan {
+        log: planned("files", baselined),
+        state: planned("files", purging),
+        content: Some(planned("files", purging)),
+        sidebands: Vec::new(),
+        keys: planned("files", purging),
+    };
+    let facts = with_baseline.policy_facts();
+    assert!(facts.baseline);
 }
 
 // --- rows that execute ---------------------------------------------------------
 
 /// No composition given: the minimal one. The file-directory backend alone
-/// takes the log, the state and the content, and the keyword side-band
-/// follows its switch. It goes through the same validation as a given one.
+/// takes the log, the state, the content and the keys, and the keyword
+/// side-band follows its switch. It goes through the same validation as a given one.
 #[test]
 fn without_a_composition_the_minimal_one_takes_effect() {
     let with_keywords = plan(&Composition::minimal().with_keyword_index());
-    assert_eq!(taken(&with_keywords), [Some(("files", "file")); 3]);
+    assert_eq!(taken(&with_keywords), [Some(("files", "file")); 4]);
     let provider = with_keywords.provider(Capability::KeywordSearch).unwrap();
     assert_eq!(
         (provider.name.as_str(), provider.kind()),
@@ -95,7 +181,7 @@ fn without_a_composition_the_minimal_one_takes_effect() {
     assert!(!with_keywords.shared_across_processes());
 
     let without = plan(&Composition::minimal());
-    assert_eq!(taken(&without), [Some(("files", "file")); 3]);
+    assert_eq!(taken(&without), [Some(("files", "file")); 4]);
     assert!(without.provider(Capability::KeywordSearch).is_none());
     assert_eq!(without.sidebands, Vec::new());
 }
@@ -110,7 +196,8 @@ fn a_composition_that_breaks_no_rule_takes_effect_as_given() {
         [
             Some(("main", "sqlite")),
             Some(("main", "sqlite")),
-            Some(("files", "file"))
+            Some(("files", "file")),
+            Some(("main", "sqlite"))
         ]
     );
     assert_eq!(planned, plan(&valid()));
@@ -166,7 +253,13 @@ fn of_two_providers_of_a_capability_the_first_listed_provides() {
 /// a kind this program has no adapter for.
 #[test]
 fn an_unknown_backend_or_kind_is_refused() {
-    for role in [Role::Log, Role::State, Role::Content, Role::Sideband] {
+    for role in [
+        Role::Log,
+        Role::State,
+        Role::Content,
+        Role::Sideband,
+        Role::Keys,
+    ] {
         let composition = changed(|composition| {
             let roles = &mut composition.roles;
             let assigned = match role {
@@ -174,6 +267,7 @@ fn an_unknown_backend_or_kind_is_refused() {
                 Role::State => &mut roles.state,
                 Role::Content => &mut roles.content,
                 Role::Sideband => &mut roles.sideband,
+                Role::Keys => &mut roles.keys,
             };
             *assigned = names(&["nowhere"]);
         });
@@ -196,9 +290,9 @@ fn an_unknown_backend_or_kind_is_refused() {
     );
 }
 
-/// The log has no backend, or more than one; the state likewise.
+/// The log has no backend, or more than one; the state and the keys likewise.
 #[test]
-fn the_log_and_the_state_take_exactly_one_backend() {
+fn the_log_the_state_and_the_keys_take_exactly_one_backend() {
     let unassigned = changed(|composition| composition.roles.log.clear());
     assert_eq!(
         refusal(&unassigned),
@@ -208,6 +302,21 @@ fn the_log_and_the_state_take_exactly_one_backend() {
     assert_eq!(
         refusal(&unassigned),
         InvalidComposition::Unassigned { role: Role::State }
+    );
+    // The keys too: a composition written before the key role takes no
+    // effect until it names one.
+    let unassigned = changed(|composition| composition.roles.keys.clear());
+    assert_eq!(
+        refusal(&unassigned),
+        InvalidComposition::Unassigned { role: Role::Keys }
+    );
+    let twice = changed(|composition| composition.roles.keys = names(&["main", "files"]));
+    assert_eq!(
+        refusal(&twice),
+        InvalidComposition::AssignedTwice {
+            role: Role::Keys,
+            names: names(&["main", "files"])
+        }
     );
     let twice = changed(|composition| composition.roles.log = names(&["main", "files"]));
     assert_eq!(
@@ -253,6 +362,7 @@ fn a_role_outside_the_backends_declaration_is_refused() {
         (Role::Log, "words", "tantivy"),
         (Role::State, "words", "tantivy"),
         (Role::Sideband, "files", "file"),
+        (Role::Keys, "words", "tantivy"),
     ];
     for (role, name, kind) in cases {
         let composition = changed(|composition| {
@@ -262,6 +372,7 @@ fn a_role_outside_the_backends_declaration_is_refused() {
                 Role::State => &mut roles.state,
                 Role::Content => &mut roles.content,
                 Role::Sideband => &mut roles.sideband,
+                Role::Keys => &mut roles.keys,
             };
             *assigned = names(&[name]);
         });
@@ -285,6 +396,8 @@ fn declared(guarantees: &'static [Guarantee], conformance: &'static [Role]) -> B
         capabilities: &[],
         shared_across_processes: true,
         conformance,
+        purges: &[],
+        baseline: false,
     }
 }
 
@@ -379,8 +492,12 @@ fn two_backends_under_one_name_are_refused() {
 #[test]
 fn each_adapter_declares_what_its_roles_require() {
     let expected: [(&str, &[Role], bool); 3] = [
-        ("file", &[Role::Log, Role::State, Role::Content], false),
-        ("sqlite", &[Role::Log, Role::State], true),
+        (
+            "file",
+            &[Role::Log, Role::State, Role::Content, Role::Keys],
+            false,
+        ),
+        ("sqlite", &[Role::Log, Role::State, Role::Keys], true),
         ("tantivy", &[Role::Sideband], true),
     ];
     for (declaration, (kind, roles, shared)) in adapters().iter().zip(expected) {
@@ -415,7 +532,7 @@ fn a_composition_file_is_read_strictly() {
             {"name": "files", "kind": "file"},
             {"name": "words", "kind": "tantivy"}
         ],
-        "roles": {"log": ["main"], "state": ["main"], "content": ["files"], "sideband": ["words"]}
+        "roles": {"log": ["main"], "state": ["main"], "content": ["files"], "sideband": ["words"], "keys": ["main"]}
     }"#;
     let read: Composition = serde_json::from_str(text).unwrap();
     let mut expected = valid();

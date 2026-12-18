@@ -101,19 +101,31 @@ def test_a_declaration_that_lists_the_roles_taken_passes(tmp_path: Path) -> None
 def test_a_declaration_that_claims_a_role_not_taken_is_reported(tmp_path: Path) -> None:
     listed = "Role::Log, Role::State, Role::Content"
     crate(tmp_path, "store-disk", ADAPTER + DECLARATION % listed, "")
-    assert check_conformance.misdeclared(tmp_path) == [("store-disk", ["ContentStore"], [])]
+    assert check_conformance.misdeclared(tmp_path) == [("store-disk", ["Content"], [])]
 
 
 def test_a_role_taken_and_left_out_of_the_declaration_is_reported(tmp_path: Path) -> None:
     crate(tmp_path, "store-disk", ADAPTER + DECLARATION % "Role::Log", "")
-    assert check_conformance.misdeclared(tmp_path) == [("store-disk", [], ["StateStore"])]
+    assert check_conformance.misdeclared(tmp_path) == [("store-disk", [], ["State"])]
 
 
 def test_an_adapter_without_a_declaration_is_reported(tmp_path: Path) -> None:
     crate(tmp_path, "store-disk", ADAPTER, "")
-    assert check_conformance.misdeclared(tmp_path) == [
-        ("store-disk", [], ["LogStore", "StateStore"])
-    ]
+    assert check_conformance.misdeclared(tmp_path) == [("store-disk", [], ["Log", "State"])]
+
+
+def test_a_content_backend_takes_the_content_role_by_its_own_port(tmp_path: Path) -> None:
+    crate(
+        tmp_path,
+        "store-disk",
+        "impl BlobStore for DiskBlobs {}\n"
+        "pub const DECLARATION: BackendDeclaration = BackendDeclaration {\n"
+        "    conformance: &[Role::Content],\n"
+        "};\n",
+        "engram_conformance::blob_port!(tests; fresh());\n",
+    )
+    assert check_conformance.misdeclared(tmp_path) == []
+    assert uncovered(tmp_path) == []
 
 
 def test_a_host_that_names_a_per_kind_kernel_type_is_reported(tmp_path: Path) -> None:

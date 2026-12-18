@@ -40,16 +40,22 @@ SUITES = {
     "LogStore": "log_port",
     "StateStore": "state_port",
     "ContentStore": "content_port",
+    "BlobStore": "blob_port",
     "KeywordIndex": "keyword_port",
+    "KeyStore": "keys_port",
+}
+# The role each port serves. The content role is split: the data plane
+# implements ContentStore over a content backend's BlobStore, so a crate
+# takes the content role by implementing either port.
+PORT_ROLES = {
+    "LogStore": "Log",
+    "StateStore": "State",
+    "ContentStore": "Content",
+    "BlobStore": "Content",
+    "KeywordIndex": "Sideband",
+    "KeyStore": "Keys",
 }
 IMPLEMENTS = re.compile(r"\bimpl\s+(" + "|".join(SUITES) + r")\s+for\s+(\w+)")
-# The role a declaration names, and the port a backend implements to take it.
-ROLES = {
-    "Log": "LogStore",
-    "State": "StateStore",
-    "Content": "ContentStore",
-    "Sideband": "KeywordIndex",
-}
 DECLARED = re.compile(r"\bconformance\s*:\s*&\[([^\]]*)\]")
 
 
@@ -87,7 +93,7 @@ def declared(crate: Path) -> set[str] | None:
             continue
         found = DECLARED.search(code)
         if found is not None:
-            return {ROLES[role] for role in re.findall(r"Role::(\w+)", found.group(1))}
+            return set(re.findall(r"Role::(\w+)", found.group(1)))
     return None
 
 
@@ -95,7 +101,7 @@ def misdeclared(crates: Path) -> list[tuple[str, list[str], list[str]]]:
     """(crate, ports declared without the role taken, ports taken without being declared)."""
     wrong = []
     for crate in sorted(path for path in crates.iterdir() if (path / "src").is_dir()):
-        taken = set(roles_taken(crate))
+        taken = {PORT_ROLES[port] for port in roles_taken(crate)}
         says = declared(crate)
         if says is None:
             if taken:

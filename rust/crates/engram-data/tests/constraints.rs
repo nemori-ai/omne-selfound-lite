@@ -57,10 +57,12 @@ impl Fixture {
             writer: &self.rig.writer,
             states: self.rig.states.as_ref(),
             log: self.rig.log.as_ref(),
+            keyring: self.rig.keyring.as_ref(),
             domain: DOMAIN,
             caller: &self.owner,
             attribution: attribution("owner", "tool:model_change"),
             now: 1_000,
+            facts: engram_kernel::policy::Facts::default(),
         };
         // A shape tightens, so it is proposed and then activated.
         let proposed = wait(governing.propose(None, draft, LIFETIME_SECONDS, Apply::OnActivation))?;

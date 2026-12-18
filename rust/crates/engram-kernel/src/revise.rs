@@ -328,6 +328,17 @@ fn ground<'a>(
         )));
     };
     let Some(current) = session.known_id(&write.item_id)? else {
+        if let Some(mark) = session.erased_mark(&write.item_id)? {
+            return Ok(Err(refuse(
+                None,
+                ErrorCode::Erased,
+                format!(
+                    "item {} was erased at position {}",
+                    String::from(write.item_id.clone()),
+                    mark.at
+                ),
+            )));
+        }
         // Deleted, or never there: a version it had tells the two apart.
         let existed = session.committed(&write.item_id, based_on)?.is_some();
         return Ok(Err(refuse(

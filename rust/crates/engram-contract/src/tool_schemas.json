@@ -667,6 +667,46 @@
       "name": "item_delete"
     },
     {
+      "description": "Erase one item for good: the text or media item at a path, or a node or an edge by item_id. Supply exactly one of path or item_id; supplying both or neither is refused as invalid_request. Unlike item_delete, this is a purge: every version, the path, the passages the keyword index held for it and the original bytes no other item cites stop being readable, and every read of the item answers erased. The domain's policy must declare erasure on request, or the call is refused with erasure_not_declared; a legal hold refuses it with under_legal_hold until it ends. The receipt carries the item_id and the position of the erasure, and describe says which copies have applied it. A missing item is refused with not_found, and an item current edges still end at with has_edges: delete those edges first. A supplied operation_id makes a retried call return its original receipt.",
+      "input_schema": {
+        "additionalProperties": false,
+        "description": "Erase one item for good: the text or media item at a path, or the node or edge an item_id names. Supply exactly one of path or item_id; supplying both or neither is refused as invalid_request. Unlike a delete, every version, the path, the passages the keyword index held for it and the original bytes no other item cites stop being readable, and every read of the item answers erased. The domain's policy must declare erasure on request (erasure_not_declared), and a legal hold refuses the call (under_legal_hold) until it ends. An item that current edges still end at is refused with has_edges. Idempotent: erasing an item already erased answers its original receipt.",
+        "properties": {
+          "based_on": {
+            "description": "Per-item version. A new item starts at 1 and each accepted mutation increments it.",
+            "minimum": 1,
+            "type": "integer"
+          },
+          "domain": {
+            "description": "A domain of the tenant: its own paths, types and rules. A request without one is in the default domain, named default. A name is lowercase letters, digits and hyphens, and starts with a letter or a digit.",
+            "maxLength": 63,
+            "minLength": 1,
+            "type": "string"
+          },
+          "item_id": {
+            "description": "Opaque identifier the server mints for an item.",
+            "maxLength": 64,
+            "minLength": 1,
+            "type": "string"
+          },
+          "operation_id": {
+            "description": "Caller-supplied identifier that makes a retried write return its original receipt.",
+            "maxLength": 128,
+            "minLength": 1,
+            "type": "string"
+          },
+          "path": {
+            "description": "Item path. Text and media share one path space; one path holds at most one current item.",
+            "maxLength": 1024,
+            "minLength": 1,
+            "type": "string"
+          }
+        },
+        "type": "object"
+      },
+      "name": "item_erase"
+    },
+    {
       "description": "List the versions of one item, newest first. Address it by path (the current item there) or by item_id (which also reaches deleted items, and is how a node or an edge is addressed). Each entry carries the version, the log position it was committed at, the change (created, written, moved or deleted), the path the item had at that version (a node or an edge has none), who initiated it, the intent and the time. The reply carries latest_version and deleted, always total and partial, and next (a version number to pass as cursor) when partial is true. A limit above 200 is refused with limit_too_large rather than truncated. Pass an entry's version with item_id to text_read, media_stat or media_read to read that version.",
       "input_schema": {
         "additionalProperties": false,
@@ -2421,7 +2461,7 @@
           "ownership": {},
           "policy": {
             "additionalProperties": false,
-            "description": "A domain's knowledge policy: rules, each at one layer (the domain, a type, or a path prefix as target) naming some of five facets. For each facet the most specific rule holds: the longest prefix a path starts with, then the type, then the domain, then the defaults (history versioned, attributes with_value, lineage none, retention forever, as_of unsupported). Two rules for one target that give a facet two values are policy_conflict. history immutable refuses replacing, editing, moving and deleting a value, and lets it be appended to. A promise this deployment cannot keep is refused when proposed: lineage full where history is latest (lineage_needs_history), an as_of window longer than a retention period (as_of_exceeds_retention), retention on_request (erasure_unsupported), and attributes latest_only, a retention period or an as_of window (unsupported).",
+            "description": "A domain's knowledge policy: rules, each at one layer (the domain, a type, or a path prefix as target) naming some of five facets. For each facet the most specific rule holds: the longest prefix a path starts with, then the type, then the domain, then the defaults (history versioned, attributes with_value, lineage none, retention forever, as_of unsupported). Two rules for one target that give a facet two values are policy_conflict. history immutable refuses replacing, editing, moving and deleting a value, and lets it be appended to. A promise this deployment cannot keep is refused when proposed: lineage full where history is latest (lineage_needs_history), an as_of window longer than a retention period (as_of_exceeds_retention), retention on_request where some backend holding content or derived copies declares no way to purge (erasure_unsupported, naming the backend) or where the log still holds a record of an older format that keeps content in the clear (erasure_unsupported, naming the last such position), and attributes latest_only, a retention period without a log role that declares a baseline or an as_of window (unsupported).",
             "properties": {
               "rules": {
                 "items": {
@@ -2480,7 +2520,12 @@
                     },
                     "retention": {
                       "additionalProperties": false,
+                      "description": "How long an item is kept and who can make it go. forever: never removed. period: old versions past the days are reclaimed. legal_hold: nothing may be erased or reclaimed where it holds while it lasts; it carries its basis and optionally an end in seconds since the Unix epoch. on_request: a holder of the erase verb may erase the item whole.",
                       "properties": {
+                        "basis": {
+                          "minLength": 1,
+                          "type": "string"
+                        },
                         "days": {
                           "minimum": 1,
                           "type": "integer"
@@ -2493,6 +2538,10 @@
                             "on_request"
                           ],
                           "type": "string"
+                        },
+                        "until": {
+                          "minimum": 0,
+                          "type": "integer"
                         }
                       },
                       "required": [

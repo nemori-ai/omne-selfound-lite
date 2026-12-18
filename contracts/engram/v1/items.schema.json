@@ -171,6 +171,26 @@
       },
       "additionalProperties": false
     },
+    "ItemEraseRequest": {
+      "description": "Erase one item for good: the text or media item at a path, or the node or edge an item_id names. Supply exactly one of path or item_id; supplying both or neither is refused as invalid_request. Unlike a delete, every version, the path, the passages the keyword index held for it and the original bytes no other item cites stop being readable, and every read of the item answers erased. The domain's policy must declare erasure on request (erasure_not_declared), and a legal hold refuses the call (under_legal_hold) until it ends. An item that current edges still end at is refused with has_edges. Idempotent: erasing an item already erased answers its original receipt.",
+      "type": "object",
+      "properties": {
+        "domain": { "$ref": "common.schema.json#/$defs/Domain" },
+        "path": {
+          "$ref": "common.schema.json#/$defs/Path"
+        },
+        "item_id": {
+          "$ref": "common.schema.json#/$defs/ItemId"
+        },
+        "based_on": {
+          "$ref": "common.schema.json#/$defs/Version"
+        },
+        "operation_id": {
+          "$ref": "common.schema.json#/$defs/OperationId"
+        }
+      },
+      "additionalProperties": false
+    },
     "VersionEntry": {
       "description": "One version of an item: where in the log it was committed, how the item changed, the path it had then, and who changed it. A text or a media item always has the path; a node or an edge has none.",
       "type": "object",

@@ -12,8 +12,8 @@
 
 use engram_contract::ErrorCode;
 use engram_kernel::{
-    ByteSpan, Citation, Derivation, Envelope, FieldDecl, FieldType, RangeUnit, Ref, SourceRange,
-    Target, TypeDecl, TypeKind, canonical_request,
+    Attribution, ByteSpan, Citation, Derivation, Envelope, FieldDecl, FieldType, RangeUnit, Ref,
+    SourceRange, Target, TypeDecl, TypeKind, canonical_request,
 };
 use sha2::{Digest as _, Sha256};
 
@@ -36,10 +36,10 @@ mod types {
 
 pub use types::{
     AttributionRecord, AttributionRecordActorKind, CanonicalEnvelope, LogRecord, RecordV1,
-    RecordedCitation, RecordedDerivation, RecordedEdit, RecordedEffect, RecordedField,
-    RecordedFieldType, RecordedFieldValue, RecordedHunk, RecordedRange, RecordedReceipt,
-    RecordedRef, RecordedSettled, RecordedSpan, RecordedTarget, RecordedType, RecordedTypeKind,
-    RecordedUnit, RecordedValue,
+    RecordedCitation, RecordedDerivation, RecordedEdit, RecordedEffect, RecordedEffectKind,
+    RecordedField, RecordedFieldType, RecordedFieldValue, RecordedHunk, RecordedRange,
+    RecordedReceipt, RecordedRef, RecordedSettled, RecordedSpan, RecordedTarget, RecordedType,
+    RecordedTypeKind, RecordedUnit, RecordedValue, SealedLogRecord,
 };
 
 impl From<ByteSpan> for RecordedSpan {
@@ -151,7 +151,7 @@ pub fn upcast(old: RecordV1) -> LogRecord {
     LogRecord {
         position: old.position,
         operation_id: old.operation_id,
-        fingerprint: old.fingerprint,
+        fingerprint: Some(old.fingerprint),
         domain: DEFAULT_DOMAIN.to_owned(),
         schema_version: 0,
         batch: old
@@ -323,6 +323,72 @@ pub fn fingerprint(envelopes: &[Envelope]) -> Result<Fingerprint, engram_kernel:
         .map(canonical_request)
         .collect::<Result<Vec<String>, _>>()?;
     Ok(sha256_hex(format!("[{}]", requests.join(",")).as_bytes()))
+}
+
+/// The fingerprint of a batch as a record keeps it: the one [`fingerprint`]
+/// took of the envelopes it was asked with. A record of format 5 asked
+/// under no operation id keeps none, and this gives it again.
+///
+/// # Errors
+/// An envelope the kernel does not read as its kind, as [`fingerprint`].
+pub fn recorded_fingerprint(
+    batch: &[CanonicalEnvelope],
+) -> Result<Fingerprint, engram_kernel::Violation> {
+    let asked: Vec<Envelope> = batch.iter().map(asked).collect();
+    fingerprint(&asked)
+}
+
+/// The envelope a recorded one was asked as. Attribution never enters a
+/// fingerprint, so it is left empty.
+fn asked(recorded: &CanonicalEnvelope) -> Envelope {
+    let end = |end: &RecordedRef| match end {
+        RecordedRef::ItemRef(item) => Ref::Item(item.id.clone()),
+        RecordedRef::KeyRef(key) => Ref::Key {
+            node_type: key.type_.clone(),
+            key: key.key.clone(),
+        },
+    };
+    Envelope {
+        kind: recorded.kind.clone(),
+        target: match &recorded.target {
+            RecordedTarget::Path { item_id, path } => Target::Path {
+                path: path.clone(),
+                item_id: item_id.clone(),
+            },
+            RecordedTarget::Type { name } => Target::Type { name: name.clone() },
+            RecordedTarget::Key {
+                item_id,
+                key,
+                type_,
+            } => Target::Key {
+                node_type: type_.clone(),
+                key: key.clone(),
+                item_id: item_id.clone(),
+            },
+            RecordedTarget::Ends {
+                from,
+                item_id,
+                to,
+                type_,
+            } => Target::Ends {
+                edge_type: type_.clone(),
+                from: end(from),
+                to: end(to),
+                item_id: item_id.clone(),
+            },
+            RecordedTarget::Item { item_id } => Target::Item {
+                item_id: item_id.clone(),
+            },
+        },
+        payload: recorded.payload.clone(),
+        based_on: recorded.based_on.clone(),
+        attribution: Attribution {
+            initiated_by: String::new(),
+            intent: String::new(),
+            occurred_at: String::new(),
+            parent_tx: None,
+        },
+    }
 }
 
 pub fn sha256_hex(bytes: &[u8]) -> String {

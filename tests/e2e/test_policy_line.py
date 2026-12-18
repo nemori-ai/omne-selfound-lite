@@ -34,16 +34,22 @@ ROWS = [
         [{"layer": "domain", "lineage": "full", "history": "latest"}],
         "lineage_needs_history",
     ),
-    ("retention legal hold", [{"layer": "domain", "retention": {"kind": "legal_hold"}}], None),
+    (
+        "retention legal hold",
+        [{"layer": "domain", "retention": {"kind": "legal_hold", "basis": "case 12"}}],
+        None,
+    ),
     (
         "retention period",
         [{"layer": "domain", "retention": {"kind": "period", "days": 30}}],
         "unsupported",
     ),
     (
+        # Exception 6: after the first integration, a domain may declare
+        # erasure on request; every backend of this composition purges.
         "erasure on request",
         [{"layer": "domain", "retention": {"kind": "on_request"}}],
-        "erasure_unsupported",
+        None,
     ),
     ("as of unsupported", [{"layer": "domain", "as_of": {"kind": "unsupported"}}], None),
     (

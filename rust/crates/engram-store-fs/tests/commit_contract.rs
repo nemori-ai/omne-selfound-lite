@@ -18,13 +18,17 @@ use engram_conformance::writes::{
 use engram_contract::{
     ErrorCode, OperationId, Path, Position, SubmitResult, TenantId, TextReadResult,
 };
-use engram_data::ports::{AcquireError, LogError, LogStore, StateStore};
+use engram_data::media::Media;
+use engram_data::ports::{
+    AcquireError, ContentStore, LogError, LogStore, StateStore, UploadLimits,
+};
 use engram_data::seal::{SealedRecord, read_opened};
 use engram_data::{
-    Address, ItemKind, Source, Stores, UuidIds, Writer, WriterLimits, catch_up, read_text,
+    Address, ItemKind, Source, StartError, Stores, UuidIds, Writer, WriterLimits, catch_up,
+    read_text,
 };
 use engram_kernel::{ActiveModel, Attribution, Batch, Envelope, Limits, RangeUnit, SourceRange};
-use engram_store_fs::{FileContent, FileLog, FileState};
+use engram_store_fs::{FileContent, FileKeys, FileLog, FileState};
 use tempfile::TempDir;
 
 #[path = "../../engram-data/tests/common/picture.rs"]
@@ -83,6 +87,22 @@ fn harness() -> Harness {
     harness_with(1024)
 }
 
+/// The keyring of the files under `root`: their key role and the tests'
+/// one master key, as every writer here takes it.
+fn keyring_at(root: &FsPath) -> Arc<engram_data::keyring::Keyring> {
+    engram_conformance::master::keyring(Arc::new(FileKeys::new(root)))
+}
+
+/// The content face a writer at `root` takes: sealed runs over the files.
+fn content_at(root: &FsPath, states: Arc<FileState>) -> Arc<dyn ContentStore> {
+    Arc::new(Media::new(
+        Arc::new(FileContent::new(root)),
+        keyring_at(root),
+        states,
+        UploadLimits::default(),
+    ))
+}
+
 /// Start a tenant the way a process does: its writer first, which takes the
 /// lease and mends the log's tail, then the state caught up with the log.
 fn start(
@@ -98,8 +118,9 @@ fn start(
             Stores {
                 log: Arc::<FileLog>::clone(log),
                 states: Arc::<FileState>::clone(states),
-                content: Some(Arc::new(FileContent::new(root))),
+                content: Some(content_at(root, Arc::clone(states))),
                 projector: None,
+                keyring: engram_conformance::master::keyring(Arc::new(FileKeys::new(root))),
             },
             model(text_bytes),
             Arc::new(UuidIds),
@@ -107,9 +128,14 @@ fn start(
         )
         .await
         .unwrap();
-        catch_up(&tenant(tenant_name), log.as_ref(), states.as_ref())
-            .await
-            .unwrap();
+        catch_up(
+            &tenant(tenant_name),
+            log.as_ref(),
+            states.as_ref(),
+            &keyring_at(root),
+        )
+        .await
+        .unwrap();
         writer
     })
 }
@@ -242,10 +268,12 @@ fn read_in(
     let log = FileLog::new(harness.dir.path());
     let tenant = tenant(tenant_name);
     let view = wait(states.view(&tenant)).unwrap();
+    let keyring = keyring_at(harness.dir.path());
     let source = Source {
         tenant: &tenant,
         view: view.as_ref(),
         log: &log,
+        keyring: &keyring,
         scope: everything(),
     };
     wait(read_text(
@@ -569,15 +597,21 @@ fn corruption_before_the_tail_is_maintenance_not_a_guess() {
         Stores {
             log: Arc::<FileLog>::clone(&log),
             states: Arc::new(FileState::new(harness.dir.path())),
-            content: Some(Arc::new(FileContent::new(harness.dir.path()))),
+            content: Some(content_at(
+                harness.dir.path(),
+                Arc::new(FileState::new(harness.dir.path())),
+            )),
             projector: None,
+            keyring: engram_conformance::master::keyring(Arc::new(FileKeys::new(
+                harness.dir.path(),
+            ))),
         },
         model(1024),
         Arc::new(UuidIds),
         WriterLimits::default(),
     ));
     assert!(
-        matches!(started, Err(LogError::Maintenance(_))),
+        matches!(started, Err(StartError::Log(LogError::Maintenance(_)))),
         "a writer must not start over a damaged log"
     );
     // And a state folded from the log does not guess past the damage
@@ -585,7 +619,13 @@ fn corruption_before_the_tail_is_maintenance_not_a_guess() {
     let _ = std::fs::remove_file(harness.dir.path().join(TENANT).join("state.json"));
     let states = FileState::new(harness.dir.path());
     assert!(
-        wait(catch_up(&tenant(TENANT), log.as_ref(), &states)).is_err(),
+        wait(catch_up(
+            &tenant(TENANT),
+            log.as_ref(),
+            &states,
+            &keyring_at(harness.dir.path()),
+        ))
+        .is_err(),
         "a non-tail corrupt record must not be skipped"
     );
     assert_eq!(
@@ -873,12 +913,13 @@ fn a_move_and_a_delete_land_and_survive_a_restart() {
         &tenant(TENANT),
         Position::from(3u64),
         2,
+        &keyring_at(harness.dir.path()),
     ))
     .unwrap();
-    assert_eq!(records[0].batch[0].kind, "item_move");
-    assert_eq!(records[1].batch[0].kind, "item_delete");
+    assert_eq!(records[0].record.batch[0].kind, "item_move");
+    assert_eq!(records[1].record.batch[0].kind, "item_delete");
     assert!(matches!(
-        records[1].effects.as_slice(),
+        records[1].record.effects.as_slice(),
         [engram_data::RecordedEffect::DeleteNode { .. }]
     ));
 
@@ -1073,10 +1114,20 @@ fn a_damaged_log_refuses_a_claimed_write_as_maintenance() {
     let harness = harness();
     let source = source_with_two_versions(&harness);
     let log_path = harness.dir.path().join(TENANT).join("log.jsonl");
-    let damaged =
-        std::fs::read_to_string(&log_path)
-            .unwrap()
-            .replacen("\"first body\"", "\"first bodx\"", 2);
+    // A byte of a sealed piece changed: the line still parses, and only the
+    // tag of the piece tells, when the write needs what it holds.
+    let intact = std::fs::read_to_string(&log_path).unwrap();
+    let at = intact.find("\"sealed\":[\"").expect("a sealed record") + "\"sealed\":[\"".len();
+    let damaged = format!(
+        "{}{}{}",
+        &intact[..at],
+        if intact[at..].starts_with('A') {
+            'B'
+        } else {
+            'A'
+        },
+        &intact[at + 1..]
+    );
     std::fs::write(&log_path, damaged).unwrap();
     let log_before = std::fs::read(&log_path).unwrap();
 
@@ -1120,4 +1171,66 @@ fn everything() -> &'static engram_data::scope::ReadScope {
             )
         });
     &EVERYTHING
+}
+
+/// A media record names the run that holds its bytes: the commit resolves
+/// the digest to the run the content role keeps it in, writes that name
+/// into the record and into current state. Dropping the name or writing
+/// another one turns this red.
+#[test]
+fn a_media_record_names_the_run_that_holds_its_bytes() {
+    let harness = harness_with(1024);
+    let bytes = b"the bytes of one uploaded original";
+    let digest = engram_contract::Digest::try_from(format!(
+        "sha256:{}",
+        engram_data::record::sha256_hex(bytes)
+    ))
+    .unwrap();
+    let media = Media::new(
+        Arc::new(FileContent::new(harness.dir.path())),
+        keyring_at(harness.dir.path()),
+        Arc::new(FileState::new(harness.dir.path())),
+        UploadLimits::default(),
+    );
+    wait(media.put(&tenant(TENANT), &digest, bytes)).unwrap();
+    let blob = wait(media.blob_of(&tenant(TENANT), &digest))
+        .unwrap()
+        .unwrap();
+
+    let envelope = Envelope::from(Typed {
+        kind: MutationKind::MediaPut,
+        item_id: engram_contract::ItemId::try_from(uuid_like()).unwrap(),
+        path: path("media/one.bin"),
+        payload: Payload::Media {
+            media_type: "application/octet-stream".to_owned(),
+            size: u64::try_from(bytes.len()).unwrap(),
+            digest: digest.clone(),
+            title: None,
+        },
+        based_on: None,
+        attribution: Attribution {
+            initiated_by: "agent-a".to_owned(),
+            intent: "contract test".to_owned(),
+            occurred_at: "2026-01-01T00:00:00Z".to_owned(),
+            parent_tx: None,
+        },
+    });
+    let result = wait(harness.writer.submit(
+        None,
+        &Batch {
+            envelopes: vec![envelope],
+        },
+        &owner(),
+    ));
+    assert!(matches!(result, SubmitResult::Applied { .. }), "{result:?}");
+
+    let state = whole(&harness.states);
+    let held: Vec<_> = state
+        .raw
+        .iter()
+        .filter(|(key, _)| key == &engram_data::keys::raw(digest.as_str()))
+        .collect();
+    assert_eq!(held.len(), 1, "one run is named for the digest");
+    let text = String::from_utf8(held[0].1.clone()).unwrap();
+    assert!(text.contains(blob.as_str()), "{text}");
 }

@@ -23,7 +23,9 @@ use std::time::Duration;
 use engram_contract::{ItemId, OperationId, Position, TenantId, Version};
 use engram_data::ports::{Lease, LogError, LogStore};
 use engram_data::record::LogRecord;
-use engram_data::seal::{SealedRecord, seal};
+use engram_data::seal::SealedRecord;
+
+use crate::master::sealed;
 
 fn tenant() -> TenantId {
     TenantId::try_from("tenant-a").unwrap()
@@ -39,7 +41,7 @@ fn record(position: u64, operation_id: Option<&str>, padding: usize) -> SealedRe
     let record = LogRecord {
         position,
         operation_id: operation_id.map(operation),
-        fingerprint: "x".repeat(padding),
+        fingerprint: operation_id.map(|_| "x".repeat(padding)),
         domain: "default".to_owned(),
         schema_version: 0,
         batch: Vec::new(),
@@ -52,7 +54,7 @@ fn record(position: u64, operation_id: Option<&str>, padding: usize) -> SealedRe
             Version::from(std::num::NonZeroU64::new(1).unwrap()),
         ),
     };
-    seal(&record)
+    sealed(&record, &tenant())
 }
 
 /// The records at `positions`, each under the operation id `op-<position>`.
@@ -144,7 +146,12 @@ pub async fn a_record_reads_back_as_it_was_stored(log: &dyn LogStore) {
         assert_eq!(back.bytes(), stored.bytes());
         assert_eq!(back.checksum(), stored.checksum());
         assert!(back.intact(), "position {}", back.position().0);
-        assert_eq!(back.open().unwrap().position, stored.position().0);
+        assert!(
+            matches!(back.check(), Ok(engram_data::seal::Checked::Sealed(skeleton))
+                if skeleton.position == stored.position().0),
+            "position {}",
+            back.position().0
+        );
     }
 }
 
@@ -185,8 +192,12 @@ pub async fn a_group_lands_whole_or_not_at_all(log: &dyn LogStore) {
 /// at most `limit`. Position 0 is before the first record.
 pub async fn a_read_is_a_window_by_position(log: &dyn LogStore) {
     // Appended in three goes, so a window crosses what one append landed.
-    append(log, 0, &records(1..=4)).await.unwrap();
-    append(log, 4, &records(5..=5)).await.unwrap();
+    // The records are sealed once: sealing the same content again gives
+    // other bytes, since every piece takes a fresh nonce.
+    let first = records(1..=4);
+    let fifth = records(5..=5);
+    append(log, 0, &first).await.unwrap();
+    append(log, 4, &fifth).await.unwrap();
     append(log, 5, &records(6..=9)).await.unwrap();
     for from in 0..=10u64 {
         for limit in [0usize, 1, 3, 9, 100] {
@@ -198,7 +209,7 @@ pub async fn a_read_is_a_window_by_position(log: &dyn LogStore) {
             );
         }
     }
-    assert_eq!(read(log, 5, 1).await[0].bytes(), records(5..=5)[0].bytes());
+    assert_eq!(read(log, 5, 1).await[0].bytes(), fifth[0].bytes());
 }
 
 /// The log knows the position each operation id was appended at, for

@@ -18,7 +18,7 @@ use std::path::Path as FsPath;
 use engram_contract::{Position, TenantId};
 use engram_data::ports::{Lease, LogStore};
 use engram_data::record::LogRecord;
-use engram_data::seal::seal;
+use engram_data::seal::Checked;
 use engram_store_fs::FileLog;
 
 /// Run a future to its end on this thread. The tests stay synchronous; only
@@ -30,6 +30,11 @@ fn wait<F: Future>(future: F) -> F::Output {
             .expect("a current-thread runtime builds");
     }
     RUNTIME.with(|runtime| runtime.block_on(future))
+}
+
+/// A record sealed as a writer seals it.
+fn sealed(record: &LogRecord) -> engram_data::seal::SealedRecord {
+    engram_conformance::master::sealed(record, &tenant())
 }
 
 fn tenant() -> TenantId {
@@ -56,7 +61,7 @@ fn record(position: u64, padding: usize) -> LogRecord {
         operation_id: Some(
             engram_contract::OperationId::try_from(format!("op-{position}")).unwrap(),
         ),
-        fingerprint: "x".repeat(padding),
+        fingerprint: Some("x".repeat(padding)),
         domain: "default".to_owned(),
         schema_version: 0,
         batch: Vec::new(),
@@ -79,7 +84,7 @@ fn append(log: &FileLog, count: u64) {
             &tenant(),
             &lease(log),
             head,
-            &[seal(&record(
+            &[sealed(&record(
                 position,
                 usize::try_from(position % 7).unwrap() * 13,
             ))],
@@ -261,7 +266,7 @@ fn lines_reordered_in_a_file_of_the_same_length_are_not_read_by_old_offsets() {
             &tenant(),
             &lease(&log),
             Position::from(position - 1),
-            &[seal(&record(position, 10))],
+            &[sealed(&record(position, 10))],
         ))
         .unwrap();
     }
@@ -334,7 +339,7 @@ fn an_append_drops_a_torn_line_before_it_lands() {
     let head = wait(log.head(&tenant())).unwrap();
     assert_eq!(head.0, 2, "the torn line is not counted");
 
-    let third = seal(&record(3, 0));
+    let third = sealed(&record(3, 0));
     wait(log.append(&tenant(), &lease(&log), head, std::slice::from_ref(&third))).unwrap();
     let mut expected = whole;
     expected.extend_from_slice(&third.line());
@@ -383,7 +388,7 @@ fn a_group_lands_whole_or_not_at_all() {
     let group = |positions: &[u64]| -> Vec<_> {
         positions
             .iter()
-            .map(|position| seal(&record(*position, 5)))
+            .map(|position| sealed(&record(*position, 5)))
             .collect()
     };
     let head = wait(log.append(
@@ -432,7 +437,7 @@ fn a_record_that_does_not_fit_on_one_line_is_refused() {
     let dir = tempfile::tempdir().unwrap();
     let log = FileLog::new(dir.path());
     append(&log, 2);
-    let good = seal(&record(3, 0));
+    let good = sealed(&record(3, 0));
     for format in [1, good.format()] {
         let mut broken = good.bytes().to_vec();
         broken.insert(5, b'\n');
@@ -467,24 +472,27 @@ fn old_lines_followed_by_new_ones_read_back_each_by_its_own_check() {
     let lease = lease(&log);
     let head = wait(log.head(&tenant())).unwrap();
     assert_eq!(head.0, 8, "the earlier release left eight records");
-    wait(log.append(&tenant(), &lease, head, &[seal(&record(9, 0))])).unwrap();
+    wait(log.append(&tenant(), &lease, head, &[sealed(&record(9, 0))])).unwrap();
 
     let written = std::fs::read_to_string(log_file(dir.path())).unwrap();
     assert!(written.starts_with(OLD), "the old lines were rewritten");
     let added = &written[OLD.len()..];
     assert!(
-        added.starts_with("{\"format\":4,\"position\":9,"),
+        added.starts_with("{\"format\":5,\"position\":9,"),
         "{added}"
     );
     assert_eq!(added.matches('\n').count(), 1, "one record, one line");
 
     let back = wait(FileLog::new(dir.path()).read(&tenant(), Position::from(1), 20)).unwrap();
     let formats: Vec<u32> = back.iter().map(engram_data::SealedRecord::format).collect();
-    assert_eq!(formats, [1, 1, 1, 1, 1, 1, 1, 1, 4]);
+    assert_eq!(formats, [1, 1, 1, 1, 1, 1, 1, 1, 5]);
     for (stored, position) in back.iter().zip(1u64..) {
-        let record = stored.open().unwrap();
-        assert_eq!(record.position, position);
-        assert_eq!(record.domain, "default");
+        let (at, domain) = match stored.check().unwrap() {
+            Checked::Opened(record) => (record.position, record.domain),
+            Checked::Sealed(skeleton) => (skeleton.position, skeleton.domain),
+        };
+        assert_eq!(at, position);
+        assert_eq!(domain, "default");
     }
 }
 
@@ -519,7 +527,9 @@ fn a_damaged_last_line_is_dropped_and_a_damaged_earlier_one_is_refused() {
     let damage = |dir: &FsPath, line: usize| {
         let text = std::fs::read_to_string(log_file(dir)).unwrap();
         let mut lines: Vec<String> = text.lines().map(str::to_owned).collect();
-        lines[line] = lines[line].replacen("\"fingerprint\":\"", "\"fingerprint\":\"damaged", 1);
+        // A member that stays in the clear, so the line still parses and
+        // only its checksum tells.
+        lines[line] = lines[line].replacen("\"domain\":\"default\"", "\"domain\":\"defaulX\"", 1);
         let mut text = lines.join("\n");
         text.push('\n');
         std::fs::write(log_file(dir), text).unwrap();

@@ -14,7 +14,9 @@
 use engram_contract::{Digest, ErrorCode, ItemId, Path, Version};
 use serde::{Deserialize, Serialize};
 
-use crate::decide::{Attempt, Session, declare_type, delete_item, move_item, put_value};
+use crate::decide::{
+    Attempt, Session, declare_type, delete_item, erase_item, move_item, put_value,
+};
 use crate::revise::{Asked, EditWrite, Locator, edit_text};
 use crate::schema::Declaration;
 use crate::structure::{Drop, EdgeWrite, NodeWrite, drop_item, put_edge, put_node};
@@ -42,6 +44,13 @@ pub(crate) enum Read {
     Edge(EdgeWrite),
     Drop(Drop),
     Edit(EditWrite),
+    Erase(EraseWrite),
+}
+
+/// An erase that names its item by identifier.
+#[derive(Clone, Debug)]
+pub(crate) struct EraseWrite {
+    pub item_id: ItemId,
 }
 
 /// Delete an item: the one at a path, or the node or edge an identifier
@@ -49,13 +58,16 @@ pub(crate) enum Read {
 fn delete(session: &Session, read: &Read) -> Attempt {
     match read {
         Read::Drop(_) => drop_item(session, read),
-        Read::Item(_) | Read::Type(_) | Read::Node(_) | Read::Edge(_) | Read::Edit(_) => {
-            delete_item(session, read)
-        }
+        Read::Item(_)
+        | Read::Type(_)
+        | Read::Node(_)
+        | Read::Edge(_)
+        | Read::Edit(_)
+        | Read::Erase(_) => delete_item(session, read),
     }
 }
 
-pub(crate) static KINDS: [Kind; 9] = [
+pub(crate) static KINDS: [Kind; 10] = [
     Kind {
         name: "text_put",
         id: MutationKind::TextPut,
@@ -100,6 +112,11 @@ pub(crate) static KINDS: [Kind; 9] = [
         name: "text_edit",
         id: MutationKind::TextEdit,
         attempt: edit_text,
+    },
+    Kind {
+        name: "item_erase",
+        id: MutationKind::ItemErase,
+        attempt: erase_item,
     },
 ];
 
@@ -173,6 +190,7 @@ enum Form {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         derivation: Option<Claim>,
     },
+    Erase,
 }
 
 /// One edit as it is given: what it replaces, named in one of three ways,
@@ -419,6 +437,16 @@ fn read(envelope: &Envelope) -> Result<(&'static Kind, Form), Violation> {
             format!("the payload of `{}` does not read: {error}", entry.name),
         )
     })?;
+    if entry.id == MutationKind::ItemErase && matches!(envelope.target, Target::Type { .. }) {
+        return Err(Violation {
+            index: 0,
+            code: ErrorCode::NotFound,
+            path: None,
+            message: "the address holds no item".to_owned(),
+            details: Vec::new(),
+            rule: None,
+        });
+    }
     let fits = match (entry.id, &form) {
         (MutationKind::TextPut, Form::Text { .. })
         | (MutationKind::TextAppend, Form::TextAppend { .. })
@@ -440,6 +468,9 @@ fn read(envelope: &Envelope) -> Result<(&'static Kind, Form), Violation> {
         }
         (MutationKind::TextEdit, Form::TextEdit { .. }) => {
             matches!(envelope.target, Target::Item { .. })
+        }
+        (MutationKind::ItemErase, Form::Erase) => {
+            matches!(envelope.target, Target::Path { .. } | Target::Item { .. })
         }
         _ => false,
     };
@@ -561,6 +592,7 @@ fn payload(envelope: &Envelope, form: Form) -> Result<Payload, Violation> {
         },
         Form::Move { to, .. } => Payload::Move { to },
         Form::Delete { .. } => Payload::Delete,
+        Form::Erase => Payload::Erase,
         Form::Node { .. } | Form::Edge { .. } | Form::Type { .. } | Form::TextEdit { .. } => {
             return Err(refusal(
                 envelope,
@@ -576,6 +608,9 @@ fn payload(envelope: &Envelope, form: Form) -> Result<Payload, Violation> {
 pub(crate) fn resolve(envelope: &Envelope) -> Result<(&'static Kind, Read), Violation> {
     let (entry, form) = read(envelope)?;
     let read = match (form, &envelope.target) {
+        (Form::Erase, Target::Item { item_id }) => Read::Erase(EraseWrite {
+            item_id: item_id.clone(),
+        }),
         (Form::Delete { item }, Target::Item { item_id }) => {
             if item.is_some_and(|named| &named != item_id) {
                 return Err(refusal(

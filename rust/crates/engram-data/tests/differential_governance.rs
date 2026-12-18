@@ -93,10 +93,12 @@ fn governing<'a>(
         writer: &composition.driver.writer,
         states: composition.states.as_ref(),
         log: composition.log.as_ref(),
+        keyring: composition.keyring.as_ref(),
         domain,
         caller,
         attribution: attribution("owner", "tool:model_change"),
         now: NOW,
+        facts: engram_kernel::policy::Facts::default(),
     }
 }
 
@@ -406,6 +408,7 @@ fn reads(composition: &Composition) -> Vec<(String, Value)> {
             tenant: &tenant,
             view: view.as_ref(),
             log: composition.log.as_ref(),
+            keyring: composition.keyring.as_ref(),
             scope: &scope,
         };
         found.push((

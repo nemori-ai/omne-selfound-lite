@@ -7,9 +7,10 @@ MCP face; metadata travels over MCP. Each test pins the promise it proves.
 from __future__ import annotations
 
 import hashlib
+import sqlite3
 
 import pytest
-from support import TOOLS, Daemon, Mcp, build_binary
+from support import COMPOSITION, TOOLS, Daemon, Mcp, build_binary
 
 
 def digest_of(data: bytes) -> str:
@@ -276,3 +277,94 @@ def test_media_restart_serves_the_same_metadata_and_bytes(tmp_path):
         assert body == data
     finally:
         second.stop()
+
+
+def log_bytes_of(data_root):
+    """What the composition keeps of the tenant's log, as bytes."""
+    if COMPOSITION == "file":
+        return (data_root / "tenant-a" / "log.jsonl").read_bytes()
+    database = sqlite3.connect(f"file:{data_root / 'engram.db'}?mode=ro", uri=True, timeout=5)
+    try:
+        rows = database.execute(
+            "SELECT bytes FROM log WHERE tenant = ? ORDER BY position", ("tenant-a",)
+        ).fetchall()
+    finally:
+        database.close()
+    return b"".join(bytes(row[0]) for row in rows)
+
+
+def test_one_run_serves_two_domains_and_no_clear_bytes_are_on_disk(daemon, client):
+    """C5 content half and C6: bytes uploaded once are cited by two items in
+    two domains, kept in one run of the content directory, and neither the
+    bytes nor the digest's hex is in the log, the content directory or the
+    completed upload area."""
+    data = b"a distinctive stretch of uploaded bytes 7731 " * 3
+    title = "distinctive-title-8842"
+    digest = digest_of(data)
+    hexed = digest.removeprefix("sha256:").encode()
+    assert put_bytes(daemon, data)[0] == 201
+    assert client.call("domain_create", {"name": "research"})["outcome"] == "applied"
+    for domain in (None, "research"):
+        arguments = {
+            "path": "media/shared.bin",
+            "media_type": "application/octet-stream",
+            "size": len(data),
+            "digest": digest,
+            "title": title,
+        }
+        if domain is not None:
+            arguments["domain"] = domain
+        assert client.call("media_write", arguments)["outcome"] == "applied"
+
+    content_root = daemon.data_root / "tenant-a" / "content"
+    blobs = [path for path in (content_root / "blobs").iterdir() if path.is_file()]
+    assert len(blobs) == 1, blobs
+    for path in [path for path in content_root.rglob("*") if path.is_file()]:
+        raw = path.read_bytes()
+        assert data not in raw, path
+        assert data[:16] not in raw, path
+        assert hexed not in raw, path
+        assert hexed not in path.name.encode(), path
+    held = log_bytes_of(daemon.data_root)
+    for needle in (data, hexed, title.encode()):
+        assert needle not in held, needle
+
+    status, _, body = content_call(daemon, "GET", digest, range_header="bytes=3-20")
+    assert (status, body) == (206, data[3:21])
+    status, _, body = content_call(daemon, "GET", digest)
+    assert (status, body) == (200, data)
+
+
+def test_a_changed_byte_in_a_chunk_answers_content_corrupt_only_for_that_chunk(daemon, client):
+    """C6: one byte changed in a stored run fails the chunk it lies in by
+    name; another chunk still reads."""
+    size = 65536 + 200
+    data = bytes((index * 29 + 7) % 251 for index in range(size))
+    digest = digest_of(data)
+    assert put_bytes(daemon, data)[0] == 201
+    registered = client.call(
+        "media_write",
+        {
+            "path": "media/tampered.bin",
+            "media_type": "application/octet-stream",
+            "size": size,
+            "digest": digest,
+        },
+    )
+    assert registered["outcome"] == "applied", registered
+
+    blobs = [
+        path
+        for path in (daemon.data_root / "tenant-a" / "content" / "blobs").iterdir()
+        if path.is_file()
+    ]
+    assert len(blobs) == 1
+    stored = bytearray(blobs[0].read_bytes())
+    stored[11 + 5] ^= 1
+    blobs[0].write_bytes(bytes(stored))
+
+    status, _, body = content_call(daemon, "GET", digest, range_header="bytes=0-10")
+    assert status == 409, (status, body)
+    assert b"content_corrupt" in body
+    status, _, body = content_call(daemon, "GET", digest, range_header="bytes=65536-65600")
+    assert (status, body) == (206, data[65536:65601])

@@ -33,6 +33,7 @@ TOOLS = [
     "search",
     "item_move",
     "item_delete",
+    "item_erase",
     "item_history",
     "item_lineage",
     "type_define",
@@ -68,6 +69,7 @@ COMPOSITIONS: dict[str, dict | None] = {
             "state": ["main"],
             "content": ["files"],
             "sideband": ["keywords"],
+            "keys": ["main"],
         },
     },
 }
@@ -241,23 +243,36 @@ class Mcp:
         self.session = headers.get("mcp-session-id")
         self._post({"jsonrpc": "2.0", "method": "notifications/initialized"})
 
-    def tools(self) -> list[dict]:
-        status, _, body = self._post({"jsonrpc": "2.0", "id": self.next_id, "method": "tools/list"})
+    def _ask(self, method: str, params: dict | None = None) -> tuple[int, str]:
+        """One request with an id of its own, as the status and the body it
+        was answered with.
+
+        A server may end a session at any time, and it says so by answering
+        404 to the next request that carries the session's id. The protocol
+        then asks the client to open a new session and to send the request
+        again, which is what happens here, once. A 404 that the new session
+        does not lift is handed back as it was.
+        """
+        request_id = self.next_id
         self.next_id += 1
+        payload: dict = {"jsonrpc": "2.0", "id": request_id, "method": method}
+        if params is not None:
+            payload["params"] = params
+        status, _, body = self._post(payload)
+        if status == 404 and self.session is not None:
+            self.session = None
+            self.initialize()
+            status, _, body = self._post(payload)
+        return status, body
+
+    def tools(self) -> list[dict]:
+        status, body = self._ask("tools/list")
         assert status == 200, body
         return self._message(body)["result"]["tools"]
 
     def call_raw(self, name: str, arguments: dict) -> tuple[bool, dict]:
         """Return (is_error, payload)."""
-        status, _, body = self._post(
-            {
-                "jsonrpc": "2.0",
-                "id": self.next_id,
-                "method": "tools/call",
-                "params": {"name": name, "arguments": arguments},
-            }
-        )
-        self.next_id += 1
+        status, body = self._ask("tools/call", {"name": name, "arguments": arguments})
         assert status == 200, body
         result = self._message(body)["result"]
         payload = json.loads(result["content"][0]["text"])
@@ -302,10 +317,33 @@ def log_line(header: dict, record_text: str, *, resum: bool) -> str:
     return f'{opening},"record":{record_text}}}'
 
 
+def opened_records(
+    data: pathlib.Path, tenant: str = "tenant-a", extra_env: dict[str, str] | None = None
+) -> list[dict]:
+    """Every record of a tenant's log as `engramd records` prints it: one
+    entry per record, shaped as its line, with the record opened. The
+    content of a record is sealed in the log; this is where a test reads it.
+    """
+    env = os.environ.copy()
+    env.update({"ENGRAM_DATA_ROOT": str(data), "ENGRAM_TOKENS": json.dumps({"tokens": TOKENS})})
+    if "ENGRAM_COMPOSITION" not in (extra_env or {}):
+        env.update(composition_env(data, COMPOSITION))
+    env.update(extra_env or {})
+    ran = subprocess.run(
+        [str(BINARY), "records", "--tenant", tenant],
+        capture_output=True,
+        text=True,
+        env=env,
+        check=False,
+        timeout=60,
+    )
+    assert ran.returncode == 0, ran.stderr
+    return [json.loads(line) for line in ran.stdout.splitlines()]
+
+
 def last_log_record(data: pathlib.Path, tenant: str = "tenant-a") -> dict:
-    """The record the last line of a tenant's log file keeps."""
-    line = (data / tenant / "log.jsonl").read_text().splitlines()[-1]
-    return json.loads(split_log_line(line)[1])
+    """The last record of a tenant's log, opened."""
+    return opened_records(data, tenant)[-1]["record"]
 
 
 def without_address(reply: dict) -> dict:

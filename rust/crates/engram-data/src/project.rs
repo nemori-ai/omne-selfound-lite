@@ -11,17 +11,18 @@ use std::sync::atomic::{AtomicU32, Ordering};
 
 use engram_contract::{Position, TenantId, Warning, WarningCode};
 
+use crate::keyring::Keyring;
 use crate::lineage;
 use crate::offset;
 use crate::passage::passages;
 use crate::ports::{IndexError, IndexMark, IndexOp, KeywordIndex, LogStore, PassageDoc};
 use crate::read::text_from;
 use crate::record::{LogRecord, RecordedEffect, RecordedValue};
-use crate::seal::read_opened;
+use crate::seal::{OpenedRecord, read_opened_for_index};
 
 /// The prefix of the fingerprint the projector writes; the analysis id comes
 /// from the backend.
-const PASSAGE_RULE: &str = "passages-v3";
+const PASSAGE_RULE: &str = "passages-v4";
 /// How many log records one index commit covers.
 pub const PROJECT_BATCH: usize = 256;
 
@@ -80,6 +81,7 @@ impl Projector {
         &self,
         tenant: &TenantId,
         log: &dyn LogStore,
+        keyring: &Keyring,
         head: &Position,
     ) -> Result<(), IndexError> {
         let mut mark = self.index.mark(tenant).await?;
@@ -90,23 +92,29 @@ impl Projector {
             self.index.reset(tenant, &self.fingerprint).await?;
             mark = None;
         }
+        if let Some(mark) = &mark {
+            self.index.retry_purge(tenant, mark).await?;
+        }
         let mut from = mark.map_or(0, |mark| mark.watermark.0);
         while from < head.0 {
-            let records = read_opened(log, tenant, Position::from(from), PROJECT_BATCH)
-                .await
-                .map_err(|error| IndexError::Io(format!("{error:?}")))?;
-            if records.is_empty() {
+            let (records, last) =
+                read_opened_for_index(log, tenant, Position::from(from), PROJECT_BATCH, keyring)
+                    .await
+                    .map_err(|error| IndexError::Io(format!("{error:?}")))?;
+            if last == from {
                 break;
             }
             let mut ops = Vec::new();
-            let mut last = from;
-            for record in &records {
-                collect_ops(tenant, log, record, &mut ops).await?;
-                last = record.position;
+            for opened in &records {
+                collect_ops(tenant, log, keyring, opened, &mut ops).await?;
             }
+            // The backend carries forward how far erasures have been
+            // cleared out of its own files; this mark says only how far the
+            // records have been indexed.
             let mark = IndexMark {
                 watermark: Position::from(last),
                 fingerprint: self.fingerprint.clone(),
+                purged: Position::from(0u64),
             };
             self.index.apply(tenant, &ops, &mark).await?;
             from = last;
@@ -120,9 +128,10 @@ impl Projector {
         &self,
         tenant: &TenantId,
         log: &dyn LogStore,
+        keyring: &Keyring,
         head: &Position,
     ) -> Option<Warning> {
-        match self.project(tenant, log, head).await {
+        match self.project(tenant, log, keyring, head).await {
             Ok(()) => {
                 self.failures.store(0, Ordering::SeqCst);
                 None
@@ -138,17 +147,92 @@ impl Projector {
             }
         }
     }
+
+    /// Advance after a committed write whose records the writer still holds
+    /// open: the same fold as [`Projector::after_commit`], taking the group
+    /// from them instead of reading and opening it back when the index
+    /// stands exactly where the group begins.
+    pub async fn after_records(
+        &self,
+        tenant: &TenantId,
+        log: &dyn LogStore,
+        keyring: &Keyring,
+        records: &[LogRecord],
+        head: &Position,
+        through: &Position,
+    ) -> Option<Warning> {
+        match self
+            .advance_records(tenant, log, keyring, records, head, through)
+            .await
+        {
+            Ok(()) => {
+                self.failures.store(0, Ordering::SeqCst);
+                None
+            }
+            Err(error) => {
+                let failures = self.failures.fetch_add(1, Ordering::SeqCst) + 1;
+                Some(Warning {
+                    code: WarningCode::try_from("index_behind").expect("the code is non-empty"),
+                    message: format!(
+                        "the keyword index did not advance ({failures} in a row): {error:?}"
+                    ),
+                })
+            }
+        }
+    }
+
+    async fn advance_records(
+        &self,
+        tenant: &TenantId,
+        log: &dyn LogStore,
+        keyring: &Keyring,
+        records: &[LogRecord],
+        head: &Position,
+        through: &Position,
+    ) -> Result<(), IndexError> {
+        let current = match self.index.mark(tenant).await? {
+            Some(mark) => mark.fingerprint == self.fingerprint && mark.watermark.0 == head.0,
+            None => false,
+        };
+        if !current {
+            return self.project(tenant, log, keyring, through).await;
+        }
+        let mut ops = Vec::new();
+        for record in records {
+            let as_written = OpenedRecord::whole(record.clone());
+            collect_ops(tenant, log, keyring, &as_written, &mut ops).await?;
+        }
+        let mark = IndexMark {
+            watermark: through.clone(),
+            fingerprint: self.fingerprint.clone(),
+            purged: Position::from(0u64),
+        };
+        self.index.apply(tenant, &ops, &mark).await
+    }
 }
 
 /// What one record changes in the index. A text version the record keeps
 /// as a patch is read back whole first: passages are cut from the body.
+///
+/// A passage names the place of its effect in the record as written, which
+/// `opened` knows even when it left effects out: so a passage says the
+/// same thing whether the record came from the writer or from the log.
 async fn collect_ops(
     tenant: &TenantId,
     log: &dyn LogStore,
-    record: &LogRecord,
+    keyring: &Keyring,
+    opened: &OpenedRecord,
     ops: &mut Vec<IndexOp>,
 ) -> Result<(), IndexError> {
-    for effect in &record.effects {
+    let record = &opened.record;
+    debug_assert_eq!(
+        opened.effect_indices.len(),
+        record.effects.len(),
+        "every effect kept in the record names its place in the record as written"
+    );
+    let written_at = Position::from(record.position);
+    for (kept, effect) in record.effects.iter().enumerate() {
+        let effect_index = opened.effect_indices.get(kept).copied().unwrap_or(kept);
         let (item_id, path, version, value) = match effect {
             RecordedEffect::PutNode {
                 item_id,
@@ -156,12 +240,19 @@ async fn collect_ops(
                 version,
                 value,
             } => (item_id, path, version, value),
-            // A deleted item has no passages: replacing them with none drops
-            // every one it had.
+            // A deleted item has no passages: replacing them with none
+            // drops every one it had. An erased one asks for more than a
+            // deletion: the backend clears its own files of it.
             RecordedEffect::DeleteNode { item_id, .. } => {
                 ops.push(IndexOp::ReplaceItem {
                     item_id: item_id.clone(),
                     passages: Vec::new(),
+                });
+                continue;
+            }
+            RecordedEffect::Erase { item_id, .. } => {
+                ops.push(IndexOp::EraseItem {
+                    item_id: item_id.clone(),
                 });
                 continue;
             }
@@ -177,7 +268,7 @@ async fn collect_ops(
                 body, derivations, ..
             } => (body, derivations),
             RecordedValue::TextPatch { .. } => {
-                whole = text_from(&[], log, tenant, record.clone(), item_id, version)
+                whole = text_from(&[], log, keyring, tenant, record.clone(), item_id, version)
                     .await
                     .map_err(|error| IndexError::Io(error.message))?;
                 (&whole.0, &whole.1)
@@ -197,6 +288,8 @@ async fn collect_ops(
                     .expect("a passage lies inside the body it was cut from")
                     .to_owned(),
                 origin,
+                written_at: written_at.clone(),
+                effect_index: offset::wire(effect_index),
             })
             .collect();
         ops.push(IndexOp::ReplaceItem {

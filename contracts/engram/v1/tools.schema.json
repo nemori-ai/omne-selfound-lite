@@ -73,6 +73,13 @@
       }
     },
     {
+      "name": "item_erase",
+      "description": "Erase one item for good: the text or media item at a path, or a node or an edge by item_id. Supply exactly one of path or item_id; supplying both or neither is refused as invalid_request. Unlike item_delete, this is a purge: every version, the path, the passages the keyword index held for it and the original bytes no other item cites stop being readable, and every read of the item answers erased. The domain's policy must declare erasure on request, or the call is refused with erasure_not_declared; a legal hold refuses it with under_legal_hold until it ends. The receipt carries the item_id and the position of the erasure, and describe says which copies have applied it. A missing item is refused with not_found, and an item current edges still end at with has_edges: delete those edges first. A supplied operation_id makes a retried call return its original receipt.",
+      "input_schema": {
+        "$ref": "items.schema.json#/$defs/ItemEraseRequest"
+      }
+    },
+    {
       "name": "item_history",
       "description": "List the versions of one item, newest first. Address it by path (the current item there) or by item_id (which also reaches deleted items, and is how a node or an edge is addressed). Each entry carries the version, the log position it was committed at, the change (created, written, moved or deleted), the path the item had at that version (a node or an edge has none), who initiated it, the intent and the time. The reply carries latest_version and deleted, always total and partial, and next (a version number to pass as cursor) when partial is true. A limit above 200 is refused with limit_too_large rather than truncated. Pass an entry's version with item_id to text_read, media_stat or media_read to read that version.",
       "input_schema": {

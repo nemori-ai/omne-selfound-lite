@@ -14,9 +14,9 @@ use engram_conformance::writes::{MutationKind, Payload, Typed};
 use engram_contract::{ItemId, Path as ItemPath, Position, SubmitResult, TenantId};
 use engram_data::{LogStore, SealedRecord, Stores, UuidIds, Writer, WriterLimits, catch_up};
 use engram_kernel::{ActiveModel, Attribution, Batch, Envelope, Limits};
-use engram_store_fs::{FileLog, FileState};
+use engram_store_fs::{FileKeys, FileLog, FileState};
 use engram_store_sqlite::{Database, SqliteLog, SqliteState};
-use engramd::import::{Copied, copy_log};
+use engramd::import::{Copied, copy_keys, copy_log};
 
 /// How many records a slice holds, as the log counts them.
 fn count<T>(records: &[T]) -> u64 {
@@ -65,6 +65,12 @@ fn database(dir: &Path) -> (SqliteLog, SqliteState) {
     )
 }
 
+/// The keyring of the files under `root`: the old lines carry no sealed
+/// part, so no key is ever asked of it.
+fn keyring(root: &Path) -> Arc<engram_data::keyring::Keyring> {
+    engram_conformance::master::keyring(Arc::new(engram_store_fs::FileKeys::new(root)))
+}
+
 async fn all(log: &dyn LogStore) -> Vec<SealedRecord> {
     log.read(&tenant(), Position::from(1), usize::MAX)
         .await
@@ -100,7 +106,9 @@ async fn an_import_carries_every_record_as_it_is() {
     assert_eq!(bytes(&moved), expected);
     for (record, position) in moved.iter().zip(1..) {
         assert_eq!(record.position().0, position);
-        record.open().expect("an imported record opens");
+        record
+            .check()
+            .expect("an imported record passes its checks");
     }
     let with_operation = moved.iter().find_map(|record| {
         record
@@ -115,7 +123,7 @@ async fn an_import_carries_every_record_as_it_is() {
             .expect("the lookup");
         assert_eq!(found.map(|found| found.0), Some(position.0));
     }
-    let head = catch_up(&tenant(), &to, &states)
+    let head = catch_up(&tenant(), &to, &states, &keyring(root.path()))
         .await
         .expect("the state folds from the imported log");
     assert_eq!(head.0, count(&lines));
@@ -138,6 +146,7 @@ fn long_source(records: usize) -> (tempfile::TempDir, FileLog) {
         states: Arc::new(FileState::new(dir.path())),
         content: None,
         projector: None,
+        keyring: engram_conformance::master::keyring(Arc::new(FileKeys::new(dir.path()))),
     };
     let model = ActiveModel {
         domain: "default".to_owned(),
@@ -210,7 +219,9 @@ async fn an_import_longer_than_a_page_arrives_whole() {
     let copied = copy_log(&tenant(), &from, &to).await.expect("the import");
     assert_eq!((copied.already, copied.copied), (0, count(&source)));
     assert_eq!(bytes(&all(&to).await), bytes(&source));
-    let head = catch_up(&tenant(), &to, &states).await.expect("it folds");
+    let head = catch_up(&tenant(), &to, &states, &keyring(root.path()))
+        .await
+        .expect("it folds");
     assert_eq!(head.0, count(&source));
     let again = copy_log(&tenant(), &from, &to).await.expect("once more");
     assert_eq!((again.already, again.copied), (count(&source), 0));
@@ -374,6 +385,43 @@ async fn a_second_run_of_a_command_does_not_share_the_firsts_lease() {
         .expect("the first run takes the tenant");
     let second = to.acquire(&tenant(), &two, Duration::from_secs(10)).await;
     assert!(second.is_err(), "the second run is kept out");
+}
+
+/// A destroyed mark copied to another key role keeps the master it
+/// names: the count of erasures that are not yet permanent reads it.
+#[tokio::test]
+async fn copying_keys_carries_a_destroyed_mark_with_its_master() {
+    use engram_data::ports::{KeyState, KeyStore, KeySubject, MasterKeyId, WrappedKey};
+    let from_dir = tempfile::tempdir().expect("a temporary directory");
+    let to_dir = tempfile::tempdir().expect("a temporary directory");
+    let from = FileKeys::new(from_dir.path());
+    let to = FileKeys::new(to_dir.path());
+    let subject = KeySubject::Item(ItemId::try_from("item-1").expect("an item id"));
+    let master = MasterKeyId::new("mk-a").expect("a master key name");
+    from.make(
+        &tenant(),
+        &[(
+            subject.clone(),
+            WrappedKey {
+                bytes: vec![7; 40],
+                under: master.clone(),
+            },
+        )],
+    )
+    .await
+    .expect("the key is made");
+    from.destroy(&tenant(), std::slice::from_ref(&subject), Position::from(4))
+        .await
+        .expect("the key is destroyed");
+    let carried = copy_keys(&tenant(), &from, &to).await.expect("the copy");
+    assert_eq!(carried, 1);
+    assert_eq!(
+        to.get(&tenant(), &subject).await.expect("the target reads"),
+        KeyState::Destroyed {
+            at: Position::from(4),
+            under: Some(master),
+        }
+    );
 }
 
 /// The tenant's owner: every verb on the whole tenant.

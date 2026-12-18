@@ -6,11 +6,16 @@
 //! that is run again, or that was stopped half way, goes on from what is
 //! there; a target that holds anything else is refused and left as it was.
 //! The source is only read.
+//!
+//! Records of format 5 are sealed under keys the source's key role keeps,
+//! so the keys go with them, first: wrapped as they are, and destroyed
+//! keys as their marks. Neither takes a master key; a target that holds
+//! another key under the same name is refused by name.
 
 use std::time::Duration;
 
 use engram_contract::{Position, TenantId};
-use engram_data::ports::AcquireError;
+use engram_data::ports::{AcquireError, KeyState, KeyStore, KeySubject};
 use engram_data::{LogStore, SealedRecord};
 
 /// How many records are read and written at a time.
@@ -127,8 +132,66 @@ async fn carry(
     })
 }
 
-/// Every record of a page opens and sits at the position that follows the
-/// one before it. Bytes nobody vouches for are not carried.
+/// Carry every key of the tenant from `from` into `to`, as it is. Gives how
+/// many keys and marks the target did not hold before.
+///
+/// # Errors
+/// A key role that cannot be read or written, or a target that holds
+/// another key, or a live key where the source has a mark, under the same
+/// name.
+pub async fn copy_keys(
+    tenant: &TenantId,
+    from: &dyn KeyStore,
+    to: &dyn KeyStore,
+) -> Result<u64, String> {
+    let mut after: Option<KeySubject> = None;
+    let mut carried = 0;
+    loop {
+        let page = from
+            .scan(tenant, after.as_ref(), PAGE)
+            .await
+            .map_err(|error| format!("cannot read the source keys of {tenant:?}: {error}"))?;
+        let Some((last, _)) = page.last() else {
+            return Ok(carried);
+        };
+        after = Some(last.clone());
+        for (subject, state) in page {
+            let there = to
+                .get(tenant, &subject)
+                .await
+                .map_err(|error| format!("cannot read the target keys of {tenant:?}: {error}"))?;
+            let name = subject.name();
+            let differs = || {
+                format!(
+                    "the target holds another key of {tenant:?} under `{name}`; nothing more was                      imported"
+                )
+            };
+            match (state, there) {
+                (KeyState::Live(key), KeyState::Absent) => {
+                    to.make(tenant, &[(subject, key)])
+                        .await
+                        .map_err(|error| format!("cannot write the key `{name}`: {error}"))?;
+                    carried += 1;
+                }
+                (KeyState::Destroyed { at, under }, KeyState::Absent | KeyState::Live(_)) => {
+                    to.mark_destroyed(tenant, &subject, at, under.as_ref())
+                        .await
+                        .map_err(|error| format!("cannot write the mark `{name}`: {error}"))?;
+                    carried += 1;
+                }
+                (KeyState::Live(key), KeyState::Live(held)) if key == held => {}
+                (KeyState::Destroyed { at, .. }, KeyState::Destroyed { at: held, .. })
+                    if at.0 == held.0 => {}
+                (KeyState::Absent, _) => {}
+                _ => return Err(differs()),
+            }
+        }
+    }
+}
+
+/// Every record of a page passes the checks a key is not needed for and
+/// sits at the position that follows the one before it. Bytes nobody
+/// vouches for are not carried.
 fn checked(tenant: &TenantId, page: &[SealedRecord], after: u64) -> Result<(), String> {
     for (record, position) in page.iter().zip(after + 1..) {
         if record.position().0 != position {
@@ -138,7 +201,7 @@ fn checked(tenant: &TenantId, page: &[SealedRecord], after: u64) -> Result<(), S
                 record.position().0
             ));
         }
-        record.open().map_err(|error| {
+        record.check().map_err(|error| {
             format!(
                 "the source record of {tenant:?} at position {position} is damaged ({error}); \
                  nothing from there on was imported"

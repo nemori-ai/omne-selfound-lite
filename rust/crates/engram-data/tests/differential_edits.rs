@@ -60,6 +60,7 @@ fn body_at(composition: &Composition, item: &ItemId, at: u64) -> Option<String> 
         tenant: &tenant,
         view: view.as_ref(),
         log: composition.log.as_ref(),
+        keyring: composition.keyring.as_ref(),
         scope: everything(),
     };
     let address = Address::Item {
@@ -178,6 +179,7 @@ fn edit_answers(
         tenant: &tenant,
         view,
         log: composition.log.as_ref(),
+        keyring: composition.keyring.as_ref(),
         scope: everything(),
     };
     let mut answers = vec![("watermark".to_owned(), json!(view.watermark().0))];

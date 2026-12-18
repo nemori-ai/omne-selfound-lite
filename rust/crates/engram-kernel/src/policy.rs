@@ -45,7 +45,7 @@ pub enum Lineage {
 }
 
 /// How long an item is kept, and who can make it go.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Deserialize, Serialize)]
+#[derive(Clone, Debug, PartialEq, Eq, Deserialize, Serialize)]
 #[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
 pub enum Retention {
     Forever,
@@ -53,7 +53,13 @@ pub enum Retention {
     Period {
         days: u64,
     },
-    LegalHold,
+    /// Nothing may be erased or reclaimed where it holds while it lasts;
+    /// it names its basis and optionally the second it ends at.
+    LegalHold {
+        basis: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        until: Option<u64>,
+    },
     OnRequest,
 }
 
@@ -147,15 +153,27 @@ impl Rule {
     /// The first facet this rule and `other` both name and give different
     /// values.
     fn clash(&self, other: &Self) -> Option<&'static str> {
-        fn differ<T: PartialEq>(one: Option<T>, two: Option<T>) -> bool {
+        fn differ<T: PartialEq>(one: Option<&T>, two: Option<&T>) -> bool {
             matches!((one, two), (Some(one), Some(two)) if one != two)
         }
         [
-            ("history", differ(self.history, other.history)),
-            ("attributes", differ(self.attributes, other.attributes)),
-            ("lineage", differ(self.lineage, other.lineage)),
-            ("retention", differ(self.retention, other.retention)),
-            ("as_of", differ(self.as_of, other.as_of)),
+            (
+                "history",
+                differ(self.history.as_ref(), other.history.as_ref()),
+            ),
+            (
+                "attributes",
+                differ(self.attributes.as_ref(), other.attributes.as_ref()),
+            ),
+            (
+                "lineage",
+                differ(self.lineage.as_ref(), other.lineage.as_ref()),
+            ),
+            (
+                "retention",
+                differ(self.retention.as_ref(), other.retention.as_ref()),
+            ),
+            ("as_of", differ(self.as_of.as_ref(), other.as_of.as_ref())),
         ]
         .into_iter()
         .find_map(|(facet, differs)| differs.then_some(facet))
@@ -220,6 +238,20 @@ fn held<T>(found: Option<(T, Layer)>, default: T) -> (T, Source) {
     })
 }
 
+/// What the deployment and the tenant offer for the promises a policy can
+/// make, as the data plane finds them.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct Facts {
+    /// The backends of the composition that hold content or derived copies
+    /// and declare no way to purge what they hold, by name.
+    pub without_purge: Vec<String>,
+    /// The position of the last record written in an older format that
+    /// keeps content in the clear; none when every record seals its content.
+    pub plaintext_at: Option<u64>,
+    /// Whether the log role declares a baseline.
+    pub baseline: bool,
+}
+
 impl Policy {
     /// Read a policy as a covenant keeps it: an empty object is no rules.
     ///
@@ -237,15 +269,17 @@ impl Policy {
     /// The facet `pick` of the most specific rule that names it, for an
     /// item of type `type_name` at `path`: the longest prefix the path
     /// starts with, then the type, then the domain.
-    fn most_specific<T: Copy>(
+    fn most_specific<T: Clone>(
         &self,
         type_name: &str,
         path: Option<&str>,
         pick: impl Fn(&Rule) -> Option<T>,
+        holds: impl Fn(&Rule) -> bool,
     ) -> Option<(T, Layer)> {
         let placed: Vec<(Layer, T)> = self
             .rules
             .iter()
+            .filter(|rule| holds(rule))
             .filter_map(|rule| Some((rule.on().ok()?, pick(rule)?)))
             .collect();
         let prefixed = path.and_then(|path| {
@@ -253,7 +287,7 @@ impl Policy {
                 .iter()
                 .filter_map(|(on, value)| match on {
                     Layer::Prefix(prefix) if path.starts_with(prefix.as_str()) => {
-                        Some((prefix.len(), *value, on.clone()))
+                        Some((prefix.len(), value.clone(), on.clone()))
                     }
                     _ => None,
                 })
@@ -264,7 +298,7 @@ impl Policy {
             placed
                 .iter()
                 .find(|(on, _)| *on == layer)
-                .map(|(on, value)| (*value, on.clone()))
+                .map(|(on, value)| (value.clone(), on.clone()))
         };
         prefixed
             .or_else(|| at(Layer::Type(type_name.to_owned())))
@@ -273,25 +307,39 @@ impl Policy {
 
     /// The policy that holds for an item of type `type_name` at `path`.
     pub fn effective(&self, type_name: &str, path: Option<&str>) -> Effective {
+        self.effective_at(type_name, path, None)
+    }
+
+    /// The policy that holds for an item of type `type_name` at `path` at
+    /// `now` (seconds since the Unix epoch), when given: a legal hold that
+    /// has reached its end no longer holds, and the rule below it answers
+    /// for retention.
+    pub fn effective_at(&self, type_name: &str, path: Option<&str>, now: Option<u64>) -> Effective {
+        let active = |rule: &Rule| match &rule.retention {
+            Some(Retention::LegalHold {
+                until: Some(end), ..
+            }) => now.is_none_or(|at| at < *end),
+            _ => true,
+        };
         Effective {
             history: held(
-                self.most_specific(type_name, path, |rule| rule.history),
+                self.most_specific(type_name, path, |rule| rule.history, |_| true),
                 History::Versioned,
             ),
             attributes: held(
-                self.most_specific(type_name, path, |rule| rule.attributes),
+                self.most_specific(type_name, path, |rule| rule.attributes, |_| true),
                 Attributes::WithValue,
             ),
             lineage: held(
-                self.most_specific(type_name, path, |rule| rule.lineage),
+                self.most_specific(type_name, path, |rule| rule.lineage, |_| true),
                 Lineage::None,
             ),
             retention: held(
-                self.most_specific(type_name, path, |rule| rule.retention),
+                self.most_specific(type_name, path, |rule| rule.retention.clone(), active),
                 Retention::Forever,
             ),
             as_of: held(
-                self.most_specific(type_name, path, |rule| rule.as_of),
+                self.most_specific(type_name, path, |rule| rule.as_of, |_| true),
                 AsOf::Unsupported,
             ),
         }
@@ -308,13 +356,14 @@ impl Policy {
     }
 
     /// Whether this deployment can keep the policy's promises, the domain
-    /// declaring the types `types` besides `text` and `media`. Each rule is
-    /// placed first; then the declaration checks run in turn, and the first
-    /// that fails is the answer.
+    /// declaring the types `types` besides `text` and `media`, given what
+    /// the composition and the tenant's log offer. Each rule is placed
+    /// first; then the declaration checks run in turn, and the first that
+    /// fails is the answer.
     ///
     /// # Errors
     /// The first rule that cannot stand, and why.
-    pub fn check(&self, types: &[&str]) -> Result<(), Refusal> {
+    pub fn check(&self, types: &[&str], facts: &Facts) -> Result<(), Refusal> {
         let placed = self.placed(types)?;
         // Agreement comes first: the lineage and window checks read the
         // policy that holds, and two rules that give one facet two values
@@ -323,8 +372,9 @@ impl Policy {
         facets_agree(&placed)?;
         self.full_lineage_keeps_history(types, &placed)?;
         self.window_within_retention(&placed)?;
-        no_erasure_on_request(&placed)?;
-        promises_have_executors(&placed)
+        legal_holds_name_a_basis(&placed)?;
+        erasure_supported(&placed, facts)?;
+        promises_have_executors(&placed, facts)
     }
 
     /// Each rule where it holds, in turn; or the first whose layer and
@@ -395,8 +445,8 @@ impl Policy {
     fn window_within_retention(&self, placed: &[(Layer, &Rule)]) -> Result<(), Refusal> {
         for (on, rule) in placed {
             if let Some(AsOf::Window { days }) = rule.as_of
-                && let Retention::Period { days: kept } = self.at(on).retention.0
-                && days > kept
+                && let Retention::Period { days: kept } = &self.at(on).retention.0
+                && days > *kept
             {
                 return Err(refusal(
                     ErrorCode::AsOfExceedsRetention,
@@ -428,30 +478,59 @@ fn facets_agree(placed: &[(Layer, &Rule)]) -> Result<(), Refusal> {
     Ok(())
 }
 
-/// No rule promises erasure on request: it needs every backend that holds
-/// content to purge it, and none here can.
-fn no_erasure_on_request(placed: &[(Layer, &Rule)]) -> Result<(), Refusal> {
-    match placed
-        .iter()
-        .find(|(_, rule)| rule.retention == Some(Retention::OnRequest))
-    {
-        Some((on, _)) => Err(refusal(
-            ErrorCode::ErasureUnsupported,
-            format!(
-                "{}: erasure on request needs every backend that holds content to purge it, and \
-                 this composition has none that can",
-                named(on)
-            ),
-        )),
-        None => Ok(()),
+/// A legal hold says why it holds.
+fn legal_holds_name_a_basis(placed: &[(Layer, &Rule)]) -> Result<(), Refusal> {
+    for (on, rule) in placed {
+        if let Some(Retention::LegalHold { basis, .. }) = &rule.retention
+            && basis.trim().is_empty()
+        {
+            return Err(refusal(
+                ErrorCode::InvalidRequest,
+                format!("{}: a legal hold names its basis", named(on)),
+            ));
+        }
     }
+    Ok(())
 }
 
-/// Every promise a rule makes, erasure aside, has an executor in this
-/// deployment.
-fn promises_have_executors(placed: &[(Layer, &Rule)]) -> Result<(), Refusal> {
+/// Erasure on request is kept only where the composition can purge every
+/// copy and the tenant's log holds no record in the clear: every backend
+/// that holds content or derived copies declares how it purges them, and
+/// no record of an older format is left.
+fn erasure_supported(placed: &[(Layer, &Rule)], facts: &Facts) -> Result<(), Refusal> {
     for (on, rule) in placed {
-        if let Some(missing) = missing_executor(rule) {
+        if !matches!(rule.retention, Some(Retention::OnRequest)) {
+            continue;
+        }
+        if let Some(name) = facts.without_purge.first() {
+            return Err(refusal(
+                ErrorCode::ErasureUnsupported,
+                format!(
+                    "{}: erasure on request needs every backend that holds content or derived \
+                     copies to declare how it purges them, and `{name}` declares none",
+                    named(on)
+                ),
+            ));
+        }
+        if let Some(at) = facts.plaintext_at {
+            return Err(refusal(
+                ErrorCode::ErasureUnsupported,
+                format!(
+                    "{}: erasure on request cannot purge content an older format wrote in the \
+                     clear; the last such record is at position {at}",
+                    named(on)
+                ),
+            ));
+        }
+    }
+    Ok(())
+}
+
+/// Every promise a rule makes has an executor in this deployment, given
+/// what the composition declares.
+fn promises_have_executors(placed: &[(Layer, &Rule)], facts: &Facts) -> Result<(), Refusal> {
+    for (on, rule) in placed {
+        if let Some(missing) = missing_executor(rule, facts) {
             return Err(refusal(
                 ErrorCode::Unsupported,
                 format!(
@@ -464,13 +543,13 @@ fn promises_have_executors(placed: &[(Layer, &Rule)]) -> Result<(), Refusal> {
     Ok(())
 }
 
-/// What keeping the rule's promises, erasure aside, would need that this
-/// deployment does not do: the first such thing, if any.
-fn missing_executor(rule: &Rule) -> Option<&'static str> {
+/// What keeping the rule's promises would need that this deployment does
+/// not do: the first such thing, if any. Erasure has its own check.
+fn missing_executor(rule: &Rule, facts: &Facts) -> Option<&'static str> {
     if rule.attributes == Some(Attributes::LatestOnly) {
         Some("attributes versioned apart from their value")
-    } else if matches!(rule.retention, Some(Retention::Period { .. })) {
-        Some("reclaiming items when their period ends")
+    } else if matches!(rule.retention, Some(Retention::Period { .. })) && !facts.baseline {
+        Some("a log role that declares a baseline")
     } else if matches!(rule.as_of, Some(AsOf::Window { .. })) {
         Some("reading as of an earlier time")
     } else {

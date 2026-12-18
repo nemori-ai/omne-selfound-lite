@@ -55,6 +55,7 @@ fn answers(composition: &Composition, ids: &[(String, u64)]) -> Vec<(String, Val
         tenant: &tenant,
         view,
         log: composition.log.as_ref(),
+        keyring: composition.keyring.as_ref(),
         scope: everything(),
     };
     let mut answers = vec![("watermark".to_owned(), json!(view.watermark().0))];
@@ -337,6 +338,7 @@ fn structure_answers(composition: &Composition, minted: &[String]) -> Vec<(Strin
         tenant: &tenant,
         view,
         log: composition.log.as_ref(),
+        keyring: composition.keyring.as_ref(),
         scope: everything(),
     };
     let mut answers = vec![("watermark".to_owned(), json!(view.watermark().0))];

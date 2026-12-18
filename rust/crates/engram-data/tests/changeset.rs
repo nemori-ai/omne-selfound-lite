@@ -64,10 +64,12 @@ impl Fixture {
             writer: &self.rig.writer,
             states: self.rig.states.as_ref(),
             log: self.rig.log.as_ref(),
+            keyring: self.rig.keyring.as_ref(),
             domain: DOMAIN,
             caller,
             attribution: attribution("owner", "tool:model_change"),
             now,
+            facts: engram_kernel::policy::Facts::default(),
         }
     }
 
@@ -499,7 +501,7 @@ fn interleaved_activations_never_show_half_a_definition() {
             log.push(record);
         }
         let states = MemStates::default();
-        wait(catch_up(&tenant(), &log, &states)).unwrap();
+        wait(catch_up(&tenant(), &log, &states, &log.keyring())).unwrap();
         let view = wait(states.view(&tenant())).unwrap();
         let view = view.as_ref();
         let types = task_fields(view);

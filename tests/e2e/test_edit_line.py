@@ -7,14 +7,13 @@ by.
 
 from __future__ import annotations
 
-import json
 import pathlib
 import shutil
 import threading
 import time
 
 import pytest
-from support import REPO, Daemon, Mcp, build_binary, split_log_line
+from support import REPO, Daemon, Mcp, build_binary, opened_records, split_log_line
 from test_media_line import digest_of, put_bytes
 
 INDEX_OFF = {"ENGRAM_KEYWORD_INDEX": "off"}
@@ -65,9 +64,9 @@ def test_a_small_change_to_a_large_text_grows_the_log_by_a_small_record(tmp_path
         growth = log.stat().st_size - before
         assert growth <= 1024, f"a 40-byte change grew the log by {growth} bytes"
 
-        header, text = split_log_line(log.read_text().splitlines()[-1])
-        assert header["format"] == 4
-        assert '"kind":"text_patch"' in text
+        header, _ = split_log_line(log.read_text().splitlines()[-1])
+        assert header["format"] == 5
+        assert opened_records(tmp_path)[-1]["record"]["effects"][0]["value"]["kind"] == "text_patch"
         assert version_of(client, item["item_id"], 2) == body + addition
         assert version_of(client, item["item_id"], 1) == body
     finally:
@@ -187,9 +186,8 @@ def test_a_text_is_kept_whole_as_often_as_the_service_declares(tmp_path):
             addition = f"entry {change:>4}: {'.' * 27}\n"
             applied(client.call("text_append", {"path": "notes/log.md", "addition": addition}))
         whole = []
-        for line in log_of(tmp_path).read_text().splitlines():
-            _, text = split_log_line(line)
-            [effect] = json.loads(text)["effects"]
+        for opened in opened_records(tmp_path):
+            [effect] = opened["record"]["effects"]
             assert effect["item_id"] == item["item_id"]
             if effect["value"]["kind"] == "text":
                 whole.append(effect["version"])

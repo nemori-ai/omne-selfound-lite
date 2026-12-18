@@ -25,6 +25,7 @@ use engram_data::ports::Seen;
 use engram_data::{
     Candidate, CandidatePage, IndexError, IndexMark, IndexOp, KeywordIndex, KeywordQuery,
 };
+use tantivy::collector::sort_key::{SortBySimilarityScore, SortByStaticFastValue};
 use tantivy::collector::{Count, TopDocs};
 use tantivy::query::{
     AllQuery, BooleanQuery, ConstScoreQuery, InvertedIndexRangeQuery, Occur, Query, TermQuery,
@@ -33,7 +34,7 @@ use tantivy::schema::{
     FAST, IndexRecordOption, STORED, STRING, Schema, TextFieldIndexing, TextOptions, Value,
 };
 use tantivy::tokenizer::{TextAnalyzer, Token, TokenStream, Tokenizer};
-use tantivy::{Index, IndexReader, IndexWriter, ReloadPolicy, TantivyDocument, Term, doc};
+use tantivy::{Index, IndexReader, IndexWriter, Order, ReloadPolicy, TantivyDocument, Term, doc};
 
 pub mod analysis;
 
@@ -49,9 +50,18 @@ pub const DECLARATION: BackendDeclaration = BackendDeclaration {
     capabilities: &[(Capability::KeywordSearch, Cost::Index)],
     shared_across_processes: true,
     conformance: &[Role::Sideband],
+    purges: &[Role::Sideband],
+    baseline: false,
 };
 
 const WRITER_BUDGET_BYTES: usize = 20_000_000;
+
+/// The field that holds the position of the record a passage was written by.
+const WRITTEN_AT: &str = "written_at";
+/// The field that holds the index of the effect that wrote a passage.
+const EFFECT_INDEX: &str = "effect_index";
+/// The field that holds where a passage starts in its body.
+const START: &str = "start";
 
 #[derive(Clone)]
 pub struct TantivyIndex {
@@ -184,14 +194,55 @@ impl TenantHandle {
 
     /// Commit what `writer` holds under `mark`, let the writer go, and load
     /// the reader at the new commit.
-    fn commit(&mut self, mut writer: IndexWriter, mark: &IndexMark) -> Result<(), IndexError> {
+    fn commit(&mut self, writer: IndexWriter, mark: &IndexMark) -> Result<(), IndexError> {
+        self.commit_with(writer, mark, Purge::Settled)
+    }
+
+    fn commit_with(
+        &mut self,
+        mut writer: IndexWriter,
+        mark: &IndexMark,
+        purge: Purge,
+    ) -> Result<(), IndexError> {
         let mut prepared = writer.prepare_commit().map_err(io)?;
-        prepared.set_payload(&payload(mark));
+        prepared.set_payload(&payload(mark, purge));
         prepared.commit().map_err(io)?;
         // A writer that is dropped abandons the merges its commit started,
         // and the index would grow by a segment with every commit.
         writer.wait_merging_threads().map_err(io)?;
         self.load()
+    }
+
+    /// Take the erased items out of the backend's own files: merge every
+    /// segment into one, which drops the deleted documents and the terms
+    /// only they held, collect the files of the segments it replaces, and
+    /// record the mark again with the purge it attained. A merge that fails
+    /// leaves the mark's purge where it was, so the copy reports what is
+    /// true and the next apply tries again.
+    /// Retry the purge a failed merge left due; nothing to do when the
+    /// last commit finished it.
+    fn retry_purge(&mut self, mark: &IndexMark) -> Result<(), IndexError> {
+        if purge_due_of(&self.index)? {
+            self.purge(mark)?;
+        }
+        Ok(())
+    }
+
+    fn purge(&mut self, mark: &IndexMark) -> Result<(), IndexError> {
+        let segments = self.index.searchable_segment_ids().map_err(io)?;
+        if !segments.is_empty() {
+            let mut writer = self.writer()?;
+            writer.merge(&segments).wait().map_err(io)?;
+            writer.wait_merging_threads().map_err(io)?;
+        }
+        let writer = self.writer()?;
+        writer.garbage_collect_files().wait().map_err(io)?;
+        drop(writer);
+        let purged = IndexMark {
+            purged: mark.watermark.clone(),
+            ..mark.clone()
+        };
+        self.commit(self.writer()?, &purged)
     }
 
     /// Load the reader at the commit the directory holds now.
@@ -226,8 +277,10 @@ fn schema() -> Schema {
     builder.add_text_field("item_id", STRING | STORED);
     builder.add_text_field("path", STRING | STORED);
     builder.add_u64_field("version", STORED | FAST);
-    builder.add_u64_field("start", STORED);
+    builder.add_u64_field(START, STORED | FAST);
     builder.add_u64_field("end", STORED);
+    builder.add_u64_field(WRITTEN_AT, FAST);
+    builder.add_u64_field(EFFECT_INDEX, FAST);
     builder.add_text_field("origin", STRING);
     builder.add_text_field("domain", STRING);
     builder.add_text_field(
@@ -288,11 +341,30 @@ fn io(error: tantivy::TantivyError) -> IndexError {
     IndexError::Io(error.to_string())
 }
 
+/// Whether an erasure's purge was due at the last commit: set before the
+/// merge runs and cleared by the commit that finishes it.
+fn purge_due_of(index: &Index) -> Result<bool, IndexError> {
+    #[derive(serde::Deserialize)]
+    struct Payload {
+        #[serde(default)]
+        purge_due: bool,
+    }
+    let metas = index.load_metas().map_err(io)?;
+    let Some(payload) = metas.payload else {
+        return Ok(false);
+    };
+    let parsed: Payload = serde_json::from_str(&payload)
+        .map_err(|error| IndexError::Corrupt(format!("bad index payload: {error}")))?;
+    Ok(parsed.purge_due)
+}
+
 fn mark_of(index: &Index) -> Result<Option<IndexMark>, IndexError> {
     #[derive(serde::Deserialize)]
     struct Payload {
         indexed_through: u64,
         fingerprint: String,
+        #[serde(default)]
+        purged: u64,
     }
     let metas = index.load_metas().map_err(io)?;
     let Some(payload) = metas.payload else {
@@ -303,13 +375,23 @@ fn mark_of(index: &Index) -> Result<Option<IndexMark>, IndexError> {
     Ok(Some(IndexMark {
         watermark: Position::from(parsed.indexed_through),
         fingerprint: parsed.fingerprint,
+        purged: Position::from(parsed.purged),
     }))
 }
 
-fn payload(mark: &IndexMark) -> String {
+/// Whether the commit that carries a mark leaves a purge due after it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Purge {
+    Settled,
+    Due,
+}
+
+fn payload(mark: &IndexMark, purge: Purge) -> String {
     serde_json::json!({
         "indexed_through": mark.watermark.0,
         "fingerprint": mark.fingerprint,
+        "purged": mark.purged.0,
+        "purge_due": purge == Purge::Due,
     })
     .to_string()
 }
@@ -334,6 +416,14 @@ impl KeywordIndex for TantivyIndex {
         let mark = mark.clone();
         self.run(tenant, move |indexes, tenant| {
             indexes.apply(tenant, &ops, &mark)
+        })
+        .await
+    }
+
+    async fn retry_purge(&self, tenant: &TenantId, mark: &IndexMark) -> Result<(), IndexError> {
+        let mark = mark.clone();
+        self.run(tenant, move |indexes, tenant| {
+            indexes.retry_purge(tenant, &mark)
         })
         .await
     }
@@ -383,18 +473,29 @@ impl Indexes {
         mark: &IndexMark,
     ) -> Result<(), IndexError> {
         self.with_tenant(tenant, |handle| {
+            let erasing = ops.iter().any(|op| matches!(op, IndexOp::EraseItem { .. }));
+            let purge = if erasing || purge_due_of(&handle.index)? {
+                Purge::Due
+            } else {
+                Purge::Settled
+            };
             let writer = handle.writer()?;
             let schema = handle.index.schema();
             let item = schema.get_field("item_id").map_err(io)?;
             let path = schema.get_field("path").map_err(io)?;
             let version = schema.get_field("version").map_err(io)?;
-            let start = schema.get_field("start").map_err(io)?;
+            let start = schema.get_field(START).map_err(io)?;
             let end = schema.get_field("end").map_err(io)?;
+            let written_at = schema.get_field(WRITTEN_AT).map_err(io)?;
+            let effect_index = schema.get_field(EFFECT_INDEX).map_err(io)?;
             let terms = schema.get_field("terms").map_err(io)?;
             let origin = schema.get_field("origin").map_err(io)?;
             let domain = schema.get_field("domain").map_err(io)?;
             for op in ops {
-                let IndexOp::ReplaceItem { item_id, passages } = op;
+                let (item_id, passages) = match op {
+                    IndexOp::ReplaceItem { item_id, passages } => (item_id, passages.as_slice()),
+                    IndexOp::EraseItem { item_id } => (item_id, &[][..]),
+                };
                 writer.delete_term(Term::from_field_text(item, item_id));
                 for passage in passages {
                     writer
@@ -407,12 +508,29 @@ impl Indexes {
                             end => passage.end,
                             terms => passage.text.clone(),
                             origin => origin_term(passage.origin),
+                            written_at => passage.written_at.0,
+                            effect_index => passage.effect_index,
                         ))
                         .map_err(io)?;
                 }
             }
-            handle.commit(writer, mark)
+            // The commit that lands the deletions claims no purge yet: the
+            // claim is made after the segments have been merged below.
+            let held = mark_of(&handle.index)?.map_or(Position::from(0u64), |last| last.purged);
+            let carried = IndexMark {
+                purged: held,
+                ..mark.clone()
+            };
+            handle.commit_with(writer, &carried, purge)?;
+            if purge == Purge::Due {
+                handle.purge(mark)?;
+            }
+            Ok(())
         })
+    }
+
+    fn retry_purge(&self, tenant: &TenantId, mark: &IndexMark) -> Result<(), IndexError> {
+        self.with_tenant(tenant, |handle| handle.retry_purge(mark))
     }
 
     /// Leave an empty index under this fingerprint and the current field
@@ -446,6 +564,7 @@ impl Indexes {
         let mark = IndexMark {
             watermark: Position::from(0u64),
             fingerprint: fingerprint.to_owned(),
+            purged: Position::from(0u64),
         };
         handle.commit(writer, &mark)?;
         tenants.insert(key, handle);
@@ -490,12 +609,38 @@ impl Indexes {
             let boolean = BooleanQuery::new(clauses);
             // A limit or offset this target cannot address saturates: the page is
             // then as large as memory allows, or starts past every match.
+            // Best score first, and what was written first ahead of what
+            // was written later at the same score. The three fast fields
+            // decide every tie, so the page does not depend on which
+            // segment a passage happens to sit in. Ranking by score alone
+            // is left to the backend to break ties by its own layout, which
+            // changes with a merge and with a rebuild.
+            //
+            // The keys are nested in pairs on purpose: a flat tuple of four
+            // takes its comparators from `Default` and so orders every part
+            // the same way, whatever `Order` each was given.
             let top = TopDocs::with_limit(offset::bound(query.limit.max(1)))
                 .and_offset(offset::bound(query.offset))
-                .order_by_score();
+                .order_by((
+                    SortBySimilarityScore,
+                    (
+                        (
+                            SortByStaticFastValue::<u64>::for_field(WRITTEN_AT),
+                            Order::Asc,
+                        ),
+                        (
+                            (
+                                SortByStaticFastValue::<u64>::for_field(EFFECT_INDEX),
+                                Order::Asc,
+                            ),
+                            (SortByStaticFastValue::<u64>::for_field(START), Order::Asc),
+                        ),
+                    ),
+                ));
             let (total, docs) = searcher.search(&boolean, &(Count, top)).map_err(io)?;
             let mut candidates = Vec::with_capacity(docs.len());
-            for (score, address) in docs {
+            for (ranked, address) in docs {
+                let (score, _) = ranked;
                 let document: TantivyDocument = searcher.doc(address).map_err(io)?;
                 let item_id = document
                     .get_first(schema.get_field("item_id").map_err(io)?)
@@ -645,4 +790,102 @@ fn past(prefix: &[u8]) -> Option<Vec<u8>> {
         }
     }
     None
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use engram_contract::Path as ContractPath;
+    use engram_data::PassageDoc;
+
+    fn wait<F: std::future::Future>(future: F) -> F::Output {
+        tokio::runtime::Builder::new_current_thread()
+            .build()
+            .expect("a current-thread runtime builds")
+            .block_on(future)
+    }
+
+    fn found_under(root: &std::path::Path, needle: &[u8]) -> bool {
+        let Ok(entries) = std::fs::read_dir(root) else {
+            return false;
+        };
+        for entry in entries.flatten() {
+            let path = entry.path();
+            if path.is_dir() {
+                if found_under(&path, needle) {
+                    return true;
+                }
+            } else if let Ok(bytes) = std::fs::read(&path)
+                && bytes.windows(needle.len()).any(|window| window == needle)
+            {
+                return true;
+            }
+        }
+        false
+    }
+
+    /// A merge that failed after the deletion commit leaves the purge due;
+    /// the next retry merges the segments and clears the files.
+    #[test]
+    fn a_purge_left_due_is_retried_and_clears_the_files() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().join("keyword");
+        let index = TantivyIndex::new(&root);
+        let a = TenantId::try_from("tenant-a").unwrap();
+        let needle = "retry-purge-needle-5c1e";
+        let path = format!("notes/{needle}.md");
+        let gone = ItemId::try_from("gone").unwrap();
+        let passage = PassageDoc {
+            domain: "default".to_owned(),
+            path: ContractPath::try_from(path.as_str()).unwrap(),
+            version: engram_contract::Version::from(std::num::NonZeroU64::new(1).unwrap()),
+            start: 0,
+            end: u64::try_from(needle.len()).unwrap() - 1,
+            text: needle.to_owned(),
+            origin: engram_contract::Origin::Original,
+            written_at: Position::from(1u64),
+            effect_index: 0,
+        };
+        let first = IndexMark {
+            watermark: Position::from(1u64),
+            fingerprint: "test".to_owned(),
+            purged: Position::from(0u64),
+        };
+        wait(index.apply(
+            &a,
+            &[IndexOp::ReplaceItem {
+                item_id: gone,
+                passages: vec![passage],
+            }],
+            &first,
+        ))
+        .unwrap();
+        assert!(found_under(&root, needle.as_bytes()));
+        let due = IndexMark {
+            watermark: Position::from(2u64),
+            fingerprint: "test".to_owned(),
+            purged: Position::from(0u64),
+        };
+        index
+            .indexes
+            .with_tenant(&a, |handle| {
+                let writer = handle.writer()?;
+                let schema = handle.index.schema();
+                let item = schema.get_field("item_id").map_err(io)?;
+                writer.delete_term(Term::from_field_text(item, "gone"));
+                handle.commit_with(writer, &due, Purge::Due)
+            })
+            .unwrap();
+        let behind = wait(index.mark(&a)).unwrap().unwrap();
+        assert_eq!((behind.watermark.0, behind.purged.0), (2, 0));
+        wait(index.retry_purge(&a, &behind)).unwrap();
+        let cleared = wait(index.mark(&a)).unwrap().unwrap();
+        assert_eq!((cleared.watermark.0, cleared.purged.0), (2, 2));
+        assert!(!found_under(&root, needle.as_bytes()));
+        let still_due = index
+            .indexes
+            .with_tenant(&a, |handle| purge_due_of(&handle.index))
+            .unwrap();
+        assert!(!still_due);
+    }
 }

@@ -1,7 +1,7 @@
-//! File-directory implementations of the log, state and content ports.
+//! File-directory implementations of the log, state, content and key ports.
 //!
 //! Layout per tenant: `<root>/<tenant>/log.jsonl`, `log.lock`, `log.lease`,
-//! `state.json`. Appends are whole lines plus one `sync_all`; the tail is
+//! `state.json`, `keys.jsonl`. Appends are whole lines plus one `sync_all`; the tail is
 //! repaired by the lease holder. Current state lives in memory; `state.json`
 //! is its checkpoint, written to a temporary file and renamed, never on the
 //! commit path.
@@ -34,6 +34,7 @@
 //! Every port method runs its file work on the blocking pool.
 
 mod content;
+mod keys;
 mod log;
 pub mod mirror;
 mod state;
@@ -42,15 +43,17 @@ use engram_contract::TenantId;
 use engram_data::composition::{BackendDeclaration, Guarantee, Role};
 
 pub use content::FileContent;
+pub use keys::FileKeys;
 pub use log::FileLog;
 pub use mirror::{Case, Drift, Mirror, Skipped, Unplaced, folded, placement};
 pub use state::FileState;
 
-/// What this backend says about itself. It takes the log, the state and the
-/// content of a deployment that lives in one directory and one process.
+/// What this backend says about itself. It takes the log, the state, the
+/// content and the keys of a deployment that lives in one directory and one
+/// process.
 pub const DECLARATION: BackendDeclaration = BackendDeclaration {
     kind: "file",
-    roles: &[Role::Log, Role::State, Role::Content],
+    roles: &[Role::Log, Role::State, Role::Content, Role::Keys],
     guarantees: &[
         Guarantee::AtomicAppend,
         Guarantee::TotalOrder,
@@ -65,12 +68,19 @@ pub const DECLARATION: BackendDeclaration = BackendDeclaration {
         Guarantee::VerifiedRead,
         Guarantee::MissingAndCorruptDistinct,
         Guarantee::RangeRead,
+        Guarantee::KeysMadeOnce,
+        Guarantee::KeysErasedWhenDestroyed,
+        Guarantee::KeysThreeStates,
+        Guarantee::KeysRewrappedIfUnder,
+        Guarantee::KeysOrderedScan,
     ],
     capabilities: &[],
     // The state is a table in this process's memory, and the lease is a
     // lock a second process cannot take over.
     shared_across_processes: false,
-    conformance: &[Role::Log, Role::State, Role::Content],
+    conformance: &[Role::Log, Role::State, Role::Content, Role::Keys],
+    purges: &[Role::State, Role::Content],
+    baseline: false,
 };
 
 /// Run file work on the blocking pool. `lost` names the failure of a task

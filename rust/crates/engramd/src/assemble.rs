@@ -15,10 +15,10 @@ use engram_contract::TenantId;
 use engram_data::composition::{
     BackendDeclaration, Capability, Composition, Plan, Planned, validate,
 };
-use engram_data::ports::{ContentStore, KeywordIndex, LogStore, StateStore, UploadLimits};
+use engram_data::ports::{BlobStore, KeyStore, KeywordIndex, LogStore, StateStore};
 use engram_index_tantivy::TantivyIndex;
-use engram_store_fs::{FileContent, FileLog, FileState};
-use engram_store_sqlite::{Database, SqliteLog, SqliteState};
+use engram_store_fs::{FileContent, FileKeys, FileLog, FileState};
+use engram_store_sqlite::{Database, SqliteKeys, SqliteLog, SqliteState};
 
 use crate::home::{Env, Startup};
 
@@ -97,8 +97,9 @@ pub struct Assembled {
     pub plan: Plan,
     pub log: Arc<dyn LogStore>,
     pub states: Arc<dyn StateStore>,
-    pub content: Option<Arc<dyn ContentStore>>,
+    pub blobs: Option<Arc<dyn BlobStore>>,
     pub keyword: Option<Arc<dyn KeywordIndex>>,
+    pub keys: Arc<dyn KeyStore>,
     /// The file backend's state, when it takes the state role.
     file_state: Option<Arc<FileState>>,
 }
@@ -165,9 +166,8 @@ pub fn file_log(plan: &Plan, data_root: &Path) -> Result<FileLog, String> {
     Ok(FileLog::new(place(&plan.log, data_root, "")))
 }
 
-/// Open the backends `plan` names under `data_root`. `uploads` are the
-/// bounds the content backend keeps on uploads in parts.
-pub fn assemble(plan: Plan, data_root: &Path, uploads: UploadLimits) -> Result<Assembled, String> {
+/// Open the backends `plan` names under `data_root`.
+pub fn assemble(plan: Plan, data_root: &Path) -> Result<Assembled, String> {
     let mut databases = Databases::default();
     let log: Arc<dyn LogStore> = match plan.log.kind() {
         "file" => Arc::new(FileLog::new(place(&plan.log, data_root, ""))),
@@ -184,14 +184,14 @@ pub fn assemble(plan: Plan, data_root: &Path, uploads: UploadLimits) -> Result<A
         "sqlite" => Arc::new(SqliteState::new(databases.of(&plan.state, data_root)?)),
         _ => return Err(no_adapter(&plan.state, "state")),
     };
-    let content: Option<Arc<dyn ContentStore>> = match &plan.content {
+    let blobs: Option<Arc<dyn BlobStore>> = match &plan.content {
         None => None,
-        Some(planned) if planned.kind() == "file" => Some(Arc::new(FileContent::with_limits(
-            place(planned, data_root, ""),
-            uploads,
-        ))),
+        Some(planned) if planned.kind() == "file" => {
+            Some(Arc::new(FileContent::new(place(planned, data_root, ""))))
+        }
         Some(planned) => return Err(no_adapter(planned, "content")),
     };
+    let keys = key_store(&plan, data_root, &mut databases)?;
     let keyword: Option<Arc<dyn KeywordIndex>> = match plan.provider(Capability::KeywordSearch) {
         None => None,
         Some(planned) if planned.kind() == "tantivy" => {
@@ -203,10 +203,42 @@ pub fn assemble(plan: Plan, data_root: &Path, uploads: UploadLimits) -> Result<A
         plan,
         log,
         states,
-        content,
+        blobs,
         keyword,
+        keys,
         file_state,
     })
+}
+
+/// The key role a plan names, opened alone: what a command that only looks
+/// at keys needs.
+/// The log role of a plan on its own, for a command that only reads it.
+pub fn log_only(plan: &Plan, data_root: &Path) -> Result<Arc<dyn LogStore>, String> {
+    match plan.log.kind() {
+        "file" => Ok(Arc::new(FileLog::new(place(&plan.log, data_root, "")))),
+        "sqlite" => Ok(Arc::new(SqliteLog::new(
+            Databases::default().of(&plan.log, data_root)?,
+        ))),
+        _ => Err(no_adapter(&plan.log, "log")),
+    }
+}
+
+pub fn keys_only(plan: &Plan, data_root: &Path) -> Result<Arc<dyn KeyStore>, String> {
+    key_store(plan, data_root, &mut Databases::default())
+}
+
+fn key_store(
+    plan: &Plan,
+    data_root: &Path,
+    databases: &mut Databases,
+) -> Result<Arc<dyn KeyStore>, String> {
+    match plan.keys.kind() {
+        "file" => Ok(Arc::new(FileKeys::new(place(&plan.keys, data_root, "")))),
+        "sqlite" => Ok(Arc::new(SqliteKeys::new(
+            databases.of(&plan.keys, data_root)?,
+        ))),
+        _ => Err(no_adapter(&plan.keys, "keys")),
+    }
 }
 
 impl Assembled {

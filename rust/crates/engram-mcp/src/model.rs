@@ -191,6 +191,7 @@ fn now() -> u64 {
 /// abandon a changeset.
 pub(crate) async fn change(
     runtime: &TenantRuntime,
+    plan: &engram_data::composition::Plan,
     principal: &Principal,
     domain: &str,
     arguments: Value,
@@ -217,10 +218,12 @@ pub(crate) async fn change(
         writer: &runtime.writer,
         states: runtime.states.as_ref(),
         log: runtime.log.as_ref(),
+        keyring: runtime.keyring.as_ref(),
         domain,
         caller: &caller,
         attribution: attribution(&principal.subject, "model_change"),
         now: now(),
+        facts: plan.policy_facts(),
     };
     let id = request.changeset.as_ref().map(|id| id.as_str());
     let action = request.action.unwrap_or(ModelChangeRequestAction::Propose);

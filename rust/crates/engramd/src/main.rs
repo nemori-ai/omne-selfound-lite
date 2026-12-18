@@ -25,6 +25,8 @@ use engram_boundary::identity::{
 };
 use engram_boundary::{Tokens, content::ContentState, content_router};
 use engram_data::composition::Composition;
+use engram_data::keyring::Keyring;
+use engram_data::media::Media;
 use engram_data::ports::{ContentStore, UploadLimits};
 use engram_data::{Projector, Stores, UuidIds, Writer, WriterLimits, catch_up};
 use engram_kernel::{ActiveModel, Limits};
@@ -32,6 +34,7 @@ use engram_mcp::{ContentFace, EngramMcp, Runtime, TenantRuntime};
 use engramd::assemble::{self, Assembled};
 use engramd::commands::{self, FilesWork};
 use engramd::home::{self, ProcessEnv, Startup};
+use engramd::master::{self, Making};
 use rmcp::transport::streamable_http_server::session::local::LocalSessionManager;
 use rmcp::transport::streamable_http_server::{StreamableHttpServerConfig, StreamableHttpService};
 use tokio::net::TcpListener;
@@ -64,13 +67,20 @@ async fn run() -> Result<(), String> {
         Some("import") => return commands::import(&startup).await,
         Some("rebuild-files") => return commands::files(&startup, FilesWork::Rebuild).await,
         Some("check-files") => return commands::files(&startup, FilesWork::Check).await,
+        Some("records") => {
+            return commands::records(&startup, &std::env::args().skip(2).collect::<Vec<_>>())
+                .await;
+        }
+        Some("keys") => {
+            return keys_command(&startup, &std::env::args().skip(2).collect::<Vec<_>>()).await;
+        }
         Some("identity") => {
             return identity_command(&startup, &std::env::args().skip(2).collect::<Vec<_>>());
         }
         Some(other) => {
             return Err(format!(
                 "unknown subcommand {other:?}; known: token, identity, rebuild-index, import, \
-                 rebuild-files, check-files"
+                 rebuild-files, check-files, records, keys"
             ));
         }
         None => {}
@@ -189,6 +199,23 @@ fn parse_grant(text: &str) -> Result<GrantEntry, String> {
     })
 }
 
+/// `engramd keys <action>`.
+async fn keys_command(startup: &Startup, args: &[String]) -> Result<(), String> {
+    let rest = args.get(1..).unwrap_or(&[]);
+    match args.first().map(String::as_str) {
+        Some("status") => commands::keys_status(startup).await,
+        Some("rotate") => commands::keys_rotate(startup).await,
+        Some("retire") => commands::keys_retire(startup, rest).await,
+        Some("backup") => commands::keys_backup(startup, rest).await,
+        Some("restore") => commands::keys_restore(startup, rest).await,
+        _ => Err(
+            "usage: engramd keys status | rotate | retire <master-key> | backup --out <file> | \
+             restore --from <file>"
+                .to_owned(),
+        ),
+    }
+}
+
 /// Write the generated owner token to standard output: the one place a
 /// secret is printed, so it can be piped into a host's settings.
 fn print_token(startup: &Startup) -> Result<(), String> {
@@ -204,6 +231,8 @@ struct Settings {
     /// The largest body of one whole `PUT` to the content endpoint.
     media_put_bytes: u64,
     range_bytes: u64,
+    /// How long a master key is used before a rotation is due.
+    rotation_days: u64,
     keyword_index: bool,
     writer: WriterLimits,
     uploads: UploadLimits,
@@ -234,6 +263,7 @@ impl Settings {
             media_put_bytes: env_u64("ENGRAM_MEDIA_PUT_BYTES", DEFAULT_MEDIA_PUT_BYTES)?
                 .min(media_bytes),
             range_bytes: env_u64("ENGRAM_RANGE_BYTES", DEFAULT_RANGE_BYTES)?,
+            rotation_days: rotation_days()?,
             keyword_index: env_switch("ENGRAM_KEYWORD_INDEX")?.unwrap_or(true),
             writer: writer_limits()?,
             uploads: UploadLimits {
@@ -290,19 +320,42 @@ async fn serve(startup: &Startup, tokens: &Tokens, settings: &Settings) -> Resul
         Composition::minimal()
     };
     let composition = assemble::load(&assemble::source(&ProcessEnv, startup), minimal)?;
-    let assembled = assemble::assemble(
-        assemble::plan(&composition)?,
+    let assembled = assemble::assemble(assemble::plan(&composition)?, &startup.data_root)?;
+    let served: Vec<_> = tokens.tenants().into_iter().collect();
+    let keyring = master::keyring(
+        &ProcessEnv,
         &startup.data_root,
-        settings.uploads,
-    )?;
+        &served,
+        &assembled.keys,
+        Making::MayMake,
+    )
+    .await?;
     let limits = settings.writer;
-    let tenants = tenants(&assembled, tokens, settings, limits).await?;
+    // The content endpoint exists only when a backend holds the bytes.
+    let content: Option<Arc<dyn ContentStore>> = assembled.blobs.as_ref().map(|blobs| {
+        let media: Arc<dyn ContentStore> = Arc::new(Media::new(
+            Arc::clone(blobs),
+            Arc::clone(&keyring),
+            Arc::clone(&assembled.states),
+            settings.uploads,
+        ));
+        media
+    });
+    let tenants = tenants(
+        &assembled,
+        content.clone(),
+        tokens,
+        settings,
+        limits,
+        keyring,
+    )
+    .await?;
     let running: Vec<Arc<TenantRuntime>> = tenants.values().cloned().collect();
     let mut runtime = Runtime::new(tenants, assembled.plan.clone());
     runtime.range_limit = settings.range_bytes;
     runtime.group_limit = limits.group;
-    // The content endpoint exists only when a backend holds the bytes.
-    let content_routes = assembled.content.as_ref().map(|content| {
+    runtime.rotation_days = settings.rotation_days;
+    let content_routes = content.as_ref().map(|content| {
         runtime.content = Some(ContentFace {
             base: content_base.clone(),
             put_limit: settings.media_put_bytes,
@@ -399,9 +452,11 @@ async fn asked_to_stop() {
 /// serving.
 async fn tenants(
     assembled: &Assembled,
+    content: Option<Arc<dyn ContentStore>>,
     tokens: &Tokens,
     settings: &Settings,
     limits: WriterLimits,
+    keyring: Arc<Keyring>,
 ) -> Result<BTreeMap<String, Arc<TenantRuntime>>, String> {
     let projector = assembled
         .keyword
@@ -420,15 +475,16 @@ async fn tenants(
             Stores {
                 log: Arc::clone(&assembled.log),
                 states: Arc::clone(&assembled.states),
-                content: assembled.content.clone(),
+                content: content.clone(),
                 projector: projector.clone(),
+                keyring: Arc::clone(&keyring),
             },
             settings.model.clone(),
             Arc::new(UuidIds),
             limits,
         )
         .await
-        .map_err(|error| format!("cannot load tenant {tenant_id}: {error:?}"))?;
+        .map_err(|error| format!("cannot load tenant {tenant_id}: {error}"))?;
         // A tenant another process is writing can be served here only off
         // a log and a state that process's writes show up in.
         if !writer.holds_lease() && !assembled.plan.shared_across_processes() {
@@ -443,9 +499,14 @@ async fn tenants(
             ));
         }
         // Redo: bring the state up to the log before anything is served.
-        let head = catch_up(&tenant, assembled.log.as_ref(), assembled.states.as_ref())
-            .await
-            .map_err(|error| format!("cannot load tenant {tenant_id}: {error:?}"))?;
+        let head = catch_up(
+            &tenant,
+            assembled.log.as_ref(),
+            assembled.states.as_ref(),
+            keyring.as_ref(),
+        )
+        .await
+        .map_err(|error| format!("cannot load tenant {tenant_id}: {error:?}"))?;
         assembled.settled(&tenant).await?;
         // Startup catch-up: serve only after the side-band has folded the
         // whole log. A failure leaves it stale rather than blocking. The
@@ -453,7 +514,7 @@ async fn tenants(
         // writer reads what the writer built.
         if let Some(projector) = projector.as_ref().filter(|_| writer.holds_lease()) {
             let _ = projector
-                .project(&tenant, assembled.log.as_ref(), &head)
+                .project(&tenant, assembled.log.as_ref(), keyring.as_ref(), &head)
                 .await;
         }
         tenants.insert(
@@ -462,6 +523,7 @@ async fn tenants(
                 writer,
                 states: Arc::clone(&assembled.states),
                 log: Arc::clone(&assembled.log),
+                keyring: Arc::clone(&keyring),
                 projector: projector.clone(),
             }),
         );
@@ -479,6 +541,19 @@ fn env_switch(name: &str) -> Result<Option<bool>, String> {
         },
         Err(_) => Ok(None),
     }
+}
+
+/// How many days a master key serves before a rotation is due: 30 unless
+/// `ENGRAM_ROTATION_DAYS` says otherwise.
+fn rotation_days() -> Result<u64, String> {
+    let days = env_u64(
+        "ENGRAM_ROTATION_DAYS",
+        engram_data::describe::ROTATION_PERIOD_DAYS,
+    )?;
+    if days == 0 {
+        return Err("ENGRAM_ROTATION_DAYS is 0; a rotation period is at least one day".to_owned());
+    }
+    Ok(days)
 }
 
 fn env_u64(name: &str, default: u64) -> Result<u64, String> {

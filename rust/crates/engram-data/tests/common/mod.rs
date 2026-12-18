@@ -18,6 +18,7 @@
 
 pub(crate) mod compositions;
 pub(crate) mod graph;
+pub(crate) mod keys;
 pub(crate) mod lineage;
 pub(crate) mod mem;
 pub(crate) mod picture;

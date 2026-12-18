@@ -653,6 +653,7 @@ fn without_a_content_role_media_is_refused_by_name() {
             states: Arc::<MemStates>::clone(&states),
             content: None,
             projector: None,
+            keyring: log.keyring(),
         },
         1024,
         WriterLimits::default(),
@@ -1010,10 +1011,12 @@ fn governing<'a>(rig: &'a Rig, tenant: &'a TenantId, owner: &'a Caller) -> Gover
         writer: &rig.writer,
         states: rig.states.as_ref(),
         log: rig.log.as_ref(),
+        keyring: rig.keyring.as_ref(),
         domain: "default",
         caller: owner,
         attribution: attribution("owner", "tool:model_change"),
         now: 1_000,
+        facts: engram_kernel::policy::Facts::default(),
     }
 }
 

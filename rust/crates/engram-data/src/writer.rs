@@ -17,12 +17,13 @@
 //! as `not_writer`. Whether a writer still is the writer is never decided
 //! by its own clock: the log checks the lease in the append itself.
 
+use std::collections::BTreeSet;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, PoisonError};
 use std::time::Duration;
 
 use engram_contract::{
-    ErrorCode, OperationId, Position, SubmitResult, TenantId, Warning, WarningCode,
+    ErrorCode, ItemId, OperationId, Position, SubmitResult, TenantId, Warning, WarningCode,
 };
 use engram_kernel::constraint::Covenant;
 use engram_kernel::policy::Policy;
@@ -34,16 +35,18 @@ use tokio::time::Instant;
 use crate::authorize::Caller;
 use crate::commit::{Answer, Asked, Deciding, IdSource, Landed, Settled};
 use crate::domain;
-use crate::fold::catch_up;
+use crate::fold::{self, catch_up};
+use crate::keyring::{Keyring, KeyringError};
 use crate::model::{self, Based};
 use crate::offset;
 use crate::overlay::Overlay;
 use crate::ports::{
-    AcquireError, ContentStore, Lease, LogError, LogStore, StateError, StateStore, StateView, Write,
+    AcquireError, ContentStore, KeySubject, Lease, LogError, LogStore, StateError, StateStore,
+    StateView, Write,
 };
 use crate::project::Projector;
-use crate::record::LogRecord;
-use crate::seal::seal;
+use crate::record::{LogRecord, RecordedEffect};
+use crate::seal::{BlockingOpener, prepare};
 
 /// The bounds a writer keeps.
 #[derive(Clone, Copy, Debug)]
@@ -84,6 +87,8 @@ pub struct Stores {
     pub content: Option<Arc<dyn ContentStore>>,
     /// The keyword side-band, advanced after each group when there is one.
     pub projector: Option<Arc<Projector>>,
+    /// Where every key is taken from.
+    pub keyring: Arc<Keyring>,
 }
 
 // The ports are trait objects with no Debug of their own.
@@ -94,6 +99,26 @@ impl std::fmt::Debug for Stores {
             .finish_non_exhaustive()
     }
 }
+
+/// Why a writer did not start.
+#[derive(Debug)]
+pub enum StartError {
+    /// The log could not be read or mended.
+    Log(LogError),
+    /// The tenant's key could not be made or unwrapped.
+    Keys(KeyringError),
+}
+
+impl std::fmt::Display for StartError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Log(error) => write!(f, "the log cannot be used: {error:?}"),
+            Self::Keys(error) => write!(f, "{error}"),
+        }
+    }
+}
+
+impl std::error::Error for StartError {}
 
 /// One tenant's writer, as a request sees it: a queue to hand a batch to.
 pub struct Writer {
@@ -169,14 +194,17 @@ impl Writer {
     /// mid-append is mended before anything is served. A tenant another
     /// writer holds is not an error: this writer refuses batches as
     /// `not_writer` and asks again when one comes. A log that cannot be
-    /// mended is an error, and no writer is started over it.
+    /// mended is an error, and no writer is started over it. A writer that
+    /// holds the lease makes sure of the tenant's key: one it cannot unwrap
+    /// is an error too, so a deployment without its master key is not
+    /// served.
     pub async fn start(
         tenant: TenantId,
         stores: Stores,
         model: ActiveModel,
         ids: Arc<dyn IdSource>,
         limits: WriterLimits,
-    ) -> Result<Self, LogError> {
+    ) -> Result<Self, StartError> {
         let (queue, inbox) = mpsc::channel(limits.queue.max(1));
         let (landed, watched) = watch::channel(0);
         let mut task = Task {
@@ -192,9 +220,24 @@ impl Writer {
             covenants: std::sync::Mutex::new(std::collections::HashMap::new()),
         };
         let holds_lease = Arc::clone(&task.holds_lease);
+        // A log that keeps a copy of what records hold opens them with the
+        // keys this writer seals with; it does so before the lease, which
+        // brings that copy up to the log.
+        task.stores
+            .log
+            .open_records_with(Arc::new(BlockingOpener::new(Arc::clone(
+                &task.stores.keyring,
+            ))));
         match task.acquire().await {
-            Ok(()) | Err(AcquireError::Held { .. }) => {}
-            Err(AcquireError::Log(error)) => return Err(error),
+            Ok(()) => {
+                task.stores
+                    .keyring
+                    .ensure_tenant_key(&task.tenant)
+                    .await
+                    .map_err(StartError::Keys)?;
+            }
+            Err(AcquireError::Held { .. }) => {}
+            Err(AcquireError::Log(error)) => return Err(StartError::Log(error)),
         }
         tokio::spawn(task.run(inbox));
         Ok(Self {
@@ -557,12 +600,35 @@ impl Task {
         crate::crash::hold_at("after_append").await;
 
         // The records are durable: from here on a failure is a warning.
+        // An erasure destroys the item's key before the state's watermark
+        // passes the erasure; a failure leaves the state behind the log so
+        // the next catch-up redoes the destruction.
+        if let Err(warning) = self.destroy_erased(&group.records).await {
+            return Ok(group.landed(&[warning]));
+        }
         let through = Position::from(head.0 + offset::wire(group.records.len()));
         let mut warnings = Vec::new();
         warnings.extend(self.apply(&head, &through, &group.writes).await);
+        // An erasure is promised of the copy on disk too: the state is
+        // written down before anyone is told the erasure is applied.
+        let erased = group.records.iter().any(|record| {
+            record
+                .effects
+                .iter()
+                .any(|effect| matches!(effect, RecordedEffect::Erase { .. }))
+        });
+        if erased {
+            let settled = self.stores.states.settle(&self.tenant).await;
+            if let Err(error) = settled {
+                warnings.push(Warning {
+                    code: WarningCode::try_from("state_behind").expect("the code is non-empty"),
+                    message: format!("the state was not written down after an erasure: {error:?}"),
+                });
+            }
+        }
         // The state has the group: whoever waits for a change may look now.
         self.landed.send_replace(through.0);
-        warnings.extend(self.advance(&through).await);
+        warnings.extend(self.advance_records(&head, &through, &group.records).await);
         Ok(group.landed(&warnings))
     }
 
@@ -575,7 +641,49 @@ impl Task {
         head: &Position,
         records: &[LogRecord],
     ) -> Result<(), Answer> {
-        let sealed: Vec<_> = records.iter().map(seal).collect();
+        // The keys the group's records take, in one call: the items it
+        // writes for the first time have theirs made together. The record's
+        // clear shape is read once and both phases use it.
+        let prepared = records
+            .iter()
+            .map(prepare)
+            .collect::<Result<Vec<_>, _>>()
+            .map_err(|error| {
+                not_servable(
+                    ErrorCode::Maintenance,
+                    format!("cannot seal the record: {error}"),
+                )
+            })?;
+        let mut owners: Vec<KeySubject> = Vec::new();
+        let mut seen: BTreeSet<String> = BTreeSet::new();
+        for record in &prepared {
+            for subject in record.owners() {
+                if seen.insert(subject.name()) {
+                    owners.push(subject.clone());
+                }
+            }
+        }
+        let keys = self
+            .stores
+            .keyring
+            .keys(&self.tenant, &owners)
+            .await
+            .map_err(|error| {
+                not_servable(
+                    ErrorCode::Maintenance,
+                    format!("cannot take the keys the records are sealed with: {error}"),
+                )
+            })?;
+        let sealed = prepared
+            .into_iter()
+            .map(|record| record.seal(&self.tenant, &keys))
+            .collect::<Result<Vec<_>, _>>()
+            .map_err(|error| {
+                not_servable(
+                    ErrorCode::Maintenance,
+                    format!("cannot seal the record: {error}"),
+                )
+            })?;
         match self
             .stores
             .log
@@ -595,6 +703,59 @@ impl Task {
                 format!("cannot append the record: {error:?}"),
             )),
         }
+    }
+
+    /// Destroy the key of every item a record of the group erases. Each
+    /// destruction is idempotent and names the position of the erasure's
+    /// record.
+    async fn destroy_erased(&self, records: &[LogRecord]) -> Result<(), Warning> {
+        let erased: BTreeSet<ItemId> = records
+            .iter()
+            .flat_map(|record| record.effects.iter())
+            .filter_map(|effect| match effect {
+                RecordedEffect::Erase { item_id, .. } => Some(item_id.clone()),
+                _ => None,
+            })
+            .collect();
+        if erased.is_empty() {
+            return Ok(());
+        }
+        let behind = |detail: String| Warning {
+            code: WarningCode::try_from("state_behind").expect("the code is non-empty"),
+            message: detail,
+        };
+        // What the erasure leaves to no one, read before the state stops
+        // naming it: the runs of original bytes only these items cite.
+        let view = self
+            .stores
+            .states
+            .view(&self.tenant)
+            .await
+            .map_err(|error| behind(format!("the current state cannot be read: {error:?}")))?;
+        let runs = fold::orphaned_bytes(view.as_ref(), &erased)
+            .await
+            .map_err(|error| behind(format!("the references cannot be read: {error:?}")))?;
+        drop(view);
+        for record in records {
+            for effect in &record.effects {
+                let RecordedEffect::Erase { item_id, .. } = effect else {
+                    continue;
+                };
+                let mut subjects = vec![KeySubject::Item(item_id.clone())];
+                subjects.extend(runs.iter().cloned().map(KeySubject::Blob));
+                self.stores
+                    .keyring
+                    .destroy(&self.tenant, &subjects, Position::from(record.position))
+                    .await
+                    .map_err(|error| {
+                        behind(format!(
+                            "the key of item {} was not destroyed: {error}",
+                            String::from(item_id.clone())
+                        ))
+                    })?;
+            }
+        }
+        Ok(())
     }
 
     /// Apply the group's writes and its last position as the watermark. A
@@ -618,11 +779,38 @@ impl Task {
             })
     }
 
-    /// Bring the keyword side-band up to the group, when there is one.
+    /// Bring the keyword side-band up to `through` from the log, when there
+    /// is one.
     async fn advance(&self, through: &Position) -> Option<Warning> {
         let projector = self.stores.projector.as_ref()?;
         projector
-            .after_commit(&self.tenant, self.stores.log.as_ref(), through)
+            .after_commit(
+                &self.tenant,
+                self.stores.log.as_ref(),
+                self.stores.keyring.as_ref(),
+                through,
+            )
+            .await
+    }
+
+    /// Bring the keyword side-band up to a group just committed, taking its
+    /// records from the writer when the index stands at `head`.
+    async fn advance_records(
+        &self,
+        head: &Position,
+        through: &Position,
+        records: &[LogRecord],
+    ) -> Option<Warning> {
+        let projector = self.stores.projector.as_ref()?;
+        projector
+            .after_records(
+                &self.tenant,
+                self.stores.log.as_ref(),
+                self.stores.keyring.as_ref(),
+                records,
+                head,
+                through,
+            )
             .await
     }
 
@@ -657,6 +845,7 @@ impl Task {
             let deciding = Deciding {
                 tenant: &self.tenant,
                 log: self.stores.log.as_ref(),
+                keyring: self.stores.keyring.as_ref(),
                 content: self.stores.content.as_deref(),
                 model: &model,
                 governing,
@@ -886,9 +1075,14 @@ impl Task {
                 ),
             )
         };
-        catch_up(&self.tenant, self.stores.log.as_ref(), states)
-            .await
-            .map_err(|error| behind(format!("{error:?}")))?;
+        catch_up(
+            &self.tenant,
+            self.stores.log.as_ref(),
+            states,
+            self.stores.keyring.as_ref(),
+        )
+        .await
+        .map_err(|error| behind(format!("{error:?}")))?;
         let view = states.view(&self.tenant).await.map_err(unreadable)?;
         if view.watermark().0 == head.0 {
             Ok(view)
@@ -904,5 +1098,20 @@ impl Task {
             // A lease that cannot be released runs out by itself.
             let _ = self.stores.log.release(&self.tenant, &lease).await;
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::StartError;
+    use crate::ports::LogError;
+
+    #[test]
+    fn a_writer_that_does_not_start_names_the_reason() {
+        let error = StartError::Log(LogError::Io("disk full".to_owned()));
+        assert_eq!(
+            error.to_string(),
+            "the log cannot be used: Io(\"disk full\")"
+        );
     }
 }

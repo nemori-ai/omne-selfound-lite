@@ -10,6 +10,7 @@ description = "Conformance suites every engram storage adapter runs for the role
 engram-contract.workspace = true
 engram-data.workspace = true
 engram-kernel.workspace = true
+async-trait.workspace = true
 serde_json.workspace = true
 tokio = { workspace = true, features = ["rt"] }
 

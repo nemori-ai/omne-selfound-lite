@@ -453,7 +453,7 @@ def write_criteria(daemon: Daemon, root: pathlib.Path) -> None:
         lineage_text = tools["item_lineage"]["description"]
         ok = (
             list(tools) == TOOLS
-            and len(tools) == 27
+            and len(tools) == 28
             and generated.returncode == 0
             and "does not verify it" in write_text
             and "clears its provenance" in write_text
@@ -562,7 +562,7 @@ def fold_criterion(root: pathlib.Path) -> None:
             and found["total"] >= 1
             and found["coverage"]["readiness"] == "ready"
             and old_rule
-            and "passages-v3" in json.loads(meta.read_text())["payload"]
+            and "passages-v4" in json.loads(meta.read_text())["payload"]
             and (third / "tenant-a" / "log.jsonl").read_bytes() == third_log
         )
         ok = lost and older and same_log and upgraded

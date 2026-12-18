@@ -374,6 +374,7 @@ impl Mirror {
                 | RecordedEffect::PutEdge { .. }
                 | RecordedEffect::DeleteStructure { .. } => {}
                 RecordedEffect::DeleteNode { item_id, .. } => self.remove(item_id.as_str())?,
+                RecordedEffect::Erase { item_id, .. } => self.erase(item_id.as_str())?,
             }
         }
         self.put(&self.meta("mark"), record.position.to_string().as_bytes())?;
@@ -516,6 +517,38 @@ impl Mirror {
             self.forget("items", item)?;
         }
         Ok(())
+    }
+
+    /// Take an erased item's file and every note of it away. Unlike a
+    /// delete, which keeps a tombstone and leaves a file someone else
+    /// changed, nothing of the item may stand in the copy: the file goes
+    /// whatever its bytes are.
+    fn erase(&self, item: &str) -> io::Result<()> {
+        let placed: Option<Placed> = self.noted("items", item)?;
+        if let Some(placed) = placed {
+            if let Ok(place) = placement(&placed.path) {
+                let target = self.files().join(&place);
+                if absent_is_none(fs::metadata(&target))?.is_some() {
+                    fs::remove_file(&target)?;
+                }
+                let mut above = place.parent();
+                while let Some(directory) =
+                    above.filter(|directory| !directory.as_os_str().is_empty())
+                {
+                    if fs::remove_dir(self.files().join(directory)).is_err() {
+                        break;
+                    }
+                    above = directory.parent();
+                }
+            }
+            let name = folded(&placed.path, self.case);
+            let owner: Option<Owner> = self.noted("names", &name)?;
+            if owner.is_some_and(|owner| owner.item_id == item) {
+                self.forget("names", &name)?;
+            }
+            self.forget("items", item)?;
+        }
+        self.unskip(item)
     }
 
     fn skip(&self, item: &str, path: &str, why: Unplaced) -> io::Result<()> {

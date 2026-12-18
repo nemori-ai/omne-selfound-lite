@@ -256,6 +256,9 @@ fn run(limit: u64, envelopes: Vec<Envelope>, world: &World) -> Run {
                             }
                         }
                     }
+                    // Nothing in this world was erased: a cited version
+                    // that is not committed is simply not there.
+                    Need::Erased { .. } => Supplied::Erased(None),
                     other => panic!("a text write needs a path or a cited version: {other:?}"),
                 };
                 step = session.step(supplied);

@@ -18,7 +18,7 @@ use engram_contract::{ErrorCode, ItemId, Position, TenantId, Version, Violation}
 use engram_kernel::Evolving;
 use engram_kernel::constraint;
 use engram_kernel::evolution;
-use engram_kernel::policy::Policy;
+use engram_kernel::policy::{Facts, Policy};
 use engram_kernel::{
     AtomicOp, Attribution, Batch, CHANGESET_TYPE, COVENANT_TYPE, Envelope, FieldValue, ItemValue,
     Schema, Target, TypeDecl, Violation as KernelViolation,
@@ -27,6 +27,7 @@ use serde_json::{Map, Value, json};
 
 use crate::authorize::{Caller, in_force, no_grant};
 use crate::commit::Answer;
+use crate::keyring::Keyring;
 use crate::keys;
 use crate::ports::{LogStore, StateError, StateStore, StateView};
 use crate::record::{RecordedFieldValue, RecordedSettled};
@@ -495,12 +496,16 @@ pub struct Governing<'a> {
     pub writer: &'a Writer,
     pub states: &'a dyn StateStore,
     pub log: &'a dyn LogStore,
+    /// The keys the log's records are opened with.
+    pub keyring: &'a Keyring,
     pub domain: &'a str,
     pub caller: &'a Caller,
     /// Who asked and why, as each envelope records it.
     pub attribution: Attribution,
     /// The time the request is judged at, in seconds since the Unix epoch.
     pub now: u64,
+    /// What the deployment can keep of a promise a policy makes.
+    pub facts: Facts,
 }
 
 // The stores are trait objects with no Debug of their own.
@@ -684,8 +689,13 @@ impl Governing<'_> {
             .map_err(|error| Refused::unreadable(&error))?;
         let types = drafted_types(&schema, &draft.types);
         let names: Vec<&str> = types.iter().map(|decl| decl.name.as_str()).collect();
+        let plaintext_at = plaintext_through(self.log, self.tenant)
+            .await
+            .map_err(|error| Refused::unreadable(&error))?;
+        let mut facts = self.facts.clone();
+        facts.plaintext_at = plaintext_at;
         Policy::parse(&draft.policy)
-            .and_then(|policy| policy.check(&names))
+            .and_then(|policy| policy.check(&names, &facts))
             .map_err(|refusal| Refused::new(refusal.code, refusal.message))?;
         constraint::compile(&draft.constraints, &drafted_types(&schema, &draft.types))
             .map(|(_, checks)| checks)
@@ -1072,12 +1082,12 @@ impl Governing<'_> {
         changeset: &Changeset,
         position: Position,
     ) -> Result<Changed, Refused> {
-        let records = read_opened(self.log, self.tenant, position.clone(), 1)
+        let records = read_opened(self.log, self.tenant, position.clone(), 1, self.keyring)
             .await
             .map_err(|error| Refused::unreadable(&error))?;
         let schema_version = records
             .first()
-            .and_then(|record| schema_after(&record.receipt.settled))
+            .and_then(|opened| schema_after(&opened.record.receipt.settled))
             .unwrap_or(changeset.base.schema);
         let covenant_version = changeset.covenant_version.ok_or_else(|| {
             Refused::new(
@@ -1095,6 +1105,39 @@ impl Governing<'_> {
             covenant_version,
         })
     }
+}
+
+/// The most records one step of the scan for a record kept in the clear
+/// reads.
+const PLAINTEXT_PAGE: u64 = 256;
+
+/// The last position in the tenant's log of a record written in an older
+/// format that keeps content in the clear; `None` when every record seals
+/// its content. The records of older formats precede the sealed ones, so
+/// the scan starts at the head and works back a page at a time.
+async fn plaintext_through(
+    log: &dyn LogStore,
+    tenant: &TenantId,
+) -> Result<Option<u64>, crate::ports::LogError> {
+    let head = log.head(tenant).await?.0;
+    let mut end = head;
+    while end >= 1 {
+        let start = end.saturating_sub(PLAINTEXT_PAGE - 1).max(1);
+        let limit = usize::try_from(end - start + 1).unwrap_or(usize::MAX);
+        let records = log.read(tenant, Position::from(start), limit).await?;
+        if let Some(record) = records
+            .iter()
+            .rev()
+            .find(|record| record.format() < crate::seal::WRITTEN_FORMAT)
+        {
+            return Ok(Some(record.position().0));
+        }
+        if start == 1 {
+            break;
+        }
+        end = start - 1;
+    }
+    Ok(None)
 }
 
 /// Whether a write of a changeset was refused because another call moved

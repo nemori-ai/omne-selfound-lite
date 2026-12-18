@@ -13,12 +13,12 @@ use engram_boundary::{BoundaryError, Principal, Tokens, Verb};
 use engram_contract::{
     CallerInfo, CallerInfoKind, CallerVerb, DerivedFrom, DescribeRequest, EditReceipt, ErrorCode,
     Field, GraphReceipt, GraphWalkRequest, GraphWriteRequest, GraphWriteResult, ItemDeleteRequest,
-    ItemHistoryRequest, ItemId, ItemLineageRequest, ItemListRequest, ItemMoveRequest,
-    MediaPutRequest, MediaRangeRequest, MediaStatRequest, NodeListRequest, NodeReadRequest,
-    NodeRef, Place, PlacedPoint, PlacedRange, SearchRequest, SearchRequestMatch, SearchRequestMode,
-    ServiceInfo, ServiceLimits, TOOL_SCHEMAS, TextAppendRequest, TextEditRequest, TextEditResult,
-    TextPutRequest, TextReadRequest, ToolSummary, TypeDefineRequest, TypeDefineResult,
-    TypeListRequest, TypeReceipt, Written,
+    ItemEraseRequest, ItemHistoryRequest, ItemId, ItemLineageRequest, ItemListRequest,
+    ItemMoveRequest, MediaPutRequest, MediaRangeRequest, MediaStatRequest, NodeListRequest,
+    NodeReadRequest, NodeRef, Place, PlacedPoint, PlacedRange, SearchRequest, SearchRequestMatch,
+    SearchRequestMode, ServiceInfo, ServiceLimits, TOOL_SCHEMAS, TextAppendRequest,
+    TextEditRequest, TextEditResult, TextPutRequest, TextReadRequest, ToolSummary,
+    TypeDefineRequest, TypeDefineResult, TypeListRequest, TypeReceipt, Written,
 };
 use engram_contract::{ChangesRequest, ChangesResult, ItemLocateRequest, ReadSummary};
 use engram_data::bucket::Rejection;
@@ -26,6 +26,7 @@ use engram_data::changes::{Asked, CHANGES_LIMIT, CHANGES_WAIT_MS, changes};
 use engram_data::composition::Plan;
 use engram_data::describe::{Wiring, describe};
 use engram_data::graph::{list_nodes, list_types, read_node, type_as_it_stands};
+use engram_data::keyring::Keyring;
 use engram_data::lineage::item_lineage;
 use engram_data::place::{LOCATE_VERSIONS, item_locate};
 use engram_data::ports::UploadLimits;
@@ -58,6 +59,8 @@ pub struct TenantRuntime {
     pub states: Arc<dyn StateStore>,
     /// The tenant's log, for reading the values of past versions.
     pub log: Arc<dyn LogStore>,
+    /// The keys the log's records are opened with.
+    pub keyring: Arc<Keyring>,
     pub projector: Option<Arc<Projector>>,
 }
 
@@ -85,6 +88,8 @@ pub struct Runtime {
     pub range_limit: u64,
     /// The most writes a writer commits together.
     pub group_limit: usize,
+    /// How long a master key is used before a rotation is due.
+    pub rotation_days: u64,
 }
 
 /// The content endpoint as this process serves it.
@@ -106,6 +111,7 @@ impl Runtime {
             content: None,
             range_limit: 0,
             group_limit: 1,
+            rotation_days: engram_data::describe::ROTATION_PERIOD_DAYS,
         }
     }
 
@@ -121,7 +127,7 @@ impl Runtime {
 pub const INSTRUCTIONS: &str = include_str!("../../../../contracts/engram/v1/instructions.md");
 
 /// The agent tools the contract declares, in its order.
-const EXPOSED_TOOLS: [&str; 27] = [
+const EXPOSED_TOOLS: [&str; 28] = [
     "text_write",
     "text_append",
     "text_read",
@@ -132,6 +138,7 @@ const EXPOSED_TOOLS: [&str; 27] = [
     "search",
     "item_move",
     "item_delete",
+    "item_erase",
     "item_history",
     "item_lineage",
     "type_define",
@@ -335,11 +342,14 @@ impl EngramMcp {
         let domain = domain.as_str();
         match tool {
             "type_define" => declare_type(&runtime, principal, domain, arguments).await,
-            "model_change" => model::change(&runtime, principal, domain, arguments).await,
+            "model_change" => {
+                model::change(&runtime, &self.runtime.plan, principal, domain, arguments).await
+            }
             "graph_write" => write_graph(&runtime, principal, domain, arguments).await,
             "text_edit" => edit_text(&runtime, principal, domain, arguments).await,
             "changes" => feed(&runtime, principal, domain, arguments).await,
-            "text_write" | "text_append" | "media_write" | "item_move" | "item_delete" => {
+            "text_write" | "text_append" | "media_write" | "item_move" | "item_delete"
+            | "item_erase" => {
                 let write = write_of(tool, arguments)?;
                 commit_one(&runtime, principal, domain, tool, write).await
             }
@@ -370,6 +380,7 @@ impl EngramMcp {
             tenant,
             view,
             log: runtime.log.as_ref(),
+            keyring: runtime.keyring.as_ref(),
             scope: &scope,
         };
         match tool {
@@ -472,6 +483,41 @@ impl EngramMcp {
             })
     }
 
+    /// Where the key hierarchy stands, as the description reports it: the
+    /// current master, when it was made, the period in force, and how many
+    /// erasures the held masters still keep from being permanent.
+    async fn key_status(
+        &self,
+        runtime: &TenantRuntime,
+        tenant: &engram_contract::TenantId,
+        source: &Source<'_>,
+    ) -> Result<engram_contract::KeyStatus, ReadError> {
+        let last_erasure = engram_data::describe::last_erasure(source).await?;
+        runtime.keyring.refresh();
+        let rotated_unix = runtime.keyring.rotated_unix();
+        let now_unix = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map_or(0, |elapsed| elapsed.as_secs());
+        let rotation_due = rotated_unix
+            .is_some_and(|at| now_unix.saturating_sub(at) > self.runtime.rotation_days * 86_400);
+        let not_permanent_erasures = runtime
+            .keyring
+            .not_permanent(tenant, last_erasure.as_ref())
+            .await
+            .map_err(|error| ReadError {
+                code: ErrorCode::Maintenance,
+                message: format!("the key role cannot be read: {error:?}"),
+            })?;
+        Ok(engram_contract::KeyStatus {
+            master: runtime.keyring.current_master().to_string(),
+            rotated_unix,
+            period_days: std::num::NonZeroU64::new(self.runtime.rotation_days.max(1))
+                .expect("one day is not zero"),
+            rotation_due,
+            not_permanent_erasures,
+        })
+    }
+
     /// The self-description, from what this process actually assembled: the
     /// committer's limits, the tenant's projector, the content endpoint and
     /// the very tool list `tools/list` serves.
@@ -515,11 +561,14 @@ impl EngramMcp {
             version: env!("CARGO_PKG_VERSION").to_owned(),
             contract: "engram/v1".to_owned(),
         };
+        let keys = self.key_status(runtime, &principal.tenant, source).await?;
         let wiring = Wiring {
             service: &service,
             limits: &limits,
             plan: &self.runtime.plan,
             keyword: runtime.projector.as_deref(),
+            log: runtime.log.as_ref(),
+            keys: &keys,
             content_base: content.map(|face| face.base.as_str()),
             writer: runtime.writer.holds_lease(),
         };
@@ -796,6 +845,27 @@ fn write_of(tool: &str, arguments: Value) -> Result<Write, BoundaryError> {
                 operation_id: request.operation_id,
             })
         }
+        "item_erase" => {
+            let request: ItemEraseRequest = parse(arguments)?;
+            // Exactly one address: the item at a path, or the item an
+            // identifier names.
+            let at = match (request.path, request.item_id) {
+                (Some(path), None) => At::Path(path),
+                (None, Some(item_id)) => At::Item(item_id),
+                _ => {
+                    return Err(BoundaryError::InvalidRequest(
+                        "supply exactly one of `path` or `item_id`".to_owned(),
+                    ));
+                }
+            };
+            Ok(Write {
+                kind: "item_erase",
+                at,
+                payload: json!({ "form": "erase" }),
+                based_on: request.based_on,
+                operation_id: request.operation_id,
+            })
+        }
         other => Err(unknown_tool(other)),
     }
 }
@@ -1005,6 +1075,7 @@ async fn feed(
                 tenant,
                 view: view.as_ref(),
                 log: runtime.log.as_ref(),
+                keyring: runtime.keyring.as_ref(),
                 scope: &scope,
             };
             changes(&source, asked).await
@@ -1616,13 +1687,16 @@ mod tests {
                 capabilities: &[],
                 shared_across_processes: false,
                 conformance: &[],
+                purges: &[],
+                baseline: false,
             },
         };
         let plan = Plan {
             log: files.clone(),
-            state: files,
+            state: files.clone(),
             content: None,
             sidebands: Vec::new(),
+            keys: files,
         };
         let runtime = Runtime::new(BTreeMap::new(), plan);
         EngramMcp::new(Arc::new(runtime), Tokens::from_json(tokens).unwrap())
