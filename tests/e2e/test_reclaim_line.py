@@ -343,3 +343,135 @@ def test_a_reclaim_stopped_between_steps_is_left_or_finished(home, point):
         applied(client.call("text_write", {"path": "latest/a.md", "body": "a 7"}))
     finally:
         daemon.stop()
+
+
+# --- C18: a log written in an older format ------------------------------------
+
+
+def old_strings(log: pathlib.Path) -> set[str]:
+    """What the records of an older format keep in the clear: each text body
+    and each path, long enough not to be a member name."""
+    import json
+
+    found: set[str] = set()
+    for line in log.read_text(encoding="utf-8").splitlines():
+        held = json.loads(line)
+        record = held.get("record", held)
+        for effect in record.get("effects", []):
+            if effect.get("path"):
+                found.add(effect["path"])
+            body = (effect.get("value") or {}).get("body")
+            if body and len(body) >= 8:
+                found.add(body)
+    return found
+
+
+def data_env(data: pathlib.Path) -> dict[str, str]:
+    """The environment `engramd reclaim` runs in over a fixture's data root."""
+    import json
+
+    from support import TOKENS
+
+    return {
+        "PATH": os.environ["PATH"],
+        "ENGRAM_DATA_ROOT": str(data),
+        "ENGRAM_TOKENS": json.dumps({"tokens": TOKENS}),
+        "ENGRAM_LEASE_SECONDS": LEASE_SECONDS,
+        **composition_env(data, COMPOSITION),
+    }
+
+
+@pytest.mark.data_files
+def test_a_reclaim_retires_an_older_format_and_lets_erasure_be_declared(tmp_path):
+    """C18: the third run's data root keeps its records in the clear. Before
+    a reclaim erasure on request is refused; after it the log holds none of
+    the old records' strings, the declaration is accepted, and erasing a text
+    the first record wrote leaves its body and its path nowhere."""
+    import shutil
+
+    from support import FIXTURES, Daemon
+    from test_erase_line import scan
+
+    build_binary()
+    data = tmp_path / "data"
+    shutil.copytree(FIXTURES / "third-slice-data" / "data", data)
+    logs = {tenant: data / tenant / "log.jsonl" for tenant in ("tenant-a", "tenant-b")}
+    strings = {tenant: old_strings(log) for tenant, log in logs.items()}
+    assert "Alpha note about the harbor." in strings["tenant-a"]
+    rules = {"rules": [{"layer": "domain", "retention": {"kind": "on_request"}}]}
+
+    daemon = Daemon(data)
+    try:
+        client = Mcp(daemon.address)
+        alpha = client.call("text_read", {"path": "notes/alpha.md"})["item"]["item_id"]
+        code, message = code_of(client, "model_change", {"policy": rules})
+        assert code == "erasure_unsupported", message
+    finally:
+        daemon.stop()
+
+    ran = subprocess.run(
+        [str(BINARY), "reclaim"],
+        capture_output=True,
+        text=True,
+        env=data_env(data),
+        timeout=120,
+        check=False,
+    )
+    assert ran.returncode == 0, ran.stderr
+    for tenant, kept in strings.items():
+        held = b"".join(
+            path.read_bytes()
+            for path in (data / tenant / "log.jsonl", data / tenant / "log.baseline")
+            if path.exists()
+        )
+        left = sorted(text for text in kept if text.encode() in held)
+        assert left == [], (tenant, left)
+
+    # The fixture's credentials read and write; erasing needs a holder of
+    # every verb on the tenant, as its owner is.
+    import json
+
+    owner = {
+        "name": "owner-a",
+        "secret": "owner-a-secret",
+        "tenant": "tenant-a",
+        "principal": "owner-a",
+        "kind": "human",
+        "grants": [
+            {"scope": "tenant", "verb": verb}
+            for verb in ("read", "write", "define", "erase", "share")
+        ],
+    }
+    daemon = Daemon(data, {"ENGRAM_TOKENS": json.dumps({"identities": [owner]})})
+    try:
+        client = Mcp(daemon.address, owner["secret"])
+        proposed = client.call("model_change", {"policy": rules})
+        assert proposed["outcome"] == "proposed", proposed
+        client.call("model_change", {"action": "activate", "changeset": proposed["changeset"]})
+        # The scan finds the text in a copy before the erasure, so finding
+        # nothing afterwards says the copies were cleared.
+        needles = [b"Alpha note about the harbor", b"notes/alpha.md"]
+        before = scan(data, needles)
+        assert all(before[needle] for needle in needles), before
+        applied(client.call("item_erase", {"path": "notes/alpha.md"}))
+        for tool, arguments in (
+            ("text_read", {"item_id": alpha}),
+            ("item_history", {"item_id": alpha}),
+            ("item_locate", {"item_id": alpha, "version": 1, "range": {"start": 0, "end": 3}}),
+        ):
+            code, message = code_of(client, tool, arguments)
+            assert code == "erased", (tool, message)
+        assert client.call("item_list", {"prefix": "notes/alpha"})["items"] == []
+        assert client.call("search", {"query": "harbor"})["hits"] == []
+    finally:
+        daemon.stop()
+    after = scan(data, needles)
+    assert after == {needle: [] for needle in needles}, after
+    daemon = Daemon(data, {"ENGRAM_TOKENS": json.dumps({"identities": [owner]})})
+    try:
+        client = Mcp(daemon.address, owner["secret"])
+        code, message = code_of(client, "text_read", {"item_id": alpha})
+        assert code == "erased", message
+    finally:
+        daemon.stop()
+    assert scan(data, needles) == {needle: [] for needle in needles}
