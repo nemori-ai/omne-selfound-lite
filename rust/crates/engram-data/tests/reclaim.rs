@@ -24,12 +24,14 @@ mod common;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use common::graph::envelope;
+use common::graph::{declaration, envelope, node, settle};
 use common::mem::{
     LogFault, MemLog, MemStates, Rig, applied, item_id, path, tenant, version, wait,
 };
 use engram_conformance::writes::{MutationKind, Payload};
-use engram_contract::{ErrorCode, ItemId, Position, SubmitResult, TextReadResult};
+use engram_contract::{
+    ErrorCode, ItemId, ItemRef, NodeReadResult, NodeRef, Position, SubmitResult, TextReadResult,
+};
 use engram_data::Address;
 use engram_data::WriterLimits;
 use engram_data::authorize::Caller;
@@ -65,6 +67,10 @@ fn rules() -> Value {
 }
 
 fn declare(rig: &Rig) {
+    declare_rules(rig, rules());
+}
+
+fn declare_rules(rig: &Rig, rules: Value) {
     let tenant = tenant();
     let owner = owner();
     let governing = || Governing {
@@ -83,7 +89,7 @@ fn declare(rig: &Rig) {
         },
     };
     let mut policy = Map::new();
-    policy.insert("rules".to_owned(), rules());
+    policy.insert("rules".to_owned(), rules);
     let draft = Draft {
         types: Vec::new(),
         constraints: Vec::new(),
@@ -633,4 +639,72 @@ fn a_removed_version_leaves_none_of_its_content_in_the_baseline() {
         .filter(|record| record.contains("a removed body"))
         .collect();
     assert!(left.is_empty(), "{left:?}");
+}
+
+#[test]
+fn a_node_under_only_the_latest_keeps_its_current_version() {
+    // A node type whose rule keeps only the latest loses its earlier
+    // versions; a node type kept for good keeps every one. Reading a lost
+    // version of a node answers the same way a text does.
+    let rig = Rig::new();
+    for (name, payload) in [
+        (
+            "task",
+            json!({"form": "type", "kind": "node", "fields": [{"name": "title", "value": "text"}]}),
+        ),
+        (
+            "note",
+            json!({"form": "type", "kind": "node", "fields": [{"name": "title", "value": "text"}]}),
+        ),
+    ] {
+        assert!(matches!(
+            settle(&rig, vec![declaration(name, payload)]),
+            engram_data::Answer::Applied { .. }
+        ));
+    }
+    declare_rules(
+        &rig,
+        json!([
+            {"layer": "type", "target": "task", "history": "latest"},
+            {"layer": "type", "target": "note", "history": "versioned"}
+        ]),
+    );
+    let title = |value: &str| json!([{"name": "title", "type": "text", "value": value}]);
+    let write = |node_type: &str, value: &str, minted: &str| {
+        let mut envelope = node(node_type, "one", title(value), minted);
+        envelope.attribution.occurred_at = at(0);
+        applied(rig.submit(envelope)).item_id
+    };
+    let task = write("task", "task one", "minted-task");
+    write("task", "task two", "minted-task");
+    let note = write("note", "note one", "minted-note");
+    write("note", "note two", "minted-note");
+
+    let outcome = reclaim(&rig, NOW).unwrap();
+    assert!(
+        matches!(outcome, Outcome::Reclaimed { versions: 1, .. }),
+        "{outcome:?}"
+    );
+    let reader = rig.reader();
+    let source = reader.source();
+    let read = |item: &ItemId, at: Option<u64>| {
+        wait(engram_data::graph::read_node(
+            &source,
+            &NodeRef::ItemRef(ItemRef { id: item.clone() }),
+            at.map(version).as_ref(),
+            None,
+        ))
+    };
+    let lost = read(&task, Some(1)).unwrap_err();
+    assert_eq!(lost.code, ErrorCode::HistoryExpired, "{lost:?}");
+    assert!(matches!(
+        read(&task, None).unwrap(),
+        NodeReadResult::Served { .. }
+    ));
+    assert!(matches!(
+        read(&note, Some(1)).unwrap(),
+        NodeReadResult::Served { .. }
+    ));
+    drop(reader);
+    assert_eq!(rig.snapshot().raw, rig.refold().raw);
 }
