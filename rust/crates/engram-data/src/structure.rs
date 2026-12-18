@@ -351,6 +351,7 @@ pub fn entry_of<'a>(effect: &'a RecordedEffect, domain: &str) -> Option<(&'a Ite
             schema_version,
             fields,
             derivations,
+            ..
         } => Some((
             item_id,
             StructEntry {
@@ -376,6 +377,7 @@ pub fn entry_of<'a>(effect: &'a RecordedEffect, domain: &str) -> Option<(&'a Ite
             schema_version,
             fields,
             derivations,
+            ..
         } => Some((
             item_id,
             StructEntry {

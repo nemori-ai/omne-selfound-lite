@@ -239,6 +239,7 @@ async fn collect_ops(
                 path,
                 version,
                 value,
+                ..
             } => (item_id, path, version, value),
             // A deleted item has no passages: replacing them with none
             // drops every one it had. An erased one asks for more than a

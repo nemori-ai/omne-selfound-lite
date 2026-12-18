@@ -370,6 +370,7 @@ fn a_crash_after_the_erase_record_landed_destroys_the_key_on_the_next_start() {
             kind: RecordedEffectKind::Text,
         }],
         receipt: RecordedReceipt::item(Position::from(at), None, id.clone(), item.version),
+        reclaim: None,
     };
     rig.log.push(&record);
     assert_eq!(wait(rig.log.head(&tenant())).unwrap().0, at);
@@ -1005,8 +1006,10 @@ fn media_record(position: u64, at: &str, item: &str, digest: &str, blob: &str) -
                 title: None,
                 blob: Some(blob.to_owned()),
             },
+            reclaimed: None,
         }],
         receipt: RecordedReceipt::item(Position::from(position), None, item, version),
+        reclaim: None,
     }
 }
 
@@ -1150,6 +1153,7 @@ fn a_crash_after_a_media_erasure_landed_destroys_the_run_key_on_the_next_start()
             kind: RecordedEffectKind::Media,
         }],
         receipt: RecordedReceipt::item(Position::from(at), None, id, one),
+        reclaim: None,
     };
     rig.log.push(&record);
     assert_eq!(wait(rig.log.head(&tenant())).unwrap().0, at);

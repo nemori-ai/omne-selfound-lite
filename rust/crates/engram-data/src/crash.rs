@@ -33,3 +33,15 @@ pub(crate) async fn pause_at(point: &str) {
         tokio::time::sleep(Duration::from_millis(10)).await;
     }
 }
+
+/// The exit code a process ends with at a point it was told to stop at.
+pub(crate) const STOPPED: i32 = 86;
+
+/// End the process here when the environment names this point, the way a
+/// kill would: nothing after it runs. What was written before it is on disk,
+/// since every step before a point syncs what it writes.
+pub(crate) fn stop_at(point: &str) {
+    if std::env::var(VARIABLE).is_ok_and(|named| named == point) {
+        std::process::exit(STOPPED);
+    }
+}

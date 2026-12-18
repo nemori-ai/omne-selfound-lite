@@ -3,7 +3,7 @@
   "$id": "https://omne.selfound/contracts/engram/v1/record.schema.json",
   "$defs": {
     "LogRecord": {
-      "description": "A log record of format 2, 3 or 4, and a record of format 5 once it is opened: one accepted batch. It names the domain the batch was judged in and the schema version it was judged against; the checksum over its bytes is kept beside the bytes, not inside them. Format 3 keeps a text version whole or as the parts it changed, and leaves out the members that hold nothing: an absent operation id, base version or warning list reads as none. Format 4 says in each attribution what kind of party acted and the party it acted for.",
+      "description": "A log record of format 2, 3 or 4, and a record of format 5 once it is opened: one accepted batch. It names the domain the batch was judged in and the schema version it was judged against; the checksum over its bytes is kept beside the bytes, not inside them. Format 3 keeps a text version whole or as the parts it changed, and leaves out the members that hold nothing: an absent operation id, base version or warning list reads as none. Format 4 says in each attribution what kind of party acted and the party it acted for. A reclaim record carries `reclaim` and nothing in its batch or effects.",
       "type": "object",
       "properties": {
         "position": { "type": "integer", "minimum": 0 },
@@ -28,7 +28,8 @@
           "type": "array",
           "items": { "$ref": "#/$defs/RecordedEffect" }
         },
-        "receipt": { "$ref": "#/$defs/RecordedReceipt" }
+        "receipt": { "$ref": "#/$defs/RecordedReceipt" },
+        "reclaim": { "$ref": "#/$defs/RecordedReclaim" }
       },
       "required": [
         "position",
@@ -73,7 +74,8 @@
           "description": "One piece for each owner, in the order of the owners' names: `item:` and the item id, or `tenant`. A piece is a 12-byte nonce followed by the AES-256-GCM ciphertext and tag, under that owner's key, of a JSON array of the owner's members in the order sealing walks them; in base64 with the standard alphabet and no padding. The associated data binds the format, the tenant, the owner, the record's position and the members, so a piece moved to another record, owner or tenant does not open.",
           "type": "array",
           "items": { "type": "string" }
-        }
+        },
+        "reclaim": { "$ref": "#/$defs/RecordedReclaim" }
       },
       "required": [
         "position",
@@ -85,6 +87,25 @@
         "receipt",
         "sealed"
       ]
+    },
+    "RecordedReclaim": {
+      "description": "What a reclaim record says: the baseline that replaces positions 1 through `through`, by its name, and the digest of its records through there, each line followed by a newline. Folding it moves where history can be read from.",
+      "type": "object",
+      "properties": {
+        "through": { "type": "integer", "minimum": 1 },
+        "baseline": { "type": "string" },
+        "digest": { "type": "string" }
+      },
+      "required": ["through", "baseline", "digest"]
+    },
+    "RecordedGathered": {
+      "description": "How many versions since a text's keyframe the log keeps as patches, and how many bytes those put in.",
+      "type": "object",
+      "properties": {
+        "patches": { "type": "integer", "minimum": 0 },
+        "bytes": { "type": "integer", "minimum": 0 }
+      },
+      "required": ["patches", "bytes"]
     },
     "CanonicalEnvelope": {
       "description": "One envelope of a batch as it was asked, without attribution: the kind by its registered name, what it addresses, the payload as the data it was, and the version it was based on.",
@@ -414,6 +435,10 @@
             "changed": {
               "type": "array",
               "items": { "$ref": "#/$defs/RecordedHunk" }
+            },
+            "continued": {
+              "description": "In a baseline, a version kept whole whose version before was reclaimed: the parts it changed are the ones `changed` names, even none, and the item's count of patches since its keyframe goes on from these.",
+              "$ref": "#/$defs/RecordedGathered"
             }
           },
           "required": ["kind", "body"]
@@ -461,7 +486,11 @@
             "item_id": { "$ref": "common.schema.json#/$defs/ItemId" },
             "path": { "$ref": "common.schema.json#/$defs/Path" },
             "version": { "$ref": "common.schema.json#/$defs/Version" },
-            "value": { "$ref": "#/$defs/RecordedValue" }
+            "value": { "$ref": "#/$defs/RecordedValue" },
+            "reclaimed": {
+              "description": "In a baseline: this version is no longer kept. What it held is left out; what the item's later versions are folded against stays.",
+              "type": "boolean"
+            }
           },
           "required": ["op", "item_id", "path", "version", "value"]
         },
@@ -502,6 +531,10 @@
             "derivations": {
               "type": "array",
               "items": { "$ref": "#/$defs/RecordedDerivation" }
+            },
+            "reclaimed": {
+              "description": "In a baseline: this version is no longer kept. What it held is left out; what the item's later versions are folded against stays.",
+              "type": "boolean"
             }
           },
           "required": ["op", "item_id", "type", "key", "version", "schema_version", "fields"]
@@ -523,6 +556,10 @@
             "derivations": {
               "type": "array",
               "items": { "$ref": "#/$defs/RecordedDerivation" }
+            },
+            "reclaimed": {
+              "description": "In a baseline: this version is no longer kept. What it held is left out; what the item's later versions are folded against stays.",
+              "type": "boolean"
             }
           },
           "required": ["op", "item_id", "type", "from", "to", "version", "schema_version", "fields"]

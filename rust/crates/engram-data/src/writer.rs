@@ -33,7 +33,7 @@ use tokio::sync::{mpsc, oneshot, watch};
 use tokio::time::Instant;
 
 use crate::authorize::Caller;
-use crate::commit::{Answer, Asked, Deciding, IdSource, Landed, Settled};
+use crate::commit::{Accepted, Answer, Asked, Deciding, IdSource, Landed, Settled};
 use crate::domain;
 use crate::fold::{self, catch_up};
 use crate::keyring::{Keyring, KeyringError};
@@ -871,10 +871,15 @@ impl Task {
                 Settled::Answered(answer) => Outcome::Answered(answer),
                 Settled::Decided(answer) => Outcome::Decided(answer),
                 Settled::Accepted(accepted) => {
-                    state.stage(&accepted.writes);
-                    group.writes.extend(accepted.writes);
-                    group.records.push(accepted.record);
-                    Outcome::Accepted(group.records.len() - 1, accepted.landed)
+                    let Accepted {
+                        record,
+                        writes,
+                        landed,
+                    } = *accepted;
+                    state.stage(&writes);
+                    group.writes.extend(writes);
+                    group.records.push(record);
+                    Outcome::Accepted(group.records.len() - 1, landed)
                 }
             });
         }

@@ -37,9 +37,9 @@ mod types {
 pub use types::{
     AttributionRecord, AttributionRecordActorKind, CanonicalEnvelope, LogRecord, RecordV1,
     RecordedCitation, RecordedDerivation, RecordedEdit, RecordedEffect, RecordedEffectKind,
-    RecordedField, RecordedFieldType, RecordedFieldValue, RecordedHunk, RecordedRange,
-    RecordedReceipt, RecordedRef, RecordedSettled, RecordedSpan, RecordedTarget, RecordedType,
-    RecordedTypeKind, RecordedUnit, RecordedValue, SealedLogRecord,
+    RecordedField, RecordedFieldType, RecordedFieldValue, RecordedGathered, RecordedHunk,
+    RecordedRange, RecordedReceipt, RecordedReclaim, RecordedRef, RecordedSettled, RecordedSpan,
+    RecordedTarget, RecordedType, RecordedTypeKind, RecordedUnit, RecordedValue, SealedLogRecord,
 };
 
 impl From<ByteSpan> for RecordedSpan {
@@ -178,6 +178,7 @@ pub fn upcast(old: RecordV1) -> LogRecord {
             }],
             warnings: old.receipt.warnings,
         },
+        reclaim: None,
     }
 }
 

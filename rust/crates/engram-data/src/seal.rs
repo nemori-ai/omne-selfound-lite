@@ -1182,6 +1182,42 @@ struct IndexEffect {
     op: String,
 }
 
+/// Whether records read from `first` stand where they should: one after
+/// another, except where a baseline replaced the prefix, which keeps only
+/// some of its positions. A gap is allowed only inside the baseline's reach,
+/// which is asked of the log the first time a gap is seen.
+async fn in_place(
+    log: &dyn LogStore,
+    tenant: &TenantId,
+    read: &[SealedRecord],
+    first: u64,
+) -> Result<(), LogError> {
+    let mut expected = first;
+    let mut reach: Option<u64> = None;
+    for sealed in read {
+        let found = sealed.position().0;
+        if found != expected {
+            let through = if let Some(through) = reach {
+                through
+            } else {
+                let through = log
+                    .baseline(tenant)
+                    .await?
+                    .map_or(0, |baseline| baseline.through.0);
+                reach = Some(through);
+                through
+            };
+            if found < expected || found - 1 > through {
+                return Err(LogError::Maintenance(format!(
+                    "expected the record at {expected}, found {found}"
+                )));
+            }
+        }
+        expected = found + 1;
+    }
+    Ok(())
+}
+
 /// Open the records from `from` that can change the keyword index and
 /// check the others without opening them. Answers the opened records and
 /// the position the batch reached, which is `from` when there is none.
@@ -1203,19 +1239,10 @@ pub async fn read_opened_for_index(
         OpenError::Seal(SealError::Erased { .. } | SealError::UnknownFormat(_))
         | OpenError::Keys(_) => LogError::Maintenance(error.to_string()),
     };
-    for (sealed, expected) in log
-        .read(tenant, from, limit)
-        .await?
-        .into_iter()
-        .zip(first..)
-    {
-        let found = sealed.position().0;
-        if found != expected {
-            return Err(LogError::Maintenance(format!(
-                "expected the record at {expected}, found {found}"
-            )));
-        }
-        last = found;
+    let read = log.read(tenant, from, limit).await?;
+    in_place(log, tenant, &read, first).await?;
+    for sealed in read {
+        last = sealed.position().0;
         if !changes_index(&sealed).map_err(failures)? {
             continue;
         }
@@ -1238,18 +1265,9 @@ pub async fn read_opened(
 ) -> Result<Vec<OpenedRecord>, LogError> {
     let first = from.0.max(1);
     let mut records = Vec::new();
-    for (sealed, expected) in log
-        .read(tenant, from, limit)
-        .await?
-        .into_iter()
-        .zip(first..)
-    {
-        let found = sealed.position().0;
-        if found != expected {
-            return Err(LogError::Maintenance(format!(
-                "expected the record at {expected}, found {found}"
-            )));
-        }
+    let read = log.read(tenant, from, limit).await?;
+    in_place(log, tenant, &read, first).await?;
+    for sealed in read {
         records.push(
             sealed
                 .open_opened(tenant, keyring)

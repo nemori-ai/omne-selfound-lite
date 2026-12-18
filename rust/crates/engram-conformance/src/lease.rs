@@ -57,6 +57,7 @@ fn record(position: u64) -> SealedRecord {
             ItemId::try_from("item").unwrap(),
             Version::from(std::num::NonZeroU64::new(1).unwrap()),
         ),
+        reclaim: None,
     };
     sealed(&record, &tenant())
 }

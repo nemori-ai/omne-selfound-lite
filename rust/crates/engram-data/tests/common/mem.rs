@@ -94,6 +94,9 @@ pub(crate) enum LogFault {
     BaselineNotKept,
     /// Deleting the prefix takes a record after it away too.
     PrefixDeleteRewritesTail,
+    /// Not a defect: a backup takes a hold of 300 milliseconds the moment a
+    /// baseline is installed, as one started between two steps would.
+    HoldOnBaseline,
 }
 
 /// Poll a future once: its output if it is done, `None` if it waits. What
@@ -613,10 +616,28 @@ impl LogStore for MemLog {
         if let Some(other) = self.other(tenant) {
             return other.install_baseline(tenant, baseline).await;
         }
+        let head = self.head_now();
+        let carries_next = baseline.through.0 == head + 1
+            && baseline
+                .records
+                .last()
+                .is_some_and(|record| record.position().0 == head + 1);
+        if baseline.through.0 > head && !carries_next {
+            return Err(LogError::Corrupt(format!(
+                "the baseline reaches {} past the head {head}",
+                baseline.through.0
+            )));
+        }
         if self.fault == Some(LogFault::BaselineNotKept) {
             return Ok(());
         }
         *self.baseline.lock().unwrap() = Some(baseline.clone());
+        if self.fault == Some(LogFault::HoldOnBaseline) {
+            *self.backup.lock().unwrap() = Some(BackupHold {
+                holder: "backup-late".to_owned(),
+                expires: SystemTime::now() + Duration::from_millis(300),
+            });
+        }
         Ok(())
     }
     async fn baseline(&self, tenant: &TenantId) -> Result<Option<BaselineInfo>, LogError> {

@@ -139,6 +139,7 @@ macro_rules! log_service_port {
             a_baseline_replaces_the_prefix_and_the_tail_follows,
             a_prefix_deleted_leaves_the_tail_as_it_was,
             a_prefix_deleted_drops_the_record_at_its_reach,
+            a_baseline_may_carry_the_next_record,
             a_baseline_replaces_the_one_before
         }
     };

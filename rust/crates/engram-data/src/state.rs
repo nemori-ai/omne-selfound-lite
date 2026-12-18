@@ -207,6 +207,15 @@ pub async fn erased(
     }
 }
 
+/// The last position a baseline replaced, once a reclaim record is folded:
+/// history is read after it. `None` before any reclaim.
+pub async fn earliest(view: &dyn StateView) -> Result<Option<Position>, StateError> {
+    match view.get(&keys::earliest()).await? {
+        Some(bytes) => decode("earliest position", &bytes).map(Some),
+        None => Ok(None),
+    }
+}
+
 /// How many versions of an item reference the original bytes of a digest.
 pub async fn refs(view: &dyn StateView, digest: &str, item_id: &ItemId) -> Result<u64, StateError> {
     match view.get(&keys::refs(digest, item_id)).await? {

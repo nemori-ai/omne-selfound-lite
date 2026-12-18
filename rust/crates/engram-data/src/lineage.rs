@@ -316,6 +316,13 @@ async fn locate_for(
         Located::Erased { item_id, mark } => {
             return Err(erased_answer(&item_id, &mark));
         }
+        Located::Reclaimed {
+            item_id,
+            version,
+            through,
+        } => {
+            return Err(crate::place::history_expired(&item_id, &version, &through));
+        }
         Located::Tombstone { item_id, row, .. } => Found::Tombstone(Tombstoned {
             item_id: item_id.clone(),
             version: row.version.clone(),

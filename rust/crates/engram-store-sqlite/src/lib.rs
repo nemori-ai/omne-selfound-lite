@@ -838,7 +838,14 @@ impl LogStore for SqliteLog {
                 )));
             }
             let head = head_of(connection, tenant)?;
-            if baseline.through.0 > head {
+            // A baseline may carry the record after the head, which becomes
+            // the head with it.
+            let carries_next = baseline.through.0 == head + 1
+                && baseline
+                    .records
+                    .last()
+                    .is_some_and(|record| record.position().0 == head + 1);
+            if baseline.through.0 > head && !carries_next {
                 return Ok(Err(LogError::Corrupt(format!(
                     "the baseline reaches {} past the head {head}",
                     baseline.through.0

@@ -73,6 +73,7 @@ fn record(position: u64, padding: usize) -> LogRecord {
             engram_contract::ItemId::try_from("item").unwrap(),
             engram_contract::Version::from(std::num::NonZeroU64::new(1).unwrap()),
         ),
+        reclaim: None,
     }
 }
 

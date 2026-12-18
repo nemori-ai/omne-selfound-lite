@@ -8,7 +8,7 @@
 //! Locating only says what the address points at. It does not read the log;
 //! fetching the value of a past version is the read face's business.
 
-use engram_contract::{ItemId, Path, Version};
+use engram_contract::{ItemId, Path, Position, Version};
 
 use crate::ports::{StateError, StateView};
 use crate::state::{self, ErasedMark, ItemEntry, ItemKind, VersionRow};
@@ -43,8 +43,36 @@ pub enum Located {
     },
     /// The item was erased; its mark says where and what it was.
     Erased { item_id: ItemId, mark: ErasedMark },
+    /// An earlier version a reclaim removed: history through `through` is
+    /// no longer kept.
+    Reclaimed {
+        item_id: ItemId,
+        version: Version,
+        through: Position,
+    },
     /// Nothing in this tenant answers to the address.
     Absent,
+}
+
+/// A version below `latest` that has no row: one a reclaim removed, or
+/// nothing when no reclaim ever ran.
+pub(crate) async fn reclaimed(
+    view: &dyn StateView,
+    item_id: &ItemId,
+    wanted: &Version,
+    latest: &Version,
+) -> Result<Located, StateError> {
+    if wanted.get() >= latest.get() {
+        return Ok(Located::Absent);
+    }
+    Ok(match state::earliest(view).await? {
+        Some(through) => Located::Reclaimed {
+            item_id: item_id.clone(),
+            version: wanted.clone(),
+            through,
+        },
+        None => Located::Absent,
+    })
 }
 
 /// What `address` names in `domain` now. An item of another domain is
@@ -87,10 +115,11 @@ pub async fn locate(
                     entry,
                 });
             }
-            // Versions run from 1 to the latest, so a version past the
-            // latest has no row and is absent.
+            // Versions run from 1 to the latest: a version past the latest
+            // has no row and is absent; one before it has none only when a
+            // reclaim removed it.
             let Some(row) = state::version_row(view, item_id, wanted).await? else {
-                return Ok(Located::Absent);
+                return reclaimed(view, item_id, wanted, &entry.version).await;
             };
             Ok(if wanted.get() == entry.version.get() {
                 Located::Tombstone {

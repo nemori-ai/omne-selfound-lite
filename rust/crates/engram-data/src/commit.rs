@@ -213,7 +213,7 @@ pub(crate) enum Settled {
     /// is true only once those have landed.
     Decided(Answer),
     /// Accepted with effects, ready to commit.
-    Accepted(Accepted),
+    Accepted(Box<Accepted>),
 }
 
 /// An accepted batch: its record, which carries the receipt, and the writes
@@ -342,11 +342,11 @@ impl Deciding<'_> {
             &receipt,
         );
         match fold(state, &record).await {
-            Ok(writes) => Settled::Accepted(Accepted {
+            Ok(writes) => Settled::Accepted(Box::new(Accepted {
                 record,
                 writes,
                 landed,
-            }),
+            })),
             Err(error) => Settled::Answered(Answer::NotServable {
                 code: ErrorCode::Internal,
                 message: format!("an accepted batch does not fold: {error:?}"),
@@ -691,6 +691,7 @@ fn record_of(
             .collect(),
         effects,
         receipt: receipt.clone(),
+        reclaim: None,
     }
 }
 
@@ -1327,6 +1328,7 @@ impl Texts<'_> {
                     body: body.to_owned(),
                     derivations,
                     changed: Vec::new(),
+                    continued: None,
                 },
                 Gathered::default(),
             ),
@@ -1345,6 +1347,7 @@ impl Texts<'_> {
                             body: body.to_owned(),
                             derivations,
                             changed: hunks_of(&edits),
+                            continued: None,
                         },
                         Gathered::default(),
                     )
@@ -1408,6 +1411,7 @@ impl Texts<'_> {
                     path: node.path.clone(),
                     version: node.version.clone(),
                     value: self.text(&node.item_id, body, derivations, None).await?,
+                    reclaimed: None,
                 }),
                 _ => recorded_effect(effect, self.blobs),
             },
@@ -1426,6 +1430,7 @@ impl Texts<'_> {
                 value: self
                     .text(item_id, body, derivations, Some(placed.as_slice()))
                     .await?,
+                reclaimed: None,
             }),
             AtomicOp::DeleteNode { item_id, .. } => {
                 self.standing.remove(item_id);
@@ -1485,6 +1490,7 @@ fn recorded_effect(effect: &AtomicOp, blobs: &HashMap<String, String>) -> Option
                     return None;
                 }
             },
+            reclaimed: None,
         },
         AtomicOp::PutStruct {
             item_id,
@@ -1505,6 +1511,7 @@ fn recorded_effect(effect: &AtomicOp, blobs: &HashMap<String, String>) -> Option
                 schema_version: *schema_version,
                 fields: structure::recorded_fields(fields),
                 derivations: derivations.iter().map(RecordedDerivation::from).collect(),
+                reclaimed: None,
             },
             ItemValue::Edge {
                 type_number,
@@ -1521,6 +1528,7 @@ fn recorded_effect(effect: &AtomicOp, blobs: &HashMap<String, String>) -> Option
                 schema_version: *schema_version,
                 fields: structure::recorded_fields(fields),
                 derivations: derivations.iter().map(RecordedDerivation::from).collect(),
+                reclaimed: None,
             },
             ItemValue::Text { .. } | ItemValue::Media { .. } => return None,
         },

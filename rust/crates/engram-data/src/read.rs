@@ -153,6 +153,7 @@ pub(crate) async fn current_value(
                 .ok_or_else(|| maintenance("a text item has no stored body"))?,
             derivations: entry.derivations.clone(),
             changed: Vec::new(),
+            continued: None,
         }),
         ItemKind::Media => {
             let media = entry
@@ -204,6 +205,13 @@ async fn admit(
         Located::Erased { item_id, mark } => {
             return Err(place::erased_answer(&item_id, &mark));
         }
+        Located::Reclaimed {
+            item_id,
+            version,
+            through,
+        } => {
+            return Err(place::history_expired(&item_id, &version, &through));
+        }
         Located::Tombstone { item_id, row, kind } => {
             return Ok(Admitted::Tombstone(Tombstone {
                 item_id,
@@ -251,6 +259,10 @@ async fn seen_at(
 ) -> Result<Option<(ItemKind, Path)>, ReadError> {
     Ok(match located {
         Located::Absent | Located::Erased { .. } => None,
+        // A reclaimed version is judged where the item is now.
+        Located::Reclaimed { item_id, .. } => state::item(view, item_id)
+            .await?
+            .map(|entry| (entry.kind, entry.path)),
         Located::Tombstone { row, kind, .. } => Some((*kind, row.path.clone())),
         Located::Live { entry, .. } => Some((entry.kind, entry.path.clone())),
         // An item whose entry is missing is judged where this version was,
@@ -318,6 +330,7 @@ pub(crate) async fn past_value_among(
         body,
         derivations,
         changed: Vec::new(),
+        continued: None,
     })
 }
 

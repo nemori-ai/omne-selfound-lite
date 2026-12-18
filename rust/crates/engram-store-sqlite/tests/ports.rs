@@ -186,6 +186,7 @@ mod two_handles {
                 ItemId::try_from("item").unwrap(),
                 Version::from(std::num::NonZeroU64::new(1).unwrap()),
             ),
+            reclaim: None,
         };
         engram_conformance::master::sealed(&record, &tenant())
     }

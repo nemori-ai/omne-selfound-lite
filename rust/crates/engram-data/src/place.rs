@@ -34,6 +34,23 @@ pub fn erased_answer(item_id: &ItemId, mark: &state::ErasedMark) -> ReadError {
     )
 }
 
+/// The answer a read gives for a version a reclaim removed: it names the
+/// version and where history can be read from, and every read names it the
+/// same way.
+pub fn history_expired(item_id: &ItemId, version: &Version, through: &Position) -> ReadError {
+    ReadError::new(
+        ErrorCode::HistoryExpired,
+        format!(
+            "version {} of item {} was reclaimed: history through position {} is no longer \
+             kept, and the earliest readable position is {}",
+            version.get(),
+            String::from(item_id.clone()),
+            through.0,
+            through.0 + 1
+        ),
+    )
+}
+
 /// What became of a range between two versions of a text.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Whereabouts {

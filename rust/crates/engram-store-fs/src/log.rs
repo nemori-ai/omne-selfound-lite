@@ -38,8 +38,21 @@ const MAINTENANCE: &str = "log.maintenance";
 /// The file a tenant's backup hold lives in.
 const BACKUP: &str = "log.backup";
 
-/// A baseline's head and the lines of its records.
-type BaselineLines = (BaselineInfo, Vec<Vec<u8>>);
+/// A baseline as it was read: its head and its records.
+#[derive(Debug)]
+struct HeldBaseline {
+    info: BaselineInfo,
+    records: Vec<SealedRecord>,
+}
+
+/// A baseline file read once, with what told it apart: a file of another
+/// length or time is read again.
+#[derive(Debug)]
+struct ReadBaseline {
+    len: u64,
+    modified: Option<std::time::SystemTime>,
+    held: Arc<HeldBaseline>,
+}
 
 /// The head line of a baseline file.
 #[derive(Serialize, Deserialize)]
@@ -112,6 +125,8 @@ struct LogFiles {
     /// What opens a record whose content is sealed, once the process has
     /// keys. Until then the copy of the texts stays where it stands.
     opener: std::sync::OnceLock<Arc<dyn RecordOpener>>,
+    /// The baselines read through this handle, by file.
+    baselines: Mutex<HashMap<PathBuf, ReadBaseline>>,
 }
 
 /// A lease held through this handle. The lock on `log.lock` lives exactly
@@ -343,10 +358,10 @@ impl LogFiles {
 
     fn head(&self, tenant: &TenantId) -> Result<Position, LogError> {
         let head = self.with_table(tenant, |table, _, _| Ok(table.head()))?;
-        Ok(Position::from(match head {
-            Some(head) => head,
-            None => self.baseline_through(tenant)?,
-        }))
+        // A baseline can reach past the tail: until the prefix it replaces is
+        // deleted, the tail ends where the prefix ends.
+        let through = self.baseline_through(tenant)?;
+        Ok(Position::from(head.unwrap_or(0).max(through)))
     }
 
     /// Where the copies of the texts kept under the tenant's directory
@@ -521,10 +536,30 @@ impl LogFiles {
         mirror.drift_from(&expected).map_err(log_io)
     }
 
-    /// The baseline file as it stands: its head and the lines of its
-    /// records. `None` when there is none.
-    fn baseline_file(&self, tenant: &TenantId) -> Result<Option<BaselineLines>, LogError> {
+    /// The baseline file as it stands: its head and its records. `None`
+    /// when there is none. A file this handle read before and that has the
+    /// same length and time is not read again.
+    fn baseline_held(&self, tenant: &TenantId) -> Result<Option<Arc<HeldBaseline>>, LogError> {
         let path = self.tenant_dir(tenant)?.join(BASELINE);
+        let metadata = match fs::metadata(&path) {
+            Ok(metadata) => metadata,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                self.forget_baseline(&path);
+                return Ok(None);
+            }
+            Err(error) => return Err(log_io(error)),
+        };
+        let (len, modified) = (metadata.len(), metadata.modified().ok());
+        if let Some(read) = self
+            .baselines
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .get(&path)
+            && read.len == len
+            && read.modified == modified
+        {
+            return Ok(Some(Arc::clone(&read.held)));
+        }
         let bytes = match fs::read(&path) {
             Ok(bytes) => bytes,
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
@@ -535,24 +570,48 @@ impl LogFiles {
                 "the baseline file has no head line".to_owned(),
             ));
         };
-        let head: BaselineMeta = serde_json::from_slice(&bytes[..at]).map_err(|error| {
+        let meta: BaselineMeta = serde_json::from_slice(&bytes[..at]).map_err(|error| {
             LogError::Corrupt(format!("the baseline head does not parse: {error}"))
         })?;
-        let digest = Digest::try_from(head.digest)
+        let digest = Digest::try_from(meta.digest)
             .map_err(|_| LogError::Corrupt("the baseline digest is not one".to_owned()))?;
-        let lines = lines_of(&bytes[at + 1..]).map(<[u8]>::to_vec).collect();
-        Ok(Some((
-            BaselineInfo {
-                id: head.id,
-                through: Position::from(head.through),
+        let mut records = Vec::new();
+        for line in lines_of(&bytes[at + 1..]) {
+            records.push(SealedRecord::from_line(line.to_vec()).map_err(|error| {
+                LogError::Corrupt(format!("a baseline record does not frame: {error}"))
+            })?);
+        }
+        let held = Arc::new(HeldBaseline {
+            info: BaselineInfo {
+                id: meta.id,
+                through: Position::from(meta.through),
                 digest,
             },
-            lines,
-        )))
+            records,
+        });
+        self.baselines
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .insert(
+                path,
+                ReadBaseline {
+                    len,
+                    modified,
+                    held: Arc::clone(&held),
+                },
+            );
+        Ok(Some(held))
+    }
+
+    fn forget_baseline(&self, path: &std::path::Path) {
+        self.baselines
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .remove(path);
     }
 
     fn baseline_meta(&self, tenant: &TenantId) -> Result<Option<BaselineInfo>, LogError> {
-        Ok(self.baseline_file(tenant)?.map(|(info, _)| info))
+        Ok(self.baseline_held(tenant)?.map(|held| held.info.clone()))
     }
 
     fn baseline_through(&self, tenant: &TenantId) -> Result<u64, LogError> {
@@ -564,20 +623,10 @@ impl LogFiles {
         tenant: &TenantId,
         id: &str,
     ) -> Result<Option<Vec<SealedRecord>>, LogError> {
-        let Some((info, lines)) = self.baseline_file(tenant)? else {
-            return Ok(None);
-        };
-        if info.id != id {
-            return Ok(None);
-        }
-        let mut records = Vec::with_capacity(lines.len());
-        for line in lines {
-            let record = SealedRecord::from_line(line).map_err(|error| {
-                LogError::Corrupt(format!("a baseline record does not frame: {error}"))
-            })?;
-            records.push(record);
-        }
-        Ok(Some(records))
+        Ok(self
+            .baseline_held(tenant)?
+            .filter(|held| held.info.id == id)
+            .map(|held| held.records.clone()))
     }
 
     fn install_baseline(&self, tenant: &TenantId, baseline: &Baseline) -> Result<(), LogError> {
@@ -600,7 +649,14 @@ impl LogFiles {
             ));
         }
         let head = self.head(tenant)?.0;
-        if baseline.through.0 > head {
+        // A baseline may carry the record after the head, which becomes the
+        // head with it.
+        let carries_next = baseline.through.0 == head + 1
+            && baseline
+                .records
+                .last()
+                .is_some_and(|record| record.position().0 == head + 1);
+        if baseline.through.0 > head && !carries_next {
             return Err(LogError::Corrupt(format!(
                 "the baseline reaches {} past the head {head}",
                 baseline.through.0
@@ -625,7 +681,10 @@ impl LogFiles {
             bytes.extend_from_slice(&line);
             bytes.push(b'\n');
         }
-        atomic_write(&dir.join(BASELINE), &bytes)
+        let path = dir.join(BASELINE);
+        atomic_write(&path, &bytes)?;
+        self.forget_baseline(&path);
+        Ok(())
     }
 
     fn delete_prefix(&self, tenant: &TenantId, through: &Position) -> Result<(), LogError> {
@@ -856,16 +915,16 @@ impl LogFiles {
         if limit == 0 {
             return Ok(Vec::new());
         }
-        if let Some(info) = self.baseline_meta(tenant)? {
-            let mut read: Vec<SealedRecord> = self
-                .baseline_records_of(tenant, &info.id)?
-                .unwrap_or_default()
-                .into_iter()
+        if let Some(held) = self.baseline_held(tenant)? {
+            let mut read: Vec<SealedRecord> = held
+                .records
+                .iter()
                 .filter(|record| record.position().0 >= from.0)
                 .take(limit)
+                .cloned()
                 .collect();
             if read.len() < limit {
-                let after = from.0.max(info.through.0 + 1);
+                let after = from.0.max(held.info.through.0 + 1);
                 read.extend(self.read_tail(tenant, after, limit - read.len())?);
             }
             return Ok(read);
@@ -942,11 +1001,8 @@ impl LogFiles {
         if let Some(position) = position.flatten() {
             return Ok(Some(Position::from(position)));
         }
-        if let Some(info) = self.baseline_meta(tenant)? {
-            for record in self
-                .baseline_records_of(tenant, &info.id)?
-                .unwrap_or_default()
-            {
+        if let Some(held) = self.baseline_held(tenant)? {
+            for record in &held.records {
                 if record.operation() == Some(operation) {
                     return Ok(Some(record.position().clone()));
                 }
@@ -1121,6 +1177,7 @@ impl FileLog {
                 leases: Mutex::new(HashMap::new()),
                 mirrors: Mutex::new(HashMap::new()),
                 opener: std::sync::OnceLock::new(),
+                baselines: Mutex::new(HashMap::new()),
             }),
         }
     }

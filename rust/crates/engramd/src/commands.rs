@@ -64,6 +64,75 @@ pub async fn import(startup: &Startup) -> Result<(), String> {
     Ok(())
 }
 
+/// `engramd reclaim`: replace each tenant's log prefix with a baseline that
+/// keeps what the tenant's policies still promise. The service is stopped
+/// first: the command takes each tenant's lease for `lease` and holds it
+/// while it works. A reclaim that stopped part of the way is finished by
+/// running the command again.
+pub async fn reclaim(startup: &Startup, lease: std::time::Duration) -> Result<(), String> {
+    let tokens = home::load_tokens(&startup.tokens).map_err(|error| error.to_string())?;
+    let composition = assemble::load(
+        &assemble::source(&ProcessEnv, startup),
+        Composition::minimal(),
+    )?;
+    let assembled = assemble::assemble(assemble::plan(&composition)?, &startup.data_root)?;
+    let keyring = operator_keyring(startup, &tokens, &assembled.plan).await?;
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |elapsed| elapsed.as_secs());
+    let mut seen = std::collections::BTreeSet::new();
+    for tenant in tokens.tenants() {
+        if !seen.insert(tenant.to_string()) {
+            continue;
+        }
+        let held = match assembled
+            .log
+            .acquire(&tenant, &lease_holder("reclaim"), lease)
+            .await
+        {
+            Ok(held) => held,
+            Err(AcquireError::Held { .. }) => {
+                return Err(format!(
+                    "the service is running for {tenant:?}; stop it before reclaiming"
+                ));
+            }
+            Err(error) => {
+                return Err(format!("cannot take the lease for {tenant:?}: {error:?}"));
+            }
+        };
+        let outcome = engram_data::reclaim::Reclaim {
+            tenant: &tenant,
+            log: assembled.log.as_ref(),
+            states: assembled.states.as_ref(),
+            keyring: keyring.as_ref(),
+            now,
+        }
+        .run()
+        .await;
+        let _ = assembled.log.release(&tenant, &held).await;
+        match outcome.map_err(|error| format!("{tenant:?}: {error}"))? {
+            engram_data::reclaim::Outcome::NothingToReclaim { head } => println!(
+                "{tenant:?} has nothing to reclaim; its log ends at position {}",
+                head.0
+            ),
+            engram_data::reclaim::Outcome::Reclaimed {
+                through,
+                versions,
+                records,
+            } => println!(
+                "{tenant:?} reclaimed through position {}: {versions} versions removed, {records} \
+                 records written again",
+                through.0
+            ),
+            engram_data::reclaim::Outcome::Finished { through } => println!(
+                "{tenant:?} finished the reclaim through position {}",
+                through.0
+            ),
+        }
+    }
+    Ok(())
+}
+
 /// The keyring an operator's command opens records with: the deployment's
 /// key role and its master key file, which the command never makes.
 async fn operator_keyring(

@@ -348,6 +348,7 @@ impl Mirror {
                     path,
                     version,
                     value: RecordedValue::TextPatch { .. },
+                    ..
                 } => {
                     let mut replay = Replay::of(item_id, version);
                     let mut read;

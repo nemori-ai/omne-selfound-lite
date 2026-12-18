@@ -260,6 +260,7 @@ fn record(position: u64) -> LogRecord {
             ItemId::try_from("i1").unwrap(),
             Version::from(std::num::NonZeroU64::new(1).unwrap()),
         ),
+        reclaim: None,
     }
 }
 
@@ -399,7 +400,9 @@ fn a_text_record_becomes_passages_at_the_new_watermark() {
                 body: "one\n\ntwo".to_owned(),
                 derivations: Vec::new(),
                 changed: Vec::new(),
+                continued: None,
             },
+            reclaimed: None,
         });
     assert_eq!(engram_data::passages("one\n\ntwo").len(), 2);
     assert_eq!(text.effects.len(), 1);
@@ -420,7 +423,9 @@ fn text_effect(item: &str, body: &str) -> engram_data::record::RecordedEffect {
             body: body.to_owned(),
             derivations: Vec::new(),
             changed: Vec::new(),
+            continued: None,
         },
+        reclaimed: None,
     }
 }
 

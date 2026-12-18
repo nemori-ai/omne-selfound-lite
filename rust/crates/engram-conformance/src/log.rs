@@ -53,6 +53,7 @@ fn record(position: u64, operation_id: Option<&str>, padding: usize) -> SealedRe
             ItemId::try_from("item").unwrap(),
             Version::from(std::num::NonZeroU64::new(1).unwrap()),
         ),
+        reclaim: None,
     };
     sealed(&record, &tenant())
 }
@@ -537,6 +538,44 @@ pub async fn a_prefix_deleted_drops_the_record_at_its_reach(
     let more = vec![record(6, None, 0)];
     assert_eq!(append(log, 5, &more).await.unwrap().0, 6);
     assert_eq!(positions(log, 1, 10).await, vec![1, 4, 5, 6]);
+}
+
+/// A baseline may carry the record after the head: installing it puts that
+/// record in the log with it, the head moves to it, and an append goes on
+/// after it once the prefix is deleted. A baseline that reaches further is
+/// refused.
+pub async fn a_baseline_may_carry_the_next_record(log: &dyn LogStore, _again: &dyn LogStore) {
+    let stored = records(1..=3);
+    append(log, 0, &stored).await.unwrap();
+    let far = baseline("base-far", 5, vec![stored[0].clone(), record(5, None, 0)]);
+    assert!(
+        log.install_baseline(&tenant(), &far).await.is_err(),
+        "a baseline past the record after the head is refused"
+    );
+    let next = record(4, Some("op-4"), 0);
+    log.install_baseline(
+        &tenant(),
+        &baseline("base-1", 4, vec![stored[0].clone(), next.clone()]),
+    )
+    .await
+    .unwrap();
+    assert_eq!(head(log).await, 4);
+    assert_eq!(positions(log, 1, 10).await, vec![1, 4]);
+    assert_eq!(read(log, 4, 1).await[0].bytes(), next.bytes());
+    assert_eq!(
+        log.position_of(&tenant(), &operation("op-4"))
+            .await
+            .unwrap()
+            .map(|at| at.0),
+        Some(4)
+    );
+    log.delete_prefix(&tenant(), Position::from(3))
+        .await
+        .unwrap();
+    assert_eq!(positions(log, 1, 10).await, vec![1, 4]);
+    assert_eq!(head(log).await, 4);
+    assert_eq!(append(log, 4, &[record(5, None, 0)]).await.unwrap().0, 5);
+    assert_eq!(positions(log, 1, 10).await, vec![1, 4, 5]);
 }
 
 /// A second baseline replaces the one before: the older one is no longer
