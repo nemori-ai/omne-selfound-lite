@@ -549,3 +549,24 @@ impl Keyring {
         }
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::Keys;
+    use crate::cipher::ContentKey;
+    use crate::ports::KeySubject;
+    use engram_contract::ItemId;
+
+    #[test]
+    fn keys_debug_names_their_subjects_and_never_the_bytes() {
+        let mut keys = Keys::default();
+        let subject = KeySubject::Item(ItemId::try_from("0190aaaa-item").unwrap());
+        keys.insert(&subject, ContentKey::generate());
+        let shown = format!("{keys:?}");
+        assert!(
+            shown.contains("Keys") && shown.contains("item:0190aaaa-item"),
+            "{shown}"
+        );
+        assert!(!shown.contains("bytes"), "{shown}");
+    }
+}

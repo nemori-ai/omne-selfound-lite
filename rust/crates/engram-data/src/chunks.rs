@@ -638,4 +638,53 @@ mod tests {
         sealer.push(&[0u8; 4]).expect("within the size");
         assert!(matches!(sealer.finish(), Err(ChunkError::Corrupt(_))));
     }
+
+    /// The stored format is fixed: a changed chunk size or nonce byte would
+    /// produce bytes an existing reader cannot open.
+    #[test]
+    fn the_chunk_format_and_nonce_bytes_are_fixed() {
+        use super::{End, nonce};
+        assert_eq!(CHUNK_BYTES, 65_536);
+        assert_eq!(TAG_BYTES, 16);
+        assert_eq!(HEADER_BYTES, 11);
+        let prefix = [1, 2, 3, 4, 5, 6, 7];
+        assert_eq!(
+            nonce(prefix, 3, End::Middle),
+            [1, 2, 3, 4, 5, 6, 7, 0, 0, 0, 3, 0]
+        );
+        assert_eq!(
+            nonce(prefix, 3, End::Last),
+            [1, 2, 3, 4, 5, 6, 7, 0, 0, 0, 3, 1]
+        );
+    }
+
+    #[test]
+    fn errors_and_streams_say_what_they_are() {
+        assert_eq!(
+            ChunkError::Corrupt("the tag at chunk 2 does not match".to_owned()).to_string(),
+            "the tag at chunk 2 does not match"
+        );
+        let key = ContentKey::generate();
+        let tenant = tenant();
+        let blob = BlobId::new("b1").expect("a name");
+        let binding = Binding {
+            tenant: &tenant,
+            blob: &blob,
+            digest: &digest("ab"),
+            size: 10,
+        };
+        let (sealer, stored) = Sealer::new(&key, binding);
+        let shown = format!("{sealer:?}");
+        assert!(
+            shown.contains("Sealer") && shown.contains("taken"),
+            "{shown}"
+        );
+        let opener =
+            Opener::new(&key, binding, &stored[..at(HEADER_BYTES)]).expect("the header opens");
+        let shown = format!("{opener:?}");
+        assert!(
+            shown.contains("Opener") && shown.contains("chunks") && shown.contains("size"),
+            "{shown}"
+        );
+    }
 }

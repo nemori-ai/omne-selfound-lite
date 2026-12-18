@@ -509,6 +509,16 @@ fn the_erase_table_refuses_without_a_grant_and_answers_erasure_again() {
         } => assert_eq!(previous.0, position),
         other => panic!("expected unchanged, got {other:?}"),
     }
+
+    // Another write moves the log on; the repeated erase still names the
+    // position of the erase that happened, not the head it is answered at.
+    let _ = text(&rig, "b.md", "another item");
+    match settle(&rig, vec![erase_by_id(&existing)]) {
+        Answer::Unchanged {
+            position: previous, ..
+        } => assert_eq!(previous.0, position),
+        other => panic!("expected unchanged, got {other:?}"),
+    }
 }
 
 /// Rows 4 to 7 of the erase decision table, and the two pairs whose order
@@ -838,6 +848,12 @@ fn the_change_feed_keeps_the_erasure_of_an_erased_item() {
         .expect("the earlier change of the erased item stays");
     assert!(earlier.erased.unwrap_or(false));
     assert!(earlier.path.is_none());
+    assert_eq!(earlier.version, Some(version(1)), "{earlier:?}");
+    assert_eq!(
+        earlier.kind,
+        engram_contract::ChangedKind::Text,
+        "{earlier:?}"
+    );
 }
 
 /// A deleted tombstone is not erased: its old version still reads, after the
@@ -1316,4 +1332,148 @@ fn an_erased_original_has_no_visible_citer() {
             "no visible citer is left, so the bytes are not served"
         );
     }
+}
+
+/// An erase by path judges the item that is there, not only the path's
+/// verb for a text: an item of another kind the caller may read is refused
+/// by the grant of that kind, and a type target is refused before it is
+/// looked up.
+#[test]
+fn an_erase_by_path_judges_the_kind_of_the_item_that_is_there() {
+    let rig = Rig::new();
+    on_request(&rig);
+    let _ = text(&rig, "notes/visible.md", "body");
+    let answer = settle(&rig, vec![erase_by_path("notes/visible.md")]);
+    assert!(
+        matches!(answer, Answer::Applied { .. }),
+        "a readable item named by path is erased: {answer:?}"
+    );
+
+    let _ = receipt(rig.media_write("media/clip.bin", 0, None)).item_id;
+    let limited = person(
+        "limited",
+        &[
+            (Scope::Domain(DOMAIN.to_owned()), Verb::Read),
+            (
+                Scope::Type {
+                    domain: DOMAIN.to_owned(),
+                    name: "text".to_owned(),
+                },
+                Verb::Erase,
+            ),
+        ],
+    );
+    match settle_as(&rig, &limited, vec![erase_by_path("media/clip.bin")]) {
+        Answer::NoGrant { message } => assert!(message.contains("erase"), "{message}"),
+        other => panic!("expected no_grant, got {other:?}"),
+    }
+
+    let reader = person("reader", &[(Scope::Domain(DOMAIN.to_owned()), Verb::Read)]);
+    let by_type = envelope(
+        "item_erase",
+        Target::Type {
+            name: "text".to_owned(),
+        },
+        json!({"form": "erase"}),
+    );
+    match settle_as(&rig, &reader, vec![by_type]) {
+        Answer::NoGrant { message } => assert!(message.contains("erase"), "{message}"),
+        other => panic!("expected no_grant, got {other:?}"),
+    }
+}
+
+/// A refs entry counts the versions of an item that cite one digest; a
+/// missing entry counts none.
+#[test]
+fn a_refs_count_is_what_the_state_holds_for_that_item_and_digest() {
+    use engram_data::ports::{StateStore, Write};
+    let states = common::mem::MemStates::default();
+    let id = item_id("0190aaaa-item");
+    let digest = format!("sha256:{}", "ab".repeat(32));
+    {
+        let view = wait(states.view(&tenant())).unwrap();
+        let absent = wait(engram_data::state::refs(view.as_ref(), &digest, &id)).unwrap();
+        assert_eq!(absent, 0);
+    }
+    wait(states.apply(
+        &tenant(),
+        Position::from(1u64),
+        Position::from(1u64),
+        &[Write::Put(
+            engram_data::keys::refs(&digest, &id),
+            serde_json::to_vec(&3u64).unwrap(),
+        )],
+    ))
+    .unwrap();
+    let view = wait(states.view(&tenant())).unwrap();
+    assert_eq!(
+        wait(engram_data::state::refs(view.as_ref(), &digest, &id)).unwrap(),
+        3
+    );
+}
+
+/// The scan for an older plaintext record walks the log a page at a time;
+/// an old record at the first position is still found when more than a page
+/// of seals follows it.
+#[test]
+fn a_plaintext_record_is_found_past_the_first_page() {
+    let rig = Rig::new();
+    let id = text(&rig, "notes/a.md", "legacy");
+    let mut made = 1usize;
+    while made < 300 {
+        let answer = rig.append("notes/a.md", &format!(" early {made}"));
+        assert!(matches!(answer, SubmitResult::Applied { .. }), "{answer:?}");
+        made += 1;
+    }
+    let answer = rig.append("notes/a.md", " legacy page");
+    assert!(matches!(answer, SubmitResult::Applied { .. }), "{answer:?}");
+    let record = rig
+        .log
+        .records()
+        .last()
+        .cloned()
+        .expect("the item's record is in the log");
+    let position = record.position;
+    assert!(
+        position > 256,
+        "the plaintext record is past the first page"
+    );
+    let bytes = serde_json::to_vec(&record).unwrap();
+    let checksum = Digest::try_from(format!(
+        "sha256:{}",
+        engram_data::record::sha256_hex(&bytes)
+    ))
+    .unwrap();
+    let plain = SealedRecord::restore(
+        4,
+        Position::from(position),
+        record.operation_id,
+        bytes,
+        checksum,
+    );
+    {
+        let mut sealed = rig.log.sealed.lock().unwrap();
+        let at = sealed
+            .iter()
+            .position(|sealed| sealed.position().0 == position)
+            .expect("the record is in the log");
+        sealed[at] = plain;
+    }
+    for index in 0..256 {
+        let answer = rig.append("notes/a.md", &format!(" more {index}"));
+        assert!(matches!(answer, SubmitResult::Applied { .. }), "{answer:?}");
+    }
+    assert!(rig.log.len() > 256);
+    let refused = declare_refused(
+        &rig,
+        json!([{"layer": "domain", "retention": {"kind": "on_request"}}]),
+        Facts::default(),
+    );
+    assert_eq!(refused.code, ErrorCode::ErasureUnsupported);
+    assert!(
+        refused.message.contains(&position.to_string()),
+        "{}",
+        refused.message
+    );
+    let _ = id;
 }

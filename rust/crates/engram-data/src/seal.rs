@@ -414,6 +414,19 @@ pub struct OpenedRecord {
     pub erased: Vec<ErasedEffect>,
 }
 
+impl OpenedRecord {
+    /// A record as it was written, with none of its effects left out: for
+    /// a reader that holds the record itself and has not opened it.
+    pub fn whole(record: LogRecord) -> Self {
+        let effect_indices = (0..record.effects.len()).collect();
+        Self {
+            record,
+            effect_indices,
+            erased: Vec::new(),
+        }
+    }
+}
+
 /// One effect left out of an opened record because the key of its item
 /// was destroyed: what the record still says about it in the clear.
 #[derive(Clone, Debug)]
@@ -1249,4 +1262,60 @@ pub async fn read_opened(
         );
     }
     Ok(records)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{SealedRecord, changes_index, digest_of, find_record_key};
+    use engram_contract::{OperationId, Position};
+
+    fn preview(position: u64, operation: Option<&str>, body: &str) -> SealedRecord {
+        let operation = operation.map(|name| OperationId::try_from(name).expect("an operation id"));
+        let bytes = body.as_bytes().to_vec();
+        let checksum = digest_of(&bytes);
+        SealedRecord::restore(5, Position::from(position), operation, bytes, checksum)
+    }
+
+    #[test]
+    fn an_index_preview_says_which_effects_the_index_keeps() {
+        let kept = preview(7, None, r#"{"position":7,"effects":[{"op":"put_node"}]}"#);
+        assert!(changes_index(&kept).expect("a valid preview"));
+        let not_kept = preview(
+            7,
+            None,
+            r#"{"position":7,"effects":[{"op":"put_type"},{"op":"delete_structure"}]}"#,
+        );
+        assert!(!changes_index(&not_kept).expect("a valid preview"));
+        let none = preview(7, None, r#"{"position":7,"effects":[]}"#);
+        assert!(!changes_index(&none).expect("a valid preview"));
+    }
+
+    #[test]
+    fn an_index_preview_that_disagrees_with_its_envelope_is_corrupt() {
+        let wrong_position = preview(7, None, r#"{"position":8,"effects":[]}"#);
+        assert!(changes_index(&wrong_position).is_err());
+        let lacks_operation = preview(7, Some("op-1"), r#"{"position":7,"effects":[]}"#);
+        assert!(changes_index(&lacks_operation).is_err());
+        let extra_operation = preview(
+            7,
+            None,
+            r#"{"position":7,"operation_id":"op-1","effects":[]}"#,
+        );
+        assert!(changes_index(&extra_operation).is_err());
+    }
+
+    #[test]
+    fn a_record_key_is_found_where_the_framed_line_puts_it() {
+        for line in [
+            br#"{"a":1,"record":2}"#.as_slice(),
+            br#"{"a":1,"b":2,"record":3}"#.as_slice(),
+        ] {
+            let at = line
+                .windows(10)
+                .position(|window| window == b",\"record\":")
+                .expect("the key stands in the line");
+            assert_eq!(find_record_key(line), Some(at));
+        }
+        assert_eq!(find_record_key(br#"{"record""#), None);
+    }
 }

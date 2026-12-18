@@ -1531,3 +1531,14 @@ fn recorded_effect(effect: &AtomicOp, blobs: &HashMap<String, String>) -> Option
         AtomicOp::Erase { .. } | AtomicOp::EditText { .. } => return None,
     })
 }
+
+#[cfg(test)]
+mod tests {
+    use super::unix_now;
+
+    #[test]
+    fn the_wall_clock_is_the_seconds_since_the_epoch() {
+        let now = unix_now();
+        assert!(now > 1_600_000_000, "{now}");
+    }
+}

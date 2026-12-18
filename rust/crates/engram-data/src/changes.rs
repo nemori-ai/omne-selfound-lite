@@ -734,3 +734,58 @@ async fn governance_changes(
     }
     Ok(all)
 }
+
+#[cfg(test)]
+mod tests {
+    use super::{EffectAt, next_effect};
+    use crate::record::RecordedEffect;
+    use crate::seal::ErasedEffect;
+    use engram_contract::{ItemId, Version};
+    use std::num::NonZeroU64;
+
+    #[test]
+    fn kept_and_dropped_effects_follow_the_order_they_were_written_in() {
+        let id = ItemId::try_from("0190aaaa-item").expect("an item id");
+        let version = || Version::from(NonZeroU64::new(1).expect("a version"));
+        let order = |kept_ids: &[usize], dropped_indices: &[usize]| -> Vec<&'static str> {
+            let kept_effects: Vec<RecordedEffect> = kept_ids
+                .iter()
+                .map(|_| RecordedEffect::DeleteStructure {
+                    item_id: id.clone(),
+                    version: version(),
+                })
+                .collect();
+            let dropped_effects: Vec<ErasedEffect> = dropped_indices
+                .iter()
+                .map(|at| ErasedEffect {
+                    index: *at,
+                    item_id: id.clone(),
+                    op: "delete_structure".to_owned(),
+                    version: Some(version()),
+                })
+                .collect();
+            let mut kept = kept_ids.iter().copied().zip(kept_effects.iter()).peekable();
+            let mut dropped = dropped_effects.iter().peekable();
+            let mut out = Vec::new();
+            while let Some(next) = next_effect(&mut kept, &mut dropped) {
+                out.push(match next {
+                    EffectAt::Kept(_) => "kept",
+                    EffectAt::Dropped(_) => "dropped",
+                });
+            }
+            out
+        };
+        assert_eq!(
+            order(&[0, 2], &[1]),
+            vec!["kept", "dropped", "kept"],
+            "a kept effect before a dropped one comes first"
+        );
+        assert_eq!(
+            order(&[2], &[1]),
+            vec!["dropped", "kept"],
+            "a dropped effect before a kept one comes first"
+        );
+        assert_eq!(order(&[], &[0, 1]), vec!["dropped", "dropped"]);
+        assert_eq!(order(&[0, 1], &[]), vec!["kept", "kept"]);
+    }
+}

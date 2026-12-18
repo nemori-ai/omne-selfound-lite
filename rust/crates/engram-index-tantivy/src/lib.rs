@@ -25,6 +25,7 @@ use engram_data::ports::Seen;
 use engram_data::{
     Candidate, CandidatePage, IndexError, IndexMark, IndexOp, KeywordIndex, KeywordQuery,
 };
+use tantivy::collector::sort_key::{SortBySimilarityScore, SortByStaticFastValue};
 use tantivy::collector::{Count, TopDocs};
 use tantivy::query::{
     AllQuery, BooleanQuery, ConstScoreQuery, InvertedIndexRangeQuery, Occur, Query, TermQuery,
@@ -33,7 +34,7 @@ use tantivy::schema::{
     FAST, IndexRecordOption, STORED, STRING, Schema, TextFieldIndexing, TextOptions, Value,
 };
 use tantivy::tokenizer::{TextAnalyzer, Token, TokenStream, Tokenizer};
-use tantivy::{Index, IndexReader, IndexWriter, ReloadPolicy, TantivyDocument, Term, doc};
+use tantivy::{Index, IndexReader, IndexWriter, Order, ReloadPolicy, TantivyDocument, Term, doc};
 
 pub mod analysis;
 
@@ -54,6 +55,13 @@ pub const DECLARATION: BackendDeclaration = BackendDeclaration {
 };
 
 const WRITER_BUDGET_BYTES: usize = 20_000_000;
+
+/// The field that holds the position of the record a passage was written by.
+const WRITTEN_AT: &str = "written_at";
+/// The field that holds the index of the effect that wrote a passage.
+const EFFECT_INDEX: &str = "effect_index";
+/// The field that holds where a passage starts in its body.
+const START: &str = "start";
 
 #[derive(Clone)]
 pub struct TantivyIndex {
@@ -269,8 +277,10 @@ fn schema() -> Schema {
     builder.add_text_field("item_id", STRING | STORED);
     builder.add_text_field("path", STRING | STORED);
     builder.add_u64_field("version", STORED | FAST);
-    builder.add_u64_field("start", STORED);
+    builder.add_u64_field(START, STORED | FAST);
     builder.add_u64_field("end", STORED);
+    builder.add_u64_field(WRITTEN_AT, FAST);
+    builder.add_u64_field(EFFECT_INDEX, FAST);
     builder.add_text_field("origin", STRING);
     builder.add_text_field("domain", STRING);
     builder.add_text_field(
@@ -474,8 +484,10 @@ impl Indexes {
             let item = schema.get_field("item_id").map_err(io)?;
             let path = schema.get_field("path").map_err(io)?;
             let version = schema.get_field("version").map_err(io)?;
-            let start = schema.get_field("start").map_err(io)?;
+            let start = schema.get_field(START).map_err(io)?;
             let end = schema.get_field("end").map_err(io)?;
+            let written_at = schema.get_field(WRITTEN_AT).map_err(io)?;
+            let effect_index = schema.get_field(EFFECT_INDEX).map_err(io)?;
             let terms = schema.get_field("terms").map_err(io)?;
             let origin = schema.get_field("origin").map_err(io)?;
             let domain = schema.get_field("domain").map_err(io)?;
@@ -496,6 +508,8 @@ impl Indexes {
                             end => passage.end,
                             terms => passage.text.clone(),
                             origin => origin_term(passage.origin),
+                            written_at => passage.written_at.0,
+                            effect_index => passage.effect_index,
                         ))
                         .map_err(io)?;
                 }
@@ -595,12 +609,38 @@ impl Indexes {
             let boolean = BooleanQuery::new(clauses);
             // A limit or offset this target cannot address saturates: the page is
             // then as large as memory allows, or starts past every match.
+            // Best score first, and what was written first ahead of what
+            // was written later at the same score. The three fast fields
+            // decide every tie, so the page does not depend on which
+            // segment a passage happens to sit in. Ranking by score alone
+            // is left to the backend to break ties by its own layout, which
+            // changes with a merge and with a rebuild.
+            //
+            // The keys are nested in pairs on purpose: a flat tuple of four
+            // takes its comparators from `Default` and so orders every part
+            // the same way, whatever `Order` each was given.
             let top = TopDocs::with_limit(offset::bound(query.limit.max(1)))
                 .and_offset(offset::bound(query.offset))
-                .order_by_score();
+                .order_by((
+                    SortBySimilarityScore,
+                    (
+                        (
+                            SortByStaticFastValue::<u64>::for_field(WRITTEN_AT),
+                            Order::Asc,
+                        ),
+                        (
+                            (
+                                SortByStaticFastValue::<u64>::for_field(EFFECT_INDEX),
+                                Order::Asc,
+                            ),
+                            (SortByStaticFastValue::<u64>::for_field(START), Order::Asc),
+                        ),
+                    ),
+                ));
             let (total, docs) = searcher.search(&boolean, &(Count, top)).map_err(io)?;
             let mut candidates = Vec::with_capacity(docs.len());
-            for (score, address) in docs {
+            for (ranked, address) in docs {
+                let (score, _) = ranked;
                 let document: TantivyDocument = searcher.doc(address).map_err(io)?;
                 let item_id = document
                     .get_first(schema.get_field("item_id").map_err(io)?)
@@ -803,6 +843,8 @@ mod tests {
             end: u64::try_from(needle.len()).unwrap() - 1,
             text: needle.to_owned(),
             origin: engram_contract::Origin::Original,
+            written_at: Position::from(1u64),
+            effect_index: 0,
         };
         let first = IndexMark {
             watermark: Position::from(1u64),

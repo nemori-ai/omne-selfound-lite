@@ -299,6 +299,7 @@ fn the_census_counts_keys_per_master_and_destroyed() {
 struct Counted {
     keys: MemKeys,
     gets: std::sync::atomic::AtomicUsize,
+    asked: std::sync::atomic::AtomicUsize,
 }
 
 #[async_trait::async_trait]
@@ -308,6 +309,8 @@ impl KeyStore for Counted {
         tenant: &TenantId,
         wanted: &[(KeySubject, WrappedKey)],
     ) -> Result<Vec<WrappedKey>, engram_data::ports::KeyError> {
+        self.asked
+            .fetch_add(wanted.len(), std::sync::atomic::Ordering::SeqCst);
         self.keys.make(tenant, wanted).await
     }
     async fn get(
@@ -357,6 +360,10 @@ impl KeyStore for Counted {
 impl Counted {
     fn gets(&self) -> usize {
         self.gets.load(std::sync::atomic::Ordering::SeqCst)
+    }
+
+    fn asked(&self) -> usize {
+        self.asked.load(std::sync::atomic::Ordering::SeqCst)
     }
 }
 
@@ -672,5 +679,53 @@ fn the_marks_are_counted_once_per_erasure_not_once_per_report() {
     assert!(
         keys.scans() > counted,
         "the later erasure made it read again"
+    );
+}
+
+/// A group of keys larger than the cache keeps the latest ones under the
+/// bound and lets the oldest go first.
+#[test]
+fn a_group_larger_than_the_cache_keeps_the_latest_keys() {
+    let counted = Arc::new(Counted::default());
+    let source = Source::named("mk-a");
+    let keyring = Keyring::new(
+        Arc::<Counted>::clone(&counted),
+        Arc::<Source>::clone(&source),
+    );
+    let bound = engram_data::keyring::KEY_CACHE;
+    let subjects: Vec<KeySubject> = (0..=bound)
+        .map(|index| item(&format!("g-{index:05}")))
+        .collect();
+    let group: Vec<(KeySubject, WrappedKey)> = subjects
+        .iter()
+        .map(|subject| {
+            (
+                subject.clone(),
+                wait(source.wrap(&ContentKey::generate())).unwrap(),
+            )
+        })
+        .collect();
+    wait(counted.make(&tenant(), &group)).unwrap();
+    let made = wait(keyring.keys(&tenant(), &subjects)).unwrap();
+    assert!(made.get(&subjects[0]).is_some());
+    let before = counted.gets();
+    wait(keyring.content_key(&tenant(), &subjects[1])).unwrap();
+    assert_eq!(counted.gets(), before, "the next-oldest key is still kept");
+    wait(keyring.content_key(&tenant(), &subjects[0])).unwrap();
+    assert_eq!(counted.gets(), before + 1, "only the oldest key went");
+}
+
+/// A group that names one subject twice answers one key.
+#[test]
+fn a_group_that_names_one_subject_twice_asks_for_it_once() {
+    let keys = Arc::new(Counted::default());
+    let keyring = Keyring::new(Arc::<Counted>::clone(&keys), Source::named("mk-a"));
+    let subject = item("i-once");
+    let group = wait(keyring.keys(&tenant(), &[subject.clone(), subject.clone()])).unwrap();
+    assert!(group.get(&subject).is_some());
+    assert_eq!(
+        keys.asked(),
+        1,
+        "the key role is asked for the subject once, not once per mention"
     );
 }

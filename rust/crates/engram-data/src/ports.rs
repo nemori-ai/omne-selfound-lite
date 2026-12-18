@@ -839,6 +839,13 @@ pub struct PassageDoc {
     /// The origin of the item the passage was cut from: derived when its
     /// value carries provenance.
     pub origin: engram_contract::Origin,
+    /// Where the passage stands in the commit order: the position of the
+    /// record that wrote this version, and the index of the effect in that
+    /// record. A backend answers passages of equal score in this order, so
+    /// the order of a page does not depend on how it lays its own files out.
+    pub written_at: Position,
+    /// The index of the effect in the record at `written_at`.
+    pub effect_index: u64,
 }
 
 /// One change to a tenant's keyword index. An empty passage list only drops.
@@ -938,6 +945,10 @@ pub trait KeywordIndex: Send + Sync {
     }
     /// Leave an empty index at watermark 0 under this fingerprint.
     async fn reset(&self, tenant: &TenantId, fingerprint: &str) -> Result<(), IndexError>;
+    /// A page of the passages that match, best score first; passages of
+    /// equal score come in the order they were written (the record, then the
+    /// effect in it, then where the passage starts in the body). `total`
+    /// counts every passage that matches, not the rest of the page.
     async fn search(
         &self,
         tenant: &TenantId,
@@ -945,4 +956,100 @@ pub trait KeywordIndex: Send + Sync {
     ) -> Result<CandidatePage, IndexError>;
     /// Byte ranges inside `passage` that match the query's terms.
     fn spans(&self, query: &str, passage: &str) -> Vec<(u64, u64)>;
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{
+        ContentKey, KeyError, KeyState, KeySubject, MasterKeyError, MasterKeyId, MasterKeys,
+        Position, WrappedKey,
+    };
+    use async_trait::async_trait;
+    use engram_contract::ItemId;
+
+    fn master(name: &str) -> MasterKeyId {
+        MasterKeyId::new(name).expect("a master key name")
+    }
+
+    #[test]
+    fn a_destroyed_key_state_equals_only_the_same_mark() {
+        let under = master("master-a");
+        let other_under = master("master-b");
+        let mark = |at: Position, under: Option<MasterKeyId>| KeyState::Destroyed { at, under };
+        let at = || Position::from(7u64);
+        let other_at = || Position::from(8u64);
+        assert_eq!(
+            mark(at(), Some(under.clone())),
+            mark(at(), Some(under.clone()))
+        );
+        assert_ne!(
+            mark(at(), Some(under.clone())),
+            mark(other_at(), Some(under.clone()))
+        );
+        assert_ne!(mark(at(), Some(under.clone())), mark(at(), None));
+        assert_ne!(mark(at(), Some(under)), mark(at(), Some(other_under)));
+        assert_eq!(KeyState::Absent, KeyState::Absent);
+        assert_ne!(KeyState::Absent, mark(at(), None));
+    }
+
+    #[test]
+    fn a_wrapped_key_prints_its_length_and_master_not_its_bytes() {
+        let wrapped = WrappedKey {
+            bytes: vec![0xab; 40],
+            under: master("master-a"),
+        };
+        let shown = format!("{wrapped:?}");
+        assert!(shown.contains("WrappedKey"), "{shown}");
+        assert!(shown.contains("bytes: 40"), "{shown}");
+        assert!(shown.contains("master-a"), "{shown}");
+        assert!(!shown.contains("ab"), "{shown}");
+    }
+
+    #[test]
+    fn key_errors_say_what_went_wrong() {
+        let item = ItemId::try_from("0190aaaa-item").expect("an item id");
+        let destroyed = KeyError::Destroyed {
+            subject: KeySubject::Item(item.clone()),
+            at: Position::from(9u64),
+        };
+        assert_eq!(
+            destroyed.to_string(),
+            format!(
+                "the key of item:{} was destroyed by the erasure at position 9",
+                item.as_str()
+            )
+        );
+        assert_eq!(
+            KeyError::Io("read failed".to_owned()).to_string(),
+            "the key role cannot be used: read failed"
+        );
+        assert_eq!(
+            KeyError::Corrupt("bad header".to_owned()).to_string(),
+            "the key role holds something unreadable: bad header"
+        );
+    }
+
+    struct OneMaster;
+
+    #[async_trait]
+    impl MasterKeys for OneMaster {
+        fn current(&self) -> MasterKeyId {
+            master("master-a")
+        }
+
+        async fn wrap(&self, _key: &ContentKey) -> Result<WrappedKey, MasterKeyError> {
+            Err(MasterKeyError::Missing(self.current()))
+        }
+
+        async fn unwrap(&self, _wrapped: &WrappedKey) -> Result<ContentKey, MasterKeyError> {
+            Err(MasterKeyError::Missing(self.current()))
+        }
+    }
+
+    #[test]
+    fn a_source_that_keeps_only_its_current_master_says_so() {
+        let source = OneMaster;
+        assert_eq!(source.held(), vec![master("master-a")]);
+        assert_eq!(source.made_unix(&master("master-a")), None);
+    }
 }

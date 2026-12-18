@@ -154,8 +154,8 @@ fn a_checkpoint_in_another_format_is_dropped() {
     let file = fresh.checkpoint_file();
     let mut checkpoint: serde_json::Value =
         serde_json::from_slice(&std::fs::read(&file).unwrap()).unwrap();
-    assert_eq!(checkpoint["format"], 4);
-    for other in [3, 5] {
+    assert_eq!(checkpoint["format"], 5);
+    for other in [3, 4] {
         checkpoint["format"] = other.into();
         std::fs::write(&file, serde_json::to_vec(&checkpoint).unwrap()).unwrap();
         assert_eq!(whole(&fresh.reopened()), (0, Vec::new()), "format {other}");

@@ -13,7 +13,8 @@
 //! Sealing is AES-256-GCM under a content key, with a random 96-bit nonce
 //! per sealed piece and the caller's associated data bound into the tag.
 
-use aes_gcm::aead::{Aead, Generate, Payload};
+use aes_gcm::aead::inout::InOutBuf;
+use aes_gcm::aead::{Aead, AeadInOut, Generate, Payload};
 use aes_gcm::{Aes256Gcm, Key, KeyInit};
 use aes_kw::KwAes256;
 use sha2::Digest as _;
@@ -104,6 +105,20 @@ impl ContentKey {
         let mut kept = [0u8; NONCE_BYTES];
         kept.copy_from_slice(nonce.as_slice());
         (kept, sealed)
+    }
+
+    /// `plain` sealed under this key with a fresh nonce, in one buffer: the
+    /// nonce followed by the ciphertext with its tag.
+    pub fn seal_joined(&self, plain: &[u8], bound: &[u8]) -> Vec<u8> {
+        let fresh = aes_gcm::Nonce::<aes_gcm::aead::consts::U12>::generate();
+        let mut joined = Vec::with_capacity(NONCE_BYTES + plain.len() + 16);
+        joined.extend_from_slice(fresh.as_slice());
+        joined.extend_from_slice(plain);
+        let tag = Aes256Gcm::new(&(*self.0).into())
+            .encrypt_inout_detached(&fresh, bound, InOutBuf::from(&mut joined[NONCE_BYTES..]))
+            .expect("AES-GCM seals any message under 64 GiB");
+        joined.extend_from_slice(tag.as_slice());
+        joined
     }
 
     /// A name derived from this key that reveals nothing of `label` to
@@ -238,7 +253,7 @@ impl std::error::Error for Unseal {}
 
 #[cfg(test)]
 mod tests {
-    use super::{ContentKey, MasterKey, Unseal, WRAPPED_BYTES, hmac_sha256};
+    use super::{ContentKey, MasterKey, Unseal, Unwrap, WRAPPED_BYTES, hmac_sha256};
 
     #[test]
     fn a_sealed_piece_opens_under_its_key_nonce_and_bound_only() {
@@ -381,5 +396,33 @@ mod tests {
         assert_eq!(nonce, [7u8; 12]);
         assert_eq!(key.open(&nonce, &sealed, b"bound"), Ok(b"words".to_vec()));
         assert_eq!(key.open(&nonce, &sealed, b"other"), Err(Unseal));
+    }
+
+    /// HMAC pads a key of exactly the block size as the key itself, and
+    /// hashes only a longer one.
+    #[test]
+    fn a_key_longer_than_the_block_is_hashed_before_padding() {
+        let at_block: Vec<u8> = vec![b'k'; 64];
+        let past_block: Vec<u8> = vec![b'k'; 65];
+        assert_eq!(
+            hmac_sha256(&at_block, b"label"),
+            "9b8b0451a127854a0850d0f9e530936dd1be01f5e22276a7952743ac3ed19f5a"
+        );
+        assert_eq!(
+            hmac_sha256(&past_block, b"label"),
+            "747405417908a5124736919a6c91613c30d7c59ceef957aa2f56172e3746d718"
+        );
+    }
+
+    #[test]
+    fn the_unwrap_failures_say_what_did_not_open() {
+        assert_eq!(
+            Unwrap.to_string(),
+            "the wrapped key does not unwrap under this master key"
+        );
+        assert_eq!(
+            Unseal.to_string(),
+            "the sealed bytes do not open under this key"
+        );
     }
 }

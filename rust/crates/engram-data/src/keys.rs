@@ -403,6 +403,11 @@ pub fn all_refs() -> KeyRange {
     starting_with(key(REFS, &[b""]))
 }
 
+/// Every item whose reference count to the original bytes of `digest` is kept.
+pub fn refs_of_digest(digest: &str) -> KeyRange {
+    starting_with(key(REFS, &[digest.as_bytes(), b""]))
+}
+
 /// The digest and item id a refs key names.
 pub fn refs_of(key: &[u8]) -> Option<(String, ItemId)> {
     let rest = key.strip_prefix(&[REFS, SEP])?;

@@ -16,10 +16,11 @@ use tokio::sync::{OwnedRwLockReadGuard, RwLock};
 
 use crate::{off_thread, tenant_dir_name};
 
-/// The checkpoint format. 4 is current state as an ordered map of keys to
-/// values; a checkpoint of any other format is discarded and the state is
-/// folded again from the log.
-const CHECKPOINT_FORMAT: u32 = 4;
+/// The checkpoint format. 5 is current state as an ordered map of keys to
+/// values, written by a program that folds the families of record format 5;
+/// a checkpoint of any other format is discarded and the state is folded
+/// again from the log.
+const CHECKPOINT_FORMAT: u32 = 5;
 /// The least time between two checkpoints written in the background.
 const CHECKPOINT_EVERY: Duration = Duration::from_secs(5);
 

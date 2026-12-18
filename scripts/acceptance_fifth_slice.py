@@ -378,13 +378,13 @@ def face_criteria(root: pathlib.Path) -> None:
             held = (
                 listed == TOOLS
                 and len(listed) == 28
-                and listed[21] == "describe"
+                and listed[22] == "describe"
                 and generated.returncode == 0
                 and violation["code"] == "not_found"
                 and "text_write" in violation["message"]
             )
             return held, (
-                f"{len(listed)} tools, the new one {listed[21]}; contract-gen --check exit "
+                f"{len(listed)} tools, the new one {listed[22]}; contract-gen --check exit "
                 f"{generated.returncode}; append at a missing path: {violation['code']}, "
                 f"message {violation['message']!r}"
             )

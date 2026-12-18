@@ -320,11 +320,12 @@ def test_the_version_list_survives_a_lost_or_outdated_snapshot(tmp_path):
     assert restart_and_observe() == before
     assert log.read_bytes() == log_bytes
 
-    # An older program's checkpoint: an earlier format number, then format 1
-    # without the entries this program's checkpoint keeps.
+    # An older program's checkpoint: the format number the program before
+    # this one wrote, then format 1 without the entries this program's
+    # checkpoint keeps.
     state = json.loads(snapshot.read_text())
-    assert state["format"] == 4
-    state["format"] = 2
+    assert state["format"] == 5
+    state["format"] = 4
     snapshot.write_text(json.dumps(state))
     assert restart_and_observe() == before
 
@@ -337,7 +338,7 @@ def test_the_version_list_survives_a_lost_or_outdated_snapshot(tmp_path):
     snapshot.write_text("{ not json")
     assert restart_and_observe() == before
     assert log.read_bytes() == log_bytes
-    assert json.loads(snapshot.read_text())["format"] == 4
+    assert json.loads(snapshot.read_text())["format"] == 5
 
 
 # --- tenants and verbs -------------------------------------------------------

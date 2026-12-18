@@ -57,6 +57,7 @@ fn tenant() -> TenantId {
 struct Served {
     dir: TempDir,
     log: Arc<FileLog>,
+    states: Arc<FileState>,
     writer: Writer,
 }
 
@@ -76,7 +77,7 @@ fn content_at(root: &FsPath) -> Arc<dyn ContentStore> {
     ))
 }
 
-fn serve(root: &FsPath) -> (Arc<FileLog>, Writer) {
+fn serve(root: &FsPath) -> (Arc<FileLog>, Arc<FileState>, Writer) {
     let log = Arc::new(FileLog::new(root));
     let states = Arc::new(FileState::new(root));
     let model = ActiveModel {
@@ -110,13 +111,18 @@ fn serve(root: &FsPath) -> (Arc<FileLog>, Writer) {
             .unwrap();
         writer
     });
-    (log, writer)
+    (log, states, writer)
 }
 
 fn served() -> Served {
     let dir = tempfile::tempdir().unwrap();
-    let (log, writer) = serve(dir.path());
-    Served { dir, log, writer }
+    let (log, states, writer) = serve(dir.path());
+    Served {
+        dir,
+        log,
+        states,
+        writer,
+    }
 }
 
 impl Served {
@@ -354,7 +360,7 @@ fn a_removed_copy_is_built_again_from_the_log() {
     let tenant_dir = served.tenant_dir();
     std::fs::remove_dir_all(tenant_dir.join("files")).unwrap();
     std::fs::remove_dir_all(tenant_dir.join("files.meta")).unwrap();
-    let (log, writer) = serve(served.dir.path());
+    let (log, _states, writer) = serve(served.dir.path());
     assert_eq!(files_under(&tenant_dir.join("files")), before);
 
     // Rebuilt by name while it is served: the same files again.
@@ -369,14 +375,14 @@ fn a_removed_copy_is_built_again_from_the_log() {
     // those records are as they were then. The next start catches up.
     std::fs::write(tenant_dir.join("files.meta/mark"), "3").unwrap();
     std::fs::write(tenant_dir.join("files/gone.md"), "deleted later").unwrap();
-    let (log, writer) = serve(served.dir.path());
+    let (log, _states, writer) = serve(served.dir.path());
     assert_eq!(files_under(&tenant_dir.join("files")), before);
     wait(writer.shutdown());
 
     // A watermark past the log is a copy of some other history: start over.
     std::fs::write(tenant_dir.join("files.meta/mark"), "99").unwrap();
     std::fs::write(tenant_dir.join("files/stray.txt"), "from another history").unwrap();
-    let (_log, _writer) = serve(served.dir.path());
+    let (_log, _states, _writer) = serve(served.dir.path());
     assert_eq!(files_under(&tenant_dir.join("files")), before);
     drop(log);
 }
@@ -614,7 +620,7 @@ fn a_file_changed_from_outside_is_left_alone_until_a_rebuild() {
     // Serving the tenant again is not a rebuild: the edited files a person
     // left stay as they are across a restart.
     wait(served.writer.shutdown());
-    let (log, writer) = serve(served.dir.path());
+    let (log, _states, writer) = serve(served.dir.path());
     let after_restart = served.files();
     assert_eq!(after_restart.get("notes/b.md").unwrap(), "edited by hand");
     assert_eq!(after_restart.get("notes/c.md").unwrap(), "edited by hand");
@@ -838,5 +844,141 @@ fn each_domain_keeps_its_own_copy_and_names_what_it_reports() {
     assert_eq!(
         skipped.into_iter().map(|one| one.path).collect::<Vec<_>>(),
         ["research:../escaped.md"]
+    );
+}
+
+// --- erasure -------------------------------------------------------------------
+
+impl Served {
+    /// Declare on-request retention, which an erasure needs, as `model_change`
+    /// does.
+    fn allow_erasure(&self) {
+        use engram_data::authorize::Caller;
+        use engram_data::model::{Apply, Changed, Draft, Governing, LIFETIME_SECONDS};
+        let tenant_id = tenant();
+        let keyring = keyring_at(self.dir.path());
+        let governing = Governing {
+            tenant: &tenant_id,
+            writer: &self.writer,
+            states: self.states.as_ref(),
+            log: self.log.as_ref(),
+            keyring: &keyring,
+            domain: "default",
+            caller: &Caller::owner(tenant_id.clone()),
+            attribution: Attribution {
+                initiated_by: "owner".to_owned(),
+                intent: "tool:model_change".to_owned(),
+                occurred_at: "unix:1".to_owned(),
+                parent_tx: None,
+            },
+            now: 1_000_000,
+            facts: engram_kernel::policy::Facts::default(),
+        };
+        let mut policy = serde_json::Map::new();
+        policy.insert(
+            "rules".to_owned(),
+            serde_json::json!([{"layer": "domain", "retention": {"kind": "on_request"}}]),
+        );
+        let draft = Draft {
+            types: Vec::new(),
+            constraints: Vec::new(),
+            policy,
+        };
+        let changeset =
+            match wait(governing.propose(None, draft, LIFETIME_SECONDS, Apply::OnActivation))
+                .expect("the declaration is accepted")
+            {
+                Changed::Proposed { changeset, .. } => changeset,
+                other => panic!("an unexpected proposal answer: {other:?}"),
+            };
+        wait(governing.activate(&changeset)).expect("the changeset activates");
+    }
+
+    /// Erase the text at `at`, as `item_erase` asks.
+    fn erase(&self, at: &str) {
+        let envelope = Envelope {
+            kind: "item_erase".to_owned(),
+            target: engram_kernel::Target::Path {
+                path: Path::try_from(at).unwrap(),
+                item_id: ItemId::try_from(self.writer.mint_item_id()).unwrap(),
+            },
+            payload: serde_json::json!({"form": "erase"}),
+            based_on: None,
+            attribution: Attribution {
+                initiated_by: "agent-a".to_owned(),
+                intent: "mirror test".to_owned(),
+                occurred_at: "unix:1".to_owned(),
+                parent_tx: None,
+            },
+        };
+        let answer = wait(self.writer.submit(
+            None,
+            &Batch {
+                envelopes: vec![envelope],
+            },
+            &owner(),
+        ));
+        assert!(
+            matches!(answer, SubmitResult::Applied { .. }),
+            "{at}: {answer:?}"
+        );
+    }
+}
+
+/// An erasure takes the item's file away wherever it stands, and its metadata
+/// with it: a file that was changed from outside, one the copy never wrote
+/// over, and a stale note of one skipped as changed are all gone. Deleting
+/// the item, which keeps its tombstone, still leaves a file changed from
+/// outside alone. Skipping the file of an erased item, or erasing only what
+/// the copy last wrote, turns this red.
+#[test]
+fn an_erasure_takes_away_a_file_changed_from_outside() {
+    let served = served();
+    served.allow_erasure();
+    served.write("notes/a.md", "alpha", None);
+    served.write("notes/b.md", "bravo", None);
+    served.write("notes/c.md", "charlie", None);
+    served.write("notes/d.md", "delta", None);
+    let files = served.tenant_dir().join("files");
+    for name in ["a", "b", "c", "d"] {
+        std::fs::write(files.join(format!("notes/{name}.md")), "edited by hand").unwrap();
+    }
+    // c is skipped as changed outside, then its file goes back to what the
+    // copy wrote, so the note is stale; d is skipped and stays edited.
+    served.write("notes/c.md", "charlie, version two", Some(1));
+    std::fs::write(files.join("notes/c.md"), "charlie").unwrap();
+    served.write("notes/c.md", "charlie, version three", Some(2));
+    let stale = served.files();
+    assert_eq!(stale.get("notes/c.md").unwrap(), "charlie, version three");
+    assert_eq!(served.skipped(), Vec::new());
+    std::fs::write(files.join("notes/c.md"), "edited by hand").unwrap();
+
+    for name in ["a", "b", "c", "d"] {
+        served.erase(&format!("notes/{name}.md"));
+    }
+    assert_eq!(
+        served.files(),
+        texts(&[]),
+        "nothing of an erased item stays in the copy"
+    );
+    assert!(
+        !served.tenant_dir().join("files.meta/items").exists()
+            || std::fs::read_dir(served.tenant_dir().join("files.meta/items"))
+                .unwrap()
+                .next()
+                .is_none(),
+        "no item is noted in the metadata"
+    );
+    assert!(served.skipped().is_empty(), "no erased item stays skipped");
+
+    // An ordinary delete is not an erasure: the tombstone keeps the item and
+    // a file changed from outside stays as it is.
+    served.write("notes/e.md", "echo", None);
+    std::fs::write(files.join("notes/e.md"), "edited by hand").unwrap();
+    served.delete("notes/e.md");
+    assert_eq!(
+        served.files().get("notes/e.md").unwrap(),
+        "edited by hand",
+        "a delete leaves a file someone else changed"
     );
 }

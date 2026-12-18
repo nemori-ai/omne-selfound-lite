@@ -95,10 +95,6 @@ impl Media {
         }
     }
 
-    pub fn limits(&self) -> UploadLimits {
-        self.limits
-    }
-
     /// The sealed bytes of `digest` as the state names them, if a record
     /// has made them current.
     async fn committed(
@@ -791,9 +787,7 @@ impl ContentStore for Media {
                 )))
             };
         }
-        let (nonce, sealed) = key.seal(bytes, &bound);
-        let mut stored = nonce.to_vec();
-        stored.extend_from_slice(&sealed);
+        let stored = key.seal_joined(bytes, &bound);
         if self.blobs.put_part(tenant, &slot, part, &stored).await? {
             return Ok(());
         }
@@ -869,9 +863,12 @@ impl ContentStore for Media {
                     .open(nonce, cipher, &bound)
                     .map_err(|_| ContentError::Corrupt(format!("part {part} does not open")))?;
                 hasher.update(&plain);
-                let chunk = sealer.push(&plain).map_err(corrupt)?;
-                if !chunk.is_empty() {
-                    sink.append(&chunk).await?;
+                let step = usize::try_from(CHUNK_BYTES).expect("a chunk fits in memory");
+                for piece in plain.chunks(step) {
+                    let chunk = sealer.push(piece).map_err(corrupt)?;
+                    if !chunk.is_empty() {
+                        sink.append(&chunk).await?;
+                    }
                 }
             }
             let tail = sealer.finish().map_err(corrupt)?;
@@ -1020,7 +1017,8 @@ impl std::fmt::Debug for Media {
 #[cfg(test)]
 mod tests {
     use super::{Media, parsed_id};
-    use crate::ports::{UploadId, UploadLimits};
+    use crate::ports::{BlobId, UploadId, UploadSlot};
+    use engram_contract::TenantId;
 
     #[test]
     fn an_upload_id_is_a_digest_and_a_size() {
@@ -1034,6 +1032,43 @@ mod tests {
             None
         );
         assert_eq!(parsed_id(&UploadId::new(format!("{hex}-012"))), None);
-        let _ = std::mem::size_of::<(Media, UploadLimits)>();
+        // A digest and a size both need their separator: a hyphen inside
+        // the digest is not read as one, and a size with a leading zero is
+        // not the size that was written.
+        assert_eq!(parsed_id(&UploadId::new(format!("{hex}-x-12"))), None);
+        assert_eq!(parsed_id(&UploadId::new(format!("{hex}-+12"))), None);
+        assert_eq!(parsed_id(&UploadId::new(format!("{hex}-12-3"))), None);
+    }
+
+    #[test]
+    fn the_upload_bounds_separate_tenants_runs_and_parts() {
+        let a = TenantId::try_from("tenant-a").unwrap();
+        let b = TenantId::try_from("tenant-b").unwrap();
+        let one = BlobId::new("blobone").unwrap();
+        let two = BlobId::new("blobtwo").unwrap();
+        let slot_one = UploadSlot::new(&"a".repeat(64)).unwrap();
+        let slot_two = UploadSlot::new(&"b".repeat(64)).unwrap();
+        let bounds = [
+            Media::note_bound(&a, &slot_one),
+            Media::note_bound(&b, &slot_one),
+            Media::note_bound(&a, &slot_two),
+        ];
+        assert!(bounds.iter().all(|bound| !bound.is_empty()));
+        assert_ne!(bounds[0], bounds[1]);
+        assert_ne!(bounds[0], bounds[2]);
+        assert_ne!(bounds[1], bounds[2]);
+        let parts = [
+            Media::part_bound(&a, &one, 0, 10),
+            Media::part_bound(&b, &one, 0, 10),
+            Media::part_bound(&a, &two, 0, 10),
+            Media::part_bound(&a, &one, 1, 10),
+            Media::part_bound(&a, &one, 0, 11),
+        ];
+        assert!(parts.iter().all(|bound| !bound.is_empty()));
+        for (at, left) in parts.iter().enumerate() {
+            for right in &parts[at + 1..] {
+                assert_ne!(left, right);
+            }
+        }
     }
 }

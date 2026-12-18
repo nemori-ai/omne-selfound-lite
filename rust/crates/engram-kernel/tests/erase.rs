@@ -337,6 +337,17 @@ fn row_four_refuses_while_a_legal_hold_holds() {
         }]
     );
 
+    // One second past the end the hold still has ended: an expired hold
+    // does not hold again on the other side of its end.
+    let world = World { now: 1001, ..world };
+    let (effects, _) = accepted(run(&model(&mixed), vec![erase_path("law/a.md")], &world));
+    assert_eq!(
+        effects,
+        vec![AtomicOp::Erase {
+            item_id: id("item-a")
+        }]
+    );
+
     // A hold that has ended over a retention that is not erasure on
     // request falls to the row after it.
     let ended_only = json!([

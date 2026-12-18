@@ -18,11 +18,11 @@ use crate::passage::passages;
 use crate::ports::{IndexError, IndexMark, IndexOp, KeywordIndex, LogStore, PassageDoc};
 use crate::read::text_from;
 use crate::record::{LogRecord, RecordedEffect, RecordedValue};
-use crate::seal::read_opened_for_index;
+use crate::seal::{OpenedRecord, read_opened_for_index};
 
 /// The prefix of the fingerprint the projector writes; the analysis id comes
 /// from the backend.
-const PASSAGE_RULE: &str = "passages-v3";
+const PASSAGE_RULE: &str = "passages-v4";
 /// How many log records one index commit covers.
 pub const PROJECT_BATCH: usize = 256;
 
@@ -106,7 +106,7 @@ impl Projector {
             }
             let mut ops = Vec::new();
             for opened in &records {
-                collect_ops(tenant, log, keyring, &opened.record, &mut ops).await?;
+                collect_ops(tenant, log, keyring, opened, &mut ops).await?;
             }
             // The backend carries forward how far erasures have been
             // cleared out of its own files; this mark says only how far the
@@ -199,7 +199,8 @@ impl Projector {
         }
         let mut ops = Vec::new();
         for record in records {
-            collect_ops(tenant, log, keyring, record, &mut ops).await?;
+            let as_written = OpenedRecord::whole(record.clone());
+            collect_ops(tenant, log, keyring, &as_written, &mut ops).await?;
         }
         let mark = IndexMark {
             watermark: through.clone(),
@@ -212,14 +213,26 @@ impl Projector {
 
 /// What one record changes in the index. A text version the record keeps
 /// as a patch is read back whole first: passages are cut from the body.
+///
+/// A passage names the place of its effect in the record as written, which
+/// `opened` knows even when it left effects out: so a passage says the
+/// same thing whether the record came from the writer or from the log.
 async fn collect_ops(
     tenant: &TenantId,
     log: &dyn LogStore,
     keyring: &Keyring,
-    record: &LogRecord,
+    opened: &OpenedRecord,
     ops: &mut Vec<IndexOp>,
 ) -> Result<(), IndexError> {
-    for effect in &record.effects {
+    let record = &opened.record;
+    debug_assert_eq!(
+        opened.effect_indices.len(),
+        record.effects.len(),
+        "every effect kept in the record names its place in the record as written"
+    );
+    let written_at = Position::from(record.position);
+    for (kept, effect) in record.effects.iter().enumerate() {
+        let effect_index = opened.effect_indices.get(kept).copied().unwrap_or(kept);
         let (item_id, path, version, value) = match effect {
             RecordedEffect::PutNode {
                 item_id,
@@ -275,6 +288,8 @@ async fn collect_ops(
                     .expect("a passage lies inside the body it was cut from")
                     .to_owned(),
                 origin,
+                written_at: written_at.clone(),
+                effect_index: offset::wire(effect_index),
             })
             .collect();
         ops.push(IndexOp::ReplaceItem {

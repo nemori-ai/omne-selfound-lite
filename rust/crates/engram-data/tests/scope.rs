@@ -615,6 +615,57 @@ fn an_identifier_and_a_digest_are_seen_where_what_they_name_is_read() {
     }
 }
 
+/// A view over `inner` whose scan of the item family fails: a caller that
+/// looks up who holds a digest reads the references, not every item.
+struct NoItemScan(Box<dyn engram_data::ports::StateView>);
+
+#[async_trait::async_trait]
+impl engram_data::ports::StateView for NoItemScan {
+    fn watermark(&self) -> engram_contract::Position {
+        self.0.watermark()
+    }
+
+    async fn get(&self, key: &[u8]) -> Result<Option<Vec<u8>>, engram_data::ports::StateError> {
+        self.0.get(key).await
+    }
+
+    async fn scan(
+        &self,
+        range: &engram_data::ports::KeyRange,
+        direction: engram_data::ports::Direction,
+        limit: usize,
+    ) -> Result<Vec<(Vec<u8>, Vec<u8>)>, engram_data::ports::StateError> {
+        let items = engram_data::keys::items();
+        assert!(
+            range.end <= items.start || range.start >= items.end,
+            "the item family was scanned to find who holds a digest"
+        );
+        self.0.scan(range, direction, limit).await
+    }
+}
+
+/// Who holds the bytes of a digest is read from the references to it, not
+/// by scanning every item: the same answers as before, on a view where a
+/// scan of the item family fails.
+#[test]
+fn a_digest_is_answered_from_the_references_to_it() {
+    let rig = Rig::new();
+    common::mem::applied(rig.media_write("notes/p.png", 0, None));
+    common::mem::applied(rig.media_write("other/q.png", 1, None));
+    common::mem::applied(rig.media_write("notes/r.png", 2, None));
+    common::mem::applied(rig.delete("notes/r.png", None));
+    let bare = rig.view();
+    let view = NoItemScan(bare);
+    let scope = ReadScope::initial(&notes_and_tasks(), "default");
+    let gives = |index: usize| {
+        let digest = common::mem::media_digest(index);
+        wait(scope.sees_media(&view, digest.as_str())).unwrap()
+    };
+    assert!(gives(0), "a media item under notes/");
+    assert!(!gives(1), "only an item the reader cannot see holds them");
+    assert!(!gives(2), "only a deleted item holds them");
+}
+
 /// A reader of `notes/`, of `task` nodes and of `about` edges.
 fn notes_tasks_and_about() -> Caller {
     let mut caller = notes_and_tasks();

@@ -715,3 +715,181 @@ fn blobs_by_digest_names_every_run_the_state_holds() {
     assert_eq!(found[digest_a.as_str()].as_str(), "bone");
     assert_eq!(found[digest_b.as_str()].as_str(), "btwo");
 }
+
+/// An upload id with the right digest but another size names no upload:
+/// its parts, completion and question all answer not found.
+#[test]
+fn an_upload_id_with_another_size_names_no_upload() {
+    let (content, _dir) = fresh();
+    let tenant = TenantId::try_from("tenant-a").unwrap();
+    let bytes = b"an upload whose id is asked with other sizes than its own";
+    let hex = engram_data::record::sha256_hex(bytes);
+    let digest = Digest::try_from(format!("sha256:{hex}")).unwrap();
+    let size = u64::try_from(bytes.len()).unwrap();
+    let Begun::InProgress(upload) = wait(content.begin_upload(&tenant, &digest, size)).unwrap()
+    else {
+        panic!("nothing was stored yet");
+    };
+    for (part, chunk) in bytes.chunks(16).enumerate() {
+        let part = u64::try_from(part).unwrap();
+        wait(content.put_part(&tenant, &upload.id, part, chunk)).unwrap();
+    }
+    for wrong in [
+        UploadId::new(format!("{hex}-{}", size + 1)),
+        UploadId::new(format!("{}-{size}", "00".repeat(32))),
+    ] {
+        let asked = wait(content.upload(&tenant, &wrong));
+        assert!(
+            matches!(asked, Err(ContentError::UploadNotFound)),
+            "{asked:?}"
+        );
+        let part = wait(content.put_part(&tenant, &wrong, 0, &bytes[..16]));
+        assert!(
+            matches!(part, Err(ContentError::UploadNotFound)),
+            "{part:?}"
+        );
+        let completed = wait(content.complete_upload(&tenant, &wrong));
+        assert!(
+            matches!(completed, Err(ContentError::UploadNotFound)),
+            "{completed:?}"
+        );
+    }
+}
+
+/// An upload longer than one chunk seals every chunk it receives, and the
+/// completed run reads back whole.
+#[test]
+fn an_upload_longer_than_a_chunk_keeps_every_chunk() {
+    let dir = tempfile::tempdir().unwrap();
+    let media = facade(
+        dir.path(),
+        UploadLimits {
+            part_bytes: CHUNK_BYTES,
+            total_bytes: 1 << 22,
+            kept_for: Duration::from_secs(3600),
+        },
+    );
+    let tenant = TenantId::try_from("tenant-a").unwrap();
+    let size = usize::try_from(CHUNK_BYTES).unwrap() + 100;
+    let bytes: Vec<u8> = (0..size)
+        .map(|index| u8::try_from(index % 251).unwrap())
+        .collect();
+    let digest = Digest::try_from(format!(
+        "sha256:{}",
+        engram_data::record::sha256_hex(&bytes)
+    ))
+    .unwrap();
+    let len = u64::try_from(bytes.len()).unwrap();
+    let Begun::InProgress(upload) = wait(media.begin_upload(&tenant, &digest, len)).unwrap() else {
+        panic!("nothing was stored yet");
+    };
+    wait(media.put_part(&tenant, &upload.id, 0, &bytes[..size - 100])).unwrap();
+    wait(media.put_part(&tenant, &upload.id, 1, &bytes[size - 100..])).unwrap();
+    wait(media.complete_upload(&tenant, &upload.id)).unwrap();
+    assert_eq!(
+        wait(media.read_range(&tenant, &digest, 0, len - 1)).unwrap(),
+        bytes
+    );
+    wait(media.verify(&tenant, &digest)).unwrap();
+    assert!(wait(media.blob_of(&tenant, &digest)).unwrap().is_some());
+}
+
+/// A run with bytes beyond the length its chunks declare is corrupt, not a
+/// valid run whose tail is ignored.
+#[test]
+fn a_run_with_bytes_beyond_its_length_is_corrupt() {
+    let (media, _dir, tenant, digest, file, _bytes) = multi_chunk(1);
+    let mut stored = std::fs::read(&file).unwrap();
+    stored.push(0);
+    std::fs::write(&file, &stored).unwrap();
+    let verified = wait(media.verify(&tenant, &digest));
+    assert!(
+        matches!(verified, Err(ContentError::Corrupt(_))),
+        "{verified:?}"
+    );
+}
+
+/// An earlier clear run longer than one chunk is hashed whole, not checked
+/// on its first chunk alone.
+#[test]
+fn an_earlier_clear_run_longer_than_a_chunk_verifies_whole() {
+    let dir = tempfile::tempdir().unwrap();
+    let tenant = TenantId::try_from("tenant-a").unwrap();
+    let size = usize::try_from(CHUNK_BYTES).unwrap() + 100;
+    let bytes: Vec<u8> = (0..size)
+        .map(|index| u8::try_from(index % 251).unwrap())
+        .collect();
+    let hex = engram_data::record::sha256_hex(&bytes);
+    let digest = Digest::try_from(format!("sha256:{hex}")).unwrap();
+    let legacy = dir.path().join("tenant-a/content/sha256");
+    std::fs::create_dir_all(&legacy).unwrap();
+    std::fs::write(legacy.join(&hex), &bytes).unwrap();
+    let content = facade(dir.path(), limits(16));
+    wait(content.verify(&tenant, &digest)).unwrap();
+    let len = u64::try_from(bytes.len()).unwrap();
+    assert_eq!(
+        wait(content.read_range(&tenant, &digest, 0, len - 1)).unwrap(),
+        bytes
+    );
+}
+
+/// A run current state names is found without its upload note, and its blob
+/// is the one current state gives.
+#[test]
+fn a_committed_run_is_found_after_its_upload_note_is_gone() {
+    let dir = tempfile::tempdir().unwrap();
+    let tenant = TenantId::try_from("tenant-a").unwrap();
+    let bytes = b"a run whose upload note has gone";
+    let hex = engram_data::record::sha256_hex(bytes);
+    let digest = Digest::try_from(format!("sha256:{hex}")).unwrap();
+    let blobs = std::sync::Arc::new(FileContent::new(dir.path()));
+    let states = std::sync::Arc::new(FileState::new(dir.path()));
+    let keyring =
+        engram_conformance::master::keyring(std::sync::Arc::new(FileKeys::new(dir.path())));
+    let first_blobs = std::sync::Arc::clone(&blobs);
+    let first_states = std::sync::Arc::clone(&states);
+    let media = Media::new(
+        first_blobs,
+        std::sync::Arc::clone(&keyring),
+        first_states,
+        limits(16),
+    );
+    wait(media.put(&tenant, &digest, bytes)).unwrap();
+    let file = blob_file(dir.path());
+    let blob = BlobId::new(file.file_name().unwrap().to_str().unwrap()).unwrap();
+    std::fs::remove_dir_all(dir.path().join("tenant-a/content/uploads")).unwrap();
+    let raw = serde_json::to_vec(&serde_json::json!({
+        "blob": blob.as_str(),
+        "size": u64::try_from(bytes.len()).unwrap(),
+    }))
+    .unwrap();
+    wait(states.apply(
+        &tenant,
+        Position::from(1u64),
+        Position::from(1u64),
+        &[Write::Put(keys::raw(digest.as_str()), raw)],
+    ))
+    .unwrap();
+    let fresh = Media::new(blobs, keyring, states, limits(16));
+    let size = u64::try_from(bytes.len()).unwrap();
+    assert_eq!(wait(fresh.size(&tenant, &digest)).unwrap(), Some(size));
+    assert_eq!(
+        wait(fresh.read_range(&tenant, &digest, 0, size - 1)).unwrap(),
+        bytes
+    );
+    assert_eq!(
+        wait(fresh.blob_of(&tenant, &digest)).unwrap().as_ref(),
+        Some(&blob)
+    );
+}
+
+/// A media facade prints its limits and not its keys or bytes.
+#[test]
+fn a_media_facade_prints_its_limits() {
+    let (media, _dir) = fresh();
+    let shown = format!("{media:?}");
+    assert!(
+        shown.contains("Media") && shown.contains("part_bytes"),
+        "{shown}"
+    );
+}

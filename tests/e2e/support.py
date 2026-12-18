@@ -243,23 +243,36 @@ class Mcp:
         self.session = headers.get("mcp-session-id")
         self._post({"jsonrpc": "2.0", "method": "notifications/initialized"})
 
-    def tools(self) -> list[dict]:
-        status, _, body = self._post({"jsonrpc": "2.0", "id": self.next_id, "method": "tools/list"})
+    def _ask(self, method: str, params: dict | None = None) -> tuple[int, str]:
+        """One request with an id of its own, as the status and the body it
+        was answered with.
+
+        A server may end a session at any time, and it says so by answering
+        404 to the next request that carries the session's id. The protocol
+        then asks the client to open a new session and to send the request
+        again, which is what happens here, once. A 404 that the new session
+        does not lift is handed back as it was.
+        """
+        request_id = self.next_id
         self.next_id += 1
+        payload: dict = {"jsonrpc": "2.0", "id": request_id, "method": method}
+        if params is not None:
+            payload["params"] = params
+        status, _, body = self._post(payload)
+        if status == 404 and self.session is not None:
+            self.session = None
+            self.initialize()
+            status, _, body = self._post(payload)
+        return status, body
+
+    def tools(self) -> list[dict]:
+        status, body = self._ask("tools/list")
         assert status == 200, body
         return self._message(body)["result"]["tools"]
 
     def call_raw(self, name: str, arguments: dict) -> tuple[bool, dict]:
         """Return (is_error, payload)."""
-        status, _, body = self._post(
-            {
-                "jsonrpc": "2.0",
-                "id": self.next_id,
-                "method": "tools/call",
-                "params": {"name": name, "arguments": arguments},
-            }
-        )
-        self.next_id += 1
+        status, body = self._ask("tools/call", {"name": name, "arguments": arguments})
         assert status == 200, body
         result = self._message(body)["result"]
         payload = json.loads(result["content"][0]["text"])

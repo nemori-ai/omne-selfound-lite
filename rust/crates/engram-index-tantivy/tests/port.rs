@@ -47,6 +47,8 @@ fn passage(path: &str, text: &str, start: u64, end: u64) -> PassageDoc {
         end,
         text: text.to_owned(),
         origin: engram_contract::Origin::Original,
+        written_at: Position::from(1u64),
+        effect_index: 0,
     }
 }
 

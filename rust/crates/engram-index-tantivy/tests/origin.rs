@@ -52,6 +52,8 @@ fn op(item: &str, text: &str, origin: Origin) -> IndexOp {
             end: u64::try_from(text.len()).unwrap() - 1,
             text: text.to_owned(),
             origin,
+            written_at: Position::from(1u64),
+            effect_index: 0,
         }],
     }
 }

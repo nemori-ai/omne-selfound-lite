@@ -456,6 +456,8 @@ def real_agent(out: pathlib.Path | None) -> tuple[bool, str]:
 
 
 WRITE_RUNS = 30
+WRITE_ROUNDS = 3
+WRITE_KINDS = ("text_write", "text_append", "text_edit")
 SLOWER = 1.5
 PROBE_BODY = "note about alpha beta gamma " + "x" * 240
 
@@ -539,14 +541,21 @@ def write_cost() -> tuple[bool, str]:
     held = True
     said = []
     for composition in COMPOSITIONS:
-        before = probe_writes(START_BINARY, composition)
-        after = probe_writes(now_binary, composition)
-        for kind in ("text_write", "text_append", "text_edit"):
-            ratio = after[kind] / before[kind] if before[kind] > 0 else float("inf")
+        ratios: dict[str, list[float]] = {kind: [] for kind in WRITE_KINDS}
+        for _ in range(WRITE_ROUNDS):
+            before = probe_writes(START_BINARY, composition)
+            after = probe_writes(now_binary, composition)
+            for kind in WRITE_KINDS:
+                ratios[kind].append(
+                    after[kind] / before[kind] if before[kind] > 0 else float("inf")
+                )
+        for kind in WRITE_KINDS:
+            # The ratio the criterion reads is the median of the rounds; every
+            # round is printed beside it.
+            ratio = statistics.median(ratios[kind])
             held = held and ratio <= SLOWER
-            said.append(
-                f"{composition} {kind}: {before[kind]:.2f} -> {after[kind]:.2f} ms ({ratio:.2f}x)"
-            )
+            rounds = ", ".join(f"{value:.2f}x" for value in ratios[kind])
+            said.append(f"{composition} {kind}: rounds {rounds}; median {ratio:.2f}x")
     return held, "; ".join(said)
 
 

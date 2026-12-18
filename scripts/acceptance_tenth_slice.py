@@ -89,6 +89,20 @@ BY_CASES = ("C13", "C14", "C15", "C16", "C17", "C18", "C20", "C21")
 # It may differ from it only in how many tools it expects.
 NINTH_HEAD = "dd6183e"
 TOOL_COUNT_LINE = re.compile(r"held = len\(TOOLS\) == \d+ and")
+# The eleventh run gave the ninth run's script more to take out of the
+# eighth run's script before comparing it with its own; those lines are
+# taken out here too.
+LATER_BLOCK = re.compile(
+    r"^# The eleventh run made the eighth run's script.*?"
+    r"^# --- the eleventh run's additions end ---\n",
+    re.MULTILINE | re.DOTALL,
+)
+LATER_LINE = re.compile(
+    r"^        text = JSON_IMPORT\.sub\(\"\", RECORDS_OF\.sub\(\"\", "
+    r"OPENED_IMPORT\.sub\(\"\", text\)\)\)\n"
+    r"^        text = SEVENTH_LATER_BLOCK\.sub\(\"\", SEVENTH_LATER_LINE\.sub\(\"\", text\)\)\n",
+    re.MULTILINE,
+)
 # What that script prints when every criterion holds: C11 prints once per
 # composition.
 NINTH_PASSES = "C2 C3 C5 C6 C7 C8 C9 C10 C4 C11 C11 C12 C1"
@@ -341,6 +355,7 @@ def face(root: pathlib.Path) -> tuple[bool, str]:
 
 def ninth_script_as_it_was() -> bool:
     def comparable(text: str) -> str:
+        text = LATER_BLOCK.sub("", LATER_LINE.sub("", text))
         return TOOL_COUNT_LINE.sub("", text)
 
     then = ran(["git", "show", f"{NINTH_HEAD}:scripts/acceptance_ninth_slice.py"])

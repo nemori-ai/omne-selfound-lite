@@ -239,7 +239,8 @@ macro_rules! keyword_port {
             an_empty_passage_list_only_drops_the_item,
             only_what_the_reader_sees_is_matched_and_counted,
             a_filter_does_not_make_the_terms_optional,
-            a_search_matches_only_in_its_domain
+            a_search_matches_only_in_its_domain,
+            equal_scores_are_answered_in_written_order
         }
     };
 }

@@ -142,6 +142,26 @@ fn a_plan_names_each_backend_that_cannot_purge_once() {
         keys: planned("files", purging),
     };
     assert_eq!(twice.without_purge(), names(&["sqlite"]));
+
+    // The policy facts carry the same names and the log role's baseline
+    // capability; a tenant's log adds the plaintext position separately.
+    let facts = mixed.policy_facts();
+    assert_eq!(facts.without_purge, names(&["sqlite", "keywords"]));
+    assert!(facts.plaintext_at.is_none());
+    assert!(!facts.baseline);
+    let baselined = BackendDeclaration {
+        baseline: true,
+        ..purging
+    };
+    let with_baseline = Plan {
+        log: planned("files", baselined),
+        state: planned("files", purging),
+        content: Some(planned("files", purging)),
+        sidebands: Vec::new(),
+        keys: planned("files", purging),
+    };
+    let facts = with_baseline.policy_facts();
+    assert!(facts.baseline);
 }
 
 // --- rows that execute ---------------------------------------------------------

@@ -92,6 +92,35 @@ fn a_family_range_holds_its_keys_and_no_others() {
     ));
 }
 
+/// The range of one digest's references holds that digest's keys and no
+/// other's, and no key of any other family.
+#[test]
+fn a_digest_range_holds_its_references_and_no_others() {
+    let one = "sha256:aa";
+    let two = "sha256:ab";
+    let id = item_id("0190aaaa-item");
+    let mine = [
+        keys::refs(one, &id),
+        keys::refs(one, &item_id("0190bbbb-item")),
+    ];
+    let range = keys::refs_of_digest(one);
+    for key in &mine {
+        assert!(holds(&range, key));
+        assert_eq!(
+            keys::refs_of(key).map(|(digest, _)| digest),
+            Some(one.to_owned())
+        );
+    }
+    for key in [
+        keys::refs(two, &id),
+        keys::raw(one),
+        keys::erased(&id),
+        keys::item(&id),
+    ] {
+        assert!(!holds(&range, &key));
+    }
+}
+
 /// Versions are eight bytes big-endian: 2 sorts before 10 and 255 before
 /// 256, which their decimal or little-endian spellings would not.
 #[test]
@@ -150,4 +179,19 @@ fn a_citer_range_is_one_source_and_resumes_just_after_its_cursor() {
     assert!(!holds(&resumed, &keys::cited(&source, &a)));
     assert!(!holds(&resumed, &keys::cited(&source, &b)));
     assert!(holds(&resumed, &keys::cited(&source, &c)));
+}
+
+/// The erasure keys are the bytes an existing copy of the store already
+/// holds: a changed family byte would make every copy lose the erasures it
+/// records and report a different "last erasure" position.
+#[test]
+fn the_erasure_keys_keep_the_bytes_they_were_committed_as() {
+    let id = item_id("0190aaaa-item");
+    assert_eq!(keys::last_erasure(), b"q".to_vec());
+    let mut erased = vec![b'z', 0];
+    erased.extend_from_slice(id.as_bytes());
+    assert_eq!(keys::erased(&id), erased);
+    assert_eq!(keys::erased_of(&keys::erased(&id)), Some(id.clone()));
+    assert_eq!(keys::erased_of(&keys::last_erasure()), None);
+    assert_eq!(keys::erased_of(&keys::item(&id)), None);
 }

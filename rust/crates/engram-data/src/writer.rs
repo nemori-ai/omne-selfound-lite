@@ -1100,3 +1100,18 @@ impl Task {
         }
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::StartError;
+    use crate::ports::LogError;
+
+    #[test]
+    fn a_writer_that_does_not_start_names_the_reason() {
+        let error = StartError::Log(LogError::Io("disk full".to_owned()));
+        assert_eq!(
+            error.to_string(),
+            "the log cannot be used: Io(\"disk full\")"
+        );
+    }
+}

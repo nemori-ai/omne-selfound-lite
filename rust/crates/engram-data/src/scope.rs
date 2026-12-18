@@ -264,6 +264,45 @@ impl ReadScope {
         {
             return Ok(true);
         }
+        // The references to the digest name each item that holds it. An
+        // item that was deleted keeps its reference and is not a holder a
+        // reader may fetch the bytes through.
+        let mut referenced = false;
+        for (key, bytes) in state::scan_all(view, keys::refs_of_digest(digest)).await? {
+            let Some((named, item_id)) = keys::refs_of(&key) else {
+                continue;
+            };
+            if named != digest {
+                continue;
+            }
+            referenced = true;
+            let held: u64 = state::decode("refs count", &bytes)?;
+            if held == 0 {
+                continue;
+            }
+            let Some(entry) = state::item(view, &item_id).await? else {
+                continue;
+            };
+            let holds = entry
+                .media
+                .as_ref()
+                .is_some_and(|media| media.digest == digest);
+            if holds
+                && !entry.deleted
+                && self
+                    .in_domain(&entry.domain)
+                    .sees_item(ItemKind::Media, &entry.path)
+            {
+                return Ok(true);
+            }
+        }
+        if referenced {
+            return Ok(false);
+        }
+        // State written before the references were kept has no reference to
+        // read: an item's own entry is asked instead. This is the only path
+        // that looks at every item, and only a digest no reference names
+        // takes it.
         for (_, bytes) in state::scan_all(view, keys::items()).await? {
             let entry = state::item_entry(&bytes)?;
             let holds = entry
