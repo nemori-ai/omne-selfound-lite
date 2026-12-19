@@ -290,14 +290,18 @@ class World:
             command += ["--append-system-prompt", self.hint]
         command.append(task)
         record = self.root / f"session-{number}.jsonl"
-        with record.open("w", encoding="utf-8") as output:
+        stderr_record = self.root / f"session-{number}.stderr"
+        with (
+            record.open("w", encoding="utf-8") as output,
+            stderr_record.open("w", encoding="utf-8") as errors,
+        ):
             try:
                 subprocess.run(
                     command,
                     cwd=workdir,
                     stdin=subprocess.DEVNULL,
                     stdout=output,
-                    stderr=subprocess.STDOUT,
+                    stderr=errors,
                     env={**os.environ, "ENGRAM_TOKEN": token},
                     timeout=SESSION_SECONDS,
                     check=False,
