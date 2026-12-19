@@ -168,7 +168,7 @@ fn a_database_of_the_earlier_layout_opens_and_keeps_its_rows() {
     let layout: i64 = connection
         .query_row("PRAGMA user_version", [], |row| row.get(0))
         .unwrap();
-    assert_eq!(layout, 2, "the layout moved on");
+    assert_eq!(layout, 3, "the layout moved on");
     let rows: i64 = connection
         .query_row("SELECT count(*) FROM log", [], |row| row.get(0))
         .unwrap();

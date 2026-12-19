@@ -493,6 +493,10 @@
             "keys": {
               "description": "The key hierarchy: the current master key, when it was last rotated, whether a rotation is due, and how many erasures are not yet permanent.",
               "$ref": "#/$defs/KeyStatus"
+            },
+            "earliest": {
+              "description": "The earliest log position history is read from: 1 until a reclaim, then the position after the last one a baseline replaced. A version or a change cursor before it answers history_expired.",
+              "$ref": "common.schema.json#/$defs/Position"
             }
           },
           "required": [
@@ -507,7 +511,8 @@
             "composition",
             "writer",
             "erasure",
-            "keys"
+            "keys",
+            "earliest"
           ],
           "additionalProperties": false
         },

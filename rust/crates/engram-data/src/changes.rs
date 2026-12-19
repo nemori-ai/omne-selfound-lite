@@ -73,6 +73,22 @@ pub async fn changes(source: &Source<'_>, asked: Asked<'_>) -> Result<ChangesRes
             ),
         ));
     }
+    // A reclaim replaced the log through `through`: the feed is read after
+    // it, and an earlier cursor is answered by name.
+    if let Some(through) = state::earliest(source.view).await?
+        && since < through.0
+    {
+        return Err(ReadError::new(
+            ErrorCode::HistoryExpired,
+            format!(
+                "history through position {} was reclaimed: the earliest readable position is \
+                 {}, so the feed is read since {} or later",
+                through.0,
+                through.0 + 1,
+                through.0
+            ),
+        ));
+    }
     let limit = asked.limit.unwrap_or(CHANGES_LIMIT);
     if limit > CHANGES_LIMIT {
         return Err(ReadError::new(
@@ -274,6 +290,7 @@ async fn found_in(
             path,
             version,
             value,
+            ..
         } => put_found(source, record, item_id, path, version, value).await?,
         RecordedEffect::DeleteNode {
             item_id,
@@ -762,6 +779,7 @@ mod tests {
                     item_id: id.clone(),
                     op: "delete_structure".to_owned(),
                     version: Some(version()),
+                    at: engram_contract::Position::from(9),
                 })
                 .collect();
             let mut kept = kept_ids.iter().copied().zip(kept_effects.iter()).peekable();

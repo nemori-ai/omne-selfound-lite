@@ -312,14 +312,7 @@ impl Media {
         offset: u64,
         len: u64,
     ) -> Result<Vec<u8>, ContentError> {
-        let bytes = self.blobs.read_at(tenant, blob, offset, len).await?;
-        if crate::offset::wire(bytes.len()) != len {
-            return Err(ContentError::Corrupt(format!(
-                "the stored run is cut short at {offset}: {} of {len} bytes",
-                bytes.len()
-            )));
-        }
-        Ok(bytes)
+        stored(self.blobs.as_ref(), tenant, blob, offset, len).await
     }
 
     async fn verify_sealed(
@@ -329,49 +322,8 @@ impl Media {
         blob: &BlobId,
         size: u64,
     ) -> Result<(), ContentError> {
-        let binding = Binding {
-            tenant,
-            blob,
-            digest,
-            size,
-        };
-        match self.blobs.stored_len(tenant, blob).await? {
-            Some(len) if len == binding.stored_len() => {}
-            Some(len) => {
-                return Err(ContentError::Corrupt(format!(
-                    "the stored run is {len} bytes; the bytes of {} take {}",
-                    digest.as_str(),
-                    binding.stored_len()
-                )));
-            }
-            None => return Err(ContentError::Missing),
-        }
-        let header = self.stored(tenant, blob, 0, HEADER_BYTES).await?;
         let key = self.blob_key(tenant, blob).await?;
-        let opener = chunks::Opener::new(&key, binding, &header).map_err(corrupt)?;
-        let mut hasher = Sha256Hex::default();
-        let mut total = 0_u64;
-        for chunk in 0..binding.chunks() {
-            let plain_len = if chunk + 1 == binding.chunks() {
-                size - chunk * CHUNK_BYTES
-            } else {
-                CHUNK_BYTES
-            };
-            let stored_len = plain_len + chunks::TAG_BYTES;
-            let offset = HEADER_BYTES + chunk * (CHUNK_BYTES + chunks::TAG_BYTES);
-            let stored = self.stored(tenant, blob, offset, stored_len).await?;
-            let plain = opener.open(chunk, &stored).map_err(corrupt)?;
-            hasher.update(&plain);
-            total += crate::offset::wire(plain.len());
-        }
-        let computed = format!("sha256:{}", hasher.finish());
-        if total != size || computed != digest.as_str() {
-            return Err(ContentError::Corrupt(format!(
-                "the bytes digest to {computed}, not {}",
-                digest.as_str()
-            )));
-        }
-        Ok(())
+        check_sealed(self.blobs.as_ref(), tenant, digest, blob, size, &key).await
     }
 
     async fn verify_legacy(
@@ -380,30 +332,7 @@ impl Media {
         digest: &Digest,
         size: u64,
     ) -> Result<(), ContentError> {
-        let mut hasher = Sha256Hex::default();
-        let mut total = 0_u64;
-        loop {
-            let piece = self
-                .blobs
-                .legacy_read(tenant, digest, total, CHUNK_BYTES)
-                .await?;
-            if piece.is_empty() {
-                break;
-            }
-            hasher.update(&piece);
-            total += crate::offset::wire(piece.len());
-            if total > size {
-                break;
-            }
-        }
-        let computed = format!("sha256:{}", hasher.finish());
-        if total != size || computed != digest.as_str() {
-            return Err(ContentError::Corrupt(format!(
-                "the bytes digest to {computed}, not {}",
-                digest.as_str()
-            )));
-        }
-        Ok(())
+        check_clear(self.blobs.as_ref(), tenant, digest, size).await
     }
 
     /// Seal `bytes` as the run `blob` under its key.
@@ -946,6 +875,120 @@ impl ContentStore for Media {
             Some(Located::Legacy { .. }) | None => None,
         })
     }
+}
+
+/// Read `len` bytes at `offset` of the stored run, which must hold them.
+async fn stored(
+    blobs: &dyn BlobStore,
+    tenant: &TenantId,
+    blob: &BlobId,
+    offset: u64,
+    len: u64,
+) -> Result<Vec<u8>, ContentError> {
+    let bytes = blobs.read_at(tenant, blob, offset, len).await?;
+    if crate::offset::wire(bytes.len()) != len {
+        return Err(ContentError::Corrupt(format!(
+            "the stored run is cut short at {offset}: {} of {len} bytes",
+            bytes.len()
+        )));
+    }
+    Ok(bytes)
+}
+
+/// Check that the sealed run `blob` holds the `size` bytes of `digest`
+/// under `key`: its length, its header, every chunk's tag, and the digest
+/// of the whole.
+///
+/// # Errors
+/// [`ContentError::Missing`] when the run is not there;
+/// [`ContentError::Corrupt`] when any check fails; the content role's
+/// failure.
+pub async fn check_sealed(
+    blobs: &dyn BlobStore,
+    tenant: &TenantId,
+    digest: &Digest,
+    blob: &BlobId,
+    size: u64,
+    key: &ContentKey,
+) -> Result<(), ContentError> {
+    let binding = Binding {
+        tenant,
+        blob,
+        digest,
+        size,
+    };
+    match blobs.stored_len(tenant, blob).await? {
+        Some(len) if len == binding.stored_len() => {}
+        Some(len) => {
+            return Err(ContentError::Corrupt(format!(
+                "the stored run is {len} bytes; the bytes of {} take {}",
+                digest.as_str(),
+                binding.stored_len()
+            )));
+        }
+        None => return Err(ContentError::Missing),
+    }
+    let header = stored(blobs, tenant, blob, 0, HEADER_BYTES).await?;
+    let opener = chunks::Opener::new(key, binding, &header).map_err(corrupt)?;
+    let mut hasher = Sha256Hex::default();
+    let mut total = 0_u64;
+    for chunk in 0..binding.chunks() {
+        let plain_len = if chunk + 1 == binding.chunks() {
+            size - chunk * CHUNK_BYTES
+        } else {
+            CHUNK_BYTES
+        };
+        let stored_len = plain_len + chunks::TAG_BYTES;
+        let offset = HEADER_BYTES + chunk * (CHUNK_BYTES + chunks::TAG_BYTES);
+        let stored = stored(blobs, tenant, blob, offset, stored_len).await?;
+        let plain = opener.open(chunk, &stored).map_err(corrupt)?;
+        hasher.update(&plain);
+        total += crate::offset::wire(plain.len());
+    }
+    let computed = format!("sha256:{}", hasher.finish());
+    if total != size || computed != digest.as_str() {
+        return Err(ContentError::Corrupt(format!(
+            "the bytes digest to {computed}, not {}",
+            digest.as_str()
+        )));
+    }
+    Ok(())
+}
+
+/// Check that the bytes an earlier program kept in the clear under
+/// `digest` are all `size` of them and digest to it.
+///
+/// # Errors
+/// [`ContentError::Corrupt`] when they do not; the content role's failure.
+pub async fn check_clear(
+    blobs: &dyn BlobStore,
+    tenant: &TenantId,
+    digest: &Digest,
+    size: u64,
+) -> Result<(), ContentError> {
+    let mut hasher = Sha256Hex::default();
+    let mut total = 0_u64;
+    loop {
+        let piece = blobs
+            .legacy_read(tenant, digest, total, CHUNK_BYTES)
+            .await?;
+        if piece.is_empty() {
+            break;
+        }
+        hasher.update(&piece);
+        total += crate::offset::wire(piece.len());
+        if total > size {
+            break;
+        }
+    }
+    let computed = format!("sha256:{}", hasher.finish());
+    if total != size || computed != digest.as_str() {
+        return Err(ContentError::Corrupt(format!(
+            "the bytes digest to {computed}, not {}",
+            digest.as_str()
+        )));
+    }
+    Ok(())
 }
 
 /// Every blob a tenant's media bytes are kept in, by digest, as the state

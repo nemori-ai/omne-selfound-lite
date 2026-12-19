@@ -457,6 +457,7 @@ fn push(rig: &Rig, effect: engram_data::RecordedEffect, intent: &str) {
             item,
             version,
         ),
+        reclaim: None,
     };
     rig.log.push(&record);
 }
@@ -470,7 +471,9 @@ fn moved(id: &str, to: &str, at: u64, body: &str) -> engram_data::RecordedEffect
             body: body.to_owned(),
             derivations: Vec::new(),
             changed: Vec::new(),
+            continued: None,
         },
+        reclaimed: None,
     }
 }
 

@@ -27,7 +27,7 @@ use crate::ports::{
 };
 use crate::record::{
     AttributionRecord, LogRecord, RecordedDerivation, RecordedEdit, RecordedEffect,
-    RecordedEffectKind, RecordedHunk, RecordedValue,
+    RecordedEffectKind, RecordedHunk, RecordedTarget, RecordedValue,
 };
 use crate::revision::{Gathered, added_by, hunks_of, patched};
 use crate::seal::{OpenedRecord, read_opened};
@@ -64,12 +64,87 @@ pub async fn fold(view: &dyn StateView, record: &LogRecord) -> Result<Vec<Write>
 }
 
 /// The writes one record opened from the log makes, with the original index
-/// of each effect it kept.
+/// of each effect it kept. An item whose effects were left out because its
+/// key was destroyed is erased in this state too: it leaves the mark an
+/// erasure leaves, at the erasure that destroyed the key, so a log that
+/// stops before that erasure still answers `erased` for it.
 pub(crate) async fn fold_opened(
     view: &dyn StateView,
     opened: &OpenedRecord,
 ) -> Result<Vec<Write>, FoldError> {
-    fold_indexed(view, &opened.record, &opened.effect_indices).await
+    let mut writes = dropped_marks(view, opened).await?;
+    writes.extend(fold_indexed(view, &opened.record, &opened.effect_indices).await?);
+    Ok(writes)
+}
+
+/// The erased marks of the items an opened record left out, one for each,
+/// at the last version the record names. An item the record also erases
+/// takes its mark from that erasure. The last erasure's position is left to
+/// the erasures the log holds.
+async fn dropped_marks(
+    view: &dyn StateView,
+    opened: &OpenedRecord,
+) -> Result<Vec<Write>, FoldError> {
+    let record = &opened.record;
+    let erasing: BTreeSet<&ItemId> = record
+        .effects
+        .iter()
+        .filter_map(|effect| match effect {
+            RecordedEffect::Erase { item_id, .. } => Some(item_id),
+            _ => None,
+        })
+        .collect();
+    let mut marks: Vec<(ItemId, state::ErasedMark)> = Vec::new();
+    for dropped in &opened.erased {
+        let Some(version) = dropped.version.clone() else {
+            continue;
+        };
+        if erasing.contains(&dropped.item_id) {
+            continue;
+        }
+        let earlier = match marks.iter().find(|(item, _)| *item == dropped.item_id) {
+            Some((_, mark)) => Some(mark.kind),
+            None => state::erased(view, &dropped.item_id)
+                .await?
+                .map(|mark| mark.kind),
+        };
+        let kind = match dropped.op.as_str() {
+            "put_node" if asked_as_media(record, &dropped.item_id) => ErasedKind::Media,
+            "put_keyed_node" => ErasedKind::Node,
+            "put_edge" => ErasedKind::Edge,
+            "delete_structure" => earlier.unwrap_or(ErasedKind::Node),
+            _ => earlier.unwrap_or(ErasedKind::Text),
+        };
+        let mark = state::ErasedMark {
+            at: dropped.at.clone(),
+            version,
+            kind,
+            domain: record.domain.clone(),
+        };
+        match marks.iter_mut().find(|(item, _)| *item == dropped.item_id) {
+            Some((_, held)) => *held = mark,
+            None => marks.push((dropped.item_id.clone(), mark)),
+        }
+    }
+    Ok(marks
+        .into_iter()
+        .map(|(item_id, mark)| Write::Put(keys::erased(&item_id), state::encode(&mark)))
+        .collect())
+}
+
+/// Whether the record asked for media under `item_id`: what stays in the
+/// clear of a put whose value was sealed under a destroyed key.
+fn asked_as_media(record: &LogRecord, item_id: &ItemId) -> bool {
+    record.batch.iter().any(|envelope| {
+        envelope.kind == "media_put"
+            && match &envelope.target {
+                RecordedTarget::Item { item_id: id }
+                | RecordedTarget::Path { item_id: id, .. }
+                | RecordedTarget::Key { item_id: id, .. }
+                | RecordedTarget::Ends { item_id: id, .. } => id == item_id,
+                RecordedTarget::Type { .. } => false,
+            }
+    })
 }
 
 async fn fold_indexed(
@@ -82,6 +157,14 @@ async fn fold_indexed(
     let system = record.domain == SYSTEM_DOMAIN;
     let mut overlay = Overlay::new(view);
     let mut writes = Vec::new();
+    // A reclaim record has no effects: it moves where history can be read
+    // from.
+    if let Some(reclaim) = &record.reclaim {
+        writes.push(Write::Put(
+            keys::earliest(),
+            state::encode(&Position::from(reclaim.through.get())),
+        ));
+    }
     for (kept, effect) in record.effects.iter().enumerate() {
         let index = effect_indices.get(kept).copied().unwrap_or(kept);
         if system
@@ -110,13 +193,18 @@ async fn fold_indexed(
                 path,
                 version,
                 value,
-            } => put(&overlay, &row, item_id, path, version, value).await?,
+                reclaimed,
+            } => {
+                let kept = Kept::of(*reclaimed);
+                put(&overlay, &row, item_id, path, version, value, kept).await?
+            }
             RecordedEffect::DeleteNode {
                 item_id,
                 path,
                 version,
             } => delete(&overlay, &row, item_id, path, version).await?,
-            RecordedEffect::PutKeyedNode { .. } | RecordedEffect::PutEdge { .. } => {
+            RecordedEffect::PutKeyedNode { reclaimed, .. }
+            | RecordedEffect::PutEdge { reclaimed, .. } => {
                 let (item_id, entry) =
                     structure::entry_of(effect, row.domain).ok_or_else(|| {
                         FoldError::Refused(format!(
@@ -124,7 +212,7 @@ async fn fold_indexed(
                             record.position
                         ))
                     })?;
-                put_structure(&overlay, &row, item_id, entry).await?
+                put_structure(&overlay, &row, item_id, entry, Kept::of(*reclaimed)).await?
             }
             RecordedEffect::DeleteStructure { item_id, version } => {
                 delete_structure(&overlay, &row, item_id, version).await?
@@ -433,6 +521,26 @@ async fn patched_text(
     })
 }
 
+/// Whether a version a put leaves is still kept, or a baseline keeps only
+/// what the item's later versions are folded against.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Kept {
+    Readable,
+    /// The version was reclaimed: it leaves no row, and counts toward no
+    /// original's references.
+    Reclaimed,
+}
+
+impl Kept {
+    fn of(reclaimed: Option<bool>) -> Self {
+        if reclaimed == Some(true) {
+            Self::Reclaimed
+        } else {
+            Self::Readable
+        }
+    }
+}
+
 /// Whether an effect is the next change of its item.
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Effect {
@@ -491,6 +599,7 @@ async fn put(
     path: &Path,
     version: &Version,
     value: &RecordedValue,
+    kept: Kept,
 ) -> Result<Vec<Write>, FoldError> {
     let old = state::item(view, item_id).await?;
     follows(row.position, old.as_ref(), version, Effect::Put)?;
@@ -504,7 +613,7 @@ async fn put(
         None => Change::Created,
     };
     let (kind, media, derivations, text) =
-        value_kept(view, row, item_id, old.as_ref(), value, &mut writes).await?;
+        value_kept(view, row, item_id, old.as_ref(), value, kept, &mut writes).await?;
     let gathered = text
         .as_ref()
         .map_or_else(Gathered::default, |text| text.gathered);
@@ -546,10 +655,12 @@ async fn put(
             patch_bytes: gathered.bytes,
         }),
     ));
-    writes.push(Write::Put(
-        keys::version(item_id, version.get()),
-        state::encode(&row.row(version, change, path, changed)),
-    ));
+    if kept == Kept::Readable {
+        writes.push(Write::Put(
+            keys::version(item_id, version.get()),
+            state::encode(&row.row(version, change, path, changed)),
+        ));
+    }
     Ok(writes)
 }
 
@@ -562,6 +673,7 @@ async fn value_kept(
     item_id: &ItemId,
     old: Option<&ItemEntry>,
     value: &RecordedValue,
+    kept: Kept,
     writes: &mut Vec<Write>,
 ) -> Result<
     (
@@ -577,8 +689,19 @@ async fn value_kept(
             body,
             derivations,
             changed,
+            continued,
         } => {
-            let kept = whole_text(view, item_id, old, body, changed).await?;
+            let kept = match continued {
+                Some(gathered) => TextKept {
+                    body: body.clone(),
+                    changed: changed.clone(),
+                    gathered: Gathered {
+                        patches: gathered.patches,
+                        bytes: gathered.bytes,
+                    },
+                },
+                None => whole_text(view, item_id, old, body, changed).await?,
+            };
             (ItemKind::Text, None, derivations.clone(), Some(kept))
         }
         RecordedValue::TextPatch {
@@ -599,11 +722,13 @@ async fn value_kept(
             if let Some(write) = note_run(view, digest, *size, blob.as_deref()).await? {
                 writes.push(write);
             }
-            let held = state::refs(view, digest, item_id).await?.saturating_add(1);
-            writes.push(Write::Put(
-                keys::refs(digest, item_id),
-                state::encode(&held),
-            ));
+            if kept == Kept::Readable {
+                let held = state::refs(view, digest, item_id).await?.saturating_add(1);
+                writes.push(Write::Put(
+                    keys::refs(digest, item_id),
+                    state::encode(&held),
+                ));
+            }
             (
                 ItemKind::Media,
                 Some(StoredMedia {
@@ -750,6 +875,7 @@ async fn put_structure(
     row: &RowSource<'_>,
     item_id: &ItemId,
     entry: StructEntry,
+    kept: Kept,
 ) -> Result<Vec<Write>, FoldError> {
     let old = structure::entry(view, item_id).await?;
     let latest = old.as_ref().map(|old| (old.version.get(), old.deleted));
@@ -783,10 +909,12 @@ async fn put_structure(
     };
     let before = old.as_ref().map_or(&[][..], |old| &old.derivations);
     recite(item_id, before, &entry.derivations, &mut writes);
-    writes.push(Write::Put(
-        keys::version(item_id, entry.version.get()),
-        state::encode(&row.structure_row(&entry.version, change)),
-    ));
+    if kept == Kept::Readable {
+        writes.push(Write::Put(
+            keys::version(item_id, entry.version.get()),
+            state::encode(&row.structure_row(&entry.version, change)),
+        ));
+    }
     writes.push(Write::Put(keys::structure(item_id), state::encode(&entry)));
     Ok(writes)
 }
@@ -930,23 +1058,13 @@ pub async fn catch_up(
                 _ => None,
             })
             .collect();
-        if !erased.is_empty() {
-            let runs = orphaned_bytes(view.as_ref(), &erased)
+        let runs = if erased.is_empty() {
+            Vec::new()
+        } else {
+            orphaned_bytes(view.as_ref(), &erased)
                 .await
-                .map_err(LoadError::State)?;
-            for opened in &records {
-                for effect in &opened.record.effects {
-                    if let RecordedEffect::Erase { item_id, .. } = effect {
-                        let mut subjects = vec![KeySubject::Item(item_id.clone())];
-                        subjects.extend(runs.iter().cloned().map(KeySubject::Blob));
-                        keyring
-                            .destroy(tenant, &subjects, Position::from(opened.record.position))
-                            .await
-                            .map_err(|error| LoadError::Maintenance(error.to_string()))?;
-                    }
-                }
-            }
-        }
+                .map_err(LoadError::State)?
+        };
         let mut overlay = Overlay::new(view.as_ref());
         let mut writes = Vec::new();
         for opened in &records {
@@ -960,9 +1078,23 @@ pub async fn catch_up(
             writes.extend(step);
         }
         // The view may hold the state's read lock: let go of it before the
-        // apply asks for the write lock.
+        // keys are destroyed and the apply asks for the write lock. A key
+        // role that shares the state's database folds a destroyed key out
+        // of its log only once no read holds it.
         drop(overlay);
         drop(view);
+        for opened in &records {
+            for effect in &opened.record.effects {
+                if let RecordedEffect::Erase { item_id, .. } = effect {
+                    let mut subjects = vec![KeySubject::Item(item_id.clone())];
+                    subjects.extend(runs.iter().cloned().map(KeySubject::Blob));
+                    keyring
+                        .destroy(tenant, &subjects, Position::from(opened.record.position))
+                        .await
+                        .map_err(|error| LoadError::Maintenance(error.to_string()))?;
+                }
+            }
+        }
         states
             .apply(
                 tenant,

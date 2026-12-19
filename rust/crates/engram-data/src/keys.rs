@@ -23,6 +23,7 @@
 //! | erased `z` | item id | where and as what the item was erased |
 //! | erasure `q` | — | the position of the most recent erasure |
 //! | refs `r` | digest, item id | how many versions of the item reference the original |
+//! | earliest `x` | — | the last position a baseline replaced: history is read after it |
 
 use engram_contract::{ItemId, Path};
 
@@ -58,6 +59,8 @@ const ERASURE: u8 = b'q';
 /// The family of items that reference an original, by its digest: how many
 /// versions of each item reference it.
 const REFS: u8 = b'r';
+/// The one key that says the last position a baseline replaced.
+const EARLIEST: u8 = b'x';
 
 /// Which way an edge runs from the item an adjacency entry stands at.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -155,6 +158,16 @@ pub fn type_count(domain: &str, number: u64) -> Vec<u8> {
 /// The entry of a node or an edge.
 pub fn structure(item_id: &ItemId) -> Vec<u8> {
     key(STRUCTURE, &[item_id.as_bytes()])
+}
+
+/// Every node and edge, current or tombstone.
+pub fn structures() -> KeyRange {
+    starting_with(vec![STRUCTURE, SEP])
+}
+
+pub fn structure_of(key: &[u8]) -> Option<ItemId> {
+    let id = key.strip_prefix(&[STRUCTURE, SEP])?;
+    ItemId::try_from(text(id)?).ok()
 }
 
 /// The node a declared type and a key name.
@@ -370,6 +383,12 @@ pub fn raws() -> KeyRange {
 }
 
 // --- erased: by item id -------------------------------------------------------
+
+/// The last position a baseline replaced: one key, written when a reclaim
+/// record is folded. History is read after it.
+pub fn earliest() -> Vec<u8> {
+    vec![EARLIEST]
+}
 
 /// Where the most recent erasure was committed: one key, so a copy of the
 /// store can say whether it has applied every erasure.

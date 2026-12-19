@@ -49,8 +49,10 @@ fn media_record(
                 title: None,
                 blob: Some(blob.to_owned()),
             },
+            reclaimed: None,
         }],
         receipt: RecordedReceipt::item(Position::from(position), None, id, version),
+        reclaim: None,
     }
 }
 

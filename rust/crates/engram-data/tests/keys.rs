@@ -181,13 +181,15 @@ fn a_citer_range_is_one_source_and_resumes_just_after_its_cursor() {
     assert!(holds(&resumed, &keys::cited(&source, &c)));
 }
 
-/// The erasure keys are the bytes an existing copy of the store already
-/// holds: a changed family byte would make every copy lose the erasures it
-/// records and report a different "last erasure" position.
+/// The erasure keys, and the key a reclaim records its reach under, are the
+/// bytes an existing copy of the store already holds: a changed family byte
+/// would make every copy lose the erasures it records, report a different
+/// "last erasure" position, or read history from before a reclaim.
 #[test]
 fn the_erasure_keys_keep_the_bytes_they_were_committed_as() {
     let id = item_id("0190aaaa-item");
     assert_eq!(keys::last_erasure(), b"q".to_vec());
+    assert_eq!(keys::earliest(), b"x".to_vec());
     let mut erased = vec![b'z', 0];
     erased.extend_from_slice(id.as_bytes());
     assert_eq!(keys::erased(&id), erased);

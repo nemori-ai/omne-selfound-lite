@@ -35,8 +35,9 @@ use engram_contract::{
 };
 use engram_data::keyring::Keyring;
 use engram_data::ports::{
-    AcquireError, Applied, Begun, ContentError, ContentStore, Direction, KeyRange, Lease, LogError,
-    LogStore, StateError, StateStore, StateView, Upload, UploadId, Write,
+    AcquireError, Applied, Baseline, BaselineInfo, Begun, ContentError, ContentStore, Direction,
+    KeyRange, Lease, LogError, LogStore, StateError, StateStore, StateView, Upload, UploadId,
+    Write,
 };
 use engram_data::record::LogRecord;
 use engram_data::seal::SealedRecord;
@@ -85,6 +86,17 @@ pub(crate) enum LogFault {
     EpochStandsStill,
     /// A release leaves the lease held.
     ReleaseKeepsLease,
+    /// A maintenance mark is never taken away.
+    MaintenanceSticks,
+    /// A backup hold never runs out.
+    HoldNeverExpires,
+    /// Installing a baseline reports success and keeps nothing.
+    BaselineNotKept,
+    /// Deleting the prefix takes a record after it away too.
+    PrefixDeleteRewritesTail,
+    /// Not a defect: a backup takes a hold of 300 milliseconds the moment a
+    /// baseline is installed, as one started between two steps would.
+    HoldOnBaseline,
 }
 
 /// Poll a future once: its output if it is done, `None` if it waits. What
@@ -128,34 +140,46 @@ pub(crate) async fn all<F: Future>(futures: Vec<F>) -> Vec<F::Output> {
 /// The reference log: sealed records as it was given them, and the lease
 /// with the port's contract and nothing else. The fields are the log of
 /// the tests' own tenant; any other tenant has a log of its own inside.
-#[derive(Default)]
+#[derive(Clone, Default)]
 pub(crate) struct MemLog {
-    pub sealed: Mutex<Vec<SealedRecord>>,
-    lease: Mutex<Option<Granted>>,
+    pub sealed: Arc<Mutex<Vec<SealedRecord>>>,
+    lease: Arc<Mutex<Option<Granted>>>,
     fault: Option<LogFault>,
     /// The logs of the other tenants, by tenant id.
-    others: Mutex<BTreeMap<String, Arc<MemLog>>>,
+    others: Arc<Mutex<BTreeMap<String, Arc<MemLog>>>>,
     /// Whether this is one of those: the log of one other tenant.
     inner: bool,
     /// How many appends landed.
-    pub appends: AtomicU64,
+    pub appends: Arc<AtomicU64>,
     /// How many records reads have handed out.
-    pub reads: AtomicU64,
+    pub reads: Arc<AtomicU64>,
     /// While set, every append fails as a store would, and nothing lands.
-    pub failing: AtomicBool,
+    pub failing: Arc<AtomicBool>,
     /// An append waits for this before it lands: a test that holds it keeps
     /// the writer busy.
-    pub gate: tokio::sync::Mutex<()>,
+    pub gate: Arc<tokio::sync::Mutex<()>>,
     /// The holder whose renewals do not reach the log, as those of a
     /// process cut off from its store would not.
-    cut_off: Mutex<Option<String>>,
+    cut_off: Arc<Mutex<Option<String>>>,
     /// The deployment's keys: they travel with the log, so every rig over
     /// this log takes its keys from the same key role and master key.
-    keyring: std::sync::OnceLock<Arc<Keyring>>,
+    keyring: Arc<std::sync::OnceLock<Arc<Keyring>>>,
     /// The key role behind `keyring`, for a test that removes a key.
-    keys: std::sync::OnceLock<Arc<MemKeys>>,
+    keys: Arc<std::sync::OnceLock<Arc<MemKeys>>>,
     /// How many renewals were granted.
-    pub renewals: AtomicU64,
+    pub renewals: Arc<AtomicU64>,
+    /// The tenant's maintenance mark, while it stands.
+    maintenance: Arc<Mutex<Option<String>>>,
+    /// The tenant's backup hold, while it has not run out.
+    backup: Arc<Mutex<Option<BackupHold>>>,
+    /// The baseline the tenant's log holds.
+    baseline: Arc<Mutex<Option<Baseline>>>,
+}
+
+/// A backup's hold on a tenant's log.
+struct BackupHold {
+    holder: String,
+    expires: SystemTime,
 }
 
 /// The lease a log last granted, and whether it was given up since.
@@ -171,6 +195,50 @@ impl MemLog {
             fault: Some(fault),
             ..Self::default()
         }
+    }
+
+    /// Another handle on the same log, as a process opened afresh would
+    /// have: it sees the same records, marks and baseline.
+    pub(crate) fn another_handle(&self) -> Self {
+        self.clone()
+    }
+
+    /// A log that holds the records before `position` and shares this
+    /// one's key role: what an older backup of this log restores to beside
+    /// the key role as it is now.
+    pub(crate) fn cut_before(&self, position: u64) -> Arc<Self> {
+        let kept: Vec<SealedRecord> = self
+            .sealed
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|record| record.position().0 < position)
+            .cloned()
+            .collect();
+        Arc::new(Self {
+            sealed: Arc::new(Mutex::new(kept)),
+            keyring: Arc::clone(&self.keyring),
+            keys: Arc::clone(&self.keys),
+            ..Self::default()
+        })
+    }
+
+    /// The head: the last record's position, or the baseline's reach when
+    /// the tail is empty.
+    fn head_now(&self) -> u64 {
+        let tail = self
+            .sealed
+            .lock()
+            .unwrap()
+            .last()
+            .map_or(0, |record| record.position().0);
+        let through = self
+            .baseline
+            .lock()
+            .unwrap()
+            .as_ref()
+            .map_or(0, |baseline| baseline.through.0);
+        tail.max(through)
     }
 
     /// Every record, opened. A test that damaged one sees the failure here.
@@ -317,7 +385,7 @@ impl LogStore for MemLog {
         if let Some(other) = self.other(tenant) {
             return other.head(tenant).await;
         }
-        Ok(Position::from(wire(self.sealed.lock().unwrap().len())))
+        Ok(Position::from(self.head_now()))
     }
     async fn acquire(
         &self,
@@ -409,11 +477,11 @@ impl LogStore for MemLog {
             return Err(LogError::Io("injected".to_owned()));
         }
         // The lease is checked under the same lock the records land under.
+        let head = self.head_now();
         let mut sealed = self.sealed.lock().unwrap();
         if !self.stands(lease) && self.fault != Some(LogFault::AppendIgnoresLease) {
             return Err(LogError::NotWriter);
         }
-        let head = wire(sealed.len());
         let follows = records
             .iter()
             .zip(head + 1..)
@@ -426,7 +494,8 @@ impl LogStore for MemLog {
         }
         sealed.extend_from_slice(records);
         self.appends.fetch_add(1, Ordering::SeqCst);
-        Ok(Position::from(wire(sealed.len())))
+        drop(sealed);
+        Ok(Position::from(self.head_now()))
     }
     async fn read(
         &self,
@@ -437,15 +506,40 @@ impl LogStore for MemLog {
         if let Some(other) = self.other(tenant) {
             return other.read(tenant, from, limit).await;
         }
-        let read: Vec<SealedRecord> = self
-            .sealed
-            .lock()
-            .unwrap()
-            .iter()
-            .filter(|record| record.position().0 >= from.0)
-            .take(limit)
-            .cloned()
-            .collect();
+        let baseline = self.baseline.lock().unwrap().clone();
+        let mut read: Vec<SealedRecord> = Vec::new();
+        if let Some(baseline) = baseline {
+            read.extend(
+                baseline
+                    .records
+                    .iter()
+                    .filter(|record| record.position().0 >= from.0)
+                    .take(limit)
+                    .cloned(),
+            );
+            if read.len() < limit {
+                let after = from.0.max(baseline.through.0 + 1);
+                read.extend(
+                    self.sealed
+                        .lock()
+                        .unwrap()
+                        .iter()
+                        .filter(|record| record.position().0 >= after)
+                        .take(limit - read.len())
+                        .cloned(),
+                );
+            }
+        } else {
+            read.extend(
+                self.sealed
+                    .lock()
+                    .unwrap()
+                    .iter()
+                    .filter(|record| record.position().0 >= from.0)
+                    .take(limit)
+                    .cloned(),
+            );
+        }
         self.reads.fetch_add(wire(read.len()), Ordering::SeqCst);
         Ok(read)
     }
@@ -457,13 +551,168 @@ impl LogStore for MemLog {
         if let Some(other) = self.other(tenant) {
             return other.position_of(tenant, operation).await;
         }
-        Ok(self
+        let tail = self
             .sealed
             .lock()
             .unwrap()
             .iter()
             .find(|record| record.operation() == Some(operation))
-            .map(|record| record.position().clone()))
+            .map(|record| record.position().clone());
+        if tail.is_some() {
+            return Ok(tail);
+        }
+        Ok(self.baseline.lock().unwrap().as_ref().and_then(|baseline| {
+            baseline
+                .records
+                .iter()
+                .find(|record| record.operation() == Some(operation))
+                .map(|record| record.position().clone())
+        }))
+    }
+    async fn maintenance(&self, tenant: &TenantId) -> Result<Option<String>, LogError> {
+        if let Some(other) = self.other(tenant) {
+            return other.maintenance(tenant).await;
+        }
+        Ok(self.maintenance.lock().unwrap().clone())
+    }
+    async fn mark_maintenance(&self, tenant: &TenantId, reason: &str) -> Result<(), LogError> {
+        if let Some(other) = self.other(tenant) {
+            return other.mark_maintenance(tenant, reason).await;
+        }
+        *self.maintenance.lock().unwrap() = Some(reason.to_owned());
+        Ok(())
+    }
+    async fn clear_maintenance(&self, tenant: &TenantId) -> Result<(), LogError> {
+        if let Some(other) = self.other(tenant) {
+            return other.clear_maintenance(tenant).await;
+        }
+        if self.fault != Some(LogFault::MaintenanceSticks) {
+            *self.maintenance.lock().unwrap() = None;
+        }
+        Ok(())
+    }
+    async fn hold_backup(
+        &self,
+        tenant: &TenantId,
+        holder: &str,
+        ttl: Duration,
+    ) -> Result<(), LogError> {
+        if let Some(other) = self.other(tenant) {
+            return other.hold_backup(tenant, holder, ttl).await;
+        }
+        *self.backup.lock().unwrap() = Some(BackupHold {
+            holder: holder.to_owned(),
+            expires: SystemTime::now() + ttl,
+        });
+        Ok(())
+    }
+    async fn release_backup(&self, tenant: &TenantId, holder: &str) -> Result<(), LogError> {
+        if let Some(other) = self.other(tenant) {
+            return other.release_backup(tenant, holder).await;
+        }
+        let mut hold = self.backup.lock().unwrap();
+        if hold
+            .as_ref()
+            .is_some_and(|standing| standing.holder == holder)
+        {
+            *hold = None;
+        }
+        Ok(())
+    }
+    async fn backup_held(&self, tenant: &TenantId) -> Result<bool, LogError> {
+        if let Some(other) = self.other(tenant) {
+            return other.backup_held(tenant).await;
+        }
+        let hold = self.backup.lock().unwrap();
+        Ok(hold.as_ref().is_some_and(|standing| {
+            self.fault == Some(LogFault::HoldNeverExpires) || standing.expires > SystemTime::now()
+        }))
+    }
+    async fn install_baseline(
+        &self,
+        tenant: &TenantId,
+        baseline: &Baseline,
+    ) -> Result<(), LogError> {
+        if let Some(other) = self.other(tenant) {
+            return other.install_baseline(tenant, baseline).await;
+        }
+        let head = self.head_now();
+        let carries_next = baseline.through.0 == head + 1
+            && baseline
+                .records
+                .last()
+                .is_some_and(|record| record.position().0 == head + 1);
+        if baseline.through.0 > head && !carries_next && head > 0 {
+            return Err(LogError::Corrupt(format!(
+                "the baseline reaches {} past the head {head}",
+                baseline.through.0
+            )));
+        }
+        if self.fault == Some(LogFault::BaselineNotKept) {
+            return Ok(());
+        }
+        *self.baseline.lock().unwrap() = Some(baseline.clone());
+        if self.fault == Some(LogFault::HoldOnBaseline) {
+            *self.backup.lock().unwrap() = Some(BackupHold {
+                holder: "backup-late".to_owned(),
+                expires: SystemTime::now() + Duration::from_millis(300),
+            });
+        }
+        Ok(())
+    }
+    async fn baseline(&self, tenant: &TenantId) -> Result<Option<BaselineInfo>, LogError> {
+        if let Some(other) = self.other(tenant) {
+            return other.baseline(tenant).await;
+        }
+        Ok(self
+            .baseline
+            .lock()
+            .unwrap()
+            .as_ref()
+            .map(|baseline| BaselineInfo {
+                id: baseline.id.clone(),
+                through: baseline.through.clone(),
+                digest: baseline.digest.clone(),
+            }))
+    }
+    async fn baseline_records(
+        &self,
+        tenant: &TenantId,
+        id: &str,
+    ) -> Result<Option<Vec<SealedRecord>>, LogError> {
+        if let Some(other) = self.other(tenant) {
+            return other.baseline_records(tenant, id).await;
+        }
+        Ok(self
+            .baseline
+            .lock()
+            .unwrap()
+            .as_ref()
+            .filter(|baseline| baseline.id == id)
+            .map(|baseline| baseline.records.clone()))
+    }
+    async fn delete_prefix(&self, tenant: &TenantId, through: Position) -> Result<(), LogError> {
+        if let Some(other) = self.other(tenant) {
+            return other.delete_prefix(tenant, through).await;
+        }
+        let baseline = self.baseline.lock().unwrap().clone();
+        let Some(baseline) = baseline else {
+            return Err(LogError::Corrupt(
+                "no baseline reaches there, so nothing is deleted".to_owned(),
+            ));
+        };
+        if through.0 > baseline.through.0 {
+            return Err(LogError::Corrupt(format!(
+                "the baseline reaches {} and not {through}",
+                baseline.through.0
+            )));
+        }
+        let mut sealed = self.sealed.lock().unwrap();
+        sealed.retain(|record| record.position().0 > through.0);
+        if self.fault == Some(LogFault::PrefixDeleteRewritesTail) {
+            sealed.pop();
+        }
+        Ok(())
     }
 }
 
@@ -529,6 +778,14 @@ impl MemStates {
     /// Claim a watermark the entries were never folded to.
     pub(crate) fn set_watermark(&self, watermark: u64) {
         self.table(&tenant()).blocking_write().watermark = watermark;
+    }
+
+    /// Put a key the log never wrote, as a damaged store would.
+    pub(crate) fn insert(&self, key: Vec<u8>, value: Vec<u8>) {
+        self.table(&tenant())
+            .blocking_write()
+            .entries
+            .insert(key, value);
     }
 
     /// Change the value under `key` in place, as a damaged store would.

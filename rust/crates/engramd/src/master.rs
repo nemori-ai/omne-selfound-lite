@@ -336,6 +336,15 @@ impl LocalMasterKeys {
         &self.path
     }
 
+    /// The master key new wrappings are made under, as the file names it.
+    pub fn current_id(&self) -> MasterKeyId {
+        self.held
+            .read()
+            .unwrap_or_else(PoisonError::into_inner)
+            .current
+            .clone()
+    }
+
     /// The master keys held, current first, without their bytes.
     pub fn listing(&self) -> Vec<Held> {
         let held = self.held.read().unwrap_or_else(PoisonError::into_inner);
@@ -558,11 +567,7 @@ impl MasterKeys for LocalMasterKeys {
     }
 
     fn current(&self) -> MasterKeyId {
-        self.held
-            .read()
-            .unwrap_or_else(PoisonError::into_inner)
-            .current
-            .clone()
+        self.current_id()
     }
 
     fn held(&self) -> Vec<MasterKeyId> {

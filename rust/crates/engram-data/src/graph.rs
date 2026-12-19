@@ -378,9 +378,15 @@ pub async fn read_node(
                 }
                 latest
             } else {
-                // Versions run from 1 to the latest, so a version past the
-                // latest has no row.
+                // Versions run from 1 to the latest: a version past the
+                // latest has no row, and one before it has none only when a
+                // reclaim removed it.
                 let Some(row) = structure::row(view, &by_id.id, wanted).await? else {
+                    if wanted.get() < latest.version.get()
+                        && let Some(through) = state::earliest(view).await?
+                    {
+                        return Err(crate::place::history_expired(&by_id.id, wanted, &through));
+                    }
                     return Ok(not_found());
                 };
                 past_structure(source.log, source.keyring, source.tenant, &by_id.id, &row).await?

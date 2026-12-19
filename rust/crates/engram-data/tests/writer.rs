@@ -40,7 +40,7 @@ use engram_contract::{ErrorCode, ItemId, OperationId, Receipt, SubmitResult, Ten
 use engram_data::Answer;
 use engram_data::authorize::Caller;
 use engram_data::model::{Apply, Changed, Draft, Governing, LIFETIME_SECONDS};
-use engram_data::{RecordedEffect, RecordedValue, Stores, WriterLimits};
+use engram_data::{LogStore, RecordedEffect, RecordedValue, Stores, WriterLimits};
 use engram_kernel::{Batch, Envelope, RangeUnit, SourceRange, Target};
 use serde_json::{Map, json};
 
@@ -485,6 +485,30 @@ fn a_group_that_does_not_land_gives_nobody_a_receipt() {
     );
 
     rig.log.failing.store(false, Ordering::SeqCst);
+    let next = applied(rig.write("a.md", "one", None));
+    assert_eq!((next.position.0, next.version.get()), (2, 1));
+}
+
+/// A tenant with a maintenance mark is refused before anything is decided:
+/// the batch is not served, the refusal carries the mark's reason, nothing
+/// lands and the state stays as it was. Taking the mark away serves the
+/// next batch. Skipping the writer's own check turns this red.
+#[test]
+fn a_tenant_with_a_maintenance_mark_is_refused_with_its_reason() {
+    let rig = Rig::new();
+    applied(rig.write("seed.md", "seed", None));
+    wait(rig.log.mark_maintenance(&tenant(), "reclaim stopped")).unwrap();
+    let before = rig.snapshot().raw;
+    match rig.write("a.md", "one", None) {
+        SubmitResult::NotServable { code, message } => {
+            assert_eq!(code, ErrorCode::Maintenance);
+            assert!(message.contains("reclaim stopped"), "{message}");
+        }
+        other => panic!("expected not servable, got {other:?}"),
+    }
+    assert_eq!(positions(&rig), [1], "nothing landed");
+    assert_eq!(rig.snapshot().raw, before, "the state stays as it was");
+    wait(rig.log.clear_maintenance(&tenant())).unwrap();
     let next = applied(rig.write("a.md", "one", None));
     assert_eq!((next.position.0, next.version.get()), (2, 1));
 }

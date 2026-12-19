@@ -127,6 +127,11 @@ pub async fn describe(
         access_paths.push(access_path(name, wiring, &position, source.tenant).await);
     }
     let erasure = erasure(source, wiring, &position).await?;
+    let earliest = Position::from(
+        state::earliest(source.view)
+            .await?
+            .map_or(1, |through| through.0 + 1),
+    );
     Ok(DescribeResult::Served {
         service: wiring.service.clone(),
         caller: caller.clone(),
@@ -139,6 +144,7 @@ pub async fn describe(
         writer: wiring.writer,
         erasure,
         keys: wiring.keys.clone(),
+        earliest,
     })
 }
 

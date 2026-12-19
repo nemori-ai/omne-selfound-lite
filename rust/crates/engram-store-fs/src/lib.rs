@@ -80,7 +80,7 @@ pub const DECLARATION: BackendDeclaration = BackendDeclaration {
     shared_across_processes: false,
     conformance: &[Role::Log, Role::State, Role::Content, Role::Keys],
     purges: &[Role::State, Role::Content],
-    baseline: false,
+    baseline: true,
 };
 
 /// Run file work on the blocking pool. `lost` names the failure of a task

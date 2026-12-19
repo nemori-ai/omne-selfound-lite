@@ -158,6 +158,35 @@ CASES = [
         ),
         "data-without-boundary",
     ),
+    Case(
+        "aes-gcm-elsewhere",
+        "check_access.py",
+        "rust/crates/engram-mcp/Cargo.toml",
+        lambda text: text.replace(
+            "[dependencies]\n", "[dependencies]\naes-gcm.workspace = true\n", 1
+        ),
+        "cipher-in-data",
+    ),
+    Case(
+        "aes-kw-elsewhere",
+        "check_access.py",
+        "rust/crates/engram-kernel/Cargo.toml",
+        lambda text: text.replace(
+            "[dependencies]\n", "[dependencies]\naes-kw.workspace = true\n", 1
+        ),
+        "cipher-in-data",
+    ),
+    Case(
+        "master-key-elsewhere",
+        "check_access.py",
+        "rust/crates/engramd/src/main.rs",
+        lambda text: (
+            text
+            + "\nasync fn sealed(master: &dyn engram_data::ports::MasterKeys) {\n"
+            + "    let _ = master.wrap(&engram_data::cipher::ContentKey::generate()).await;\n}\n"
+        ),
+        "master-key-in-data",
+    ),
 ]
 
 

@@ -32,6 +32,7 @@ use engram_data::{Projector, Stores, UuidIds, Writer, WriterLimits, catch_up};
 use engram_kernel::{ActiveModel, Limits};
 use engram_mcp::{ContentFace, EngramMcp, Runtime, TenantRuntime};
 use engramd::assemble::{self, Assembled};
+use engramd::backup;
 use engramd::commands::{self, FilesWork};
 use engramd::home::{self, ProcessEnv, Startup};
 use engramd::master::{self, Making};
@@ -74,13 +75,22 @@ async fn run() -> Result<(), String> {
         Some("keys") => {
             return keys_command(&startup, &std::env::args().skip(2).collect::<Vec<_>>()).await;
         }
+        Some("reclaim") => return commands::reclaim(&startup, writer_limits()?.lease).await,
+        Some("backup") => {
+            return backup::backup(&startup, &std::env::args().skip(2).collect::<Vec<_>>()).await;
+        }
+        Some("restore") => {
+            let args = std::env::args().skip(2).collect::<Vec<_>>();
+            return backup::restore(&startup, &args, writer_limits()?.lease).await;
+        }
+        Some("verify") => return backup::verify(&startup).await,
         Some("identity") => {
             return identity_command(&startup, &std::env::args().skip(2).collect::<Vec<_>>());
         }
         Some(other) => {
             return Err(format!(
                 "unknown subcommand {other:?}; known: token, identity, rebuild-index, import, \
-                 rebuild-files, check-files, records, keys"
+                 rebuild-files, check-files, records, keys, reclaim, backup, restore, verify"
             ));
         }
         None => {}
@@ -370,6 +380,7 @@ async fn serve(startup: &Startup, tokens: &Tokens, settings: &Settings) -> Resul
             tokens: tokens.clone(),
             content: Arc::clone(content),
             states: Arc::clone(&assembled.states),
+            log: Arc::clone(&assembled.log),
             max_bytes: settings.media_put_bytes,
         })
     });
@@ -498,21 +509,48 @@ async fn tenants(
                 assembled.plan.state.kind(),
             ));
         }
-        // Redo: bring the state up to the log before anything is served.
-        let head = catch_up(
-            &tenant,
-            assembled.log.as_ref(),
-            assembled.states.as_ref(),
-            keyring.as_ref(),
-        )
-        .await
-        .map_err(|error| format!("cannot load tenant {tenant_id}: {error:?}"))?;
-        assembled.settled(&tenant).await?;
+        // A reclaim that never committed leaves its mark behind; one that
+        // committed keeps the tenant under maintenance until it is run again.
+        if writer.holds_lease() {
+            engram_data::reclaim::settle_after_start(assembled.log.as_ref(), &tenant)
+                .await
+                .map_err(|error| format!("cannot load tenant {tenant_id}: {error:?}"))?;
+        }
+        let marked = assembled
+            .log
+            .maintenance(&tenant)
+            .await
+            .map_err(|error| format!("cannot load tenant {tenant_id}: {error:?}"))?
+            .is_some();
+        // Redo: bring the state up to the log before anything is served. A
+        // tenant under maintenance is not served, and a reclaim that is to
+        // finish brings its state up itself.
+        let head = if marked {
+            assembled
+                .log
+                .head(&tenant)
+                .await
+                .map_err(|error| format!("cannot load tenant {tenant_id}: {error:?}"))?
+        } else {
+            let head = catch_up(
+                &tenant,
+                assembled.log.as_ref(),
+                assembled.states.as_ref(),
+                keyring.as_ref(),
+            )
+            .await
+            .map_err(|error| format!("cannot load tenant {tenant_id}: {error:?}"))?;
+            assembled.settled(&tenant).await?;
+            head
+        };
         // Startup catch-up: serve only after the side-band has folded the
         // whole log. A failure leaves it stale rather than blocking. The
         // side-band is the writer's to advance; a process that is not the
         // writer reads what the writer built.
-        if let Some(projector) = projector.as_ref().filter(|_| writer.holds_lease()) {
+        if let Some(projector) = projector
+            .as_ref()
+            .filter(|_| writer.holds_lease() && !marked)
+        {
             let _ = projector
                 .project(&tenant, assembled.log.as_ref(), keyring.as_ref(), &head)
                 .await;

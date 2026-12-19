@@ -43,6 +43,19 @@ mod log {
     engram_conformance::log_port!(tests; fresh_log());
 }
 
+mod service {
+    use super::fresh_log;
+    use engram_data::ports::LogStore;
+    use engram_store_sqlite::{Database, SqliteLog};
+    use tempfile::TempDir;
+
+    engram_conformance::log_service_port!(tests; fresh_log(); |_: &SqliteLog, dir: &TempDir| {
+        let database = Database::open(dir.path().join("engram.db")).unwrap();
+        let log: Box<dyn LogStore> = Box::new(SqliteLog::new(database));
+        log
+    });
+}
+
 /// Whether the database file or its write-ahead log holds `needle`.
 fn found(file: &std::path::Path, needle: &[u8]) -> bool {
     let mut paths = vec![file.to_path_buf()];
@@ -173,6 +186,7 @@ mod two_handles {
                 ItemId::try_from("item").unwrap(),
                 Version::from(std::num::NonZeroU64::new(1).unwrap()),
             ),
+            reclaim: None,
         };
         engram_conformance::master::sealed(&record, &tenant())
     }
@@ -327,7 +341,7 @@ mod two_handles {
         );
         let said = refused.to_string();
         assert!(
-            said.contains("layout 7") && said.contains("layout 2"),
+            said.contains("layout 7") && said.contains("layout 3"),
             "{said}"
         );
 

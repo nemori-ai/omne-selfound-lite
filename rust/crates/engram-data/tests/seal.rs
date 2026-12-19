@@ -31,7 +31,8 @@ use engram_data::keyring::{Keyring, Keys};
 use engram_data::ports::{KeyStore, KeySubject, LogError, LogStore, StateStore};
 use engram_data::record::{LogRecord, recorded_fingerprint, sha256_hex};
 use engram_data::seal::{
-    Checked, SealError, SealedRecord, WRITTEN_FORMAT, owners, read_opened, seal,
+    Checked, SealError, SealedRecord, WRITTEN_FORMAT, owners, read_opened, read_opened_for_index,
+    seal,
 };
 use engram_data::{Answer, WriterLimits, catch_up};
 
@@ -351,6 +352,104 @@ fn a_damaged_or_misplaced_record_fails_the_whole_read_by_name() {
         Err(LogError::Maintenance(_))
     ));
     assert!(wait(log.head(&tenant())).is_ok());
+}
+
+/// A log with a baseline reads with gaps inside the baseline's reach and
+/// none after it: positions the baseline left out are skipped, and a record
+/// missing after the reach fails the read by name, for the reader that
+/// opens every record and for the one the keyword index reads through.
+#[test]
+fn a_read_over_a_baseline_skips_its_gaps_and_no_others() {
+    let keyring = keyring();
+    let (log, _) = old_log();
+    let baseline_records: Vec<SealedRecord> = {
+        let stored = log.sealed.lock().unwrap();
+        vec![stored[0].clone(), stored[3].clone()]
+    };
+    let mut bytes = Vec::new();
+    for record in &baseline_records {
+        bytes.extend_from_slice(&record.line());
+        bytes.push(b'\n');
+    }
+    let baseline = engram_data::ports::Baseline {
+        id: "reclaim-6".to_owned(),
+        through: Position::from(6u64),
+        digest: Digest::try_from(format!("sha256:{}", sha256_hex(&bytes))).unwrap(),
+        records: baseline_records,
+    };
+    wait(log.install_baseline(&tenant(), &baseline)).unwrap();
+    wait(log.delete_prefix(&tenant(), Position::from(6u64))).unwrap();
+    let opened = |from: u64, limit: usize| {
+        wait(read_opened(
+            &log,
+            &tenant(),
+            Position::from(from),
+            limit,
+            &keyring,
+        ))
+        .map(|records| {
+            records
+                .iter()
+                .map(|opened| opened.record.position)
+                .collect::<Vec<u64>>()
+        })
+    };
+    assert_eq!(opened(1, 4).unwrap(), vec![1, 4, 7, 8]);
+    assert_eq!(opened(2, 2).unwrap(), vec![4, 7]);
+    assert_eq!(opened(7, 2).unwrap(), vec![7, 8]);
+    let indexed = |from: u64, limit: usize| {
+        wait(read_opened_for_index(
+            &log,
+            &tenant(),
+            Position::from(from),
+            limit,
+            &keyring,
+        ))
+        .map(|(_, last)| last)
+    };
+    assert_eq!(
+        indexed(0, 4).unwrap(),
+        8,
+        "the index reads on to the last record read"
+    );
+    assert_eq!(indexed(6, 3).unwrap(), 9);
+    assert_eq!(
+        indexed(21, 5).unwrap(),
+        21,
+        "nothing read leaves the index where it was"
+    );
+
+    // A record standing again after itself is out of order, though it is
+    // within one of the baseline's reach.
+    let at = {
+        let stored = log.sealed.lock().unwrap();
+        stored
+            .iter()
+            .position(|record| record.position().0 == 7)
+            .unwrap()
+    };
+    let again = log.sealed.lock().unwrap()[at].clone();
+    log.sealed.lock().unwrap().insert(at + 1, again);
+    assert!(matches!(opened(7, 3), Err(LogError::Maintenance(_))));
+    assert!(matches!(indexed(6, 3), Err(LogError::Maintenance(_))));
+    log.sealed.lock().unwrap().remove(at + 1);
+
+    // A record missing after the reach is a gap the baseline does not own.
+    log.sealed
+        .lock()
+        .unwrap()
+        .retain(|record| record.position().0 != 8);
+    for (from, limit) in [(1, 10), (7, 3)] {
+        assert!(
+            matches!(opened(from, limit), Err(LogError::Maintenance(_))),
+            "from {from}"
+        );
+        assert!(
+            matches!(indexed(from, limit), Err(LogError::Maintenance(_))),
+            "from {from}"
+        );
+    }
+    assert_eq!(opened(1, 3).unwrap(), vec![1, 4, 7]);
 }
 
 /// A digest taken a piece at a time is the digest of the pieces put

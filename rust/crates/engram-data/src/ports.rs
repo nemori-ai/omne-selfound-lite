@@ -9,7 +9,7 @@ use std::sync::Arc;
 use std::time::{Duration, SystemTime};
 
 use async_trait::async_trait;
-use engram_contract::{ItemId, OperationId, Path, Position, TenantId};
+use engram_contract::{Digest, ItemId, OperationId, Path, Position, TenantId};
 
 use crate::cipher::ContentKey;
 use crate::seal::SealedRecord;
@@ -187,6 +187,31 @@ pub enum LoadError {
     Log(LogError),
     State(StateError),
     Maintenance(String),
+}
+
+/// A baseline: a sealed run of records that replaces the log's prefix
+/// through `through`. The positions of its records are at most `through`
+/// and need not be consecutive: a reclaim drops the versions it removes
+/// from where they stood.
+#[derive(Clone, Debug)]
+pub struct Baseline {
+    /// The name this baseline is read back by.
+    pub id: String,
+    /// The last position the baseline replaces.
+    pub through: Position,
+    /// The checksum over the baseline's records, as `sha256:<hex>`.
+    pub digest: Digest,
+    /// The records, in ascending position order.
+    pub records: Vec<SealedRecord>,
+}
+
+/// What a log says of the baseline it holds now: the name it is read back
+/// by, the last position it replaces, and the checksum of its records.
+#[derive(Clone, Debug)]
+pub struct BaselineInfo {
+    pub id: String,
+    pub through: Position,
+    pub digest: Digest,
 }
 
 /// The name of one run of media bytes in the content role: minted at
@@ -528,6 +553,56 @@ pub trait LogStore: Send + Sync {
     /// Give a backend that keeps a copy of what records hold the means to
     /// open sealed ones. A backend that keeps none has nothing to do.
     fn open_records_with(&self, _opener: Arc<dyn crate::seal::RecordOpener>) {}
+
+    /// The tenant's maintenance mark: its reason while it stands. A tenant
+    /// with one is not served; a tenant without one answers `None`.
+    async fn maintenance(&self, tenant: &TenantId) -> Result<Option<String>, LogError>;
+    /// Put the tenant's maintenance mark on with the reason. Durable when
+    /// it returns: a log opened afresh reads it. Setting it again replaces
+    /// the reason.
+    async fn mark_maintenance(&self, tenant: &TenantId, reason: &str) -> Result<(), LogError>;
+    /// Take the tenant's maintenance mark away. A mark that is not there is
+    /// left as it was.
+    async fn clear_maintenance(&self, tenant: &TenantId) -> Result<(), LogError>;
+    /// Register a backup's hold on the tenant's log: while an unexpired
+    /// hold stands a reclaim does not delete the prefix. The hold runs out
+    /// when `ttl` has passed; a second hold replaces the first.
+    async fn hold_backup(
+        &self,
+        tenant: &TenantId,
+        holder: &str,
+        ttl: Duration,
+    ) -> Result<(), LogError>;
+    /// Give the backup hold up. A hold that is not there, or is another
+    /// holder's, is left as it was.
+    async fn release_backup(&self, tenant: &TenantId, holder: &str) -> Result<(), LogError>;
+    /// Whether an unexpired backup hold stands on the tenant's log.
+    async fn backup_held(&self, tenant: &TenantId) -> Result<bool, LogError>;
+
+    /// Install a baseline: a sealed run of records replacing positions 1
+    /// through `baseline.through`. Atomic: either the baseline in force is
+    /// the new one or the one before it was; durable when it returns. A
+    /// baseline already held is replaced. Afterwards a read by position
+    /// answers the baseline's records first, then those after `through`.
+    async fn install_baseline(
+        &self,
+        tenant: &TenantId,
+        baseline: &Baseline,
+    ) -> Result<(), LogError>;
+    /// The baseline the tenant's log holds now, and where it reaches.
+    async fn baseline(&self, tenant: &TenantId) -> Result<Option<BaselineInfo>, LogError>;
+    /// The records of the baseline `id`, as they were installed; `None`
+    /// when the log holds no baseline of that name.
+    async fn baseline_records(
+        &self,
+        tenant: &TenantId,
+        id: &str,
+    ) -> Result<Option<Vec<SealedRecord>>, LogError>;
+    /// Delete the original records at positions up to `through`. Only when
+    /// a baseline reaching at least there is held. The call can be made
+    /// again to finish; the records after `through` keep their bytes and
+    /// their positions.
+    async fn delete_prefix(&self, tenant: &TenantId, through: Position) -> Result<(), LogError>;
 
     /// Where the copies this backend itself keeps of what records hold
     /// stand: the least watermark among them, or none when it keeps none.

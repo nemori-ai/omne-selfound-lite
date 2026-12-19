@@ -13,11 +13,8 @@ use serde::{Deserialize, Serialize};
 use engram_contract::Position;
 use engram_data::cipher::ContentKey;
 use engram_data::composition::Composition;
-use engram_data::keyring::{self, Keyring};
-use engram_data::ports::{
-    AcquireError, KeyState, KeySubject, LogStore, MasterKeyError, MasterKeyId, MasterKeys as _,
-    WrappedKey,
-};
+use engram_data::keyring::{self, Keyring, KeyringError};
+use engram_data::ports::{AcquireError, KeyState, KeySubject, LogStore, MasterKeyId, WrappedKey};
 use engram_data::seal::BlockingOpener;
 use engram_data::{Projector, WriterLimits};
 use engram_store_fs::{FileKeys, FileLog};
@@ -64,9 +61,111 @@ pub async fn import(startup: &Startup) -> Result<(), String> {
     Ok(())
 }
 
+/// `engramd reclaim`: replace each tenant's log prefix with a baseline that
+/// keeps what the tenant's policies still promise. The service is stopped
+/// first: the command takes each tenant's lease for `lease` and holds it
+/// while it works. A reclaim that stopped part of the way is finished by
+/// running the command again. The baseline is written in one atomic step,
+/// so a tenant's whole kept log is held in memory while it is built.
+pub async fn reclaim(startup: &Startup, lease: std::time::Duration) -> Result<(), String> {
+    let tokens = home::load_tokens(&startup.tokens).map_err(|error| error.to_string())?;
+    let composition = assemble::load(
+        &assemble::source(&ProcessEnv, startup),
+        Composition::minimal(),
+    )?;
+    let assembled = assemble::assemble(assemble::plan(&composition)?, &startup.data_root)?;
+    let keyring = operator_keyring(startup, &tokens, &assembled.plan).await?;
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |elapsed| elapsed.as_secs());
+    let mut seen = std::collections::BTreeSet::new();
+    for tenant in tokens.tenants() {
+        if !seen.insert(tenant.to_string()) {
+            continue;
+        }
+        let held = match assembled
+            .log
+            .acquire(&tenant, &lease_holder("reclaim"), lease)
+            .await
+        {
+            Ok(held) => held,
+            Err(AcquireError::Held { .. }) => {
+                return Err(format!(
+                    "the service is running for {tenant:?}; stop it before reclaiming"
+                ));
+            }
+            Err(error) => {
+                return Err(format!("cannot take the lease for {tenant:?}: {error:?}"));
+            }
+        };
+        let reclaim = engram_data::reclaim::Reclaim {
+            tenant: &tenant,
+            log: assembled.log.as_ref(),
+            states: assembled.states.as_ref(),
+            keyring: keyring.as_ref(),
+            now,
+        };
+        let (outcome, held) =
+            while_held(assembled.log.as_ref(), &tenant, held, lease, reclaim.run()).await;
+        let _ = assembled.log.release(&tenant, &held).await;
+        match outcome?.map_err(|error| format!("{tenant:?}: {error}"))? {
+            engram_data::reclaim::Outcome::NothingToReclaim { head } => println!(
+                "{tenant:?} has nothing to reclaim; its log ends at position {}",
+                head.0
+            ),
+            engram_data::reclaim::Outcome::Reclaimed {
+                through,
+                versions,
+                records,
+            } => println!(
+                "{tenant:?} reclaimed through position {}: {versions} versions removed, {records} \
+                 records written again",
+                through.0
+            ),
+            engram_data::reclaim::Outcome::Finished { through } => println!(
+                "{tenant:?} finished the reclaim through position {}",
+                through.0
+            ),
+        }
+    }
+    Ok(())
+}
+
+/// Run `work` while keeping the tenant's lease: it is renewed at a third of
+/// its length, so a long reclaim keeps every other writer out to its end.
+/// A renewal that fails stops the work where it stands, as a crash would,
+/// and says so; the lease as it last stood is given back either way.
+pub(crate) async fn while_held<T>(
+    log: &dyn LogStore,
+    tenant: &engram_contract::TenantId,
+    mut held: engram_data::ports::Lease,
+    lease: std::time::Duration,
+    work: impl std::future::Future<Output = T>,
+) -> (Result<T, String>, engram_data::ports::Lease) {
+    let every = (lease / 3).max(std::time::Duration::from_millis(10));
+    let mut work = std::pin::pin!(work);
+    loop {
+        tokio::select! {
+            done = &mut work => return (Ok(done), held),
+            () = tokio::time::sleep(every) => match log.renew(tenant, &held, lease).await {
+                Ok(renewed) => held = renewed,
+                Err(error) => {
+                    return (
+                        Err(format!(
+                            "{tenant:?}: the lease was lost while the command ran, so it stopped: \
+                             {error:?}; run it again"
+                        )),
+                        held,
+                    );
+                }
+            },
+        }
+    }
+}
+
 /// The keyring an operator's command opens records with: the deployment's
 /// key role and its master key file, which the command never makes.
-async fn operator_keyring(
+pub(crate) async fn operator_keyring(
     startup: &Startup,
     tokens: &engram_boundary::Tokens,
     plan: &engram_data::composition::Plan,
@@ -368,7 +467,7 @@ pub async fn keys_status(startup: &Startup) -> Result<(), String> {
         Ok(master) => {
             println!("master key file: {}", master.path().display());
             for held in master.listing() {
-                let current = if held.id == master.current() {
+                let current = if held.id == master.current_id() {
                     "current"
                 } else {
                     "earlier"
@@ -504,7 +603,7 @@ pub async fn keys_rotate(startup: &Startup) -> Result<(), String> {
         pending += census
             .under
             .iter()
-            .filter(|(under, _)| *under != master.current())
+            .filter(|(under, _)| *under != master.current_id())
             .map(|(_, count)| count)
             .sum::<u64>();
     }
@@ -515,7 +614,7 @@ pub async fn keys_rotate(startup: &Startup) -> Result<(), String> {
             made.id, made.created_unix
         );
     } else {
-        let current = master.current();
+        let current = master.current_id();
         println!(
             "master key {current} is current; finishing a rotation an earlier run did not \
              complete ({pending} keys under an earlier master)"
@@ -585,7 +684,7 @@ pub async fn keys_retire(startup: &Startup, args: &[String]) -> Result<(), Strin
     let master = LocalMasterKeys::open_or_absent(&path, AnyKeys::Some)
         .map_err(|error| error.to_string())?
         .ok_or_else(|| format!("there is no master key file at {}", path.display()))?;
-    if master.current() == id {
+    if master.current_id() == id {
         return Err(format!(
             "KeyIsCurrent: {id} is the current master key; rotate to a new one first"
         ));
@@ -651,6 +750,8 @@ pub async fn keys_backup(startup: &Startup, args: &[String]) -> Result<(), Strin
     let master = LocalMasterKeys::open_or_absent(&path, AnyKeys::Some)
         .map_err(|error| error.to_string())?
         .ok_or_else(|| format!("there is no master key file at {}", path.display()))?;
+    let current = master.current_id();
+    let keyring = Keyring::new(Arc::clone(&keys), Arc::new(master));
     let tenants = served_tenants(startup)?;
     if tenants.is_empty() {
         return Err(
@@ -684,14 +785,14 @@ pub async fn keys_backup(startup: &Startup, args: &[String]) -> Result<(), Strin
     let payload = serde_json::to_vec(&rows).map_err(|error| error.to_string())?;
     let digest = engram_data::record::sha256_hex(&payload);
     let fresh = ContentKey::generate();
-    let wrapped = master
-        .wrap(&fresh)
+    let wrapped = keyring
+        .wrap_outside(&fresh)
         .await
         .map_err(|error| format!("cannot wrap the backup key: {error:?}"))?;
     let (nonce, sealed) = fresh.seal(&payload, BACKUP_BOUND);
     let file = BackupFile {
         format: BACKUP_FORMAT,
-        master: master.current().to_string(),
+        master: current.to_string(),
         under: wrapped.under.to_string(),
         key: hex(&wrapped.bytes),
         nonce: hex(&nonce),
@@ -719,11 +820,10 @@ pub async fn keys_backup(startup: &Startup, args: &[String]) -> Result<(), Strin
         .and_then(|()| handle.sync_all())
         .map_err(|error| format!("cannot write {}: {error}", out.display()))?;
     println!(
-        "{} keys of {} tenant(s) backed up to {} under master key {}",
+        "{} keys of {} tenant(s) backed up to {} under master key {current}",
         rows.len(),
         tenants.len(),
         out.display(),
-        master.current()
     );
     Ok(())
 }
@@ -754,7 +854,13 @@ pub async fn keys_restore(startup: &Startup, args: &[String]) -> Result<(), Stri
     let master = LocalMasterKeys::open_or_absent(&path, AnyKeys::Some)
         .map_err(|error| error.to_string())?
         .ok_or_else(|| format!("there is no master key file at {}", path.display()))?;
-    let rows = open_backup(&file, &master).await?;
+    let held_masters: std::collections::BTreeSet<String> = master
+        .listing()
+        .into_iter()
+        .map(|held| held.id.to_string())
+        .collect();
+    let keyring = Keyring::new(Arc::clone(&keys), Arc::new(master));
+    let rows = open_backup(&file, &keyring).await?;
     let mut tenants = std::collections::BTreeSet::new();
     for row in &rows {
         tenants.insert(
@@ -772,11 +878,6 @@ pub async fn keys_restore(startup: &Startup, args: &[String]) -> Result<(), Stri
             ));
         }
     }
-    let held_masters: std::collections::BTreeSet<String> = master
-        .listing()
-        .into_iter()
-        .map(|held| held.id.to_string())
-        .collect();
     let mut planned: std::collections::BTreeMap<engram_contract::TenantId, Vec<PlannedRow>> =
         std::collections::BTreeMap::new();
     for row in plan_restore(&rows, &held_masters)? {
@@ -811,10 +912,7 @@ pub async fn keys_restore(startup: &Startup, args: &[String]) -> Result<(), Stri
 }
 
 /// Open a backup under the key file's master key and read its rows.
-async fn open_backup(
-    file: &BackupFile,
-    master: &LocalMasterKeys,
-) -> Result<Vec<BackupRow>, String> {
+async fn open_backup(file: &BackupFile, keyring: &Keyring) -> Result<Vec<BackupRow>, String> {
     let unavailable = |why: &str| {
         format!(
             "KeysUnavailable: the backup was wrapped under {}, which {why}; it cannot be opened \
@@ -829,10 +927,13 @@ async fn open_backup(
             .ok_or_else(|| backup_unreadable("its key is not hex".to_owned()))?,
         under,
     };
-    let fresh = master.unwrap(&wrapped).await.map_err(|error| match error {
-        MasterKeyError::Missing(_) => unavailable("the key file no longer holds"),
-        MasterKeyError::Unwrap(_) => unavailable("does not open the backup's key"),
-    })?;
+    let fresh = keyring
+        .unwrap_outside(&wrapped)
+        .await
+        .map_err(|error| match error {
+            KeyringError::MasterMissing(_) => unavailable("the key file no longer holds"),
+            _ => unavailable("does not open the backup's key"),
+        })?;
     let nonce: [u8; 12] = unhex(&file.nonce)
         .and_then(|bytes| bytes.try_into().ok())
         .ok_or_else(|| backup_unreadable("its nonce is not twelve bytes".to_owned()))?;
@@ -930,7 +1031,7 @@ fn plan_restore(
 }
 
 /// The value after `flag` in `args`, when the flag is there.
-fn flag_value(args: &[String], flag: &str) -> Option<String> {
+pub(crate) fn flag_value(args: &[String], flag: &str) -> Option<String> {
     let at = args.iter().position(|arg| arg == flag)?;
     args.get(at + 1).cloned()
 }
@@ -995,5 +1096,81 @@ mod restore_tests {
         ];
         let planned = plan_restore(&rows, &held()).unwrap();
         assert_eq!(planned.len(), 2);
+    }
+}
+
+#[cfg(test)]
+mod lease_tests {
+    use std::time::Duration;
+
+    use engram_contract::TenantId;
+    use engram_data::ports::{AcquireError, LogStore};
+    use engram_store_sqlite::{Database, SqliteLog};
+
+    use super::while_held;
+
+    const LEASE: Duration = Duration::from_millis(300);
+
+    fn runtime() -> tokio::runtime::Runtime {
+        tokio::runtime::Builder::new_current_thread()
+            .enable_time()
+            .build()
+            .expect("a runtime")
+    }
+
+    /// The SQLite log keeps a lease as a row with its time, so a second
+    /// handle in the same process sees it run out as another process would.
+    fn log(dir: &tempfile::TempDir) -> SqliteLog {
+        SqliteLog::new(Database::open(dir.path().join("engram.db")).expect("a database"))
+    }
+
+    #[test]
+    fn work_longer_than_the_lease_keeps_every_other_writer_out() {
+        let dir = tempfile::tempdir().expect("a directory");
+        let tenant = TenantId::try_from("tenant-a").expect("a tenant id");
+        runtime().block_on(async {
+            let mine = log(&dir);
+            let other = log(&dir);
+            let held = mine
+                .acquire(&tenant, "reclaim", LEASE)
+                .await
+                .expect("the lease");
+            let tries = async {
+                let mut kept_out = 0;
+                for _ in 0..12 {
+                    tokio::time::sleep(Duration::from_millis(100)).await;
+                    match other.acquire(&tenant, "service", LEASE).await {
+                        Err(AcquireError::Held { .. }) => kept_out += 1,
+                        taken => return Err(format!("another writer got in: {taken:?}")),
+                    }
+                }
+                Ok(kept_out)
+            };
+            let (outcome, held) = while_held(&mine, &tenant, held, LEASE, tries).await;
+            assert_eq!(outcome.expect("the lease was kept"), Ok(12));
+            mine.release(&tenant, &held).await.expect("given back");
+        });
+    }
+
+    #[test]
+    fn a_lease_taken_over_stops_the_work_and_says_so() {
+        let dir = tempfile::tempdir().expect("a directory");
+        let tenant = TenantId::try_from("tenant-a").expect("a tenant id");
+        runtime().block_on(async {
+            let mine = log(&dir);
+            let held = mine
+                .acquire(&tenant, "reclaim", Duration::from_millis(30))
+                .await
+                .expect("the lease");
+            tokio::time::sleep(Duration::from_millis(60)).await;
+            log(&dir)
+                .acquire(&tenant, "service", Duration::from_secs(60))
+                .await
+                .expect("the lapsed lease is taken over");
+            let work = tokio::time::sleep(Duration::from_secs(5));
+            let (outcome, _) = while_held(&mine, &tenant, held, LEASE, work).await;
+            let said = outcome.expect_err("the work stops");
+            assert!(said.contains("the lease was lost"), "{said}");
+        });
     }
 }

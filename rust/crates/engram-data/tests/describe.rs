@@ -816,3 +816,31 @@ fn a_copy_behind_the_last_erasure_is_not_done_until_it_reaches_it() {
     let reached = erasure_of(&store, Some(&projector));
     assert!(copy(&reached, CopyStatusRole::Sideband).done);
 }
+
+fn earliest_of(result: DescribeResult) -> Position {
+    match result {
+        DescribeResult::Served { earliest, .. } => earliest,
+        other @ DescribeResult::NotCaughtUp { .. } => panic!("expected served, got {other:?}"),
+    }
+}
+
+/// Before any reclaim history is read from the first position; after one,
+/// from the position after the last one its baseline replaced, as the state
+/// keeps it. A description that reads it from anywhere else, or adds one to
+/// the wrong side, turns this red.
+#[test]
+fn the_earliest_readable_position_is_one_until_a_reclaim_and_after_its_reach_then() {
+    let store = rig(2);
+    assert_eq!(
+        earliest_of(ask(&store, None, Some(CONTENT), None).unwrap()).0,
+        1
+    );
+    store.states.insert(
+        engram_data::keys::earliest(),
+        serde_json::to_vec(&Position::from(7)).unwrap(),
+    );
+    assert_eq!(
+        earliest_of(ask(&store, None, Some(CONTENT), None).unwrap()).0,
+        8
+    );
+}

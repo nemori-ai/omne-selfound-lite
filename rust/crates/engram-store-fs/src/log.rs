@@ -3,17 +3,18 @@
 //! is brought along from here, after an append and when the lease is taken.
 
 use std::collections::{BTreeSet, HashMap};
-use std::fs::{self, File, OpenOptions};
+use std::fs::{self, File, Metadata, OpenOptions};
 use std::io::{Read, Seek, SeekFrom, Write as _};
+use std::os::unix::fs::MetadataExt as _;
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use async_trait::async_trait;
-use engram_contract::{OperationId, Position, TenantId};
+use engram_contract::{Digest, OperationId, Position, TenantId};
 use engram_data::keys::DEFAULT_DOMAIN;
 use engram_data::offset;
-use engram_data::ports::{AcquireError, Lease, LogError, LogStore};
+use engram_data::ports::{AcquireError, Baseline, BaselineInfo, Lease, LogError, LogStore};
 use engram_data::record::LogRecord;
 use engram_data::seal::{Checked, RecordOpener, SealedRecord};
 use fs2::FileExt;
@@ -28,6 +29,85 @@ use crate::{off_thread, tenant_dir_name};
 )]
 fn log_io(error: std::io::Error) -> LogError {
     LogError::Io(error.to_string())
+}
+
+/// The file a tenant's baseline lives in, under its directory: the head
+/// line names the baseline, the lines after it are its records.
+const BASELINE: &str = "log.baseline";
+/// The file a tenant's maintenance mark lives in.
+const MAINTENANCE: &str = "log.maintenance";
+/// The file a tenant's backup hold lives in.
+const BACKUP: &str = "log.backup";
+
+/// A baseline as it was read: its head and its records.
+#[derive(Debug)]
+struct HeldBaseline {
+    info: BaselineInfo,
+    records: Vec<SealedRecord>,
+}
+
+/// A baseline file read once, with what told it apart: a file of another
+/// length or time is read again.
+#[derive(Debug)]
+struct ReadBaseline {
+    file: FileIdentity,
+    len: u64,
+    modified: Option<std::time::SystemTime>,
+    held: Arc<HeldBaseline>,
+}
+
+/// The head line of a baseline file.
+#[derive(Serialize, Deserialize)]
+struct BaselineMeta {
+    id: String,
+    through: u64,
+    digest: String,
+}
+
+#[derive(Serialize, Deserialize)]
+struct MarkFile {
+    reason: String,
+}
+
+#[derive(Serialize, Deserialize)]
+struct BackupFile {
+    holder: String,
+    expires_ms: u64,
+}
+
+/// Replace `path` with `bytes` in one step: a staged file, synced, renamed,
+/// and the directory synced so the rename itself survives a power cut.
+fn atomic_write(path: &std::path::Path, bytes: &[u8]) -> Result<(), LogError> {
+    let dir = path
+        .parent()
+        .ok_or_else(|| LogError::Io("a file with no directory".to_owned()))?;
+    let name = path
+        .file_name()
+        .and_then(|name| name.to_str())
+        .unwrap_or("file");
+    let staging = dir.join(format!(".{name}.tmp-{}", uuid::Uuid::new_v4()));
+    {
+        let mut staged = File::create(&staging).map_err(log_io)?;
+        staged.write_all(bytes).map_err(log_io)?;
+        staged.sync_all().map_err(log_io)?;
+    }
+    fs::rename(&staging, path).map_err(log_io)?;
+    File::open(dir)
+        .and_then(|dir| dir.sync_all())
+        .map_err(log_io)
+}
+
+fn millis_until(time: SystemTime) -> u64 {
+    u64::try_from(
+        time.duration_since(UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_millis(),
+    )
+    .unwrap_or(u64::MAX)
+}
+
+fn now_millis() -> u64 {
+    millis_until(SystemTime::now())
 }
 
 #[derive(Clone, Debug)]
@@ -51,6 +131,8 @@ struct LogFiles {
     /// What opens a record whose content is sealed, once the process has
     /// keys. Until then the copy of the texts stays where it stands.
     opener: std::sync::OnceLock<Arc<dyn RecordOpener>>,
+    /// The baselines read through this handle, by file.
+    baselines: Mutex<HashMap<PathBuf, ReadBaseline>>,
 }
 
 /// A lease held through this handle. The lock on `log.lock` lives exactly
@@ -108,9 +190,33 @@ impl LeaseFile {
     }
 }
 
+/// Which file a path names: a file written in place stays the same file, and
+/// one replaced by a rename is another, whatever its length and time.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct FileIdentity {
+    device: u64,
+    inode: u64,
+}
+
+impl FileIdentity {
+    fn of(metadata: &Metadata) -> Self {
+        Self {
+            device: metadata.dev(),
+            inode: metadata.ino(),
+        }
+    }
+}
+
 /// What is known about the complete lines of one log file.
 #[derive(Debug, Default)]
 struct LineTable {
+    /// The file the table describes; none until it has described one.
+    file: Option<FileIdentity>,
+    /// When that file was last written, as the table last saw it.
+    modified: Option<SystemTime>,
+    /// The position before the first line: zero for a log from the first
+    /// position on, and the baseline's reach once a prefix is deleted.
+    base: u64,
     /// The byte offset each complete line starts at.
     starts: Vec<u64>,
     /// The offset just past the last complete line.
@@ -122,18 +228,37 @@ struct LineTable {
 }
 
 impl LineTable {
-    /// Bring the table up to a file of `len` bytes.
+    /// Bring the table up to `file` as `metadata` describes it.
     ///
-    /// A file that is shorter than the table, or whose last known line is no
-    /// longer the record it was, has been changed behind the table: the
-    /// table is dropped and built again from the first byte. Otherwise only
-    /// what follows the last complete line is scanned.
-    fn refresh(&mut self, file: &mut File, len: u64) -> std::io::Result<()> {
+    /// Another file at the path, or the same one written since whose last
+    /// known line is no longer there whole, as the record it was, has been
+    /// changed behind the table: the table is dropped and built again from
+    /// the first byte. Otherwise only what follows the last complete line is
+    /// scanned. An empty file starts after `empty_base`.
+    fn refresh(
+        &mut self,
+        file: &mut File,
+        metadata: &Metadata,
+        empty_base: u64,
+    ) -> std::io::Result<()> {
+        let (identity, len, modified) = (
+            FileIdentity::of(metadata),
+            metadata.len(),
+            metadata.modified().ok(),
+        );
+        let written = len != self.end || modified != self.modified;
+        if self.file != Some(identity) || (written && !self.last_line_stands(file)?) {
+            *self = Self {
+                file: Some(identity),
+                ..Self::default()
+            };
+        }
+        self.modified = modified;
+        if len == 0 {
+            self.base = empty_base;
+        }
         if len == self.end {
             return Ok(());
-        }
-        if len < self.end || !self.last_line_stands(file)? {
-            *self = Self::default();
         }
         file.seek(SeekFrom::Start(self.end))?;
         let mut added = Vec::new();
@@ -141,12 +266,19 @@ impl LineTable {
         let mut from = 0usize;
         while let Some(newline) = added[from..].iter().position(|byte| *byte == b'\n') {
             let line = &added[from..from + newline];
-            self.starts.push(self.end + offset::wire(from));
-            let position = offset::wire(self.starts.len());
-            if let Ok(record) = SealedRecord::from_line(line.to_vec())
-                && let Some(operation) = record.operation()
+            let start = self.end + offset::wire(from);
+            let record = SealedRecord::from_line(line.to_vec()).ok();
+            if self.starts.is_empty()
+                && let Some(record) = &record
             {
-                self.operations.entry(operation.clone()).or_insert(position);
+                // The first line of a rebuilt table says where the tail
+                // starts: after the prefix a deletion took away.
+                self.base = record.position().0.saturating_sub(1);
+            }
+            self.starts.push(start);
+            let position = self.base + offset::wire(self.starts.len());
+            if let Some(operation) = record.and_then(|record| record.operation().cloned()) {
+                self.operations.entry(operation).or_insert(position);
             }
             from += newline + 1;
         }
@@ -155,7 +287,8 @@ impl LineTable {
     }
 
     /// Whether the last line the table knows is still, in the file, the
-    /// record at that line's position. An empty table has nothing to lose.
+    /// record at that line's position: a file cut short of it does not hold
+    /// it. An empty table has nothing to lose.
     fn last_line_stands(&self, file: &mut File) -> std::io::Result<bool> {
         let Some(&start) = self.starts.last() else {
             return Ok(true);
@@ -166,11 +299,11 @@ impl LineTable {
             return Ok(false);
         }
         Ok(SealedRecord::from_line(line)
-            .is_ok_and(|record| record.position().0 == offset::wire(self.starts.len())))
+            .is_ok_and(|record| record.position().0 == self.base + offset::wire(self.starts.len())))
     }
 
     fn head(&self) -> u64 {
-        offset::wire(self.starts.len())
+        self.base + offset::wire(self.starts.len())
     }
 
     /// A line this process has just appended and synced at the table's end.
@@ -234,7 +367,8 @@ impl LogFiles {
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
             Err(error) => return Err(log_io(error)),
         };
-        let len = file.metadata().map_err(log_io)?.len();
+        let metadata = file.metadata().map_err(log_io)?;
+        let len = metadata.len();
         // A table left half-built by a panic is checked against the file
         // again before it is used, so a poisoned lock costs a rescan.
         let table = Arc::clone(
@@ -245,7 +379,14 @@ impl LogFiles {
                 .or_default(),
         );
         let mut table = table.lock().unwrap_or_else(PoisonError::into_inner);
-        table.refresh(&mut file, len).map_err(log_io)?;
+        let empty_base = if len == 0 {
+            self.baseline_through(tenant)?
+        } else {
+            0
+        };
+        table
+            .refresh(&mut file, &metadata, empty_base)
+            .map_err(log_io)?;
         action(&mut table, &mut file, len).map(Some)
     }
 
@@ -261,7 +402,10 @@ impl LogFiles {
 
     fn head(&self, tenant: &TenantId) -> Result<Position, LogError> {
         let head = self.with_table(tenant, |table, _, _| Ok(table.head()))?;
-        Ok(Position::from(head.unwrap_or(0)))
+        // A baseline can reach past the tail: until the prefix it replaces is
+        // deleted, the tail ends where the prefix ends.
+        let through = self.baseline_through(tenant)?;
+        Ok(Position::from(head.unwrap_or(0).max(through)))
     }
 
     /// Where the copies of the texts kept under the tenant's directory
@@ -436,6 +580,275 @@ impl LogFiles {
         mirror.drift_from(&expected).map_err(log_io)
     }
 
+    /// The baseline file as it stands: its head and its records. `None`
+    /// when there is none. The file this handle read before, still of the
+    /// same length and time, is not read again.
+    fn baseline_held(&self, tenant: &TenantId) -> Result<Option<Arc<HeldBaseline>>, LogError> {
+        let path = self.tenant_dir(tenant)?.join(BASELINE);
+        let metadata = match fs::metadata(&path) {
+            Ok(metadata) => metadata,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                self.forget_baseline(&path);
+                return Ok(None);
+            }
+            Err(error) => return Err(log_io(error)),
+        };
+        let (file, len, modified) = (
+            FileIdentity::of(&metadata),
+            metadata.len(),
+            metadata.modified().ok(),
+        );
+        if let Some(read) = self
+            .baselines
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .get(&path)
+            && read.file == file
+            && read.len == len
+            && read.modified == modified
+        {
+            return Ok(Some(Arc::clone(&read.held)));
+        }
+        // A baseline is replaced by a rename and never deleted: one that
+        // went between the two calls is an error, not the absence of one.
+        let bytes = fs::read(&path).map_err(log_io)?;
+        let Some(at) = bytes.iter().position(|byte| *byte == b'\n') else {
+            return Err(LogError::Corrupt(
+                "the baseline file has no head line".to_owned(),
+            ));
+        };
+        let meta: BaselineMeta = serde_json::from_slice(&bytes[..at]).map_err(|error| {
+            LogError::Corrupt(format!("the baseline head does not parse: {error}"))
+        })?;
+        let digest = Digest::try_from(meta.digest)
+            .map_err(|_| LogError::Corrupt("the baseline digest is not one".to_owned()))?;
+        let mut records = Vec::new();
+        for line in lines_of(&bytes[at + 1..]) {
+            records.push(SealedRecord::from_line(line.to_vec()).map_err(|error| {
+                LogError::Corrupt(format!("a baseline record does not frame: {error}"))
+            })?);
+        }
+        let held = Arc::new(HeldBaseline {
+            info: BaselineInfo {
+                id: meta.id,
+                through: Position::from(meta.through),
+                digest,
+            },
+            records,
+        });
+        self.baselines
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .insert(
+                path,
+                ReadBaseline {
+                    file,
+                    len,
+                    modified,
+                    held: Arc::clone(&held),
+                },
+            );
+        Ok(Some(held))
+    }
+
+    fn forget_baseline(&self, path: &std::path::Path) {
+        self.baselines
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .remove(path);
+    }
+
+    fn baseline_meta(&self, tenant: &TenantId) -> Result<Option<BaselineInfo>, LogError> {
+        Ok(self.baseline_held(tenant)?.map(|held| held.info.clone()))
+    }
+
+    fn baseline_through(&self, tenant: &TenantId) -> Result<u64, LogError> {
+        Ok(self.baseline_meta(tenant)?.map_or(0, |info| info.through.0))
+    }
+
+    fn baseline_records_of(
+        &self,
+        tenant: &TenantId,
+        id: &str,
+    ) -> Result<Option<Vec<SealedRecord>>, LogError> {
+        Ok(self
+            .baseline_held(tenant)?
+            .filter(|held| held.info.id == id)
+            .map(|held| held.records.clone()))
+    }
+
+    fn install_baseline(&self, tenant: &TenantId, baseline: &Baseline) -> Result<(), LogError> {
+        if baseline
+            .records
+            .windows(2)
+            .any(|pair| pair[0].position().0 >= pair[1].position().0)
+        {
+            return Err(LogError::Corrupt(
+                "the baseline's records are not in ascending position order".to_owned(),
+            ));
+        }
+        if baseline
+            .records
+            .iter()
+            .any(|record| record.position().0 > baseline.through.0)
+        {
+            return Err(LogError::Corrupt(
+                "a baseline record stands past the baseline's reach".to_owned(),
+            ));
+        }
+        let head = self.head(tenant)?.0;
+        // A baseline may carry the record after the head, which becomes the
+        // head with it. An empty log takes one of any reach: a restore puts
+        // a log back from its baseline.
+        let carries_next = baseline.through.0 == head + 1
+            && baseline
+                .records
+                .last()
+                .is_some_and(|record| record.position().0 == head + 1);
+        if baseline.through.0 > head && !carries_next && head > 0 {
+            return Err(LogError::Corrupt(format!(
+                "the baseline reaches {} past the head {head}",
+                baseline.through.0
+            )));
+        }
+        let dir = self.ensure_dir(tenant)?;
+        let meta = BaselineMeta {
+            id: baseline.id.clone(),
+            through: baseline.through.0,
+            digest: baseline.digest.to_string(),
+        };
+        let mut bytes =
+            serde_json::to_vec(&meta).map_err(|error| LogError::Corrupt(error.to_string()))?;
+        bytes.push(b'\n');
+        for record in &baseline.records {
+            let line = record.line();
+            if line.contains(&b'\n') {
+                return Err(LogError::Corrupt(
+                    "a baseline record does not fit on one line".to_owned(),
+                ));
+            }
+            bytes.extend_from_slice(&line);
+            bytes.push(b'\n');
+        }
+        let path = dir.join(BASELINE);
+        atomic_write(&path, &bytes)?;
+        self.forget_baseline(&path);
+        Ok(())
+    }
+
+    fn delete_prefix(&self, tenant: &TenantId, through: &Position) -> Result<(), LogError> {
+        let Some(info) = self.baseline_meta(tenant)? else {
+            return Err(LogError::Corrupt(
+                "no baseline reaches there, so nothing is deleted".to_owned(),
+            ));
+        };
+        if through.0 > info.through.0 {
+            return Err(LogError::Corrupt(format!(
+                "the baseline reaches {} and not {through}",
+                info.through.0
+            )));
+        }
+        let dir = self.ensure_dir(tenant)?;
+        let path = dir.join("log.jsonl");
+        match fs::read(&path) {
+            Ok(bytes) => {
+                let complete = bytes
+                    .iter()
+                    .rposition(|byte| *byte == b'\n')
+                    .map_or(0, |at| at + 1);
+                let mut kept = Vec::new();
+                for line in lines_of(&bytes[..complete]) {
+                    let record = SealedRecord::from_line(line.to_vec()).map_err(|error| {
+                        LogError::Corrupt(format!("a log line does not frame: {error}"))
+                    })?;
+                    if record.position().0 > through.0 {
+                        kept.extend_from_slice(line);
+                        kept.push(b'\n');
+                    }
+                }
+                atomic_write(&path, &kept)?;
+                self.forget(tenant)?;
+            }
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+            Err(error) => return Err(log_io(error)),
+        }
+        Ok(())
+    }
+
+    fn maintenance(&self, tenant: &TenantId) -> Result<Option<String>, LogError> {
+        let path = self.tenant_dir(tenant)?.join(MAINTENANCE);
+        let bytes = match fs::read(&path) {
+            Ok(bytes) => bytes,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+            Err(error) => return Err(log_io(error)),
+        };
+        let mark: MarkFile = serde_json::from_slice(&bytes).map_err(|error| {
+            LogError::Corrupt(format!("the maintenance mark does not parse: {error}"))
+        })?;
+        Ok(Some(mark.reason))
+    }
+
+    fn mark_maintenance(&self, tenant: &TenantId, reason: &str) -> Result<(), LogError> {
+        let dir = self.ensure_dir(tenant)?;
+        let bytes = serde_json::to_vec(&MarkFile {
+            reason: reason.to_owned(),
+        })
+        .map_err(|error| LogError::Corrupt(error.to_string()))?;
+        atomic_write(&dir.join(MAINTENANCE), &bytes)
+    }
+
+    fn clear_maintenance(&self, tenant: &TenantId) -> Result<(), LogError> {
+        let path = self.tenant_dir(tenant)?.join(MAINTENANCE);
+        match fs::remove_file(&path) {
+            Ok(()) => Ok(()),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
+            Err(error) => Err(log_io(error)),
+        }
+    }
+
+    fn hold_backup(&self, tenant: &TenantId, holder: &str, ttl: Duration) -> Result<(), LogError> {
+        let dir = self.ensure_dir(tenant)?;
+        let bytes = serde_json::to_vec(&BackupFile {
+            holder: holder.to_owned(),
+            expires_ms: millis_until(SystemTime::now() + ttl),
+        })
+        .map_err(|error| LogError::Corrupt(error.to_string()))?;
+        atomic_write(&dir.join(BACKUP), &bytes)
+    }
+
+    fn release_backup(&self, tenant: &TenantId, holder: &str) -> Result<(), LogError> {
+        let path = self.tenant_dir(tenant)?.join(BACKUP);
+        let bytes = match fs::read(&path) {
+            Ok(bytes) => bytes,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+            Err(error) => return Err(log_io(error)),
+        };
+        let hold: BackupFile = serde_json::from_slice(&bytes).map_err(|error| {
+            LogError::Corrupt(format!("the backup hold does not parse: {error}"))
+        })?;
+        if hold.holder == holder {
+            match fs::remove_file(&path) {
+                Ok(()) => {}
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+                Err(error) => return Err(log_io(error)),
+            }
+        }
+        Ok(())
+    }
+
+    fn backup_held(&self, tenant: &TenantId) -> Result<bool, LogError> {
+        let path = self.tenant_dir(tenant)?.join(BACKUP);
+        let bytes = match fs::read(&path) {
+            Ok(bytes) => bytes,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(false),
+            Err(error) => return Err(log_io(error)),
+        };
+        let hold: BackupFile = serde_json::from_slice(&bytes).map_err(|error| {
+            LogError::Corrupt(format!("the backup hold does not parse: {error}"))
+        })?;
+        Ok(hold.expires_ms > now_millis())
+    }
+
     fn append(
         &self,
         tenant: &TenantId,
@@ -505,6 +918,9 @@ impl LogFiles {
             for record in records {
                 table.note_appended(record);
             }
+            // The table knows what this handle wrote, so its own write is
+            // no reason to look at the file again.
+            table.modified = file.metadata().ok().and_then(|now| now.modified().ok());
             Ok(table.head())
         })?;
         let head = appended
@@ -519,11 +935,17 @@ impl LogFiles {
 
     /// The raw lines at positions `from..` (at most `limit`), by the table.
     fn lines(&self, tenant: &TenantId, from: u64, limit: usize) -> Result<Vec<Vec<u8>>, LogError> {
-        let Ok(first) = usize::try_from(from.saturating_sub(1)) else {
-            return Ok(Vec::new());
-        };
+        let first = from.max(1);
         let lines = self.with_table(tenant, |table, file, _| {
-            let Some((begin, stop)) = table.window(first, limit) else {
+            let index = if first <= table.base.saturating_add(1) {
+                0
+            } else {
+                let Ok(index) = usize::try_from(first - table.base - 1) else {
+                    return Ok(Vec::new());
+                };
+                index
+            };
+            let Some((begin, stop)) = table.window(index, limit) else {
                 return Ok(Vec::new());
             };
             file.seek(SeekFrom::Start(begin)).map_err(log_io)?;
@@ -545,7 +967,32 @@ impl LogFiles {
         if limit == 0 {
             return Ok(Vec::new());
         }
-        let first = from.0.max(1);
+        if let Some(held) = self.baseline_held(tenant)? {
+            let mut read: Vec<SealedRecord> = held
+                .records
+                .iter()
+                .filter(|record| record.position().0 >= from.0)
+                .take(limit)
+                .cloned()
+                .collect();
+            if read.len() < limit {
+                let after = from.0.max(held.info.through.0 + 1);
+                read.extend(self.read_tail(tenant, after, limit - read.len())?);
+            }
+            return Ok(read);
+        }
+        self.read_tail(tenant, from.0.max(1), limit)
+    }
+
+    /// The records of the log file itself at positions `from..`, at most
+    /// `limit`, in order.
+    fn read_tail(
+        &self,
+        tenant: &TenantId,
+        from: u64,
+        limit: usize,
+    ) -> Result<Vec<SealedRecord>, LogError> {
+        let first = from.max(1);
         let framed: Vec<Option<SealedRecord>> = self
             .lines(tenant, first, limit)?
             .into_iter()
@@ -563,7 +1010,9 @@ impl LogFiles {
         // file disagree, or the file is damaged. Either way the file is what
         // there is, so the answer comes from scanning it.
         self.forget(tenant)?;
-        self.scan(tenant, first, limit)
+        let mut scanned = self.scan(tenant, first, limit)?;
+        scanned.retain(|record| record.position().0 >= first);
+        Ok(scanned)
     }
 
     /// The records of the file in file order whose position is at least
@@ -601,10 +1050,20 @@ impl LogFiles {
         let position = self.with_table(tenant, |table, _, _| {
             Ok(table.operations.get(operation).copied())
         })?;
-        Ok(position.flatten().map(Position::from))
+        if let Some(position) = position.flatten() {
+            return Ok(Some(Position::from(position)));
+        }
+        if let Some(held) = self.baseline_held(tenant)? {
+            for record in &held.records {
+                if record.operation() == Some(operation) {
+                    return Ok(Some(record.position().clone()));
+                }
+            }
+        }
+        Ok(None)
     }
 
-    /// Drop a torn or unreadable tail and say where the log ends.
+    /// Drop a torn or unreadable tail.
     ///
     /// A trailing segment with no newline is a torn write. A last line that
     /// is not the intact record at its position never landed whole: its
@@ -612,15 +1071,15 @@ impl LogFiles {
     /// point, so it is dropped and the log ends at the last good record. The
     /// same damage anywhere before the tail is refused, not skipped. Lines
     /// already checked are not checked again.
-    fn repair_tail(&self, tenant: &TenantId) -> Result<Position, LogError> {
+    fn repair_tail(&self, tenant: &TenantId) -> Result<(), LogError> {
         self.ensure_dir(tenant)?;
-        let repaired = self.with_table(tenant, |table, file, len| {
+        self.with_table(tenant, |table, file, len| {
             if len != table.end {
                 file.set_len(table.end).map_err(log_io)?;
                 file.sync_all().map_err(log_io)?;
             }
             let Some((begin, stop)) = table.window(table.verified, usize::MAX) else {
-                return Ok(table.head());
+                return Ok(());
             };
             file.seek(SeekFrom::Start(begin)).map_err(log_io)?;
             let mut bytes = Vec::new();
@@ -630,7 +1089,7 @@ impl LogFiles {
             let total = table.starts.len();
             for (index, line) in (table.verified..total).zip(lines_of(&bytes)) {
                 let intact = SealedRecord::from_line(line.to_vec()).is_ok_and(|record| {
-                    record.position().0 == offset::wire(index + 1) && record.intact()
+                    record.position().0 == table.base + offset::wire(index + 1) && record.intact()
                 });
                 if intact {
                     table.verified = index + 1;
@@ -639,19 +1098,18 @@ impl LogFiles {
                 if index + 1 != total {
                     return Err(LogError::Maintenance(format!(
                         "log line {} is corrupt and is not the tail",
-                        index + 1
+                        table.base + offset::wire(index + 1)
                     )));
                 }
                 file.set_len(table.starts[index]).map_err(log_io)?;
                 file.sync_all().map_err(log_io)?;
                 // The table is built again from the shortened file.
-                let kept = offset::wire(index);
                 *table = LineTable::default();
-                return Ok(kept);
+                return Ok(());
             }
-            Ok(table.head())
+            Ok(())
         })?;
-        Ok(Position::from(repaired.unwrap_or(0)))
+        Ok(())
     }
 
     /// The lock file's handle, exclusively locked, or `None` when another
@@ -770,6 +1228,7 @@ impl FileLog {
                 leases: Mutex::new(HashMap::new()),
                 mirrors: Mutex::new(HashMap::new()),
                 opener: std::sync::OnceLock::new(),
+                baselines: Mutex::new(HashMap::new()),
             }),
         }
     }
@@ -884,6 +1343,82 @@ impl LogStore for FileLog {
         let lease = lease.clone();
         self.run(tenant, move |files, tenant| files.release(tenant, &lease))
             .await
+    }
+
+    async fn maintenance(&self, tenant: &TenantId) -> Result<Option<String>, LogError> {
+        self.run(tenant, LogFiles::maintenance).await
+    }
+
+    async fn mark_maintenance(&self, tenant: &TenantId, reason: &str) -> Result<(), LogError> {
+        let reason = reason.to_owned();
+        self.run(tenant, move |files, tenant| {
+            files.mark_maintenance(tenant, &reason)
+        })
+        .await
+    }
+
+    async fn clear_maintenance(&self, tenant: &TenantId) -> Result<(), LogError> {
+        self.run(tenant, LogFiles::clear_maintenance).await
+    }
+
+    async fn hold_backup(
+        &self,
+        tenant: &TenantId,
+        holder: &str,
+        ttl: Duration,
+    ) -> Result<(), LogError> {
+        let holder = holder.to_owned();
+        self.run(tenant, move |files, tenant| {
+            files.hold_backup(tenant, &holder, ttl)
+        })
+        .await
+    }
+
+    async fn release_backup(&self, tenant: &TenantId, holder: &str) -> Result<(), LogError> {
+        let holder = holder.to_owned();
+        self.run(tenant, move |files, tenant| {
+            files.release_backup(tenant, &holder)
+        })
+        .await
+    }
+
+    async fn backup_held(&self, tenant: &TenantId) -> Result<bool, LogError> {
+        self.run(tenant, LogFiles::backup_held).await
+    }
+
+    async fn install_baseline(
+        &self,
+        tenant: &TenantId,
+        baseline: &Baseline,
+    ) -> Result<(), LogError> {
+        let baseline = baseline.clone();
+        self.run(tenant, move |files, tenant| {
+            files.install_baseline(tenant, &baseline)
+        })
+        .await
+    }
+
+    async fn baseline(&self, tenant: &TenantId) -> Result<Option<BaselineInfo>, LogError> {
+        self.run(tenant, LogFiles::baseline_meta).await
+    }
+
+    async fn baseline_records(
+        &self,
+        tenant: &TenantId,
+        id: &str,
+    ) -> Result<Option<Vec<SealedRecord>>, LogError> {
+        let id = id.to_owned();
+        self.run(tenant, move |files, tenant| {
+            files.baseline_records_of(tenant, &id)
+        })
+        .await
+    }
+
+    async fn delete_prefix(&self, tenant: &TenantId, through: Position) -> Result<(), LogError> {
+        self.run(tenant, move |files, tenant| {
+            files.delete_prefix(tenant, &through)
+        })
+        .await
     }
 
     async fn append(

@@ -35,8 +35,8 @@ use async_trait::async_trait;
 use engram_contract::{Digest, OperationId, Position, TenantId};
 use engram_data::composition::{BackendDeclaration, Guarantee, Role};
 use engram_data::ports::{
-    AcquireError, Applied, Direction, KeyRange, Lease, LogError, LogStore, StateError, StateStore,
-    StateView, Write,
+    AcquireError, Applied, Baseline, BaselineInfo, Direction, KeyRange, Lease, LogError, LogStore,
+    StateError, StateStore, StateView, Write,
 };
 use engram_data::seal::SealedRecord;
 use rusqlite::{Connection, OptionalExtension, TransactionBehavior, params};
@@ -70,7 +70,7 @@ pub const DECLARATION: BackendDeclaration = BackendDeclaration {
     shared_across_processes: true,
     conformance: &[Role::Log, Role::State, Role::Keys],
     purges: &[Role::State],
-    baseline: false,
+    baseline: true,
 };
 
 /// How long a statement waits for another process's write lock.
@@ -78,12 +78,14 @@ pub const BUSY_WAIT: Duration = Duration::from_secs(5);
 
 /// The layout this program reads and writes, kept in the database's
 /// `user_version`. A database with another number was written by another
-/// program and is not touched, except one of [`EARLIER_LAYOUT`].
-const LAYOUT: i64 = 2;
+/// program and is not touched, except one of [`EARLIER_LAYOUTS`].
+const LAYOUT: i64 = 3;
 
-/// The layout before the key role: the same tables less `keys`. Opening one
-/// adds that table and moves the number on; no row is touched.
-const EARLIER_LAYOUT: i64 = 1;
+/// The layouts before this one: 1 is the tables less `keys`; 2 is the
+/// tables less the maintenance mark, the backup hold and the baseline.
+/// Opening one adds what is missing and moves the number on; no row is
+/// touched.
+const EARLIER_LAYOUTS: [i64; 2] = [1, 2];
 
 const SCHEMA: &str = "
 CREATE TABLE IF NOT EXISTS log(
@@ -121,6 +123,30 @@ CREATE TABLE IF NOT EXISTS keys(
     under TEXT,
     destroyed INTEGER,
     PRIMARY KEY(tenant, subject)
+) WITHOUT ROWID;
+CREATE TABLE IF NOT EXISTS maintenance(
+    tenant TEXT PRIMARY KEY,
+    reason TEXT NOT NULL
+) WITHOUT ROWID;
+CREATE TABLE IF NOT EXISTS backup_hold(
+    tenant TEXT PRIMARY KEY,
+    holder TEXT NOT NULL,
+    expires_ms INTEGER NOT NULL
+) WITHOUT ROWID;
+CREATE TABLE IF NOT EXISTS baseline(
+    tenant TEXT PRIMARY KEY,
+    id TEXT NOT NULL,
+    through INTEGER NOT NULL,
+    digest TEXT NOT NULL
+) WITHOUT ROWID;
+CREATE TABLE IF NOT EXISTS baseline_record(
+    tenant TEXT NOT NULL,
+    position INTEGER NOT NULL,
+    format INTEGER NOT NULL,
+    operation TEXT,
+    bytes BLOB NOT NULL,
+    checksum TEXT NOT NULL,
+    PRIMARY KEY(tenant, position)
 ) WITHOUT ROWID;
 ";
 
@@ -220,14 +246,18 @@ impl Database {
             .query_row("SELECT count(*) FROM sqlite_schema", [], |row| row.get(0))
             .map_err(|error| io(&error))?;
         let fresh = found == 0 && tables == 0;
-        if found != LAYOUT && found != EARLIER_LAYOUT && !fresh {
+        if found != LAYOUT && !EARLIER_LAYOUTS.contains(&found) && !fresh {
             return Err(OpenError::Layout { found });
         }
-        writer
-            .execute_batch(&format!(
-                "BEGIN IMMEDIATE; {SCHEMA} PRAGMA user_version = {LAYOUT}; COMMIT;"
-            ))
-            .map_err(|error| io(&error))?;
+        // A database of this layout is opened without a write, so a
+        // command that only reads changes no file.
+        if found != LAYOUT {
+            writer
+                .execute_batch(&format!(
+                    "BEGIN IMMEDIATE; {SCHEMA} PRAGMA user_version = {LAYOUT}; COMMIT;"
+                ))
+                .map_err(|error| io(&error))?;
+        }
         Ok(Arc::new(Self {
             path,
             writer: Mutex::new(writer),
@@ -405,11 +435,42 @@ fn write_lease(
 
 fn head_of(connection: &Connection, tenant: &str) -> rusqlite::Result<u64> {
     let head: i64 = connection.query_row(
-        "SELECT coalesce(max(position), 0) FROM log WHERE tenant = ?1",
+        "SELECT max(
+            COALESCE((SELECT max(position) FROM log WHERE tenant = ?1), 0),
+            COALESCE((SELECT through FROM baseline WHERE tenant = ?1), 0)
+         )",
         [tenant],
         |row| row.get(0),
     )?;
     position_from(head)
+}
+
+/// The baseline the log holds now, its name and reach, and the checksum
+/// over its records.
+fn baseline_of(connection: &Connection, tenant: &str) -> rusqlite::Result<Option<BaselineInfo>> {
+    let row: Option<(String, i64, String)> = connection
+        .query_row(
+            "SELECT id, through, digest FROM baseline WHERE tenant = ?1",
+            [tenant],
+            |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+        )
+        .optional()?;
+    let Some((id, through, digest)) = row else {
+        return Ok(None);
+    };
+    let through = position_from(through)?;
+    let digest = Digest::try_from(digest).map_err(|_| {
+        rusqlite::Error::FromSqlConversionFailure(
+            2,
+            rusqlite::types::Type::Text,
+            "a stored baseline digest is not one".into(),
+        )
+    })?;
+    Ok(Some(BaselineInfo {
+        id,
+        through: Position::from(through),
+        digest,
+    }))
 }
 
 impl SqliteLog {
@@ -620,14 +681,33 @@ impl LogStore for SqliteLog {
         limit: usize,
     ) -> Result<Vec<SealedRecord>, LogError> {
         self.read_with(tenant, move |connection, tenant| {
-            let mut select = connection.prepare_cached(
+            let limit = i64::try_from(limit).unwrap_or(i64::MAX);
+            let mut select_tail = connection.prepare_cached(
                 "SELECT format, position, operation, bytes, checksum FROM log
                  WHERE tenant = ?1 AND position >= ?2 ORDER BY position LIMIT ?3",
             )?;
-            let limit = i64::try_from(limit).unwrap_or(i64::MAX);
-            select
+            let Some(baseline) = baseline_of(connection, tenant)? else {
+                return select_tail
+                    .query_map(params![tenant, stored(from.0)?, limit], restored)?
+                    .collect();
+            };
+            let mut select_base = connection.prepare_cached(
+                "SELECT format, position, operation, bytes, checksum FROM baseline_record
+                 WHERE tenant = ?1 AND position >= ?2 ORDER BY position LIMIT ?3",
+            )?;
+            let mut read: Vec<SealedRecord> = select_base
                 .query_map(params![tenant, stored(from.0)?, limit], restored)?
-                .collect()
+                .collect::<rusqlite::Result<Vec<_>>>()?;
+            if i64::try_from(read.len()).unwrap_or(i64::MAX) < limit {
+                let after = from.0.max(baseline.through.0 + 1);
+                let remaining = limit - i64::try_from(read.len()).unwrap_or(0);
+                read.extend(
+                    select_tail
+                        .query_map(params![tenant, stored(after)?, remaining], restored)?
+                        .collect::<rusqlite::Result<Vec<_>>>()?,
+                );
+            }
+            Ok(read)
         })
         .await
     }
@@ -641,7 +721,10 @@ impl LogStore for SqliteLog {
         self.read_with(tenant, move |connection, tenant| {
             let position: Option<i64> = connection
                 .query_row(
-                    "SELECT position FROM log WHERE tenant = ?1 AND operation = ?2",
+                    "SELECT position FROM log WHERE tenant = ?1 AND operation = ?2
+                     UNION ALL
+                     SELECT position FROM baseline_record WHERE tenant = ?1 AND operation = ?2
+                     LIMIT 1",
                     params![tenant, operation],
                     |row| row.get(0),
                 )
@@ -649,6 +732,211 @@ impl LogStore for SqliteLog {
             position
                 .map(|position| position_from(position).map(Position::from))
                 .transpose()
+        })
+        .await
+    }
+
+    async fn maintenance(&self, tenant: &TenantId) -> Result<Option<String>, LogError> {
+        self.read_with(tenant, |connection, tenant| {
+            connection
+                .query_row(
+                    "SELECT reason FROM maintenance WHERE tenant = ?1",
+                    [tenant],
+                    |row| row.get(0),
+                )
+                .optional()
+        })
+        .await
+    }
+
+    async fn mark_maintenance(&self, tenant: &TenantId, reason: &str) -> Result<(), LogError> {
+        let reason = reason.to_owned();
+        self.write_with(tenant, std::convert::identity, move |connection, tenant| {
+            connection.execute(
+                "INSERT INTO maintenance(tenant, reason) VALUES(?1, ?2)
+                 ON CONFLICT(tenant) DO UPDATE SET reason = excluded.reason",
+                params![tenant, reason],
+            )?;
+            Ok(Ok(()))
+        })
+        .await
+    }
+
+    async fn clear_maintenance(&self, tenant: &TenantId) -> Result<(), LogError> {
+        self.write_with(tenant, std::convert::identity, |connection, tenant| {
+            connection.execute("DELETE FROM maintenance WHERE tenant = ?1", [tenant])?;
+            Ok(Ok(()))
+        })
+        .await
+    }
+
+    async fn hold_backup(
+        &self,
+        tenant: &TenantId,
+        holder: &str,
+        ttl: Duration,
+    ) -> Result<(), LogError> {
+        let holder = holder.to_owned();
+        let expires_ms = millis_since_epoch(SystemTime::now() + ttl);
+        self.write_with(tenant, std::convert::identity, move |connection, tenant| {
+            connection.execute(
+                "INSERT INTO backup_hold(tenant, holder, expires_ms) VALUES(?1, ?2, ?3)
+                 ON CONFLICT(tenant) DO UPDATE SET
+                    holder = excluded.holder, expires_ms = excluded.expires_ms",
+                params![tenant, holder, expires_ms],
+            )?;
+            Ok(Ok(()))
+        })
+        .await
+    }
+
+    async fn release_backup(&self, tenant: &TenantId, holder: &str) -> Result<(), LogError> {
+        let holder = holder.to_owned();
+        self.write_with(tenant, std::convert::identity, move |connection, tenant| {
+            connection.execute(
+                "DELETE FROM backup_hold WHERE tenant = ?1 AND holder = ?2",
+                params![tenant, holder],
+            )?;
+            Ok(Ok(()))
+        })
+        .await
+    }
+
+    async fn backup_held(&self, tenant: &TenantId) -> Result<bool, LogError> {
+        self.read_with(tenant, |connection, tenant| {
+            let expires: Option<i64> = connection
+                .query_row(
+                    "SELECT expires_ms FROM backup_hold WHERE tenant = ?1",
+                    [tenant],
+                    |row| row.get(0),
+                )
+                .optional()?;
+            Ok(expires.is_some_and(|expires| expires > millis_since_epoch(SystemTime::now())))
+        })
+        .await
+    }
+
+    async fn install_baseline(
+        &self,
+        tenant: &TenantId,
+        baseline: &Baseline,
+    ) -> Result<(), LogError> {
+        let baseline = baseline.clone();
+        self.write_with(tenant, std::convert::identity, move |connection, tenant| {
+            if baseline
+                .records
+                .windows(2)
+                .any(|pair| pair[0].position().0 >= pair[1].position().0)
+            {
+                return Ok(Err(LogError::Corrupt(
+                    "the baseline's records are not in ascending position order".to_owned(),
+                )));
+            }
+            if baseline
+                .records
+                .iter()
+                .any(|record| record.position().0 > baseline.through.0)
+            {
+                return Ok(Err(LogError::Corrupt(
+                    "a baseline record stands past the baseline's reach".to_owned(),
+                )));
+            }
+            let head = head_of(connection, tenant)?;
+            // A baseline may carry the record after the head, which becomes
+            // the head with it. An empty log takes one of any reach: a
+            // restore puts a log back from its baseline.
+            let carries_next = baseline.through.0 == head + 1
+                && baseline
+                    .records
+                    .last()
+                    .is_some_and(|record| record.position().0 == head + 1);
+            if baseline.through.0 > head && !carries_next && head > 0 {
+                return Ok(Err(LogError::Corrupt(format!(
+                    "the baseline reaches {} past the head {head}",
+                    baseline.through.0
+                ))));
+            }
+            connection.execute("DELETE FROM baseline_record WHERE tenant = ?1", [tenant])?;
+            connection.execute("DELETE FROM baseline WHERE tenant = ?1", [tenant])?;
+            connection.execute(
+                "INSERT INTO baseline(tenant, id, through, digest) VALUES(?1, ?2, ?3, ?4)",
+                params![
+                    tenant,
+                    baseline.id,
+                    stored(baseline.through.0)?,
+                    baseline.digest.to_string()
+                ],
+            )?;
+            let mut insert = connection.prepare_cached(
+                "INSERT INTO baseline_record(tenant, position, format, operation, bytes, checksum)
+                 VALUES(?1, ?2, ?3, ?4, ?5, ?6)",
+            )?;
+            for record in &baseline.records {
+                insert.execute(params![
+                    tenant,
+                    stored(record.position().0)?,
+                    record.format(),
+                    record.operation().map(|operation| operation.to_string()),
+                    record.bytes(),
+                    record.checksum().to_string(),
+                ])?;
+            }
+            Ok(Ok(()))
+        })
+        .await
+    }
+
+    async fn baseline(&self, tenant: &TenantId) -> Result<Option<BaselineInfo>, LogError> {
+        self.read_with(tenant, baseline_of).await
+    }
+
+    async fn baseline_records(
+        &self,
+        tenant: &TenantId,
+        id: &str,
+    ) -> Result<Option<Vec<SealedRecord>>, LogError> {
+        let id = id.to_owned();
+        self.read_with(tenant, move |connection, tenant| {
+            let stored_id: Option<String> = connection
+                .query_row(
+                    "SELECT id FROM baseline WHERE tenant = ?1",
+                    [tenant],
+                    |row| row.get(0),
+                )
+                .optional()?;
+            if stored_id.as_deref() != Some(id.as_str()) {
+                return Ok(None);
+            }
+            let mut select = connection.prepare_cached(
+                "SELECT format, position, operation, bytes, checksum FROM baseline_record
+                 WHERE tenant = ?1 ORDER BY position",
+            )?;
+            let records: Vec<SealedRecord> = select
+                .query_map([tenant], restored)?
+                .collect::<rusqlite::Result<Vec<_>>>()?;
+            Ok(Some(records))
+        })
+        .await
+    }
+
+    async fn delete_prefix(&self, tenant: &TenantId, through: Position) -> Result<(), LogError> {
+        self.write_with(tenant, std::convert::identity, move |connection, tenant| {
+            let Some(baseline) = baseline_of(connection, tenant)? else {
+                return Ok(Err(LogError::Corrupt(
+                    "no baseline reaches there, so nothing is deleted".to_owned(),
+                )));
+            };
+            if through.0 > baseline.through.0 {
+                return Ok(Err(LogError::Corrupt(format!(
+                    "the baseline reaches {} and not {through}",
+                    baseline.through.0
+                ))));
+            }
+            connection.execute(
+                "DELETE FROM log WHERE tenant = ?1 AND position <= ?2",
+                params![tenant, stored(through.0)?],
+            )?;
+            Ok(Ok(()))
         })
         .await
     }
