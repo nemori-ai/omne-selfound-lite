@@ -609,13 +609,37 @@ def reclaim_crashes() -> tuple[bool, str]:
     return held and ports_held, "; ".join(said) + f"; {ports_said}"
 
 
+RETIREMENT = "test_a_reclaim_retires_an_older_format_and_lets_erasure_be_declared"
+
+
 def retirement() -> tuple[bool, str]:
-    run_held, run_said = lines_on_both(["test_reclaim_line.py"])
-    recorded = EVIDENCE / "s11-c18.log"
-    on_file = recorded.is_file() and "erased" in recorded.read_text(encoding="utf-8")
-    return run_held and on_file, (
-        f"{run_said}; the real run on the third run's data root is on file: {on_file}"
-    )
+    """Every reclaim case on both compositions, and the retirement on the
+    third run's data root passing in this run, not only once on record. That
+    data root is the file backend's, so the case passes on the file
+    composition and is skipped on another."""
+    held = True
+    said = []
+    for composition in COMPOSITIONS:
+        run = e2e_files(["test_reclaim_line.py"], composition)
+        outcomes = outcomes_of(run)
+        passed = sum(1 for value in outcomes.values() if value == "PASSED")
+        failed = sorted(
+            name for name, value in outcomes.items() if value not in ("PASSED", "SKIPPED")
+        )
+        retired = outcomes.get(RETIREMENT)
+        if retired is None and any(
+            file.endswith("test_reclaim_line.py")
+            for file, _ in seventh.SKIPPED_AT.findall(run.stdout)
+        ):
+            retired = "SKIPPED"
+        retired = retired or "missing"
+        wanted = "PASSED" if composition == "file" else "SKIPPED"
+        held = held and run.returncode == 0 and not failed and retired == wanted
+        said.append(
+            f"{composition}: {passed} pass, not passing: {failed or 'none'}; "
+            f"the retirement on the third run's data root {retired}"
+        )
+    return held, "; ".join(said)
 
 
 def backup_and_restore() -> tuple[bool, str]:
