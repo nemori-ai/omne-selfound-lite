@@ -135,7 +135,7 @@ pub async fn reclaim(startup: &Startup, lease: std::time::Duration) -> Result<()
 
 /// The keyring an operator's command opens records with: the deployment's
 /// key role and its master key file, which the command never makes.
-async fn operator_keyring(
+pub(crate) async fn operator_keyring(
     startup: &Startup,
     tokens: &engram_boundary::Tokens,
     plan: &engram_data::composition::Plan,
@@ -999,7 +999,7 @@ fn plan_restore(
 }
 
 /// The value after `flag` in `args`, when the flag is there.
-fn flag_value(args: &[String], flag: &str) -> Option<String> {
+pub(crate) fn flag_value(args: &[String], flag: &str) -> Option<String> {
     let at = args.iter().position(|arg| arg == flag)?;
     args.get(at + 1).cloned()
 }

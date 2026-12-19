@@ -32,6 +32,7 @@ use engram_data::{Projector, Stores, UuidIds, Writer, WriterLimits, catch_up};
 use engram_kernel::{ActiveModel, Limits};
 use engram_mcp::{ContentFace, EngramMcp, Runtime, TenantRuntime};
 use engramd::assemble::{self, Assembled};
+use engramd::backup;
 use engramd::commands::{self, FilesWork};
 use engramd::home::{self, ProcessEnv, Startup};
 use engramd::master::{self, Making};
@@ -75,13 +76,21 @@ async fn run() -> Result<(), String> {
             return keys_command(&startup, &std::env::args().skip(2).collect::<Vec<_>>()).await;
         }
         Some("reclaim") => return commands::reclaim(&startup, writer_limits()?.lease).await,
+        Some("backup") => {
+            return backup::backup(&startup, &std::env::args().skip(2).collect::<Vec<_>>()).await;
+        }
+        Some("restore") => {
+            let args = std::env::args().skip(2).collect::<Vec<_>>();
+            return backup::restore(&startup, &args, writer_limits()?.lease).await;
+        }
+        Some("verify") => return backup::verify(&startup).await,
         Some("identity") => {
             return identity_command(&startup, &std::env::args().skip(2).collect::<Vec<_>>());
         }
         Some(other) => {
             return Err(format!(
                 "unknown subcommand {other:?}; known: token, identity, rebuild-index, import, \
-                 rebuild-files, check-files, records, keys, reclaim"
+                 rebuild-files, check-files, records, keys, reclaim, backup, restore, verify"
             ));
         }
         None => {}

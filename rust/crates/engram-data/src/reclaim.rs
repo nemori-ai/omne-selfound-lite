@@ -933,7 +933,7 @@ fn hollow(record: &LogRecord) -> LogRecord {
 
 /// The checksum over records as the baseline keeps them: each line followed
 /// by a newline.
-fn digest_of(records: &[SealedRecord]) -> Digest {
+pub(crate) fn digest_of(records: &[SealedRecord]) -> Digest {
     let mut bytes = Vec::new();
     for record in records {
         bytes.extend_from_slice(&record.line());

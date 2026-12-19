@@ -249,11 +249,15 @@ impl Database {
         if found != LAYOUT && !EARLIER_LAYOUTS.contains(&found) && !fresh {
             return Err(OpenError::Layout { found });
         }
-        writer
-            .execute_batch(&format!(
-                "BEGIN IMMEDIATE; {SCHEMA} PRAGMA user_version = {LAYOUT}; COMMIT;"
-            ))
-            .map_err(|error| io(&error))?;
+        // A database of this layout is opened without a write, so a
+        // command that only reads changes no file.
+        if found != LAYOUT {
+            writer
+                .execute_batch(&format!(
+                    "BEGIN IMMEDIATE; {SCHEMA} PRAGMA user_version = {LAYOUT}; COMMIT;"
+                ))
+                .map_err(|error| io(&error))?;
+        }
         Ok(Arc::new(Self {
             path,
             writer: Mutex::new(writer),

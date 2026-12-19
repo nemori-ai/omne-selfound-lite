@@ -110,7 +110,6 @@ async fn dropped_marks(
         };
         let kind = match dropped.op.as_str() {
             "put_node" if asked_as_media(record, &dropped.item_id) => ErasedKind::Media,
-            "put_node" => earlier.unwrap_or(ErasedKind::Text),
             "put_keyed_node" => ErasedKind::Node,
             "put_edge" => ErasedKind::Edge,
             "delete_structure" => earlier.unwrap_or(ErasedKind::Node),
@@ -1059,23 +1058,13 @@ pub async fn catch_up(
                 _ => None,
             })
             .collect();
-        if !erased.is_empty() {
-            let runs = orphaned_bytes(view.as_ref(), &erased)
+        let runs = if erased.is_empty() {
+            Vec::new()
+        } else {
+            orphaned_bytes(view.as_ref(), &erased)
                 .await
-                .map_err(LoadError::State)?;
-            for opened in &records {
-                for effect in &opened.record.effects {
-                    if let RecordedEffect::Erase { item_id, .. } = effect {
-                        let mut subjects = vec![KeySubject::Item(item_id.clone())];
-                        subjects.extend(runs.iter().cloned().map(KeySubject::Blob));
-                        keyring
-                            .destroy(tenant, &subjects, Position::from(opened.record.position))
-                            .await
-                            .map_err(|error| LoadError::Maintenance(error.to_string()))?;
-                    }
-                }
-            }
-        }
+                .map_err(LoadError::State)?
+        };
         let mut overlay = Overlay::new(view.as_ref());
         let mut writes = Vec::new();
         for opened in &records {
@@ -1089,9 +1078,23 @@ pub async fn catch_up(
             writes.extend(step);
         }
         // The view may hold the state's read lock: let go of it before the
-        // apply asks for the write lock.
+        // keys are destroyed and the apply asks for the write lock. A key
+        // role that shares the state's database folds a destroyed key out
+        // of its log only once no read holds it.
         drop(overlay);
         drop(view);
+        for opened in &records {
+            for effect in &opened.record.effects {
+                if let RecordedEffect::Erase { item_id, .. } = effect {
+                    let mut subjects = vec![KeySubject::Item(item_id.clone())];
+                    subjects.extend(runs.iter().cloned().map(KeySubject::Blob));
+                    keyring
+                        .destroy(tenant, &subjects, Position::from(opened.record.position))
+                        .await
+                        .map_err(|error| LoadError::Maintenance(error.to_string()))?;
+                }
+            }
+        }
         states
             .apply(
                 tenant,

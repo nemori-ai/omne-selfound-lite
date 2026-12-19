@@ -20,10 +20,11 @@ mod common;
 
 use std::collections::BTreeSet;
 use std::sync::Arc;
+use std::time::Duration;
 
 use common::graph::{drop_item, edge, envelope, keyed, node, seeded, settle};
 use common::mem::{
-    MemStates, Rig, applied, attribution, everything, item_id, path, tenant, version, wait,
+    Driver, MemStates, Rig, applied, attribution, everything, item_id, path, tenant, version, wait,
 };
 use engram_access::{Grant, Holder, Identity, Kind, Party, Scope, Verb};
 use engram_conformance::writes::{CitationClaim, DerivationClaim};
@@ -37,16 +38,17 @@ use engram_data::changes::{Asked, changes};
 use engram_data::keyring::KeyringError;
 use engram_data::lineage::item_lineage;
 use engram_data::model::{Apply, Changed, Draft, Governing, LIFETIME_SECONDS, Refused};
-use engram_data::ports::{BlobId, KeySubject, LogStore};
+use engram_data::ports::{BlobId, KeySubject, LogStore, StateStore};
 use engram_data::read::{list_items, list_versions, read_text};
 use engram_data::record::{
     LogRecord, RecordedEffect, RecordedEffectKind, RecordedReceipt, RecordedValue,
 };
 use engram_data::seal::SealedRecord;
 use engram_data::state;
-use engram_data::{Answer, WriterLimits, catch_up};
+use engram_data::{Answer, Stores, WriterLimits, catch_up};
 use engram_kernel::policy::Facts;
 use engram_kernel::{Batch, Envelope, Target};
+use engram_store_sqlite::{Database, SqliteKeys, SqliteLog, SqliteState};
 use serde_json::{Map, Value, json};
 
 const DOMAIN: &str = "default";
@@ -97,10 +99,8 @@ fn governing<'a>(
     }
 }
 
-/// Declare `policy` rules through a changeset, as `model_change` does.
-fn propose(rig: &Rig, rules: Value, facts: Facts) -> Result<Changed, Refused> {
-    let tenant = tenant();
-    let owner = owner();
+/// Propose `policy` rules through a changeset, as `model_change` does.
+fn propose_with(governing: &Governing<'_>, rules: Value) -> Result<Changed, Refused> {
     let mut policy = Map::new();
     policy.insert("rules".to_owned(), rules);
     let draft = Draft {
@@ -108,25 +108,28 @@ fn propose(rig: &Rig, rules: Value, facts: Facts) -> Result<Changed, Refused> {
         constraints: Vec::new(),
         policy,
     };
-    wait(governing(rig, &tenant, &owner, facts).propose(
-        None,
-        draft,
-        LIFETIME_SECONDS,
-        Apply::OnActivation,
-    ))
+    wait(governing.propose(None, draft, LIFETIME_SECONDS, Apply::OnActivation))
+}
+
+fn propose(rig: &Rig, rules: Value, facts: Facts) -> Result<Changed, Refused> {
+    let (tenant, owner) = (tenant(), owner());
+    propose_with(&governing(rig, &tenant, &owner, facts), rules)
+}
+
+/// Declare `policy` rules: propose them and activate the changeset.
+fn declare_with(governing: &Governing<'_>, rules: Value) {
+    match propose_with(governing, rules).expect("the declaration is accepted") {
+        Changed::Proposed { changeset, .. } => {
+            wait(governing.activate(&changeset)).expect("the changeset activates");
+        }
+        Changed::Activated { .. } => {}
+        other => panic!("an unexpected proposal answer: {other:?}"),
+    }
 }
 
 fn declare(rig: &Rig, rules: Value, facts: Facts) {
-    let tenant = tenant();
-    let owner = owner();
-    let proposed = propose(rig, rules, facts.clone()).expect("the declaration is accepted");
-    let changeset = match proposed {
-        Changed::Proposed { changeset, .. } => changeset,
-        Changed::Activated { .. } => return,
-        other => panic!("an unexpected proposal answer: {other:?}"),
-    };
-    wait(governing(rig, &tenant, &owner, facts).activate(&changeset))
-        .expect("the changeset activates");
+    let (tenant, owner) = (tenant(), owner());
+    declare_with(&governing(rig, &tenant, &owner, facts), rules);
 }
 
 fn declare_refused(rig: &Rig, rules: Value, facts: Facts) -> Refused {
@@ -406,6 +409,81 @@ fn a_crash_after_the_erase_record_landed_destroys_the_key_on_the_next_start() {
         assert_eq!(mark.at.0, at);
     }
     assert_eq!(rig.refold().raw, rig.snapshot().raw);
+}
+
+/// On SQLite, where the current state and the key role share one database,
+/// a start that redoes an erasure lets go of the state it read before the
+/// key role folds the destroyed key out of the write-ahead log. Destroying
+/// while that read is still open holds the checkpoint up until it gives up.
+#[test]
+fn redoing_an_erasure_where_state_and_keys_share_a_database_does_not_wait_on_its_own_read() {
+    let dir = tempfile::tempdir().unwrap();
+    let database = Database::open(dir.path().join("engram.db")).unwrap();
+    let log: Arc<dyn LogStore> = Arc::new(SqliteLog::new(Arc::clone(&database)));
+    let states: Arc<dyn StateStore> = Arc::new(SqliteState::new(Arc::clone(&database)));
+    let keyring = engram_conformance::master::keyring(Arc::new(SqliteKeys::new(database)));
+    let driver = Driver::start(
+        Stores {
+            log: Arc::clone(&log),
+            states: Arc::clone(&states),
+            content: None,
+            projector: None,
+            keyring: Arc::clone(&keyring),
+        },
+        1024,
+        WriterLimits::default(),
+        0,
+    );
+    let (tenant, owner) = (tenant(), owner());
+    declare_with(
+        &Governing {
+            tenant: &tenant,
+            writer: &driver.writer,
+            states: states.as_ref(),
+            log: log.as_ref(),
+            keyring: keyring.as_ref(),
+            domain: DOMAIN,
+            caller: &owner,
+            attribution: attribution("owner", "tool:model_change"),
+            now: NOW,
+            facts: Facts::default(),
+        },
+        json!([{"layer": "domain", "retention": {"kind": "on_request"}}]),
+    );
+    let id = receipt(driver.write("a.md", "before", None)).item_id;
+    let erased_at = erased_position(wait(driver.writer.settle(
+        None,
+        &Batch {
+            envelopes: vec![erase_by_id(&id)],
+        },
+        &owner,
+    )));
+    wait(driver.writer.shutdown());
+    // The state as a restore leaves it: behind a log that holds the erasure.
+    wait(states.reset(&tenant)).unwrap();
+
+    // Its own runtime, so a redo that hangs fails here and is not waited on.
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_time()
+        .build()
+        .unwrap();
+    let redone = runtime.block_on(async {
+        tokio::time::timeout(
+            Duration::from_secs(30),
+            catch_up(&tenant, log.as_ref(), states.as_ref(), &keyring),
+        )
+        .await
+    });
+    runtime.shutdown_background();
+    let head = redone
+        .expect("the redo does not wait on the state's own read")
+        .unwrap();
+    assert_eq!(head.0, erased_at);
+    let view = wait(states.view(&tenant)).unwrap();
+    let mark = wait(state::erased(view.as_ref(), &id))
+        .unwrap()
+        .expect("the erased item leaves its mark");
+    assert_eq!(mark.at.0, erased_at);
 }
 
 /// A log that stops before the erasure, read with the key role as it is
