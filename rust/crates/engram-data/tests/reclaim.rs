@@ -444,10 +444,12 @@ fn a_backup_hold_refuses_a_reclaim_and_holds_up_the_deletion() {
             .hold_backup(&tenant(), "backup-1", Duration::from_secs(60)),
     )
     .unwrap();
-    assert!(matches!(
-        reclaim(&rig, NOW),
-        Err(ReclaimError::BackupInProgress)
-    ));
+    let refused = reclaim(&rig, NOW).unwrap_err();
+    assert!(matches!(refused, ReclaimError::BackupInProgress));
+    assert!(
+        refused.to_string().starts_with("BackupInProgress: "),
+        "the operator reads the refusal by name: {refused}"
+    );
     wait(rig.log.release_backup(&tenant(), "backup-1")).unwrap();
 
     let log = Arc::new(MemLog::faulty(LogFault::HoldOnBaseline));
@@ -529,6 +531,11 @@ fn a_finish_clears_the_mark_only_over_the_state_its_baseline_folds_to() {
         matches!(refused, Err(ReclaimError::Differs(_))),
         "a finish over a state at {at:?} that is not the baseline's: {refused:?}"
     );
+    let said = refused.unwrap_err().to_string();
+    assert!(
+        said.starts_with("the baseline does not fold to the current state"),
+        "the operator is told what failed: {said}"
+    );
     assert_eq!(
         wait(rig.log.maintenance(&tenant)).unwrap().as_deref(),
         Some(reason.as_str()),
@@ -570,6 +577,11 @@ fn a_state_the_log_does_not_fold_to_is_refused_and_nothing_is_written() {
             matches!(refused, Err(ReclaimError::Differs(_))),
             "{damage}: {refused:?}"
         );
+        let said = refused.unwrap_err().to_string();
+        assert!(
+            said.contains("does not fold to the current state") && said.contains("keys"),
+            "{damage}: the operator reads what differs: {said}"
+        );
         assert!(
             wait(rig.log.baseline(&tenant())).unwrap().is_none(),
             "{damage}: no baseline is installed"
@@ -605,6 +617,35 @@ fn a_record_that_also_wrote_an_erased_item_is_kept_as_it_was() {
         TextReadResult::Served { item, .. } => assert_eq!(item.body, "y one"),
         other => panic!("the other item of the kept record reads: {other:?}"),
     }
+    assert_eq!(rig.snapshot().raw, rig.refold().raw);
+}
+
+/// An erased media item whose bytes another item also holds: after a
+/// reclaim the other item still holds them, and the state is what a fold
+/// of the new log gives.
+#[test]
+fn an_erased_media_item_sharing_its_bytes_folds_in_the_baseline_as_in_the_state() {
+    let rig = Rig::new();
+    declare(&rig);
+    let shared = applied(rig.media_write("erase/m.bin", 0, None)).item_id;
+    let holder = applied(rig.media_write("kept/n.bin", 0, None)).item_id;
+    put(&rig, 0, "latest/z.md", "z one");
+    put(&rig, 1, "latest/z.md", "z two");
+    erase(&rig, "erase/m.bin");
+    let held = |item: &ItemId| {
+        rig.snapshot()
+            .raw
+            .iter()
+            .any(|(key, _)| engram_data::keys::refs_of(key).is_some_and(|(_, by)| by == *item))
+    };
+    assert!(!held(&shared), "the erasure dropped its reference");
+    assert!(held(&holder), "the other item keeps its own");
+    let outcome = reclaim(&rig, NOW).unwrap();
+    assert!(
+        matches!(outcome, Outcome::Reclaimed { versions: 1, .. }),
+        "{outcome:?}"
+    );
+    assert!(held(&holder));
     assert_eq!(rig.snapshot().raw, rig.refold().raw);
 }
 
@@ -707,4 +748,52 @@ fn a_node_under_only_the_latest_keeps_its_current_version() {
     ));
     drop(reader);
     assert_eq!(rig.snapshot().raw, rig.refold().raw);
+}
+
+/// Governance keeps every version whatever the domain's rules say: under a
+/// rule that keeps only the latest of everything in the domain, a covenant
+/// declared twice keeps both versions through a reclaim, while a text there
+/// loses its first.
+#[test]
+fn governance_keeps_every_version_under_a_rule_that_keeps_only_the_latest() {
+    let rig = Rig::new();
+    declare_rules(&rig, json!([{"layer": "domain", "history": "latest"}]));
+    declare_rules(
+        &rig,
+        json!([
+            {"layer": "domain", "history": "latest"},
+            {"layer": "prefix", "target": "kept/", "history": "versioned"}
+        ]),
+    );
+    let text = put(&rig, 0, "notes/a.md", "a one");
+    put(&rig, 1, "notes/a.md", "a two");
+    let governed: Vec<u64> = engram_kernel::Schema::domain_types()
+        .iter()
+        .map(|declared| declared.number)
+        .collect();
+    let governance_rows = |rig: &Rig| -> Vec<(ItemId, u64)> {
+        let view = rig.view();
+        rig.snapshot()
+            .raw
+            .iter()
+            .filter_map(|(key, _)| engram_data::keys::version_of(key))
+            .filter(|(item, _)| {
+                wait(engram_data::structure::entry(view.as_ref(), item))
+                    .unwrap()
+                    .is_some_and(|entry| governed.contains(&entry.type_number))
+            })
+            .collect()
+    };
+    let before = governance_rows(&rig);
+    assert!(
+        before.iter().any(|(_, number)| *number > 1),
+        "a governance node has a version before its latest: {before:?}"
+    );
+    let outcome = reclaim(&rig, NOW).unwrap();
+    assert!(
+        matches!(outcome, Outcome::Reclaimed { versions: 1, .. }),
+        "only the text's first version goes: {outcome:?}"
+    );
+    assert_eq!(governance_rows(&rig), before);
+    expired(&rig, &text, 1);
 }

@@ -3,9 +3,9 @@
 C15 on a real daemon over real files, on the composition under test. The
 mark is put in the place the tenant's log keeps it and the daemon is
 started again: a marked tenant answers every write, read and erasure with
-`maintenance` and the reason the mark carries, while another tenant's
-writes and reads are served. Once the mark is taken away the tenant is
-served again.
+`maintenance` and the reason the mark carries, on the tool face and on the
+content endpoint, while another tenant's writes and reads are served. Once
+the mark is taken away the tenant is served again.
 """
 
 from __future__ import annotations
@@ -14,9 +14,11 @@ import json
 import pathlib
 import sqlite3
 
+import uploads
 from support import COMPOSITION, Daemon, Mcp, build_binary, composition_env
 
 REASON = "reclaim stopped: the baseline is recorded"
+BYTES = b"maintenance-line content bytes"
 
 
 def put_mark(data_root: pathlib.Path, tenant: str, reason: str) -> None:
@@ -80,6 +82,29 @@ def test_a_marked_tenant_is_not_served_and_another_is(tmp_path):
             assert is_error, f"{tool} was served under a maintenance mark: {payload}"
             assert payload["code"] == "maintenance", (tool, payload)
             assert REASON in payload["message"], (tool, payload)
+
+        # The content endpoint answers the same way: a read, a whole put and
+        # the start of an upload in parts.
+        digest = uploads.digest_of(BYTES)
+        for status, body in (
+            uploads.call(daemon.address, "GET", f"/content/{digest}"),
+            uploads.call(daemon.address, "PUT", f"/content/{digest}", body=BYTES),
+            uploads.call(
+                daemon.address,
+                "POST",
+                "/content/uploads",
+                body=json.dumps({"digest": digest, "size": len(BYTES)}).encode(),
+                headers={"Content-Type": "application/json"},
+            ),
+        ):
+            assert status == 503, (status, body)
+            error = uploads.error_of(body)
+            assert error["code"] == "maintenance", error
+            assert REASON in error["message"], error
+        status, body = uploads.call(
+            daemon.address, "PUT", f"/content/{digest}", body=BYTES, token="token-b"
+        )
+        assert status == 201, (status, body)
 
         assert (
             b.call("text_write", {"path": "notes/b.md", "body": "b again"})["outcome"] == "applied"

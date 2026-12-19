@@ -636,6 +636,128 @@ def verify_half() -> tuple[bool, str]:
     return held, "; ".join(said)
 
 
+# --- C23 to C25: the face across the runs, the static checks, the readings ----------------
+
+# The first acceptance run as it was recorded when it was merged: every
+# criterion's verdict, which this run must reach again on the final head.
+FIRST_RUN = EVIDENCE / "int1-final3-full-tee.log"
+VERDICT = re.compile(r"^(C\d+)\s+(PASS|FAIL|NOT RUN)\b", re.M)
+
+
+def verdict_of(name: str) -> str:
+    """What this run said of a criterion that ran before the one asking."""
+    if name in FAILURES:
+        return "FAIL"
+    if name in NOT_RUN:
+        return "NOT RUN"
+    return "PASS"
+
+
+def across_runs(first: list[str]) -> tuple[bool, str]:
+    """The differential histories, the earliest readable position after a
+    reclaim, and the first acceptance run's verdicts reached again here."""
+    differential, differential_said = cargo_test(
+        [
+            "-p",
+            "engram-data",
+            "--test",
+            "differential",
+            "--test",
+            "differential_edits",
+            "--test",
+            "differential_governance",
+            "--test",
+            "differential_lifecycle",
+        ]
+    )
+    earliest = True
+    said = []
+    for composition in COMPOSITIONS:
+        run = e2e_files(["test_reclaim_line.py"], composition)
+        outcome = outcomes_of(run).get("test_a_reclaim_shortens_the_log_and_keeps_what_is_promised")
+        earliest = earliest and outcome == "PASSED"
+        said.append(f"{composition}: describe's earliest before and after a reclaim {outcome}")
+    recorded = dict(VERDICT.findall(FIRST_RUN.read_text(encoding="utf-8")))
+    then = [f"{name}:{recorded.get(name, 'missing')}" for name in first]
+    now = [f"{name}:{verdict_of(name)}" for name in first]
+    same = then == now
+    return differential and earliest and same, (
+        f"{differential_said}; {'; '.join(said)}; the first acceptance run on this head: "
+        f"{' '.join(now)}; as recorded at its merge: {'the same' if same else ' '.join(then)}"
+    )
+
+
+CONTROLS = ("aes-gcm-elsewhere", "aes-kw-elsewhere", "master-key-elsewhere")
+
+
+def static_checks() -> tuple[bool, str]:
+    """Tier t1 with its five access rules, and each new rule seen red."""
+    t1 = seventh.ran([sys.executable, "scripts/check.py", "--tier", "t1"], seconds=1800)
+    access = seventh.ran([sys.executable, "scripts/check_access.py"])
+    rules = re.findall(r"^(PASS|FAIL)\s+(\S+)", access.stdout, re.M)
+    controls = seventh.ran([sys.executable, "scripts/check_negative_controls.py"], seconds=1800)
+    red = [
+        name
+        for name in CONTROLS
+        if re.search(rf"^PASS\s+{re.escape(name)}\b", controls.stdout, re.M) is None
+    ]
+    held = (
+        t1.returncode == 0
+        and access.returncode == 0
+        and {"cipher-in-data", "master-key-in-data"} <= {label for _, label in rules}
+        and controls.returncode == 0
+        and not red
+    )
+    return held, (
+        f"check.py --tier t1 exit {t1.returncode}; check_access: "
+        f"{' '.join(f'{label}:{verdict}' for verdict, label in rules)}; negative controls exit "
+        f"{controls.returncode}, not seen red: {red or 'none'}"
+    )
+
+
+READINGS = [
+    EVIDENCE / "int1-mutants.md",
+    EVIDENCE / "int1-quality.txt",
+    EVIDENCE / "int2-mutants.md",
+    EVIDENCE / "int2-quality.txt",
+]
+PLAN = REPO / "tmp" / "longrun-line" / "plan.md"
+# The slices that write code; the base line and the gate before them have no
+# second round to account for.
+# The plan's headings and checklist items end their label in a full-width colon.
+COLON = "\uff1a"
+SLICES_WITH_CODE = [f"{number:02d}" for number in range(2, 14)]
+
+
+def readings() -> tuple[bool, str]:
+    """Each integration's readings and mutation dispositions on file, with no
+    survivor left open; each slice's second round accounted for."""
+    missing = [path.name for path in READINGS if not path.is_file()]
+    open_rows = [
+        path.name
+        for path in READINGS
+        if path.is_file()
+        and re.search(r"\|\s*(?:待处置|open)\s*\|", path.read_text(encoding="utf-8"))
+    ]
+    plan = PLAN.read_text(encoding="utf-8") if PLAN.is_file() else ""
+    unaccounted = []
+    for slice_number in SLICES_WITH_CODE:
+        heading = re.search(rf"^### {slice_number}{COLON}", plan, re.M)
+        if heading is None:
+            unaccounted.append(slice_number)
+            continue
+        following = re.search(rf"^### \d\d{COLON}", plan[heading.end() :], re.M)
+        end = heading.end() + following.start() if following else len(plan)
+        body = plan[heading.end() : end]
+        if re.search(rf"^- \[x\] 做好一轮{COLON}", body, re.M) is None:
+            unaccounted.append(slice_number)
+    held = not missing and not open_rows and not unaccounted
+    return held, (
+        f"missing: {missing or 'none'}; survivors not disposed of in: {open_rows or 'none'}; "
+        f"slices whose second round is not accounted for: {unaccounted or 'none'}"
+    )
+
+
 def verify_then_cut() -> None:
     """C20 has one verdict: a failing verify fails it; a holding verify
     leaves it not run, because its export half was cut."""
@@ -713,10 +835,16 @@ def main() -> int:
         for name in ("C21", "C22"):
             if wanted(name):
                 not_run(name, CUT[name])
-        # The criteria the integration's closing slice builds.
-        for name in CRITERIA[22:]:
-            if wanted(name):
-                not_run(name, "the slice that builds this criterion has not landed yet")
+        if wanted("C23"):
+            first = CRITERIA[:14]
+            if all(wanted(name) for name in first):
+                criterion("C23", lambda: across_runs(first))
+            else:
+                not_run("C23", "it compares C1 to C14 of the same run; run them together")
+        if wanted("C24"):
+            criterion("C24", static_checks)
+        if wanted("C25"):
+            criterion("C25", readings)
 
     print()
     if FAILURES:

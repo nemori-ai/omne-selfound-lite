@@ -3,8 +3,9 @@
 //! is brought along from here, after an append and when the lease is taken.
 
 use std::collections::{BTreeSet, HashMap};
-use std::fs::{self, File, OpenOptions};
+use std::fs::{self, File, Metadata, OpenOptions};
 use std::io::{Read, Seek, SeekFrom, Write as _};
+use std::os::unix::fs::MetadataExt as _;
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
@@ -49,6 +50,7 @@ struct HeldBaseline {
 /// length or time is read again.
 #[derive(Debug)]
 struct ReadBaseline {
+    file: FileIdentity,
     len: u64,
     modified: Option<std::time::SystemTime>,
     held: Arc<HeldBaseline>,
@@ -73,7 +75,8 @@ struct BackupFile {
     expires_ms: u64,
 }
 
-/// Replace `path` with `bytes` in one step: a staged file, synced, renamed.
+/// Replace `path` with `bytes` in one step: a staged file, synced, renamed,
+/// and the directory synced so the rename itself survives a power cut.
 fn atomic_write(path: &std::path::Path, bytes: &[u8]) -> Result<(), LogError> {
     let dir = path
         .parent()
@@ -88,7 +91,10 @@ fn atomic_write(path: &std::path::Path, bytes: &[u8]) -> Result<(), LogError> {
         staged.write_all(bytes).map_err(log_io)?;
         staged.sync_all().map_err(log_io)?;
     }
-    fs::rename(&staging, path).map_err(log_io)
+    fs::rename(&staging, path).map_err(log_io)?;
+    File::open(dir)
+        .and_then(|dir| dir.sync_all())
+        .map_err(log_io)
 }
 
 fn millis_until(time: SystemTime) -> u64 {
@@ -184,9 +190,30 @@ impl LeaseFile {
     }
 }
 
+/// Which file a path names: a file written in place stays the same file, and
+/// one replaced by a rename is another, whatever its length and time.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct FileIdentity {
+    device: u64,
+    inode: u64,
+}
+
+impl FileIdentity {
+    fn of(metadata: &Metadata) -> Self {
+        Self {
+            device: metadata.dev(),
+            inode: metadata.ino(),
+        }
+    }
+}
+
 /// What is known about the complete lines of one log file.
 #[derive(Debug, Default)]
 struct LineTable {
+    /// The file the table describes; none until it has described one.
+    file: Option<FileIdentity>,
+    /// When that file was last written, as the table last saw it.
+    modified: Option<SystemTime>,
     /// The position before the first line: zero for a log from the first
     /// position on, and the baseline's reach once a prefix is deleted.
     base: u64,
@@ -201,24 +228,37 @@ struct LineTable {
 }
 
 impl LineTable {
-    /// Bring the table up to a file of `len` bytes.
+    /// Bring the table up to `file` as `metadata` describes it.
     ///
-    /// A file that is shorter than the table, or whose last known line is no
-    /// longer the record it was, has been changed behind the table: the
-    /// table is dropped and built again from the first byte. Otherwise only
-    /// what follows the last complete line is scanned.
-    fn refresh(&mut self, file: &mut File, len: u64, empty_base: u64) -> std::io::Result<()> {
-        if len == self.end {
-            if len == 0 {
-                self.base = empty_base;
-            }
-            return Ok(());
-        }
-        if len < self.end || !self.last_line_stands(file)? {
+    /// Another file at the path, or the same one written since whose last
+    /// known line is no longer there whole, as the record it was, has been
+    /// changed behind the table: the table is dropped and built again from
+    /// the first byte. Otherwise only what follows the last complete line is
+    /// scanned. An empty file starts after `empty_base`.
+    fn refresh(
+        &mut self,
+        file: &mut File,
+        metadata: &Metadata,
+        empty_base: u64,
+    ) -> std::io::Result<()> {
+        let (identity, len, modified) = (
+            FileIdentity::of(metadata),
+            metadata.len(),
+            metadata.modified().ok(),
+        );
+        let written = len != self.end || modified != self.modified;
+        if self.file != Some(identity) || (written && !self.last_line_stands(file)?) {
             *self = Self {
-                base: empty_base,
+                file: Some(identity),
                 ..Self::default()
             };
+        }
+        self.modified = modified;
+        if len == 0 {
+            self.base = empty_base;
+        }
+        if len == self.end {
+            return Ok(());
         }
         file.seek(SeekFrom::Start(self.end))?;
         let mut added = Vec::new();
@@ -247,7 +287,8 @@ impl LineTable {
     }
 
     /// Whether the last line the table knows is still, in the file, the
-    /// record at that line's position. An empty table has nothing to lose.
+    /// record at that line's position: a file cut short of it does not hold
+    /// it. An empty table has nothing to lose.
     fn last_line_stands(&self, file: &mut File) -> std::io::Result<bool> {
         let Some(&start) = self.starts.last() else {
             return Ok(true);
@@ -326,7 +367,8 @@ impl LogFiles {
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
             Err(error) => return Err(log_io(error)),
         };
-        let len = file.metadata().map_err(log_io)?.len();
+        let metadata = file.metadata().map_err(log_io)?;
+        let len = metadata.len();
         // A table left half-built by a panic is checked against the file
         // again before it is used, so a poisoned lock costs a rescan.
         let table = Arc::clone(
@@ -342,7 +384,9 @@ impl LogFiles {
         } else {
             0
         };
-        table.refresh(&mut file, len, empty_base).map_err(log_io)?;
+        table
+            .refresh(&mut file, &metadata, empty_base)
+            .map_err(log_io)?;
         action(&mut table, &mut file, len).map(Some)
     }
 
@@ -537,8 +581,8 @@ impl LogFiles {
     }
 
     /// The baseline file as it stands: its head and its records. `None`
-    /// when there is none. A file this handle read before and that has the
-    /// same length and time is not read again.
+    /// when there is none. The file this handle read before, still of the
+    /// same length and time, is not read again.
     fn baseline_held(&self, tenant: &TenantId) -> Result<Option<Arc<HeldBaseline>>, LogError> {
         let path = self.tenant_dir(tenant)?.join(BASELINE);
         let metadata = match fs::metadata(&path) {
@@ -549,22 +593,25 @@ impl LogFiles {
             }
             Err(error) => return Err(log_io(error)),
         };
-        let (len, modified) = (metadata.len(), metadata.modified().ok());
+        let (file, len, modified) = (
+            FileIdentity::of(&metadata),
+            metadata.len(),
+            metadata.modified().ok(),
+        );
         if let Some(read) = self
             .baselines
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
             .get(&path)
+            && read.file == file
             && read.len == len
             && read.modified == modified
         {
             return Ok(Some(Arc::clone(&read.held)));
         }
-        let bytes = match fs::read(&path) {
-            Ok(bytes) => bytes,
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
-            Err(error) => return Err(log_io(error)),
-        };
+        // A baseline is replaced by a rename and never deleted: one that
+        // went between the two calls is an error, not the absence of one.
+        let bytes = fs::read(&path).map_err(log_io)?;
         let Some(at) = bytes.iter().position(|byte| *byte == b'\n') else {
             return Err(LogError::Corrupt(
                 "the baseline file has no head line".to_owned(),
@@ -595,6 +642,7 @@ impl LogFiles {
             .insert(
                 path,
                 ReadBaseline {
+                    file,
                     len,
                     modified,
                     held: Arc::clone(&held),
@@ -870,6 +918,9 @@ impl LogFiles {
             for record in records {
                 table.note_appended(record);
             }
+            // The table knows what this handle wrote, so its own write is
+            // no reason to look at the file again.
+            table.modified = file.metadata().ok().and_then(|now| now.modified().ok());
             Ok(table.head())
         })?;
         let head = appended
@@ -1012,7 +1063,7 @@ impl LogFiles {
         Ok(None)
     }
 
-    /// Drop a torn or unreadable tail and say where the log ends.
+    /// Drop a torn or unreadable tail.
     ///
     /// A trailing segment with no newline is a torn write. A last line that
     /// is not the intact record at its position never landed whole: its
@@ -1020,15 +1071,15 @@ impl LogFiles {
     /// point, so it is dropped and the log ends at the last good record. The
     /// same damage anywhere before the tail is refused, not skipped. Lines
     /// already checked are not checked again.
-    fn repair_tail(&self, tenant: &TenantId) -> Result<Position, LogError> {
+    fn repair_tail(&self, tenant: &TenantId) -> Result<(), LogError> {
         self.ensure_dir(tenant)?;
-        let repaired = self.with_table(tenant, |table, file, len| {
+        self.with_table(tenant, |table, file, len| {
             if len != table.end {
                 file.set_len(table.end).map_err(log_io)?;
                 file.sync_all().map_err(log_io)?;
             }
             let Some((begin, stop)) = table.window(table.verified, usize::MAX) else {
-                return Ok(table.head());
+                return Ok(());
             };
             file.seek(SeekFrom::Start(begin)).map_err(log_io)?;
             let mut bytes = Vec::new();
@@ -1053,13 +1104,12 @@ impl LogFiles {
                 file.set_len(table.starts[index]).map_err(log_io)?;
                 file.sync_all().map_err(log_io)?;
                 // The table is built again from the shortened file.
-                let kept = table.base + offset::wire(index);
                 *table = LineTable::default();
-                return Ok(kept);
+                return Ok(());
             }
-            Ok(table.head())
+            Ok(())
         })?;
-        Ok(Position::from(repaired.unwrap_or(0)))
+        Ok(())
     }
 
     /// The lock file's handle, exclusively locked, or `None` when another

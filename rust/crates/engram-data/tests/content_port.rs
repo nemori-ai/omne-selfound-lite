@@ -8,10 +8,11 @@
 )]
 
 use engram_conformance::wait;
-use engram_contract::{Digest, Position, TenantId};
+use engram_contract::{Digest, ItemId, Position, TenantId};
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
+use engram_data::backup::{CheckError, Run, check_run};
 use engram_data::chunks::{CHUNK_BYTES, HEADER_BYTES, TAG_BYTES};
 use engram_data::keyring::{Keyring, KeyringError};
 use engram_data::keys;
@@ -831,6 +832,43 @@ fn an_earlier_clear_run_longer_than_a_chunk_verifies_whole() {
         wait(content.read_range(&tenant, &digest, 0, len - 1)).unwrap(),
         bytes
     );
+}
+
+/// An earlier clear run holding bytes past the size its version cites is
+/// corrupt to a restore's check, even when the bytes up to that size are
+/// the ones the digest names.
+#[test]
+fn an_earlier_clear_run_longer_than_its_version_says_is_corrupt() {
+    let dir = tempfile::tempdir().unwrap();
+    let tenant = TenantId::try_from("tenant-a").unwrap();
+    let size = usize::try_from(CHUNK_BYTES).unwrap();
+    let bytes: Vec<u8> = (0..size)
+        .map(|index| u8::try_from(index % 251).unwrap())
+        .collect();
+    let hex = engram_data::record::sha256_hex(&bytes);
+    let digest = Digest::try_from(format!("sha256:{hex}")).unwrap();
+    let legacy = dir.path().join("tenant-a/content/sha256");
+    std::fs::create_dir_all(&legacy).unwrap();
+    let mut stored = bytes.clone();
+    stored.extend_from_slice(b"bytes past the run's end");
+    std::fs::write(legacy.join(&hex), &stored).unwrap();
+    let blobs = FileContent::new(dir.path());
+    let keyring =
+        engram_conformance::master::keyring(std::sync::Arc::new(FileKeys::new(dir.path())));
+    let run = Run {
+        item: ItemId::try_from("i1").unwrap(),
+        version: 1,
+        blob: None,
+        digest,
+        size: CHUNK_BYTES,
+    };
+    let checked = wait(check_run(&blobs, &keyring, &tenant, &run));
+    assert!(
+        matches!(checked, Err(CheckError::ContentCorrupt(_))),
+        "{checked:?}"
+    );
+    std::fs::write(legacy.join(&hex), &bytes).unwrap();
+    wait(check_run(&blobs, &keyring, &tenant, &run)).unwrap();
 }
 
 /// A run current state names is found without its upload note, and its blob

@@ -95,6 +95,17 @@ pub async fn backup(startup: &Startup, args: &[String]) -> Result<(), String> {
     let blobs = blobs_of(&opened.assembled)?;
     for tenant in &opened.tenants {
         let log = opened.assembled.log.as_ref();
+        // A tenant under maintenance is part of the way through a reclaim
+        // or a restore: what its log holds now is not a history to keep.
+        if let Some(reason) = log
+            .maintenance(tenant)
+            .await
+            .map_err(|error| log_failed(tenant, "read the mark of", error))?
+        {
+            return Err(format!(
+                "{tenant:?} is under maintenance and is not backed up: {reason}"
+            ));
+        }
         let holder = lease_holder("backup");
         log.hold_backup(tenant, &holder, HOLD)
             .await
@@ -107,9 +118,11 @@ pub async fn backup(startup: &Startup, args: &[String]) -> Result<(), String> {
             &out.join(tenant.as_str()),
         )
         .await;
-        let released = log.release_backup(tenant, &holder).await;
-        let through = done?;
-        released.map_err(|error| log_failed(tenant, "release the hold on", error))?;
+        let released = log
+            .release_backup(tenant, &holder)
+            .await
+            .map_err(|error| log_failed(tenant, "release the hold on", error));
+        let through = both(done, released)?;
         println!("{tenant:?} backed up through position {through}");
     }
     Ok(())
@@ -196,7 +209,15 @@ async fn back_up(
         runs: copy.runs.into_iter().collect(),
         master: keyring.current_master().to_string(),
     };
-    write_file(dir, MANIFEST_FILE, &manifest.encode())?;
+    // A manifest that would not read back is not written: the log moved
+    // under the backup between the reads it was built from.
+    let bytes = manifest.encode();
+    Manifest::decode(&bytes, tenant).map_err(|error| {
+        format!("the log of {tenant:?} changed while it was backed up; back it up again: {error}")
+    })?;
+    // The files the manifest names are durable before it names them.
+    sync_dir(dir)?;
+    write_file(dir, MANIFEST_FILE, &bytes)?;
     sync_dir(dir)?;
     Ok(head)
 }
@@ -442,12 +463,24 @@ pub async fn restore(startup: &Startup, args: &[String], lease: Duration) -> Res
             lease,
         };
         let done = restoring.run(&mut held, to).await;
-        let released = log.release(tenant, &held).await;
-        let through = done?;
-        released.map_err(|error| log_failed(tenant, "give up the lease of", error))?;
+        let released = log
+            .release(tenant, &held)
+            .await
+            .map_err(|error| log_failed(tenant, "give up the lease of", error));
+        let through = both(done, released)?;
         println!("{tenant:?} restored through position {through}");
     }
     Ok(())
+}
+
+/// The outcome of a command's work and of giving up what it held for it:
+/// when both failed, the answer says both.
+fn both<T>(done: Result<T, String>, released: Result<(), String>) -> Result<T, String> {
+    match (done, released) {
+        (Ok(value), Ok(())) => Ok(value),
+        (Err(error), Ok(())) | (Ok(_), Err(error)) => Err(error),
+        (Err(error), Err(also)) => Err(format!("{error}; and {also}")),
+    }
 }
 
 /// The maintenance mark a restore leaves: it names the backup, so the same
@@ -558,8 +591,12 @@ impl Restoring<'_> {
             .mark_maintenance(self.tenant, &self.mark.reason("checking"))
             .await
             .map_err(|error| log_failed(self.tenant, "mark", error))?;
-        self.put_back(&manifest, baseline, &tail, target, lease)
-            .await?;
+        if let Err(error) = self
+            .put_back(&manifest, baseline, &tail, target, lease)
+            .await
+        {
+            return Err(self.marked(&error).await);
+        }
         if let Err(error) = self.fold_and_check(target).await {
             return Err(self.refused(&error).await);
         }
@@ -572,14 +609,20 @@ impl Restoring<'_> {
 
     /// Mark what a check found and give its answer.
     async fn refused(&self, error: &CheckError) -> String {
+        self.marked(&error.to_string()).await
+    }
+
+    /// Leave `what` stopped the restore in the mark, and give it as the
+    /// answer.
+    async fn marked(&self, what: &str) -> String {
         let marked = self
             .log
-            .mark_maintenance(self.tenant, &self.mark.reason(&error.to_string()))
+            .mark_maintenance(self.tenant, &self.mark.reason(what))
             .await;
         match marked {
-            Ok(()) => format!("{:?}: {error}", self.tenant),
+            Ok(()) => format!("{:?}: {what}", self.tenant),
             Err(failed) => format!(
-                "{:?}: {error}; the mark could not be written: {failed:?}",
+                "{:?}: {what}; the mark could not be written: {failed:?}",
                 self.tenant
             ),
         }
@@ -899,7 +942,9 @@ async fn verify_one(
                 .baseline_records(tenant, &info.id)
                 .await
                 .map_err(io)?
-                .unwrap_or_default();
+                .ok_or_else(|| {
+                    CheckError::Io(format!("the baseline {} went while it was read", info.id))
+                })?;
             Chain::after_baseline(&info.id, info.through.0, info.digest.as_str(), &records)?
         }
     };

@@ -65,7 +65,8 @@ pub async fn import(startup: &Startup) -> Result<(), String> {
 /// keeps what the tenant's policies still promise. The service is stopped
 /// first: the command takes each tenant's lease for `lease` and holds it
 /// while it works. A reclaim that stopped part of the way is finished by
-/// running the command again.
+/// running the command again. The baseline is written in one atomic step,
+/// so a tenant's whole kept log is held in memory while it is built.
 pub async fn reclaim(startup: &Startup, lease: std::time::Duration) -> Result<(), String> {
     let tokens = home::load_tokens(&startup.tokens).map_err(|error| error.to_string())?;
     let composition = assemble::load(
@@ -97,17 +98,17 @@ pub async fn reclaim(startup: &Startup, lease: std::time::Duration) -> Result<()
                 return Err(format!("cannot take the lease for {tenant:?}: {error:?}"));
             }
         };
-        let outcome = engram_data::reclaim::Reclaim {
+        let reclaim = engram_data::reclaim::Reclaim {
             tenant: &tenant,
             log: assembled.log.as_ref(),
             states: assembled.states.as_ref(),
             keyring: keyring.as_ref(),
             now,
-        }
-        .run()
-        .await;
+        };
+        let (outcome, held) =
+            while_held(assembled.log.as_ref(), &tenant, held, lease, reclaim.run()).await;
         let _ = assembled.log.release(&tenant, &held).await;
-        match outcome.map_err(|error| format!("{tenant:?}: {error}"))? {
+        match outcome?.map_err(|error| format!("{tenant:?}: {error}"))? {
             engram_data::reclaim::Outcome::NothingToReclaim { head } => println!(
                 "{tenant:?} has nothing to reclaim; its log ends at position {}",
                 head.0
@@ -128,6 +129,38 @@ pub async fn reclaim(startup: &Startup, lease: std::time::Duration) -> Result<()
         }
     }
     Ok(())
+}
+
+/// Run `work` while keeping the tenant's lease: it is renewed at a third of
+/// its length, so a long reclaim keeps every other writer out to its end.
+/// A renewal that fails stops the work where it stands, as a crash would,
+/// and says so; the lease as it last stood is given back either way.
+pub(crate) async fn while_held<T>(
+    log: &dyn LogStore,
+    tenant: &engram_contract::TenantId,
+    mut held: engram_data::ports::Lease,
+    lease: std::time::Duration,
+    work: impl std::future::Future<Output = T>,
+) -> (Result<T, String>, engram_data::ports::Lease) {
+    let every = (lease / 3).max(std::time::Duration::from_millis(10));
+    let mut work = std::pin::pin!(work);
+    loop {
+        tokio::select! {
+            done = &mut work => return (Ok(done), held),
+            () = tokio::time::sleep(every) => match log.renew(tenant, &held, lease).await {
+                Ok(renewed) => held = renewed,
+                Err(error) => {
+                    return (
+                        Err(format!(
+                            "{tenant:?}: the lease was lost while the command ran, so it stopped: \
+                             {error:?}; run it again"
+                        )),
+                        held,
+                    );
+                }
+            },
+        }
+    }
 }
 
 /// The keyring an operator's command opens records with: the deployment's
@@ -1063,5 +1096,81 @@ mod restore_tests {
         ];
         let planned = plan_restore(&rows, &held()).unwrap();
         assert_eq!(planned.len(), 2);
+    }
+}
+
+#[cfg(test)]
+mod lease_tests {
+    use std::time::Duration;
+
+    use engram_contract::TenantId;
+    use engram_data::ports::{AcquireError, LogStore};
+    use engram_store_sqlite::{Database, SqliteLog};
+
+    use super::while_held;
+
+    const LEASE: Duration = Duration::from_millis(300);
+
+    fn runtime() -> tokio::runtime::Runtime {
+        tokio::runtime::Builder::new_current_thread()
+            .enable_time()
+            .build()
+            .expect("a runtime")
+    }
+
+    /// The SQLite log keeps a lease as a row with its time, so a second
+    /// handle in the same process sees it run out as another process would.
+    fn log(dir: &tempfile::TempDir) -> SqliteLog {
+        SqliteLog::new(Database::open(dir.path().join("engram.db")).expect("a database"))
+    }
+
+    #[test]
+    fn work_longer_than_the_lease_keeps_every_other_writer_out() {
+        let dir = tempfile::tempdir().expect("a directory");
+        let tenant = TenantId::try_from("tenant-a").expect("a tenant id");
+        runtime().block_on(async {
+            let mine = log(&dir);
+            let other = log(&dir);
+            let held = mine
+                .acquire(&tenant, "reclaim", LEASE)
+                .await
+                .expect("the lease");
+            let tries = async {
+                let mut kept_out = 0;
+                for _ in 0..12 {
+                    tokio::time::sleep(Duration::from_millis(100)).await;
+                    match other.acquire(&tenant, "service", LEASE).await {
+                        Err(AcquireError::Held { .. }) => kept_out += 1,
+                        taken => return Err(format!("another writer got in: {taken:?}")),
+                    }
+                }
+                Ok(kept_out)
+            };
+            let (outcome, held) = while_held(&mine, &tenant, held, LEASE, tries).await;
+            assert_eq!(outcome.expect("the lease was kept"), Ok(12));
+            mine.release(&tenant, &held).await.expect("given back");
+        });
+    }
+
+    #[test]
+    fn a_lease_taken_over_stops_the_work_and_says_so() {
+        let dir = tempfile::tempdir().expect("a directory");
+        let tenant = TenantId::try_from("tenant-a").expect("a tenant id");
+        runtime().block_on(async {
+            let mine = log(&dir);
+            let held = mine
+                .acquire(&tenant, "reclaim", Duration::from_millis(30))
+                .await
+                .expect("the lease");
+            tokio::time::sleep(Duration::from_millis(60)).await;
+            log(&dir)
+                .acquire(&tenant, "service", Duration::from_secs(60))
+                .await
+                .expect("the lapsed lease is taken over");
+            let work = tokio::time::sleep(Duration::from_secs(5));
+            let (outcome, _) = while_held(&mine, &tenant, held, LEASE, work).await;
+            let said = outcome.expect_err("the work stops");
+            assert!(said.contains("the lease was lost"), "{said}");
+        });
     }
 }

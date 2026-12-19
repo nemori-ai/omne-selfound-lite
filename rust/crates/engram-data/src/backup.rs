@@ -326,12 +326,6 @@ impl Chain {
         Self { next: 1 }
     }
 
-    /// The chain of a log whose records up to `reached` were checked
-    /// already.
-    pub fn resume(reached: u64) -> Self {
-        Self { next: reached + 1 }
-    }
-
     /// The chain of a log whose baseline `id`, reaching `through`, holds
     /// `records` and checksums to `digest`.
     ///
@@ -556,5 +550,234 @@ fn found_in(run: &Run, error: ContentError) -> CheckError {
         other => CheckError::Io(format!(
             "the original bytes of {version} cannot be read: {other:?}"
         )),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{
+        BaselineEntry, Chain, CheckError, FileEntry, Manifest, RecordsEntry, baseline_file,
+        blob_file, records_file,
+    };
+    use crate::ports::BlobId;
+    use crate::reclaim::digest_of;
+    use crate::record::sha256_hex;
+    use crate::seal::SealedRecord;
+    use engram_contract::{Digest, Position, TenantId};
+
+    fn tenant() -> TenantId {
+        TenantId::try_from("tenant-a").expect("a tenant id")
+    }
+
+    fn file(name: &str) -> FileEntry {
+        FileEntry {
+            name: name.to_owned(),
+            bytes: 1,
+            sha256: "sha256:00".to_owned(),
+        }
+    }
+
+    /// A manifest through position 6: the baseline `reclaim-3` through 3,
+    /// records 4 to 5 and 6 to 6, and one run of original bytes.
+    fn manifest() -> Manifest {
+        let blob = BlobId::new("run1").expect("a blob id");
+        Manifest {
+            format: super::FORMAT,
+            tenant: "tenant-a".to_owned(),
+            through: 6,
+            baseline: Some(BaselineEntry {
+                id: "reclaim-3".to_owned(),
+                through: 3,
+                digest: "sha256:00".to_owned(),
+                file: baseline_file("reclaim-3"),
+            }),
+            records: vec![
+                RecordsEntry {
+                    from: 4,
+                    to: 5,
+                    file: records_file(4, 5),
+                },
+                RecordsEntry {
+                    from: 6,
+                    to: 6,
+                    file: records_file(6, 6),
+                },
+            ],
+            files: vec![
+                file(&baseline_file("reclaim-3")),
+                file(&records_file(4, 5)),
+                file(&records_file(6, 6)),
+                file(&blob_file(&blob)),
+            ],
+            runs: Vec::new(),
+            master: "master-1".to_owned(),
+        }
+    }
+
+    fn decoded(manifest: &Manifest) -> Result<Manifest, CheckError> {
+        Manifest::decode(&manifest.encode(), &tenant())
+    }
+
+    fn refused(manifest: &Manifest, found: &str) {
+        match decoded(manifest) {
+            Err(CheckError::Corrupt(detail)) => {
+                assert!(detail.contains(found), "{detail:?} does not say {found:?}");
+            }
+            other => panic!("expected BackupCorrupt saying {found:?}, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn a_manifest_reads_back_and_its_files_have_the_names_a_backup_gives_them() {
+        let manifest = manifest();
+        assert_eq!(decoded(&manifest).expect("a good manifest"), manifest);
+        assert_eq!(baseline_file("reclaim-3"), "baseline-reclaim-3.jsonl");
+        assert_eq!(records_file(4, 5), "records-4-5.jsonl");
+        let mut without = manifest;
+        without.baseline = None;
+        without.files.remove(0);
+        without.records[0].from = 1;
+        without.records[0].file = records_file(1, 5);
+        without.files[0] = file(&records_file(1, 5));
+        assert_eq!(decoded(&without).expect("a manifest from 1"), without);
+    }
+
+    #[test]
+    fn each_name_a_manifest_gets_wrong_is_refused() {
+        let mut bad_id = manifest();
+        let baseline = bad_id.baseline.as_mut().expect("a baseline");
+        baseline.id = "reclaim/3".to_owned();
+        baseline.file = baseline_file("reclaim/3");
+        bad_id.files[0] = file(&baseline_file("reclaim/3"));
+        refused(&bad_id, "names the baseline \"reclaim/3\"");
+
+        let mut empty_id = manifest();
+        let baseline = empty_id.baseline.as_mut().expect("a baseline");
+        baseline.id = String::new();
+        baseline.file = baseline_file("");
+        empty_id.files[0] = file(&baseline_file(""));
+        refused(&empty_id, "names the baseline \"\"");
+
+        let mut other_file = manifest();
+        other_file.baseline.as_mut().expect("a baseline").file = "records-1-3.jsonl".to_owned();
+        other_file.files[0] = file("records-1-3.jsonl");
+        refused(&other_file, "names the baseline \"reclaim-3\"");
+
+        let mut unlisted = manifest();
+        unlisted.files.remove(0);
+        refused(&unlisted, "names the baseline \"reclaim-3\"");
+
+        let mut gap = manifest();
+        gap.records[1].from = 7;
+        gap.records[1].to = 7;
+        gap.records[1].file = records_file(7, 7);
+        gap.files[2] = file(&records_file(7, 7));
+        gap.through = 7;
+        refused(&gap, "lists positions 7 to 7 where position 6 comes next");
+
+        let mut backwards = manifest();
+        backwards.records[1].to = 5;
+        refused(
+            &backwards,
+            "lists positions 6 to 5 where position 6 comes next",
+        );
+
+        let mut run_name = manifest();
+        run_name.records[0].file = "records-4-9.jsonl".to_owned();
+        run_name.files[1] = file("records-4-9.jsonl");
+        refused(
+            &run_name,
+            "names the records 4 to 5 in a file it does not list",
+        );
+
+        let mut run_unlisted = manifest();
+        run_unlisted.files.remove(2);
+        refused(
+            &run_unlisted,
+            "names the records 6 to 6 in a file it does not list",
+        );
+
+        let mut short = manifest();
+        short.through = 7;
+        refused(&short, "reaches position 7, but its records reach 6");
+
+        let mut stranger = manifest();
+        stranger.files.push(file("../keys.json"));
+        refused(
+            &stranger,
+            "lists \"../keys.json\", which is no file of a backup",
+        );
+    }
+
+    fn sealed(position: u64) -> SealedRecord {
+        let bytes = format!(
+            r#"{{"attribution":[],"batch":[],"domain":"default","effects":[],"position":{position},"receipt":{{"settled":[]}},"schema_version":0,"sealed":[]}}"#
+        )
+        .into_bytes();
+        let checksum =
+            Digest::try_from(format!("sha256:{}", sha256_hex(&bytes))).expect("a sha256 digest");
+        SealedRecord::restore(5, Position::from(position), None, bytes, checksum)
+    }
+
+    fn corrupt(found: Result<impl std::fmt::Debug, CheckError>, says: &str) {
+        match found {
+            Err(CheckError::Corrupt(detail)) => {
+                assert!(detail.contains(says), "{detail:?} does not say {says:?}");
+            }
+            other => panic!("expected BackupCorrupt saying {says:?}, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn a_chain_after_a_baseline_starts_after_its_reach_and_takes_its_order() {
+        let kept = vec![sealed(1), sealed(3)];
+        let digest = digest_of(&kept);
+        let chain = Chain::after_baseline("reclaim-4", 4, digest.as_str(), &kept)
+            .expect("a baseline in order");
+        assert_eq!(chain.reached(), 4);
+        // A reclaim's own record stands at the baseline's reach.
+        let at_reach = vec![sealed(1), sealed(4)];
+        Chain::after_baseline("reclaim-4", 4, digest_of(&at_reach).as_str(), &at_reach)
+            .expect("a record at the reach");
+        let empty = Chain::after_baseline("reclaim-2", 2, digest_of(&[]).as_str(), &[])
+            .expect("an empty baseline");
+        assert_eq!(empty.reached(), 2);
+
+        let twice = vec![sealed(1), sealed(1)];
+        corrupt(
+            Chain::after_baseline("reclaim-4", 4, digest_of(&twice).as_str(), &twice),
+            "holds position 1 out of its order",
+        );
+        let past = vec![sealed(1), sealed(5)];
+        corrupt(
+            Chain::after_baseline("reclaim-4", 4, digest_of(&past).as_str(), &past),
+            "holds position 5 out of its order",
+        );
+        corrupt(
+            Chain::after_baseline("reclaim-4", 4, "sha256:00", &kept),
+            "does not checksum to sha256:00",
+        );
+    }
+
+    #[test]
+    fn a_chain_takes_each_next_record_once_and_names_a_gap_or_a_repeat() {
+        let mut chain = Chain::new();
+        assert_eq!(chain.reached(), 0);
+        chain.record(&sealed(1)).expect("the first record");
+        chain.record(&sealed(2)).expect("the next record");
+        assert_eq!(chain.reached(), 2);
+        corrupt(
+            chain.record(&sealed(2)),
+            "position 2 comes again after position 2",
+        );
+        corrupt(
+            chain.record(&sealed(1)),
+            "position 1 comes again after position 2",
+        );
+        corrupt(
+            chain.record(&sealed(4)),
+            "position 3 is missing: the next record is at position 4",
+        );
+        assert_eq!(chain.reached(), 2, "a refused record moves nothing");
     }
 }

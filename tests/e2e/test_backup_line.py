@@ -11,9 +11,9 @@ answers `erased` when the old data backup is restored with the current key
 role. A restore to an earlier position equals the history at that position;
 a restore into a data root that holds the tenant is refused; damage to any
 item a restore checks is answered by name and leaves the tenant under
-maintenance. `engramd verify` passes a good tenant beside the service,
-changes no file, and names the item and version whose original bytes are
-gone.
+maintenance, and such a tenant is not backed up. `engramd verify` passes
+a good tenant beside the service, changes no file, and names the item and
+version whose original bytes are gone.
 """
 
 from __future__ import annotations
@@ -50,6 +50,8 @@ GONE = "backup-line erased-after needle 8d2e"
 MEDIA = b"backup-line original bytes 4c5f"
 GONE_MEDIA = b"backup-line erased original bytes 9a1b"
 LATER_MEDIA = b"backup-line later original bytes 2c7e"
+# More than the one mebibyte a backup copies at a time.
+LARGE_MEDIA = bytes(range(256)) * (3 * 1024 * 2)
 
 
 def declare(client: Mcp) -> None:
@@ -215,6 +217,7 @@ def test_a_backup_made_while_writing_restores_the_reads_it_was_taken_at(home, tm
             )
         )
         media(daemon, client, "media/m.bin", MEDIA, TITLE)
+        media(daemon, client, "media/large.bin", LARGE_MEDIA, None)
         before = applied(client.call("text_write", {"path": "erase/before.md", "body": "gone"}))
         applied(client.call("item_erase", {"path": "erase/before.md"}))
         after = applied(client.call("text_write", {"path": "erase/after.md", "body": GONE}))
@@ -261,6 +264,8 @@ def test_a_backup_made_while_writing_restores_the_reads_it_was_taken_at(home, tm
             ("node_list", {"type": "task"}),
             ("media_stat", {"path": "media/m.bin"}),
             ("media_read", {"path": "media/m.bin", "start": 0, "end": 8}),
+            ("media_stat", {"path": "media/large.bin"}),
+            ("media_read", {"path": "media/large.bin", "start": 1048570, "end": 1048585}),
             ("text_read", {"item_id": before["item_id"]}),
         ]
         recorded = record(client, reads)
@@ -279,6 +284,10 @@ def test_a_backup_made_while_writing_restores_the_reads_it_was_taken_at(home, tm
             f"{TENANT}/records-{reach + 1}-{at}.jsonl"
         ], added
         assert any("/blobs/" in name for name in added), added
+
+        listed = {(run["item"], run["version"]) for run in manifest_of(out)["runs"]}
+        assert {(after_media["item_id"], 1)} <= listed, listed
+        assert any(version == 1 for _, version in listed), listed
 
         hits = scan(
             out,
@@ -353,17 +362,24 @@ def test_a_backup_made_while_writing_restores_the_reads_it_was_taken_at(home, tm
 
 def test_a_backup_of_a_reclaimed_tenant_restores_from_its_baseline(home, tmp_path):
     """C19: the baseline is backed up and installed into an empty log; a
-    target before it is refused."""
+    target before it is refused, one at its reach and one at the backup's
+    reach are not; a directory holding a backup from before the reclaim is
+    backed up into afresh; verify reads the log from the baseline on."""
+    out = tmp_path / "backup"
     daemon, client = started(home)
     try:
         declare(client)
         item = applied(client.call("text_write", {"path": "latest/a.md", "body": "one"}))
         applied(client.call("text_write", {"path": "latest/a.md", "body": "two"}))
         applied(client.call("text_write", {"path": "latest/a.md", "body": "three"}))
+        said = daemon.run("backup", "--out", str(out))
+        assert said.returncode == 0, said.stderr
+        assert manifest_of(out)["baseline"] is None
     finally:
         daemon.stop()
     ran = reclaim(home)
     assert ran.returncode == 0, ran.stderr
+    assert "verified through position" in must(home, "verify")
     daemon, client = started(home)
     try:
         applied(client.call("text_write", {"path": "latest/b.md", "body": "b"}))
@@ -376,12 +392,17 @@ def test_a_backup_of_a_reclaimed_tenant_restores_from_its_baseline(home, tmp_pat
                 ("item_list", {"prefix": "latest/"}),
             ],
         )
-        out = tmp_path / "backup"
         said = daemon.run("backup", "--out", str(out))
         assert said.returncode == 0, said.stderr
         reach = through(said.stdout)
     finally:
         daemon.stop()
+    # The backup from before the reclaim was set aside, not built on.
+    manifest = manifest_of(out)
+    baseline = manifest["baseline"]
+    assert baseline is not None and baseline["id"].startswith("reclaim-"), manifest
+    assert [run["from"] for run in manifest["records"]] == [baseline["through"] + 1], manifest
+    assert "verified through position" in must(home, "verify")
     keys = tmp_path / "keys.bak"
     must(home, "keys", "backup", "--out", str(keys))
     destroyed(home, keys)
@@ -389,7 +410,11 @@ def test_a_backup_of_a_reclaimed_tenant_restores_from_its_baseline(home, tmp_pat
     assert "before the baseline's reach" in said, said
     said = refused(home, "restore", "--from", str(out), "--to", str(reach + 1))
     assert f"cannot be restored to {reach + 1}" in said, said
-    must(home, "restore", "--from", str(out))
+    said = must(home, "restore", "--from", str(out), "--to", str(baseline["through"]))
+    assert through(said) == baseline["through"], said
+    destroyed(home, keys)
+    said = must(home, "restore", "--from", str(out), "--to", str(reach))
+    assert through(said) == reach, said
     daemon, client = started(home)
     try:
         assert replayed(client, recorded) == []
@@ -548,6 +573,15 @@ def test_each_damage_to_a_backup_is_answered_by_name(home, tmp_path, row):
         shutil.copytree(out, other)
         said = refused(home, "restore", "--from", str(other))
         assert "NotEmpty" in said and "something else" in said, said
+        # The same backup again, still damaged: the records it put back are
+        # not put back twice, and it is refused for the same bytes.
+        said = refused(home, "restore", "--from", str(out))
+        assert f"{code}:" in said and item["item_id"] in said, said
+        assert "past position" not in said, said
+        # A tenant left part of the way through a restore is not backed up.
+        said = refused(home, "backup", "--out", str(tmp_path / "half"))
+        assert "is under maintenance and is not backed up" in said, said
+        assert not (tmp_path / "half" / TENANT / "manifest.json").exists()
     if code in ("BackupCorrupt", "BackupTooNew", "KeysUnavailable") and damage is not None:
         assert positions(home) == [], "nothing is installed"
     if damage is None:
@@ -584,3 +618,35 @@ def test_verify_passes_beside_the_service_and_names_a_missing_original(home):
     said = refused(home, "verify")
     assert "ContentMissing" in said, said
     assert item["item_id"] in said and "version 1" in said, said
+
+
+@pytest.mark.data_files
+def test_verify_names_a_damaged_record_of_a_reclaimed_log(home):
+    """C20: verify reads the log from the baseline on, record by record: a
+    reclaimed tenant passes, and one record changed after the baseline is
+    named by its position."""
+    daemon, client = started(home)
+    try:
+        declare(client)
+        applied(client.call("text_write", {"path": "latest/a.md", "body": "one"}))
+        applied(client.call("text_write", {"path": "latest/a.md", "body": "two"}))
+    finally:
+        daemon.stop()
+    ran = reclaim(home)
+    assert ran.returncode == 0, ran.stderr
+    daemon, client = started(home)
+    try:
+        for number in range(3):
+            applied(client.call("text_write", {"path": f"later/{number}.md", "body": "w"}))
+    finally:
+        daemon.stop()
+    assert "verified through position" in must(home, "verify")
+    log = home / "data" / TENANT / "log.jsonl"
+    lines = log.read_bytes().split(b"\n")
+    first = json.loads(lines[0])["position"]
+    at = lines[0].index(b'"checksum":"sha256:') + len(b'"checksum":"sha256:')
+    digit = b"1" if lines[0][at : at + 1] == b"0" else b"0"
+    lines[0] = lines[0][:at] + digit + lines[0][at + 1 :]
+    log.write_bytes(b"\n".join(lines))
+    said = refused(home, "verify")
+    assert "BackupCorrupt" in said and f"position {first}" in said, said

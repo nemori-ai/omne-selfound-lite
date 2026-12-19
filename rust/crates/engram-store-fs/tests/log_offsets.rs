@@ -123,6 +123,10 @@ fn log_file(dir: &FsPath) -> std::path::PathBuf {
     dir.join("tenant-a").join("log.jsonl")
 }
 
+fn baseline_file(dir: &FsPath) -> std::path::PathBuf {
+    dir.join("tenant-a").join("log.baseline")
+}
+
 #[test]
 fn every_window_reads_what_a_scan_reads() {
     let dir = tempfile::tempdir().unwrap();
@@ -650,6 +654,417 @@ fn a_log_shortened_to_nothing_still_reaches_its_baseline() {
     let next = sealed(&record(4, 52));
     let landed = wait(log.append(&tenant(), &lease(&log), Position::from(3), &[next])).unwrap();
     assert_eq!(landed.0, 4);
+    let operation = engram_contract::OperationId::try_from("op-4").unwrap();
+    assert_eq!(
+        wait(log.position_of(&tenant(), &operation))
+            .unwrap()
+            .map(|at| at.0),
+        Some(4),
+        "the record appended after the baseline is found at its position"
+    );
+}
+
+/// Records of one length, so a file rewritten by another handle puts a
+/// whole record where the table remembers a line starting.
+fn append_even(log: &FileLog, count: u64) {
+    for _ in 0..count {
+        let head = wait(log.head(&tenant())).unwrap();
+        let next = sealed(&record(head.0 + 1, 13));
+        wait(log.append(&tenant(), &lease(log), head, &[next])).unwrap();
+    }
+}
+
+/// A handle whose table was built before another handle deleted the prefix
+/// and appended past the old length reads the file as it is now: the line
+/// the table remembers last is another record there, so the table is built
+/// again, and its head and operations are the file's. Trusting a line that
+/// is not the record at its position turns this red.
+#[test]
+fn a_file_rewritten_and_grown_by_another_handle_is_read_as_it_is_now() {
+    let dir = tempfile::tempdir().unwrap();
+    let first = FileLog::new(dir.path());
+    append_even(&first, 5);
+    assert_eq!(positions(&first, 1, 10), vec![1, 2, 3, 4, 5]);
+    hand_over(&first);
+    let other = FileLog::new(dir.path());
+    let kept = vec![sealed(&record(1, 13)), sealed(&record(3, 13))];
+    wait(other.install_baseline(&tenant(), &baseline("base-1", 3, kept))).unwrap();
+    wait(other.delete_prefix(&tenant(), Position::from(3))).unwrap();
+    append_even(&other, 4);
+    // The file now holds positions 4 to 9; its fifth line starts where
+    // position 5 started before, and holds position 8. What the table alone
+    // answers comes first, before a read could notice the file and rebuild
+    // it: the head and where an operation landed.
+    assert_eq!(wait(first.head(&tenant())).unwrap().0, 9);
+    let operation = engram_contract::OperationId::try_from("op-9").unwrap();
+    assert_eq!(
+        wait(first.position_of(&tenant(), &operation))
+            .unwrap()
+            .map(|at| at.0),
+        Some(9)
+    );
+    assert_eq!(positions(&first, 1, 20), vec![1, 3, 4, 5, 6, 7, 8, 9]);
+    assert_eq!(positions(&first, 6, 2), vec![6, 7]);
+}
+
+/// A handle that takes the lease writes after the log as it is, even when
+/// another handle rewrote it to the length this handle last saw: the new
+/// holder starts from the file, not from the table it kept. Granting the
+/// lease over the old table turns this red.
+#[test]
+fn a_holder_after_a_rewrite_of_the_same_length_appends_after_the_log_as_it_is() {
+    let dir = tempfile::tempdir().unwrap();
+    let first = FileLog::new(dir.path());
+    append_even(&first, 5);
+    let length = std::fs::metadata(log_file(dir.path())).unwrap().len();
+    hand_over(&first);
+    let other = FileLog::new(dir.path());
+    let kept = vec![sealed(&record(1, 13)), sealed(&record(3, 13))];
+    wait(other.install_baseline(&tenant(), &baseline("base-1", 3, kept))).unwrap();
+    wait(other.delete_prefix(&tenant(), Position::from(3))).unwrap();
+    append_even(&other, 3);
+    hand_over(&other);
+    assert_eq!(
+        std::fs::metadata(log_file(dir.path())).unwrap().len(),
+        length,
+        "positions 4 to 8 take the bytes 1 to 5 took"
+    );
+    let writer = lease(&first);
+    let head = wait(first.head(&tenant())).unwrap();
+    assert_eq!(head.0, 8);
+    let next = sealed(&record(9, 13));
+    wait(first.append(&tenant(), &writer, head, &[next])).unwrap();
+    assert_eq!(positions(&first, 1, 20), vec![1, 3, 4, 5, 6, 7, 8, 9]);
+}
+
+/// A handle whose table describes a file reads the one that took its place
+/// even when the new one has its identity and its length, as a file given a
+/// freed inode number again can: a changed time is enough to look again.
+/// The new file is written in place here, which keeps the identity. Trusting
+/// a table whose file has the same identity and length turns this red.
+#[test]
+fn a_file_of_the_same_identity_and_length_but_another_time_is_read_as_it_is_now() {
+    let dir = tempfile::tempdir().unwrap();
+    let first = FileLog::new(dir.path());
+    append_even(&first, 5);
+    assert_eq!(wait(first.head(&tenant())).unwrap().0, 5);
+    hand_over(&first);
+    // The same log after a reclaim through 3 and three appends, made in a
+    // second directory and written over the first file in place.
+    let elsewhere = tempfile::tempdir().unwrap();
+    let other = FileLog::new(elsewhere.path());
+    append_even(&other, 5);
+    let kept = vec![sealed(&record(1, 13)), sealed(&record(3, 13))];
+    wait(other.install_baseline(&tenant(), &baseline("base-1", 3, kept))).unwrap();
+    wait(other.delete_prefix(&tenant(), Position::from(3))).unwrap();
+    append_even(&other, 3);
+    let file = log_file(dir.path());
+    let then = std::fs::metadata(&file).unwrap().modified().unwrap();
+    std::fs::write(&file, std::fs::read(log_file(elsewhere.path())).unwrap()).unwrap();
+    std::fs::write(
+        baseline_file(dir.path()),
+        std::fs::read(baseline_file(elsewhere.path())).unwrap(),
+    )
+    .unwrap();
+    OpenOptions::new()
+        .write(true)
+        .open(&file)
+        .unwrap()
+        .set_modified(then + std::time::Duration::from_secs(1))
+        .unwrap();
+    assert_eq!(wait(first.head(&tenant())).unwrap().0, 8);
+    assert_eq!(positions(&first, 1, 20), vec![1, 3, 4, 5, 6, 7, 8]);
+}
+
+/// A log written over in place, longer now, whose line at the last offset
+/// the table knows holds a later record than the table has there: the table
+/// is built again, so the head is the file's. Keeping the table, which then
+/// takes the new last line for the record after its own, turns this red.
+#[test]
+fn a_log_written_over_in_place_with_another_record_at_a_known_line_is_read_as_it_is_now() {
+    let dir = tempfile::tempdir().unwrap();
+    let first = FileLog::new(dir.path());
+    append_even(&first, 5);
+    let kept = vec![sealed(&record(1, 13)), sealed(&record(3, 13))];
+    wait(first.install_baseline(&tenant(), &baseline("base-1", 3, kept))).unwrap();
+    wait(first.delete_prefix(&tenant(), Position::from(3))).unwrap();
+    assert_eq!(wait(first.head(&tenant())).unwrap().0, 5);
+    hand_over(&first);
+    // The same log after a reclaim through 4 and two appends, made in a
+    // second directory: its lines 5, 6 and 7 sit where 4 and 5 sat.
+    let elsewhere = tempfile::tempdir().unwrap();
+    let other = FileLog::new(elsewhere.path());
+    append_even(&other, 5);
+    let kept = vec![sealed(&record(1, 13)), sealed(&record(4, 13))];
+    wait(other.install_baseline(&tenant(), &baseline("base-2", 4, kept))).unwrap();
+    wait(other.delete_prefix(&tenant(), Position::from(4))).unwrap();
+    append_even(&other, 2);
+    std::fs::write(
+        log_file(dir.path()),
+        std::fs::read(log_file(elsewhere.path())).unwrap(),
+    )
+    .unwrap();
+    std::fs::write(
+        baseline_file(dir.path()),
+        std::fs::read(baseline_file(elsewhere.path())).unwrap(),
+    )
+    .unwrap();
+    assert_eq!(wait(first.head(&tenant())).unwrap().0, 7);
+    assert_eq!(positions(&first, 1, 20), vec![1, 4, 5, 6, 7]);
+}
+
+/// A log cut short and given back its earlier time is read as it is now:
+/// a changed length is enough to look again. Looking only when the time
+/// changed turns this red.
+#[test]
+fn a_log_cut_short_at_its_earlier_time_is_read_as_it_is_now() {
+    let dir = tempfile::tempdir().unwrap();
+    let log = FileLog::new(dir.path());
+    append_even(&log, 8);
+    assert_eq!(wait(log.head(&tenant())).unwrap().0, 8);
+    let file = log_file(dir.path());
+    let then = std::fs::metadata(&file).unwrap().modified().unwrap();
+    let bytes = std::fs::read(&file).unwrap();
+    let mut cut = bytes.len() - 1;
+    for _ in 0..2 {
+        cut = bytes[..cut]
+            .iter()
+            .rposition(|byte| *byte == b'\n')
+            .unwrap();
+    }
+    let handle = OpenOptions::new().write(true).open(&file).unwrap();
+    handle.set_len(u64::try_from(cut + 1).unwrap()).unwrap();
+    handle.set_modified(then).unwrap();
+    drop(handle);
+    assert_eq!(wait(log.head(&tenant())).unwrap().0, 6);
+    assert_every_window(&log, 6);
+}
+
+/// A handle reads the log another handle put in place by a rename, even
+/// when the new file has the length and the time of the one it replaced:
+/// it is another file. Trusting a table whose file has the same length and
+/// time turns this red.
+#[test]
+fn a_log_replaced_at_the_same_length_and_time_is_read_as_it_is_now() {
+    let dir = tempfile::tempdir().unwrap();
+    let first = FileLog::new(dir.path());
+    append_even(&first, 5);
+    assert_eq!(wait(first.head(&tenant())).unwrap().0, 5);
+    hand_over(&first);
+    let elsewhere = tempfile::tempdir().unwrap();
+    let other = FileLog::new(elsewhere.path());
+    append_even(&other, 5);
+    let kept = vec![sealed(&record(1, 13)), sealed(&record(3, 13))];
+    wait(other.install_baseline(&tenant(), &baseline("base-1", 3, kept))).unwrap();
+    wait(other.delete_prefix(&tenant(), Position::from(3))).unwrap();
+    append_even(&other, 3);
+    let file = log_file(dir.path());
+    let before = std::fs::metadata(&file).unwrap();
+    let next = dir.path().join("tenant-a").join("log.next");
+    std::fs::copy(log_file(elsewhere.path()), &next).unwrap();
+    assert_eq!(std::fs::metadata(&next).unwrap().len(), before.len());
+    OpenOptions::new()
+        .write(true)
+        .open(&next)
+        .unwrap()
+        .set_modified(before.modified().unwrap())
+        .unwrap();
+    std::fs::rename(&next, &file).unwrap();
+    std::fs::copy(baseline_file(elsewhere.path()), baseline_file(dir.path())).unwrap();
+    assert_eq!(wait(first.head(&tenant())).unwrap().0, 8);
+    assert_eq!(positions(&first, 1, 20), vec![1, 3, 4, 5, 6, 7, 8]);
+}
+
+/// A handle that read one baseline reads the one another handle installed
+/// after it, even one of the same length and time: the file was replaced,
+/// so it is another file. Keeping the first baseline turns this red.
+#[test]
+fn a_baseline_installed_by_another_handle_is_read_even_at_the_same_length_and_time() {
+    let dir = tempfile::tempdir().unwrap();
+    let first = FileLog::new(dir.path());
+    append_even(&first, 5);
+    let one = vec![sealed(&record(1, 13)), sealed(&record(3, 13))];
+    wait(first.install_baseline(&tenant(), &baseline("base-1", 3, one))).unwrap();
+    assert_eq!(positions(&first, 1, 3), vec![1, 3, 4]);
+    let file = baseline_file(dir.path());
+    let then = std::fs::metadata(&file).unwrap().modified().unwrap();
+    let other = FileLog::new(dir.path());
+    let two = vec![sealed(&record(2, 13)), sealed(&record(3, 13))];
+    wait(other.install_baseline(&tenant(), &baseline("base-2", 3, two))).unwrap();
+    OpenOptions::new()
+        .write(true)
+        .open(&file)
+        .unwrap()
+        .set_modified(then)
+        .unwrap();
+    let held = wait(first.baseline(&tenant())).unwrap().unwrap();
+    assert_eq!(held.id, "base-2");
+    assert_eq!(positions(&first, 1, 3), vec![2, 3, 4]);
+}
+
+/// A handle that installs a baseline reads that one afterwards, even when
+/// the file it replaced had the same length and time: installing forgets
+/// what was read before. Keeping the earlier read turns this red.
+#[test]
+fn a_baseline_installed_by_the_same_handle_is_read_even_at_the_same_length_and_time() {
+    let dir = tempfile::tempdir().unwrap();
+    let log = FileLog::new(dir.path());
+    append_even(&log, 5);
+    let one = vec![sealed(&record(1, 13)), sealed(&record(3, 13))];
+    wait(log.install_baseline(&tenant(), &baseline("base-1", 3, one))).unwrap();
+    assert_eq!(positions(&log, 1, 3), vec![1, 3, 4]);
+    let file = baseline_file(dir.path());
+    let then = std::fs::metadata(&file).unwrap().modified().unwrap();
+    let two = vec![sealed(&record(2, 13)), sealed(&record(3, 13))];
+    wait(log.install_baseline(&tenant(), &baseline("base-2", 3, two))).unwrap();
+    OpenOptions::new()
+        .write(true)
+        .open(&file)
+        .unwrap()
+        .set_modified(then)
+        .unwrap();
+    assert_eq!(wait(log.baseline(&tenant())).unwrap().unwrap().id, "base-2");
+    assert_eq!(positions(&log, 1, 3), vec![2, 3, 4]);
+}
+
+/// A baseline file written over in place, as a file given a freed inode
+/// number again can look, is read again when its length or its time
+/// changed: either one is enough. Requiring both, or trusting the identity
+/// alone, turns this red.
+#[test]
+fn a_baseline_written_over_in_place_is_read_again_when_its_length_or_time_changed() {
+    let dir = tempfile::tempdir().unwrap();
+    let log = FileLog::new(dir.path());
+    append_even(&log, 5);
+    let one = vec![sealed(&record(1, 13)), sealed(&record(3, 13))];
+    wait(log.install_baseline(&tenant(), &baseline("base-1", 3, one))).unwrap();
+    assert_eq!(positions(&log, 1, 3), vec![1, 3, 4]);
+    let file = baseline_file(dir.path());
+    let then = std::fs::metadata(&file).unwrap().modified().unwrap();
+    let elsewhere = tempfile::tempdir().unwrap();
+    let other = FileLog::new(elsewhere.path());
+    append_even(&other, 5);
+    let in_place = |records: Vec<SealedRecord>, id: &str, at: std::time::SystemTime| {
+        wait(other.install_baseline(&tenant(), &baseline(id, 3, records))).unwrap();
+        std::fs::write(
+            &file,
+            std::fs::read(baseline_file(elsewhere.path())).unwrap(),
+        )
+        .unwrap();
+        OpenOptions::new()
+            .write(true)
+            .open(&file)
+            .unwrap()
+            .set_modified(at)
+            .unwrap();
+    };
+    // Another length at the same time.
+    in_place(vec![sealed(&record(2, 13))], "base-2", then);
+    assert_eq!(positions(&log, 1, 3), vec![2, 4, 5]);
+    // The same length at another time.
+    let later = then + std::time::Duration::from_secs(1);
+    in_place(vec![sealed(&record(3, 13))], "base-3", later);
+    assert_eq!(wait(log.baseline(&tenant())).unwrap().unwrap().id, "base-3");
+    assert_eq!(positions(&log, 1, 3), vec![3, 4, 5]);
+}
+
+/// A baseline file that is there but cannot be read is an error, not the
+/// absence of a baseline: reading the tail alone would answer as if the
+/// prefix held nothing. Only a missing file is no baseline; treating every
+/// failure to read it as one turns this red.
+#[test]
+fn a_baseline_that_cannot_be_read_is_an_error() {
+    let dir = tempfile::tempdir().unwrap();
+    let log = FileLog::new(dir.path());
+    append(&log, 3);
+    let file = baseline_file(dir.path());
+    std::fs::create_dir(&file).unwrap();
+    let read = wait(log.baseline(&tenant()));
+    assert!(read.is_err(), "a baseline that is a directory: {read:?}");
+    let read = wait(log.read(&tenant(), Position::from(1), 10));
+    assert!(read.is_err(), "a read over it: {read:?}");
+}
+
+/// A baseline file whose metadata cannot be read is an error too, for the
+/// same reason. Treating every metadata failure as no baseline turns this
+/// red.
+#[cfg(unix)]
+#[test]
+fn a_baseline_whose_metadata_cannot_be_read_is_an_error() {
+    let dir = tempfile::tempdir().unwrap();
+    let log = FileLog::new(dir.path());
+    append(&log, 3);
+    let file = baseline_file(dir.path());
+    std::os::unix::fs::symlink(&file, &file).unwrap();
+    let read = wait(log.baseline(&tenant()));
+    assert!(
+        read.is_err(),
+        "a baseline that is a loop of links: {read:?}"
+    );
+}
+
+/// A maintenance mark or a backup hold whose file is there and cannot be
+/// read is an error, not the absence of one: answering "no mark" would let
+/// writes in over a half-done reclaim, and "no hold" would let a reclaim
+/// delete what a backup is copying. A loop of links stands for a file that
+/// fails to open. Treating every failure to read as "none" turns this red.
+#[cfg(unix)]
+#[test]
+fn a_mark_or_a_hold_that_cannot_be_read_is_an_error() {
+    let dir = tempfile::tempdir().unwrap();
+    let log = FileLog::new(dir.path());
+    append(&log, 1);
+    let tenant_dir = dir.path().join("tenant-a");
+    let mark = tenant_dir.join("log.maintenance");
+    std::os::unix::fs::symlink(&mark, &mark).unwrap();
+    let read = wait(log.maintenance(&tenant()));
+    assert!(read.is_err(), "a mark that is a loop of links: {read:?}");
+    let hold_file = tenant_dir.join("log.backup");
+    std::os::unix::fs::symlink(&hold_file, &hold_file).unwrap();
+    let held = wait(log.backup_held(&tenant()));
+    assert!(held.is_err(), "a hold that is a loop of links: {held:?}");
+    let released = wait(log.release_backup(&tenant(), "backup-1"));
+    assert!(
+        released.is_err(),
+        "releasing a hold that is a loop of links: {released:?}"
+    );
+}
+
+/// Releasing a hold that is read and cannot be removed is an error, not a
+/// hold released: the hold still stands and holds up a reclaim. A tenant
+/// directory that does not let its entries go stands for the failure.
+/// Treating every failure to remove as "already gone" turns this red.
+#[cfg(unix)]
+#[test]
+fn a_hold_that_cannot_be_removed_is_an_error() {
+    use std::os::unix::fs::PermissionsExt as _;
+    let dir = tempfile::tempdir().unwrap();
+    let log = FileLog::new(dir.path());
+    append(&log, 1);
+    wait(log.hold_backup(&tenant(), "backup-1", std::time::Duration::from_secs(600))).unwrap();
+    let tenant_dir = dir.path().join("tenant-a");
+    let before = std::fs::metadata(&tenant_dir).unwrap().permissions();
+    std::fs::set_permissions(&tenant_dir, std::fs::Permissions::from_mode(0o555)).unwrap();
+    let released = wait(log.release_backup(&tenant(), "backup-1"));
+    std::fs::set_permissions(&tenant_dir, before).unwrap();
+    assert!(released.is_err(), "a hold that stays: {released:?}");
+    assert!(wait(log.backup_held(&tenant())).unwrap());
+}
+
+/// Clearing a mark that is a directory is an error, not a mark taken away:
+/// the mark is still there. Treating every failure to remove as "no mark"
+/// turns this red.
+#[test]
+fn a_mark_that_cannot_be_removed_is_an_error() {
+    let dir = tempfile::tempdir().unwrap();
+    let log = FileLog::new(dir.path());
+    append(&log, 1);
+    let mark = dir.path().join("tenant-a").join("log.maintenance");
+    std::fs::create_dir(&mark).unwrap();
+    std::fs::write(mark.join("inside"), b"x").unwrap();
+    let cleared = wait(log.clear_maintenance(&tenant()));
+    assert!(cleared.is_err(), "a mark that is a directory: {cleared:?}");
+    assert!(mark.exists());
 }
 
 /// A torn write at the end of the log is left out of the rewrite that

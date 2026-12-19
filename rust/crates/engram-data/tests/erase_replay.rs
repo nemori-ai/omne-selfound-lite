@@ -532,6 +532,77 @@ fn a_log_that_stops_before_the_erasure_still_answers_erased_with_the_key_destroy
     assert_eq!(older.refold().raw, older.snapshot().raw);
 }
 
+/// The same holds for every kind of item: a log cut before the erasures
+/// leaves each erased item the mark the full log gave it, of its own kind
+/// and at its last version, for media, a node, an edge, a deleted node, and
+/// a node and a text written in one record.
+#[test]
+fn a_log_that_stops_before_the_erasures_marks_each_kind_as_the_full_log_does() {
+    let rig = seeded();
+    on_request(&rig);
+    let media = receipt(rig.media_write("media/a.bin", 0, None)).item_id;
+    let ids = common::graph::accepted(
+        &rig,
+        vec![
+            node("person", "ada", common::graph::display("Ada"), "n-1"),
+            node("component", "billing", json!([]), "n-2"),
+            edge(
+                "owns",
+                keyed("person", "ada"),
+                keyed("component", "billing"),
+                "e-1",
+            ),
+            node("person", "grace", common::graph::display("Grace"), "n-3"),
+        ],
+    );
+    let (edge_id, deleted) = (ids[2].0.clone(), ids[3].0.clone());
+    let dropped = settle(&rig, vec![drop_item(&deleted)]);
+    assert!(matches!(dropped, Answer::Applied { .. }), "{dropped:?}");
+    // One record that writes a node and then a text: each takes its own
+    // kind, not the kind of the other item the record left out.
+    let mixed = common::graph::accepted(
+        &rig,
+        vec![
+            node("component", "ledger", json!([]), "n-4"),
+            rig.text("notes/t.md", "t one", None),
+        ],
+    );
+    let (ledger, note) = (mixed[0].0.clone(), mixed[1].0.clone());
+    let first = erased_position(settle(&rig, vec![erase_by_id(&media)]));
+    for item in [&edge_id, &deleted, &ledger, &note] {
+        let erased = settle(&rig, vec![erase_by_id(item)]);
+        assert!(matches!(erased, Answer::Applied { .. }), "{erased:?}");
+    }
+    let marks = |rig: &Rig| {
+        let view = rig.view();
+        [&media, &edge_id, &deleted, &ledger, &note].map(|item| {
+            let mark = wait(state::erased(view.as_ref(), item))
+                .unwrap()
+                .expect("an erased item leaves its mark");
+            (mark.kind, mark.version)
+        })
+    };
+    let full = marks(&rig);
+    assert_eq!(
+        full.clone().map(|(kind, _)| kind),
+        [
+            state::ErasedKind::Media,
+            state::ErasedKind::Edge,
+            state::ErasedKind::Node,
+            state::ErasedKind::Node,
+            state::ErasedKind::Text
+        ]
+    );
+    let older = Rig::over(
+        rig.log.cut_before(first),
+        Arc::new(MemStates::default()),
+        1024,
+        WriterLimits::default(),
+    );
+    assert_eq!(marks(&older), full);
+    assert_eq!(older.refold().raw, older.snapshot().raw);
+}
+
 fn refusal_of_read(rig: &Rig, item: &ItemId) -> ErrorCode {
     let reader = rig.reader();
     match wait(read_text(

@@ -428,6 +428,10 @@ pub async fn a_baseline_replaces_the_prefix_and_the_tail_follows(
     assert_eq!(positions(log, 2, 10).await, vec![3, 4, 5]);
     assert_eq!(positions(log, 4, 10).await, vec![4, 5]);
     assert_eq!(positions(log, 1, 2).await, vec![1, 3]);
+    // A window that starts in the baseline and ends in the tail takes no
+    // more than its limit from the two together.
+    assert_eq!(positions(log, 1, 3).await, vec![1, 3, 4]);
+    assert_eq!(positions(log, 3, 2).await, vec![3, 4]);
     assert_eq!(head(log).await, 5);
     let back = read(log, 1, 10).await;
     assert_eq!(back[0].bytes(), stored[0].bytes());
@@ -552,6 +556,19 @@ pub async fn a_baseline_may_carry_the_next_record(log: &dyn LogStore, _again: &d
         log.install_baseline(&tenant(), &far).await.is_err(),
         "a baseline past the record after the head is refused"
     );
+    // Reaching the next position is not enough: the baseline must hold the
+    // record there, and a record there does not carry a reach past it.
+    let without = baseline("base-without", 4, vec![stored[0].clone()]);
+    assert!(
+        log.install_baseline(&tenant(), &without).await.is_err(),
+        "a baseline reaching the next position without its record is refused"
+    );
+    let past = baseline("base-past", 5, vec![stored[0].clone(), record(4, None, 0)]);
+    assert!(
+        log.install_baseline(&tenant(), &past).await.is_err(),
+        "a baseline whose last record is the next one but whose reach is past it is refused"
+    );
+    assert!(log.baseline(&tenant()).await.unwrap().is_none());
     let next = record(4, Some("op-4"), 0);
     log.install_baseline(
         &tenant(),
