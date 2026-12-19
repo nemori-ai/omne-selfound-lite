@@ -240,7 +240,8 @@ def test_a_backup_made_while_writing_restores_the_reads_it_was_taken_at(home, tm
         stop.set()
         writer.join(timeout=30)
         assert said.returncode == 0, said.stderr
-        assert through(said.stdout) > early_head
+        reach = through(said.stdout)
+        assert reach > early_head
         during = tmp_path / "during"
         shutil.copytree(out, during)
         held = files(out)
@@ -274,7 +275,9 @@ def test_a_backup_made_while_writing_restores_the_reads_it_was_taken_at(home, tm
         changed = [name for name, data in held.items() if again.get(name) != data]
         assert all(name.endswith("manifest.json") for name in changed), changed
         added = sorted(set(again) - set(held))
-        assert any("/records-" in name for name in added), added
+        assert [name for name in added if "/records-" in name] == [
+            f"{TENANT}/records-{reach + 1}-{at}.jsonl"
+        ], added
         assert any("/blobs/" in name for name in added), added
 
         hits = scan(
@@ -321,6 +324,8 @@ def test_a_backup_made_while_writing_restores_the_reads_it_was_taken_at(home, tm
         assert "NotEmpty" in said, said
     finally:
         daemon.stop()
+    said = refused(home, "restore", "--from", str(out))
+    assert "NotEmpty" in said and "reaches position" in said, said
 
     # An earlier position: the history as it stood there.
     destroyed(home, keys)
@@ -374,6 +379,7 @@ def test_a_backup_of_a_reclaimed_tenant_restores_from_its_baseline(home, tmp_pat
         out = tmp_path / "backup"
         said = daemon.run("backup", "--out", str(out))
         assert said.returncode == 0, said.stderr
+        reach = through(said.stdout)
     finally:
         daemon.stop()
     keys = tmp_path / "keys.bak"
@@ -381,6 +387,8 @@ def test_a_backup_of_a_reclaimed_tenant_restores_from_its_baseline(home, tmp_pat
     destroyed(home, keys)
     said = refused(home, "restore", "--from", str(out), "--to", "1")
     assert "before the baseline's reach" in said, said
+    said = refused(home, "restore", "--from", str(out), "--to", str(reach + 1))
+    assert f"cannot be restored to {reach + 1}" in said, said
     must(home, "restore", "--from", str(out))
     daemon, client = started(home)
     try:
@@ -429,6 +437,12 @@ def damage_manifest(out: pathlib.Path) -> None:
     path.write_text(text.replace('"tenant"', '"tenanu"', 1), encoding="utf-8")
 
 
+def damage_manifest_checksum(out: pathlib.Path) -> None:
+    path = out / TENANT / "manifest.json"
+    line, checksum = path.read_text(encoding="utf-8").splitlines()
+    path.write_text(line.replace("{", "{ ", 1) + "\n" + checksum + "\n", encoding="utf-8")
+
+
 def damage_format(out: pathlib.Path) -> None:
     manifest = manifest_of(out)
     manifest["format"] = 99
@@ -463,6 +477,15 @@ def damage_record_gap(out: pathlib.Path) -> None:
     refiled(out, name)
 
 
+def damage_record_tail(out: pathlib.Path) -> None:
+    name = named(out, "records-")
+    path = out / TENANT / name
+    lines = path.read_bytes().split(b"\n")
+    del lines[-2]
+    path.write_bytes(b"\n".join(lines))
+    refiled(out, name)
+
+
 def damage_content_missing(out: pathlib.Path) -> None:
     name = named(out, "blobs/")
     (out / TENANT / name).unlink()
@@ -480,11 +503,13 @@ def damage_content_corrupt(out: pathlib.Path) -> None:
 
 DAMAGE = {
     "manifest": (damage_manifest, "BackupCorrupt", "manifest"),
+    "manifest_checksum": (damage_manifest_checksum, "BackupCorrupt", "its own checksum"),
     "format": (damage_format, "BackupTooNew", "format 99"),
     "file_missing": (damage_file_missing, "BackupCorrupt", "records-"),
     "file_checksum": (damage_file_checksum, "BackupCorrupt", "blobs/"),
-    "record_checksum": (damage_record_checksum, "BackupCorrupt", "position 2"),
-    "record_gap": (damage_record_gap, "BackupCorrupt", "position 2"),
+    "record_checksum": (damage_record_checksum, "BackupCorrupt", "position 2 fails its check"),
+    "record_gap": (damage_record_gap, "BackupCorrupt", "position 2 is missing"),
+    "record_tail": (damage_record_tail, "BackupCorrupt", "ends at position"),
     "keys": (None, "KeysUnavailable", "engramd keys restore"),
     "content_missing": (damage_content_missing, "ContentMissing", "version 1"),
     "content_corrupt": (damage_content_corrupt, "ContentCorrupt", "version 1"),
@@ -519,6 +544,10 @@ def test_each_damage_to_a_backup_is_answered_by_name(home, tmp_path, row):
     assert detail in said, said
     if code.startswith("Content"):
         assert item["item_id"] in said, said
+        other = tmp_path / "other"
+        shutil.copytree(out, other)
+        said = refused(home, "restore", "--from", str(other))
+        assert "NotEmpty" in said and "something else" in said, said
     if code in ("BackupCorrupt", "BackupTooNew", "KeysUnavailable") and damage is not None:
         assert positions(home) == [], "nothing is installed"
     if damage is None:

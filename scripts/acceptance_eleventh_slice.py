@@ -559,6 +559,96 @@ def write_cost() -> tuple[bool, str]:
     return held, "; ".join(said)
 
 
+# --- C15 to C20: maintenance, reclaim, retirement, backup and verify ----------------------
+
+# What the run was cut by: these criteria were not built, as the hand-over
+# allowed and in its order. They answer "not run" with the reason, never PASS.
+CUT = {
+    "C21": "cut from this run: bytes no one references are not swept (the hand-over's cut order)",
+    "C22": "cut from this run: the real agent scenario after a reclaim was not built "
+    "(the hand-over's cut order)",
+}
+CUT_EXPORT = "engramd export was cut from this run (the hand-over's cut order)"
+
+
+def maintenance() -> tuple[bool, str]:
+    ports_held, ports_said = cargo_test(
+        ["-p", "engram-store-fs", "-p", "engram-store-sqlite"], seconds=3600
+    )
+    e2e_held, e2e_said = lines_on_both(["test_maintenance_line.py"])
+    return ports_held and e2e_held, f"{ports_said}; {e2e_said}"
+
+
+def reclaim() -> tuple[bool, str]:
+    rust_held, rust_said = cargo_test(["-p", "engram-data", "--test", "reclaim"])
+    e2e_held, e2e_said = lines_on_both(["test_reclaim_line.py"])
+    return rust_held and e2e_held, f"{rust_said}; {e2e_said}"
+
+
+def reclaim_crashes() -> tuple[bool, str]:
+    """Each stop point and the refusal beside a serving process, on both
+    compositions; the conformance cases for a baseline and a deleted prefix
+    on both logs."""
+    held = True
+    said = []
+    for composition in COMPOSITIONS:
+        run = e2e_files(["test_reclaim_line.py"], composition)
+        stopped = {
+            name: value
+            for name, value in outcomes_of(run).items()
+            if name.startswith(
+                ("test_a_reclaim_stopped_between_steps", "test_a_reclaim_is_refused")
+            )
+        }
+        passed = sum(1 for value in stopped.values() if value == "PASSED")
+        held = held and run.returncode == 0 and passed >= 2 and passed == len(stopped)
+        said.append(f"{composition}: {passed} of {len(stopped)} stop and refusal cases pass")
+    ports_held, ports_said = cargo_test(
+        ["-p", "engram-store-fs", "--test", "lease", "-p", "engram-store-sqlite", "--test", "ports"]
+    )
+    return held and ports_held, "; ".join(said) + f"; {ports_said}"
+
+
+def retirement() -> tuple[bool, str]:
+    run_held, run_said = lines_on_both(["test_reclaim_line.py"])
+    recorded = EVIDENCE / "s11-c18.log"
+    on_file = recorded.is_file() and "erased" in recorded.read_text(encoding="utf-8")
+    return run_held and on_file, (
+        f"{run_said}; the real run on the third run's data root is on file: {on_file}"
+    )
+
+
+def backup_and_restore() -> tuple[bool, str]:
+    return lines_on_both(["test_backup_line.py"])
+
+
+def verify_half() -> tuple[bool, str]:
+    """The verify half of C20 on both compositions."""
+    held = True
+    said = []
+    for composition in COMPOSITIONS:
+        run = e2e_files(["test_backup_line.py"], composition)
+        outcome = outcomes_of(run).get(
+            "test_verify_passes_beside_the_service_and_names_a_missing_original"
+        )
+        held = held and outcome == "PASSED"
+        said.append(f"{composition}: verify {outcome}")
+    return held, "; ".join(said)
+
+
+def verify_then_cut() -> None:
+    """C20 has one verdict: a failing verify fails it; a holding verify
+    leaves it not run, because its export half was cut."""
+    try:
+        held, said = verify_half()
+    except (OSError, RuntimeError, ValueError, subprocess.TimeoutExpired) as error:
+        held, said = False, f"{type(error).__name__}: {error}"
+    if held:
+        not_run("C20", f"the verify half holds ({said}); {CUT_EXPORT}")
+    else:
+        check("C20", False, said)
+
+
 def main() -> int:
     parser = argparse.ArgumentParser(description="Acceptance of the eleventh run.")
     parser.add_argument("--with-host", type=pathlib.Path, help="an omne-harness-lite checkout")
@@ -608,9 +698,23 @@ def main() -> int:
                 not_run("C13", "real agent sessions run only with --with-agent")
         if wanted("C14"):
             criterion("C14", write_cost)
-        # The second acceptance run's criteria are judged by the slice that
-        # builds them.
-        for name in CRITERIA[14:]:
+        if wanted("C15"):
+            criterion("C15", maintenance)
+        if wanted("C16"):
+            criterion("C16", reclaim)
+        if wanted("C17"):
+            criterion("C17", reclaim_crashes)
+        if wanted("C18"):
+            criterion("C18", retirement)
+        if wanted("C19"):
+            criterion("C19", backup_and_restore)
+        if wanted("C20"):
+            verify_then_cut()
+        for name in ("C21", "C22"):
+            if wanted(name):
+                not_run(name, CUT[name])
+        # The criteria the integration's closing slice builds.
+        for name in CRITERIA[22:]:
             if wanted(name):
                 not_run(name, "the slice that builds this criterion has not landed yet")
 

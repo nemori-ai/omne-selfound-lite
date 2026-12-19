@@ -588,13 +588,52 @@ impl Restoring<'_> {
     /// The checks before anything is written: the manifest, every file,
     /// the records in order, and the keys they are opened with.
     async fn checked(&self) -> Result<(Manifest, Option<Baseline>, Vec<SealedRecord>), CheckError> {
-        let bytes = std::fs::read(self.dir.join(MANIFEST_FILE)).map_err(|error| {
+        let path = self.dir.join(MANIFEST_FILE);
+        let bytes = std::fs::read(&path).map_err(|error| {
             CheckError::Corrupt(format!(
                 "the manifest {} cannot be read: {error}",
-                self.dir.join(MANIFEST_FILE).display()
+                path.display()
             ))
         })?;
         let manifest = Manifest::decode(&bytes, self.tenant)?;
+        let held = self.files_held(&manifest)?;
+        let read = |name: &str| -> Result<Vec<SealedRecord>, CheckError> {
+            let bytes = held.get(name).map_or(&[][..], Vec::as_slice);
+            backup::records_from(bytes, name)
+        };
+        let (mut chain, baseline) = match &manifest.baseline {
+            None => (Chain::new(), None),
+            Some(entry) => {
+                let baseline = baseline_of(entry, read(&entry.file)?)?;
+                let chain = Chain::after_baseline(
+                    &entry.id,
+                    entry.through,
+                    &entry.digest,
+                    &baseline.records,
+                )?;
+                (chain, Some(baseline))
+            }
+        };
+        let mut tail = Vec::new();
+        for run in &manifest.records {
+            let records = read(&run.file)?;
+            chained(&mut chain, run, &records)?;
+            tail.extend(records);
+        }
+        self.keys_back().await?;
+        for record in baseline
+            .iter()
+            .flat_map(|baseline| &baseline.records)
+            .chain(&tail)
+        {
+            backup::open(record, self.tenant, self.keyring).await?;
+        }
+        Ok((manifest, baseline, tail))
+    }
+
+    /// Every file the manifest lists, each with the length and checksum it
+    /// lists; gives the bytes of the files that are not runs, by name.
+    fn files_held(&self, manifest: &Manifest) -> Result<BTreeMap<String, Vec<u8>>, CheckError> {
         let mut held = BTreeMap::new();
         for entry in &manifest.files {
             let unreadable = |error: std::io::Error| {
@@ -621,60 +660,7 @@ impl Restoring<'_> {
                 held.insert(entry.name.clone(), bytes);
             }
         }
-        let read = |name: &str| -> Result<Vec<SealedRecord>, CheckError> {
-            let bytes = held.get(name).map_or(&[][..], Vec::as_slice);
-            backup::records_from(bytes, name)
-        };
-        let (mut chain, baseline) = match &manifest.baseline {
-            None => (Chain::new(), None),
-            Some(entry) => {
-                let records = read(&entry.file)?;
-                let chain =
-                    Chain::after_baseline(&entry.id, entry.through, &entry.digest, &records)?;
-                let digest = Digest::try_from(entry.digest.clone()).map_err(|error| {
-                    CheckError::Corrupt(format!("the manifest's baseline digest: {error}"))
-                })?;
-                let baseline = Baseline {
-                    id: entry.id.clone(),
-                    through: Position::from(entry.through),
-                    digest,
-                    records,
-                };
-                (chain, Some(baseline))
-            }
-        };
-        let mut tail = Vec::new();
-        for run in &manifest.records {
-            let records = read(&run.file)?;
-            for record in &records {
-                if record.position().0 > run.to {
-                    return Err(CheckError::Corrupt(format!(
-                        "{} holds position {} past its end",
-                        run.file,
-                        record.position().0
-                    )));
-                }
-                chain.record(record)?;
-            }
-            if chain.reached() != run.to {
-                return Err(CheckError::Corrupt(format!(
-                    "position {} is missing: {} ends at position {}",
-                    chain.reached() + 1,
-                    run.file,
-                    chain.reached()
-                )));
-            }
-            tail.extend(records);
-        }
-        self.keys_back().await?;
-        for record in baseline
-            .iter()
-            .flat_map(|baseline| &baseline.records)
-            .chain(&tail)
-        {
-            backup::open(record, self.tenant, self.keyring).await?;
-        }
-        Ok((manifest, baseline, tail))
+        Ok(held)
     }
 
     /// The tenant's own key opens: the key role was put back and the
@@ -808,6 +794,46 @@ impl Restoring<'_> {
             .await
             .map(|_| ())
     }
+}
+
+/// The baseline a manifest lists, with the records its file holds.
+fn baseline_of(entry: &BaselineEntry, records: Vec<SealedRecord>) -> Result<Baseline, CheckError> {
+    let digest = Digest::try_from(entry.digest.clone())
+        .map_err(|error| CheckError::Corrupt(format!("the manifest's baseline digest: {error}")))?;
+    Ok(Baseline {
+        id: entry.id.clone(),
+        through: Position::from(entry.through),
+        digest,
+        records,
+    })
+}
+
+/// Check one file of records against the chain: each record in turn, none
+/// past the file's end, and the file reaching the end it lists.
+fn chained(
+    chain: &mut Chain,
+    run: &RecordsEntry,
+    records: &[SealedRecord],
+) -> Result<(), CheckError> {
+    for record in records {
+        if record.position().0 > run.to {
+            return Err(CheckError::Corrupt(format!(
+                "{} holds position {} past its end",
+                run.file,
+                record.position().0
+            )));
+        }
+        chain.record(record)?;
+    }
+    if chain.reached() != run.to {
+        return Err(CheckError::Corrupt(format!(
+            "position {} is missing: {} ends at position {}",
+            chain.reached() + 1,
+            run.file,
+            chain.reached()
+        )));
+    }
+    Ok(())
 }
 
 /// Every run a version up to `through` cites, checked as a restore checks
