@@ -92,7 +92,8 @@ def answer(client: Mcp, tool: str, arguments: dict) -> tuple[bool, dict]:
 
 
 def record(client: Mcp, reads: list[tuple[str, dict]]) -> list[tuple[str, dict, bool, dict]]:
-    """Each read with the answer it gets now."""
+    """Each read with the answer it gets once the side-band has caught up."""
+    indexed(client)
     return [(tool, arguments, *answer(client, tool, arguments)) for tool, arguments in reads]
 
 
