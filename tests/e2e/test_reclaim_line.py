@@ -221,6 +221,7 @@ def test_a_reclaim_shortens_the_log_and_keeps_what_is_promised(home):
             "k1": body(client, items["kept"], 1),
         }
         head = client.call("changes", {})["head"]
+        assert client.call("describe", {})["earliest"] == 1
     finally:
         daemon.stop()
     bytes_before = log_bytes(home)
@@ -232,6 +233,7 @@ def test_a_reclaim_shortens_the_log_and_keeps_what_is_promised(home):
 
     daemon, client = started(home)
     try:
+        assert client.call("describe", {})["earliest"] == head + 1
         assert body(client, items["latest"]) == before["a"] == "a one two three"
         for version in (1, 2):
             code, message = code_of(

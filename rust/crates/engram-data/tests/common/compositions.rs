@@ -43,6 +43,16 @@ impl Composition {
         kept: Box<dyn Any>,
     ) -> Self {
         let keyring = engram_conformance::master::keyring(Arc::new(MemKeys::default()));
+        Self::start_with(name, log, states, kept, keyring)
+    }
+
+    fn start_with(
+        name: &'static str,
+        log: Arc<dyn LogStore>,
+        states: Arc<dyn StateStore>,
+        kept: Box<dyn Any>,
+        keyring: Arc<engram_data::keyring::Keyring>,
+    ) -> Self {
         let driver = Driver::start(
             Stores {
                 log: Arc::clone(&log),
@@ -111,6 +121,71 @@ impl Composition {
             Arc::new(FileLog::new(dir.path())),
             Arc::new(SqliteState::new(database)),
             Box::new(dir),
+        )
+    }
+
+    /// In memory, with current state kept by `states`, sealing with
+    /// `keyring`.
+    pub(crate) fn on_memory_with(
+        name: &'static str,
+        states: MemStates,
+        keyring: Arc<engram_data::keyring::Keyring>,
+    ) -> Self {
+        Self::start_with(
+            name,
+            Arc::new(MemLog::default()),
+            Arc::new(states),
+            Box::new(()),
+            keyring,
+        )
+    }
+
+    /// The in-memory reference, sealing with `keyring`.
+    pub(crate) fn reference_with(keyring: Arc<engram_data::keyring::Keyring>) -> Self {
+        Self::start_with(
+            "reference",
+            Arc::new(MemLog::default()),
+            Arc::new(MemStates::default()),
+            Box::new(()),
+            keyring,
+        )
+    }
+
+    /// The file directory, sealing with `keyring`.
+    pub(crate) fn file_with(keyring: Arc<engram_data::keyring::Keyring>) -> Self {
+        let dir = tempfile::tempdir().unwrap();
+        Self::start_with(
+            "file",
+            Arc::new(FileLog::new(dir.path())),
+            Arc::new(FileState::new(dir.path())),
+            Box::new(dir),
+            keyring,
+        )
+    }
+
+    /// The SQLite database, sealing with `keyring`.
+    pub(crate) fn sqlite_with(keyring: Arc<engram_data::keyring::Keyring>) -> Self {
+        let dir = tempfile::tempdir().unwrap();
+        let database = Database::open(dir.path().join("engram.db")).unwrap();
+        Self::start_with(
+            "sqlite",
+            Arc::new(SqliteLog::new(Arc::clone(&database))),
+            Arc::new(SqliteState::new(database)),
+            Box::new(dir),
+            keyring,
+        )
+    }
+
+    /// A file log beside SQLite's current state, sealing with `keyring`.
+    pub(crate) fn mixed_with(keyring: Arc<engram_data::keyring::Keyring>) -> Self {
+        let dir = tempfile::tempdir().unwrap();
+        let database = Database::open(dir.path().join("engram.db")).unwrap();
+        Self::start_with(
+            "mixed",
+            Arc::new(FileLog::new(dir.path())),
+            Arc::new(SqliteState::new(database)),
+            Box::new(dir),
+            keyring,
         )
     }
 }

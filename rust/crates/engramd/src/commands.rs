@@ -13,11 +13,8 @@ use serde::{Deserialize, Serialize};
 use engram_contract::Position;
 use engram_data::cipher::ContentKey;
 use engram_data::composition::Composition;
-use engram_data::keyring::{self, Keyring};
-use engram_data::ports::{
-    AcquireError, KeyState, KeySubject, LogStore, MasterKeyError, MasterKeyId, MasterKeys as _,
-    WrappedKey,
-};
+use engram_data::keyring::{self, Keyring, KeyringError};
+use engram_data::ports::{AcquireError, KeyState, KeySubject, LogStore, MasterKeyId, WrappedKey};
 use engram_data::seal::BlockingOpener;
 use engram_data::{Projector, WriterLimits};
 use engram_store_fs::{FileKeys, FileLog};
@@ -437,7 +434,7 @@ pub async fn keys_status(startup: &Startup) -> Result<(), String> {
         Ok(master) => {
             println!("master key file: {}", master.path().display());
             for held in master.listing() {
-                let current = if held.id == master.current() {
+                let current = if held.id == master.current_id() {
                     "current"
                 } else {
                     "earlier"
@@ -573,7 +570,7 @@ pub async fn keys_rotate(startup: &Startup) -> Result<(), String> {
         pending += census
             .under
             .iter()
-            .filter(|(under, _)| *under != master.current())
+            .filter(|(under, _)| *under != master.current_id())
             .map(|(_, count)| count)
             .sum::<u64>();
     }
@@ -584,7 +581,7 @@ pub async fn keys_rotate(startup: &Startup) -> Result<(), String> {
             made.id, made.created_unix
         );
     } else {
-        let current = master.current();
+        let current = master.current_id();
         println!(
             "master key {current} is current; finishing a rotation an earlier run did not \
              complete ({pending} keys under an earlier master)"
@@ -654,7 +651,7 @@ pub async fn keys_retire(startup: &Startup, args: &[String]) -> Result<(), Strin
     let master = LocalMasterKeys::open_or_absent(&path, AnyKeys::Some)
         .map_err(|error| error.to_string())?
         .ok_or_else(|| format!("there is no master key file at {}", path.display()))?;
-    if master.current() == id {
+    if master.current_id() == id {
         return Err(format!(
             "KeyIsCurrent: {id} is the current master key; rotate to a new one first"
         ));
@@ -720,6 +717,8 @@ pub async fn keys_backup(startup: &Startup, args: &[String]) -> Result<(), Strin
     let master = LocalMasterKeys::open_or_absent(&path, AnyKeys::Some)
         .map_err(|error| error.to_string())?
         .ok_or_else(|| format!("there is no master key file at {}", path.display()))?;
+    let current = master.current_id();
+    let keyring = Keyring::new(Arc::clone(&keys), Arc::new(master));
     let tenants = served_tenants(startup)?;
     if tenants.is_empty() {
         return Err(
@@ -753,14 +752,14 @@ pub async fn keys_backup(startup: &Startup, args: &[String]) -> Result<(), Strin
     let payload = serde_json::to_vec(&rows).map_err(|error| error.to_string())?;
     let digest = engram_data::record::sha256_hex(&payload);
     let fresh = ContentKey::generate();
-    let wrapped = master
-        .wrap(&fresh)
+    let wrapped = keyring
+        .wrap_outside(&fresh)
         .await
         .map_err(|error| format!("cannot wrap the backup key: {error:?}"))?;
     let (nonce, sealed) = fresh.seal(&payload, BACKUP_BOUND);
     let file = BackupFile {
         format: BACKUP_FORMAT,
-        master: master.current().to_string(),
+        master: current.to_string(),
         under: wrapped.under.to_string(),
         key: hex(&wrapped.bytes),
         nonce: hex(&nonce),
@@ -788,11 +787,10 @@ pub async fn keys_backup(startup: &Startup, args: &[String]) -> Result<(), Strin
         .and_then(|()| handle.sync_all())
         .map_err(|error| format!("cannot write {}: {error}", out.display()))?;
     println!(
-        "{} keys of {} tenant(s) backed up to {} under master key {}",
+        "{} keys of {} tenant(s) backed up to {} under master key {current}",
         rows.len(),
         tenants.len(),
         out.display(),
-        master.current()
     );
     Ok(())
 }
@@ -823,7 +821,13 @@ pub async fn keys_restore(startup: &Startup, args: &[String]) -> Result<(), Stri
     let master = LocalMasterKeys::open_or_absent(&path, AnyKeys::Some)
         .map_err(|error| error.to_string())?
         .ok_or_else(|| format!("there is no master key file at {}", path.display()))?;
-    let rows = open_backup(&file, &master).await?;
+    let held_masters: std::collections::BTreeSet<String> = master
+        .listing()
+        .into_iter()
+        .map(|held| held.id.to_string())
+        .collect();
+    let keyring = Keyring::new(Arc::clone(&keys), Arc::new(master));
+    let rows = open_backup(&file, &keyring).await?;
     let mut tenants = std::collections::BTreeSet::new();
     for row in &rows {
         tenants.insert(
@@ -841,11 +845,6 @@ pub async fn keys_restore(startup: &Startup, args: &[String]) -> Result<(), Stri
             ));
         }
     }
-    let held_masters: std::collections::BTreeSet<String> = master
-        .listing()
-        .into_iter()
-        .map(|held| held.id.to_string())
-        .collect();
     let mut planned: std::collections::BTreeMap<engram_contract::TenantId, Vec<PlannedRow>> =
         std::collections::BTreeMap::new();
     for row in plan_restore(&rows, &held_masters)? {
@@ -880,10 +879,7 @@ pub async fn keys_restore(startup: &Startup, args: &[String]) -> Result<(), Stri
 }
 
 /// Open a backup under the key file's master key and read its rows.
-async fn open_backup(
-    file: &BackupFile,
-    master: &LocalMasterKeys,
-) -> Result<Vec<BackupRow>, String> {
+async fn open_backup(file: &BackupFile, keyring: &Keyring) -> Result<Vec<BackupRow>, String> {
     let unavailable = |why: &str| {
         format!(
             "KeysUnavailable: the backup was wrapped under {}, which {why}; it cannot be opened \
@@ -898,10 +894,13 @@ async fn open_backup(
             .ok_or_else(|| backup_unreadable("its key is not hex".to_owned()))?,
         under,
     };
-    let fresh = master.unwrap(&wrapped).await.map_err(|error| match error {
-        MasterKeyError::Missing(_) => unavailable("the key file no longer holds"),
-        MasterKeyError::Unwrap(_) => unavailable("does not open the backup's key"),
-    })?;
+    let fresh = keyring
+        .unwrap_outside(&wrapped)
+        .await
+        .map_err(|error| match error {
+            KeyringError::MasterMissing(_) => unavailable("the key file no longer holds"),
+            _ => unavailable("does not open the backup's key"),
+        })?;
     let nonce: [u8; 12] = unhex(&file.nonce)
         .and_then(|bytes| bytes.try_into().ok())
         .ok_or_else(|| backup_unreadable("its nonce is not twelve bytes".to_owned()))?;

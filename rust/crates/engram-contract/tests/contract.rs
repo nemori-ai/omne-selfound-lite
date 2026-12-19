@@ -647,7 +647,8 @@ fn describe_results_round_trip() {
         "keys": {
             "master": "mk-a", "rotated_unix": 1_700_000_000_u64, "period_days": 30,
             "rotation_due": false, "not_permanent_erasures": 1
-        }
+        },
+        "earliest": 3
     });
     let parsed: DescribeResult = serde_json::from_value(served.clone()).unwrap();
     assert_eq!(serde_json::to_value(parsed).unwrap(), served);

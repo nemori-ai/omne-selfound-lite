@@ -514,6 +514,26 @@ impl Keyring {
         }
     }
 
+    /// `key` wrapped by the current master key, for a key that is kept
+    /// outside the key role: the one a key-role backup is sealed under.
+    ///
+    /// # Errors
+    /// The master key source's failure.
+    pub async fn wrap_outside(&self, key: &ContentKey) -> Result<WrappedKey, KeyringError> {
+        Ok(self.master.wrap(key).await?)
+    }
+
+    /// The key `wrapped` holds, for a key kept outside the key role: the
+    /// one a key-role backup is sealed under.
+    ///
+    /// # Errors
+    /// [`KeyringError::MasterMissing`] when the source does not hold the
+    /// master key that wrapped it; [`KeyringError::MasterUnwrap`] when it
+    /// does not unwrap.
+    pub async fn unwrap_outside(&self, wrapped: &WrappedKey) -> Result<ContentKey, KeyringError> {
+        Ok(self.master.unwrap(wrapped).await?)
+    }
+
     async fn unwrap(
         &self,
         tenant: &TenantId,
