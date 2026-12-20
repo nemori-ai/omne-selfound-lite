@@ -589,3 +589,19 @@ fn identities_from_the_environment_cannot_be_changed() {
     ));
     assert_eq!(list_identities(&source).unwrap().len(), 1);
 }
+
+#[test]
+fn upload_grace_reads_default_trimmed_value_and_refuses_bad_input() {
+    let empty = BTreeMap::new();
+    assert_eq!(
+        engramd::home::upload_grace(&empty).unwrap(),
+        std::time::Duration::from_hours(24)
+    );
+    let set = BTreeMap::from([("ENGRAM_UPLOAD_SECONDS".to_owned(), " 90 ".to_owned())]);
+    assert_eq!(
+        engramd::home::upload_grace(&set).unwrap(),
+        std::time::Duration::from_secs(90)
+    );
+    let bad = BTreeMap::from([("ENGRAM_UPLOAD_SECONDS".to_owned(), "abc".to_owned())]);
+    assert!(engramd::home::upload_grace(&bad).is_err());
+}

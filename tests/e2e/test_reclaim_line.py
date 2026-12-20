@@ -562,6 +562,10 @@ def test_reclaim_sweeps_unreferenced_bytes_and_keeps_referenced_ones(home):
     assert ran.returncode == 0, ran.stderr
     after_first = sorted(p.name for p in blobs_dir.iterdir() if p.is_file())
     assert len(after_first) == 5, (before_blobs, after_first)
+    # The removed version's upload slot was also dropped right away (not left
+    # behind to advertise a deleted run during the 1-hour grace window).
+    after_first_slots = sorted(p.name for p in uploads_dir.iterdir() if p.is_dir())
+    assert len(after_first_slots) == 5, after_first_slots
 
     # Both uncommitted uploads survived the grace window: commit `orphan_fresh`
     # and keep `orphan_old` uncommitted to age out next.
@@ -603,10 +607,15 @@ def test_reclaim_sweeps_unreferenced_bytes_and_keeps_referenced_ones(home):
     new_slots = set(p.name for p in uploads_dir.iterdir() if p.is_dir()) - slots_before_fresh
     assert len(new_blobs) == 1 and len(new_slots) == 1, (new_blobs, new_slots)
 
-    # Reclaim again with 3600s grace: `orphan_old` (backdated 2h) is swept
-    # even though no log versions change, while `still_fresh` stays.
+    # Reclaim again with 3600s grace: `orphan_old` (backdated 2h) and a
+    # stray aged blob with no upload slot are both swept even though no log
+    # versions change, while `still_fresh` stays.
+    stray = blobs_dir / "bstray00000000000000000000000001"
+    stray.write_bytes(b"stray orphan without upload slot")
+    os.utime(stray, (old_time, old_time))
     ran = reclaim(home, extra={"ENGRAM_UPLOAD_SECONDS": "3600"})
     assert ran.returncode == 0, ran.stderr
+    assert not stray.exists(), "stray aged blob without upload slot should be swept"
     after_second = set(p.name for p in blobs_dir.iterdir() if p.is_file())
     # Kept: latest/m.bin v2, kept/m.bin v1 & v2, kept/fresh.bin, and still_fresh = 5.
     assert len(after_second) == 5, after_second
@@ -614,21 +623,25 @@ def test_reclaim_sweeps_unreferenced_bytes_and_keeps_referenced_ones(home):
 
     daemon, client = started(home)
     try:
-        # Committing the swept orphan is refused as `content_missing` and
-        # leaves no dangling reference.
-        rejected = client.call(
-            "media_write",
-            {
-                "path": "kept/dangling.bin",
-                "media_type": "application/octet-stream",
-                "size": len(orphan_old),
-                "digest": digest_of(orphan_old),
-            },
-        )
-        assert rejected["outcome"] == "rejected", rejected
-        assert [v["code"] for v in rejected["violations"]] == ["content_missing"], rejected
-        stat_missing = client.call("media_stat", {"path": "kept/dangling.bin"})
-        assert stat_missing["outcome"] == "not_found", stat_missing
+        # Committing the removed version's digest or the swept orphan is
+        # refused as `content_missing` and leaves no dangling reference.
+        for path_name, gone_bytes in (
+            ("kept/dangling-removed.bin", removed_bytes),
+            ("kept/dangling.bin", orphan_old),
+        ):
+            rejected = client.call(
+                "media_write",
+                {
+                    "path": path_name,
+                    "media_type": "application/octet-stream",
+                    "size": len(gone_bytes),
+                    "digest": digest_of(gone_bytes),
+                },
+            )
+            assert rejected["outcome"] == "rejected", (path_name, rejected)
+            assert [v["code"] for v in rejected["violations"]] == ["content_missing"], rejected
+            stat_missing = client.call("media_stat", {"path": path_name})
+            assert stat_missing["outcome"] == "not_found", stat_missing
 
         # The upload within grace can still be committed.
         applied(
