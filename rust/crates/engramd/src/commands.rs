@@ -78,6 +78,8 @@ pub async fn reclaim(startup: &Startup, lease: std::time::Duration) -> Result<()
     let now = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .map_or(0, |elapsed| elapsed.as_secs());
+    let upload_grace = home::upload_grace(&ProcessEnv)?;
+    let has_content = assembled.blobs.is_some();
     let mut seen = std::collections::BTreeSet::new();
     for tenant in tokens.tenants() {
         if !seen.insert(tenant.to_string()) {
@@ -103,28 +105,41 @@ pub async fn reclaim(startup: &Startup, lease: std::time::Duration) -> Result<()
             log: assembled.log.as_ref(),
             states: assembled.states.as_ref(),
             keyring: keyring.as_ref(),
+            blobs: assembled.blobs.as_deref(),
             now,
+            upload_grace,
         };
         let (outcome, held) =
             while_held(assembled.log.as_ref(), &tenant, held, lease, reclaim.run()).await;
         let _ = assembled.log.release(&tenant, &held).await;
+        let sweep_note = |swept: usize| {
+            if has_content {
+                format!("{swept} unreferenced runs swept")
+            } else {
+                "no content role is composed; no runs were swept".to_owned()
+            }
+        };
         match outcome?.map_err(|error| format!("{tenant:?}: {error}"))? {
-            engram_data::reclaim::Outcome::NothingToReclaim { head } => println!(
-                "{tenant:?} has nothing to reclaim; its log ends at position {}",
-                head.0
+            engram_data::reclaim::Outcome::NothingToReclaim { head, swept } => println!(
+                "{tenant:?} has nothing to reclaim; its log ends at position {}, {}",
+                head.0,
+                sweep_note(swept)
             ),
             engram_data::reclaim::Outcome::Reclaimed {
                 through,
                 versions,
                 records,
+                swept,
             } => println!(
                 "{tenant:?} reclaimed through position {}: {versions} versions removed, {records} \
-                 records written again",
-                through.0
+                 records written again, {}",
+                through.0,
+                sweep_note(swept)
             ),
-            engram_data::reclaim::Outcome::Finished { through } => println!(
-                "{tenant:?} finished the reclaim through position {}",
-                through.0
+            engram_data::reclaim::Outcome::Finished { through, swept } => println!(
+                "{tenant:?} finished the reclaim through position {}: {}",
+                through.0,
+                sweep_note(swept)
             ),
         }
     }

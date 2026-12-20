@@ -651,3 +651,149 @@ def test_verify_names_a_damaged_record_of_a_reclaimed_log(home):
     log.write_bytes(b"\n".join(lines))
     said = refused(home, "verify")
     assert "BackupCorrupt" in said and f"position {first}" in said, said
+
+
+def test_export_writes_readable_files_matching_the_face_without_erased_items(home, tmp_path):
+    """C20 export half: texts by path, media as original bytes, declared
+    types/nodes/edges one JSON object per line; deleted and erased items
+    absent (byte scan clean); runs beside a serving process without modifying
+    the data root; refuses a non-empty output directory."""
+    edge_type = {
+        "kind": "edge",
+        "name": "depends_on",
+        "from": ["task"],
+        "to": ["task"],
+    }
+    daemon, client = started(home)
+    try:
+        proposed = client.call(
+            "model_change", {"types": [TASK, edge_type], "policy": {"rules": RULES}}
+        )
+        assert proposed["outcome"] == "proposed", proposed
+        client.call("model_change", {"action": "activate", "changeset": proposed["changeset"]})
+
+        applied(client.call("text_write", {"path": "notes/a.md", "body": BODY}))
+        applied(client.call("text_write", {"path": "notes/deleted.md", "body": "deleted body"}))
+        applied(client.call("item_delete", {"path": "notes/deleted.md"}))
+        applied(client.call("text_write", {"path": "erase/secret.md", "body": GONE}))
+        applied(client.call("item_erase", {"path": "erase/secret.md"}))
+
+        media(daemon, client, "media/m.bin", MEDIA, TITLE)
+        media(daemon, client, "erase/secret.bin", GONE_MEDIA, None)
+        applied(client.call("item_erase", {"path": "erase/secret.bin"}))
+
+        applied(
+            client.call(
+                "graph_write",
+                {
+                    "nodes": [
+                        {
+                            "type": "task",
+                            "key": "beam",
+                            "fields": [{"name": "title", "type": "text", "value": FIELD}],
+                        },
+                        {
+                            "type": "task",
+                            "key": "roof",
+                            "fields": [{"name": "title", "type": "text", "value": "Roof"}],
+                        },
+                    ],
+                    "edges": [
+                        {
+                            "type": "depends_on",
+                            "from": {"type": "task", "key": "roof"},
+                            "to": {"type": "task", "key": "beam"},
+                        }
+                    ],
+                },
+            )
+        )
+
+        # Capture what the MCP read face serves for comparison.
+        face_text = client.call("text_read", {"path": "notes/a.md"})["item"]["body"]
+        face_types = [t for t in client.call("type_list", {})["types"] if not t["builtin"]]
+        beam = client.call("node_read", {"node": {"type": "task", "key": "beam"}})["item"]
+        roof = client.call("node_read", {"node": {"type": "task", "key": "roof"}})["item"]
+        face_edges = client.call(
+            "graph_walk",
+            {"from": {"id": roof["item_id"]}, "direction": "out", "depth": 1},
+        )["edges"]
+
+        # Export while the daemon is serving.
+        out = tmp_path / "exported"
+        said = daemon.run("export", "--out", str(out))
+        assert said.returncode == 0, said.stderr
+        assert "exported at position" in said.stdout, said.stdout
+    finally:
+        daemon.stop()
+
+    # Exporting into the same non-empty directory is refused by name.
+    refusal = refused(home, "export", "--out", str(out))
+    assert "ExportNotEmpty" in refusal, refusal
+
+    # Exporting with the daemon stopped changes no file in the data root.
+    held = files(home / "data")
+    out2 = tmp_path / "exported-stopped"
+    assert "exported at position" in must(home, "export", "--out", str(out2))
+    assert files(home / "data") == held
+
+    domain_dir = out / TENANT / "default"
+    # Text and media files match the face byte-for-byte.
+    assert (domain_dir / "items" / "notes" / "a.md").read_text(encoding="utf-8") == face_text
+    assert (domain_dir / "items" / "media" / "m.bin").read_bytes() == MEDIA
+    # Deleted and erased items are absent.
+    assert not (domain_dir / "items" / "notes" / "deleted.md").exists()
+    assert not (domain_dir / "items" / "erase" / "secret.md").exists()
+    assert not (domain_dir / "items" / "erase" / "secret.bin").exists()
+
+    # Declared types, nodes, and edges match one JSON object per line.
+    exported_types = [
+        json.loads(line)
+        for line in (domain_dir / "types.jsonl").read_text(encoding="utf-8").splitlines()
+        if line.strip()
+    ]
+    assert exported_types == face_types, (exported_types, face_types)
+
+    exported_nodes = [
+        json.loads(line)
+        for line in (domain_dir / "nodes.jsonl").read_text(encoding="utf-8").splitlines()
+        if line.strip()
+    ]
+    assert {n["key"]: n["fields"] for n in exported_nodes} == {
+        "beam": beam["fields"],
+        "roof": roof["fields"],
+    }
+    assert {n["item_id"] for n in exported_nodes} == {beam["item_id"], roof["item_id"]}
+
+    exported_edges = [
+        json.loads(line)
+        for line in (domain_dir / "edges.jsonl").read_text(encoding="utf-8").splitlines()
+        if line.strip()
+    ]
+    assert len(exported_edges) == len(face_edges) == 1, (exported_edges, face_edges)
+    assert exported_edges[0]["type"] == "depends_on"
+    assert exported_edges[0]["from"] == roof["item_id"]
+    assert exported_edges[0]["to"] == beam["item_id"]
+
+    # Byte scan over the entire export finds none of the erased content.
+    hits = scan(out, [GONE.encode(), GONE_MEDIA, b"erase/secret.md", b"erase/secret.bin"])
+    assert all(found == [] for found in hits.values()), hits
+
+    # The completion manifest is written last and summarizes the exported tenant.
+    summary = json.loads((out / "export.json").read_text(encoding="utf-8"))
+    assert len(summary["tenants"]) == 1, summary
+    assert summary["tenants"][0]["tenant"] == TENANT
+    assert summary["tenants"][0]["texts"] == 1
+    assert summary["tenants"][0]["media"] == 1
+    assert summary["tenants"][0]["types"] == 2
+    assert summary["tenants"][0]["nodes"] == 2
+    assert summary["tenants"][0]["edges"] == 1
+
+    # Exporting a tenant under maintenance is refused by name.
+    from test_maintenance_line import put_mark
+
+    put_mark(home / "data", TENANT, "restore in progress")
+    out_marked = tmp_path / "exported-marked"
+    refused_mark = refused(home, "export", "--out", str(out_marked))
+    assert "under maintenance" in refused_mark, refused_mark
+    assert not (out_marked / "export.json").exists()

@@ -330,3 +330,20 @@ fn legacy_bytes_are_found_read_and_checked() {
     locked(&legacy, 0o755);
     assert!(matches!(unlooked, Err(ContentError::Io(_))), "{unlooked:?}");
 }
+
+/// A blobs directory that is there and cannot be read is an error when
+/// listing runs, not an empty set of runs: treating an unreadable directory
+/// as empty would hide every stored run from a sweep.
+#[test]
+fn listing_an_unreadable_blobs_dir_is_an_error() {
+    use engram_data::ports::{BlobStore, ContentError};
+    let dir = tempfile::tempdir().unwrap();
+    let content = FileContent::new(dir.path());
+    let tenant = tenant();
+    let blobs = blobs_dir(dir.path());
+    std::fs::create_dir_all(&blobs).unwrap();
+    locked(&blobs, 0o000);
+    let listed = wait(content.list_blobs(&tenant));
+    locked(&blobs, 0o755);
+    assert!(matches!(listed, Err(ContentError::Io(_))), "{listed:?}");
+}

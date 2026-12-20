@@ -234,6 +234,39 @@ impl BlobStore for FileContent {
         .await
     }
 
+    async fn list_blobs(
+        &self,
+        tenant: &TenantId,
+    ) -> Result<Vec<(BlobId, SystemTime)>, ContentError> {
+        self.run(tenant, move |content| {
+            let dir = blobs_dir(&content);
+            let entries = match fs::read_dir(&dir) {
+                Ok(entries) => entries,
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
+                Err(error) => return Err(content_io(error)),
+            };
+            let mut found = Vec::new();
+            for entry in entries {
+                let entry = entry.map_err(content_io)?;
+                if !entry.file_type().map_err(content_io)?.is_file() {
+                    continue;
+                }
+                let Some(blob) = entry.file_name().to_str().and_then(BlobId::new) else {
+                    continue;
+                };
+                let modified = match entry.metadata().and_then(|metadata| metadata.modified()) {
+                    Ok(modified) => modified,
+                    Err(error) if error.kind() == std::io::ErrorKind::NotFound => continue,
+                    Err(error) => return Err(content_io(error)),
+                };
+                found.push((blob, modified));
+            }
+            found.sort_by(|left, right| left.0.as_str().cmp(right.0.as_str()));
+            Ok(found)
+        })
+        .await
+    }
+
     async fn note_upload(
         &self,
         tenant: &TenantId,

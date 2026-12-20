@@ -41,13 +41,13 @@ const COPY_BYTES: u64 = 1 << 20;
 const HOLD: Duration = Duration::from_mins(15);
 
 /// The backends and keys an operator's backup command works with.
-struct Opened {
-    assembled: Assembled,
-    keyring: Arc<Keyring>,
-    tenants: Vec<TenantId>,
+pub(crate) struct Opened {
+    pub(crate) assembled: Assembled,
+    pub(crate) keyring: Arc<Keyring>,
+    pub(crate) tenants: Vec<TenantId>,
 }
 
-async fn open(startup: &Startup) -> Result<Opened, String> {
+pub(crate) async fn open(startup: &Startup) -> Result<Opened, String> {
     let tokens = home::load_tokens(&startup.tokens).map_err(|error| error.to_string())?;
     let composition = assemble::load(
         &assemble::source(&ProcessEnv, startup),
@@ -72,7 +72,7 @@ async fn open(startup: &Startup) -> Result<Opened, String> {
     })
 }
 
-fn blobs_of(assembled: &Assembled) -> Result<&dyn BlobStore, String> {
+pub(crate) fn blobs_of(assembled: &Assembled) -> Result<&dyn BlobStore, String> {
     assembled.blobs.as_deref().ok_or_else(|| {
         "the composition names no content role; a backup keeps the original bytes there".to_owned()
     })

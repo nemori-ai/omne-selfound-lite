@@ -34,6 +34,7 @@ use engram_mcp::{ContentFace, EngramMcp, Runtime, TenantRuntime};
 use engramd::assemble::{self, Assembled};
 use engramd::backup;
 use engramd::commands::{self, FilesWork};
+use engramd::export;
 use engramd::home::{self, ProcessEnv, Startup};
 use engramd::master::{self, Making};
 use rmcp::transport::streamable_http_server::session::local::LocalSessionManager;
@@ -84,13 +85,17 @@ async fn run() -> Result<(), String> {
             return backup::restore(&startup, &args, writer_limits()?.lease).await;
         }
         Some("verify") => return backup::verify(&startup).await,
+        Some("export") => {
+            return export::export(&startup, &std::env::args().skip(2).collect::<Vec<_>>()).await;
+        }
         Some("identity") => {
             return identity_command(&startup, &std::env::args().skip(2).collect::<Vec<_>>());
         }
         Some(other) => {
             return Err(format!(
                 "unknown subcommand {other:?}; known: token, identity, rebuild-index, import, \
-                 rebuild-files, check-files, records, keys, reclaim, backup, restore, verify"
+                 rebuild-files, check-files, records, keys, reclaim, backup, restore, verify, \
+                 export"
             ));
         }
         None => {}
@@ -256,7 +261,7 @@ impl Settings {
         if part_bytes == 0 {
             return Err("ENGRAM_PART_BYTES is 0; a part holds at least one byte".to_owned());
         }
-        let upload_seconds = env_u64("ENGRAM_UPLOAD_SECONDS", defaults.kept_for.as_secs())?;
+        let upload_grace = home::upload_grace(&ProcessEnv)?;
         Ok(Self {
             bind: std::env::var("ENGRAM_BIND").unwrap_or_else(|_| DEFAULT_BIND.to_owned()),
             model: ActiveModel {
@@ -279,7 +284,7 @@ impl Settings {
             uploads: UploadLimits {
                 part_bytes,
                 total_bytes: media_bytes,
-                kept_for: Duration::from_secs(upload_seconds),
+                kept_for: upload_grace,
             },
         })
     }

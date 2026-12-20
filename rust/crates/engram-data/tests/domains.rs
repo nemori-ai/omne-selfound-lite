@@ -592,3 +592,18 @@ fn an_erased_item_is_erased_only_in_its_own_domain() {
     let erased = wait(read_node(&research_source, &node, None, None)).unwrap_err();
     assert_eq!(erased.code, ErrorCode::Erased);
 }
+
+#[test]
+fn domain_list_returns_default_and_every_created_domain_in_order() {
+    let rig = Rig::new();
+    let initial = wait(engram_data::domain::list(rig.view().as_ref())).unwrap();
+    assert_eq!(initial, vec!["default".to_owned()]);
+
+    applied(&create(&rig, "zebra"));
+    applied(&create(&rig, "alpha"));
+    let listed = wait(engram_data::domain::list(rig.view().as_ref())).unwrap();
+    assert_eq!(
+        listed,
+        vec!["alpha".to_owned(), "default".to_owned(), "zebra".to_owned()]
+    );
+}

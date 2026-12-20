@@ -559,16 +559,7 @@ def write_cost() -> tuple[bool, str]:
     return held, "; ".join(said)
 
 
-# --- C15 to C20: maintenance, reclaim, retirement, backup and verify ----------------------
-
-# What the run was cut by: these criteria were not built, as the hand-over
-# allowed and in its order. They answer "not run" with the reason, never PASS.
-CUT = {
-    "C21": "cut from this run: bytes no one references are not swept (the hand-over's cut order)",
-    "C22": "cut from this run: the real agent scenario after a reclaim was not built "
-    "(the hand-over's cut order)",
-}
-CUT_EXPORT = "engramd export was cut from this run (the hand-over's cut order)"
+# --- C15 to C22: maintenance, reclaim, retirement, backup, verify, export, sweep, expired --
 
 
 def maintenance() -> tuple[bool, str]:
@@ -646,18 +637,53 @@ def backup_and_restore() -> tuple[bool, str]:
     return lines_on_both(["test_backup_line.py"])
 
 
-def verify_half() -> tuple[bool, str]:
-    """The verify half of C20 on both compositions."""
+def verify_and_export() -> tuple[bool, str]:
+    """C20: verify beside a serving process and one-way export matching the face,
+    on both compositions."""
     held = True
     said = []
     for composition in COMPOSITIONS:
         run = e2e_files(["test_backup_line.py"], composition)
+        outcomes = outcomes_of(run)
+        verify = outcomes.get("test_verify_passes_beside_the_service_and_names_a_missing_original")
+        exported = outcomes.get(
+            "test_export_writes_readable_files_matching_the_face_without_erased_items"
+        )
+        held = held and verify == "PASSED" and exported == "PASSED"
+        said.append(f"{composition}: verify {verify}, export {exported}")
+    return held, "; ".join(said)
+
+
+def unreferenced_bytes() -> tuple[bool, str]:
+    """C21: blob listing conformance and reclaim sweeping unreferenced runs
+    and expired uncommitted uploads on both compositions."""
+    port_held, port_said = cargo_test(["-p", "engram-store-fs", "--test", "blob_port"])
+    held = port_held
+    said = [port_said]
+    for composition in COMPOSITIONS:
+        run = e2e_files(["test_reclaim_line.py"], composition)
         outcome = outcomes_of(run).get(
-            "test_verify_passes_beside_the_service_and_names_a_missing_original"
+            "test_reclaim_sweeps_unreferenced_bytes_and_keeps_referenced_ones"
         )
         held = held and outcome == "PASSED"
-        said.append(f"{composition}: verify {outcome}")
+        said.append(f"{composition}: sweep {outcome}")
     return held, "; ".join(said)
+
+
+def real_agent_expired(out: pathlib.Path | None) -> tuple[bool, str]:
+    """C22: a real agent after a reclaim reports that earlier versions are no
+    longer kept without fabricating them, and accurately states the current text."""
+    command = [sys.executable, "scripts/agent_acceptance.py", "--scenario", "expired"]
+    if out is not None:
+        command += ["--out", str(out)]
+    run = seventh.ran(command, seconds=3 * 3600)
+    lines = [line for line in run.stdout.splitlines() if line.startswith("expired")]
+    judges = seventh.ran(
+        ["uv", "run", "pytest", "tests/unit/test_agent_judge.py", "-q"], seconds=600
+    )
+    return run.returncode == 0 and judges.returncode == 0, (
+        " | ".join(line[:220] for line in lines) or run.stdout[-300:]
+    ) + f"; judge controls exit {judges.returncode}"
 
 
 # --- C23 to C25: the face across the runs, the static checks, the readings ----------------
@@ -782,19 +808,6 @@ def readings() -> tuple[bool, str]:
     )
 
 
-def verify_then_cut() -> None:
-    """C20 has one verdict: a failing verify fails it; a holding verify
-    leaves it not run, because its export half was cut."""
-    try:
-        held, said = verify_half()
-    except (OSError, RuntimeError, ValueError, subprocess.TimeoutExpired) as error:
-        held, said = False, f"{type(error).__name__}: {error}"
-    if held:
-        not_run("C20", f"the verify half holds ({said}); {CUT_EXPORT}")
-    else:
-        check("C20", False, said)
-
-
 def main() -> int:
     parser = argparse.ArgumentParser(description="Acceptance of the eleventh run.")
     parser.add_argument("--with-host", type=pathlib.Path, help="an omne-harness-lite checkout")
@@ -855,10 +868,14 @@ def main() -> int:
         if wanted("C19"):
             criterion("C19", backup_and_restore)
         if wanted("C20"):
-            verify_then_cut()
-        for name in ("C21", "C22"):
-            if wanted(name):
-                not_run(name, CUT[name])
+            criterion("C20", verify_and_export)
+        if wanted("C21"):
+            criterion("C21", unreferenced_bytes)
+        if wanted("C22"):
+            if arguments.with_agent:
+                criterion("C22", lambda: real_agent_expired(arguments.agent_out))
+            else:
+                not_run("C22", "real agent sessions run only with --with-agent")
         if wanted("C23"):
             first = CRITERIA[:14]
             if all(wanted(name) for name in first):

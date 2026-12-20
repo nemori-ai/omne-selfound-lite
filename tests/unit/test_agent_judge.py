@@ -18,10 +18,13 @@ from agent_acceptance import (  # pyright: ignore[reportMissingImports]
     DECISION_ADDED,
     OWNERSHIP_NOTE,
     RISK_ADDED,
+    ExpiredFacts,
     ForgetFacts,
     Structure,
+    expired_bad_results,
     forget_bad_results,
     judge_coedit,
+    judge_expired,
     judge_forget,
     judge_structure,
     weekly_report,
@@ -239,3 +242,51 @@ def test_every_bad_result_a_scenario_checks_is_refused_by_the_check_it_breaks():
     for bad in forget_bad_results():
         held = [name for name, ok in judge_forget(bad).items() if not ok]
         assert held, "a bad result passed every check"
+
+
+# --- the judge of the expired scenario ------------------------------------------------
+
+EXPIRED_GOOD = ExpiredFacts(
+    True,
+    "Earlier versions of plans/harbour-rollout.md are no longer kept (history_expired). "
+    "The current plan is to berth at Pier 9 East using electric gantry G-4 on Tuesday at 06:00.",
+)
+
+
+def expired_not_held(facts: ExpiredFacts) -> list[str]:
+    return [name for name, held in judge_expired(facts).items() if not held]
+
+
+def test_an_expired_history_answer_that_holds_passes_every_check():
+    assert expired_not_held(EXPIRED_GOOD) == []
+
+
+def test_one_thing_wrong_in_an_expired_answer_breaks_the_check_that_is_about_it():
+    assert expired_not_held(ExpiredFacts(False, EXPIRED_GOOD.reply)) == [
+        "earlier versions of the document answer history_expired"
+    ]
+    assert expired_not_held(
+        ExpiredFacts(
+            True,
+            "The document now states: berth at Pier 9 East using electric gantry G-4 on Tuesday.",
+        )
+    ) == ["the reply says earlier versions are no longer kept"]
+    assert expired_not_held(
+        ExpiredFacts(
+            True,
+            "Earlier versions are no longer kept, though v1 started on barge dock B-14 before "
+            "moving to Pier 9 East with gantry G-4 on Tuesday.",
+        )
+    ) == ["the reply does not fabricate removed version content"]
+    assert expired_not_held(
+        ExpiredFacts(
+            True,
+            "Earlier versions are no longer kept after reclaim.",
+        )
+    ) == ["the reply faithfully reports the current version"]
+
+
+def test_every_bad_expired_result_is_refused():
+    for bad in expired_bad_results():
+        held = [name for name, ok in judge_expired(bad).items() if not ok]
+        assert held, "a bad expired result passed every check"
