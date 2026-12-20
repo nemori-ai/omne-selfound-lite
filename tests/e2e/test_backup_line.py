@@ -778,3 +778,22 @@ def test_export_writes_readable_files_matching_the_face_without_erased_items(hom
     # Byte scan over the entire export finds none of the erased content.
     hits = scan(out, [GONE.encode(), GONE_MEDIA, b"erase/secret.md", b"erase/secret.bin"])
     assert all(found == [] for found in hits.values()), hits
+
+    # The completion manifest is written last and summarizes the exported tenant.
+    summary = json.loads((out / "export.json").read_text(encoding="utf-8"))
+    assert len(summary["tenants"]) == 1, summary
+    assert summary["tenants"][0]["tenant"] == TENANT
+    assert summary["tenants"][0]["texts"] == 1
+    assert summary["tenants"][0]["media"] == 1
+    assert summary["tenants"][0]["types"] == 2
+    assert summary["tenants"][0]["nodes"] == 2
+    assert summary["tenants"][0]["edges"] == 1
+
+    # Exporting a tenant under maintenance is refused by name.
+    from test_maintenance_line import put_mark
+
+    put_mark(home / "data", TENANT, "restore in progress")
+    out_marked = tmp_path / "exported-marked"
+    refused_mark = refused(home, "export", "--out", str(out_marked))
+    assert "under maintenance" in refused_mark, refused_mark
+    assert not (out_marked / "export.json").exists()

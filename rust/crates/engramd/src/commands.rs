@@ -78,7 +78,8 @@ pub async fn reclaim(startup: &Startup, lease: std::time::Duration) -> Result<()
     let now = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .map_or(0, |elapsed| elapsed.as_secs());
-    let upload_grace = upload_grace_from_env()?;
+    let upload_grace = home::upload_grace(&ProcessEnv)?;
+    let has_content = assembled.blobs.is_some();
     let mut seen = std::collections::BTreeSet::new();
     for tenant in tokens.tenants() {
         if !seen.insert(tenant.to_string()) {
@@ -111,11 +112,18 @@ pub async fn reclaim(startup: &Startup, lease: std::time::Duration) -> Result<()
         let (outcome, held) =
             while_held(assembled.log.as_ref(), &tenant, held, lease, reclaim.run()).await;
         let _ = assembled.log.release(&tenant, &held).await;
+        let sweep_note = |swept: usize| {
+            if has_content {
+                format!("{swept} unreferenced runs swept")
+            } else {
+                "no content role is composed; no runs were swept".to_owned()
+            }
+        };
         match outcome?.map_err(|error| format!("{tenant:?}: {error}"))? {
             engram_data::reclaim::Outcome::NothingToReclaim { head, swept } => println!(
-                "{tenant:?} has nothing to reclaim; its log ends at position {}, {swept} \
-                 unreferenced runs swept",
-                head.0
+                "{tenant:?} has nothing to reclaim; its log ends at position {}, {}",
+                head.0,
+                sweep_note(swept)
             ),
             engram_data::reclaim::Outcome::Reclaimed {
                 through,
@@ -124,32 +132,18 @@ pub async fn reclaim(startup: &Startup, lease: std::time::Duration) -> Result<()
                 swept,
             } => println!(
                 "{tenant:?} reclaimed through position {}: {versions} versions removed, {records} \
-                 records written again, {swept} unreferenced runs swept",
-                through.0
+                 records written again, {}",
+                through.0,
+                sweep_note(swept)
             ),
             engram_data::reclaim::Outcome::Finished { through, swept } => println!(
-                "{tenant:?} finished the reclaim through position {}: {swept} unreferenced runs \
-                 swept",
-                through.0
+                "{tenant:?} finished the reclaim through position {}: {}",
+                through.0,
+                sweep_note(swept)
             ),
         }
     }
     Ok(())
-}
-
-/// How long an uncommitted upload stays untouched before reclaim sweeps it:
-/// the same `ENGRAM_UPLOAD_SECONDS` the service uses for upload expiry.
-fn upload_grace_from_env() -> Result<std::time::Duration, String> {
-    let default = engram_data::ports::UploadLimits::default().kept_for;
-    match std::env::var("ENGRAM_UPLOAD_SECONDS") {
-        Ok(raw) => raw
-            .trim()
-            .parse::<u64>()
-            .map(std::time::Duration::from_secs)
-            .map_err(|error| format!("ENGRAM_UPLOAD_SECONDS is not a number of seconds: {error}")),
-        Err(std::env::VarError::NotPresent) => Ok(default),
-        Err(error) => Err(format!("cannot read ENGRAM_UPLOAD_SECONDS: {error}")),
-    }
 }
 
 /// Run `work` while keeping the tenant's lease: it is renewed at a third of

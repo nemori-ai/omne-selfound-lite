@@ -61,7 +61,6 @@ pub(crate) fn type_name_of(schema: &Schema, number: u64) -> Result<TypeName, Rea
     type_name(name)
 }
 
-/// A declared type as a caller reads it.
 /// Describe one declared type with its current count, as the read face shows it.
 ///
 /// # Errors
@@ -71,22 +70,6 @@ pub fn describe_type(
     decl: &TypeDecl,
     count: u64,
 ) -> Result<TypeDeclaration, ReadError> {
-    described(schema, decl, count)
-}
-
-/// Convert one live structure entry into its contract [`GraphItem`] shape.
-///
-/// # Errors
-/// A type or field name was missing from `schema` or invalid.
-pub fn graph_item_of(
-    schema: &Schema,
-    item_id: &ItemId,
-    entry: &StructEntry,
-) -> Result<GraphItem, ReadError> {
-    graph_item(schema, item_id, entry)
-}
-
-fn described(schema: &Schema, decl: &TypeDecl, count: u64) -> Result<TypeDeclaration, ReadError> {
     let fields = decl
         .fields
         .iter()
@@ -146,7 +129,7 @@ pub async fn type_as_it_stands(
 ) -> Result<TypeDeclaration, ReadError> {
     let schema = state::schema(view, domain).await?;
     let count = state::type_count(view, domain, kept.number).await?;
-    described(&schema, &kernel_type(kept), count)
+    describe_type(&schema, &kernel_type(kept), count)
 }
 
 /// How many current text items and media items there are. Every path is
@@ -197,7 +180,7 @@ pub async fn list_types(
         .filter(|decl| scope.sees_type(&decl.name))
     {
         let count = state::type_count(view, scope.domain(), decl.number).await?;
-        types.push(described(&schema, decl, count)?);
+        types.push(describe_type(&schema, decl, count)?);
     }
     Ok(TypeListResult::Served {
         types,
@@ -292,7 +275,10 @@ fn named_fields(schema: &Schema, entry: &StructEntry) -> Result<Vec<Field>, Read
 }
 
 /// One version of a node or an edge as a caller reads it.
-fn graph_item(
+///
+/// # Errors
+/// A type or field name was missing from `schema` or invalid.
+pub fn graph_item_of(
     schema: &Schema,
     item_id: &ItemId,
     entry: &StructEntry,
@@ -421,7 +407,7 @@ pub async fn read_node(
     let (sources_total, sources) =
         lineage::first_sources(view, source.scope, &entry.derivations, SOURCES_PER_NODE).await?;
     Ok(NodeReadResult::Served {
-        item: graph_item(&schema, &item_id, &entry)?,
+        item: graph_item_of(&schema, &item_id, &entry)?,
         latest_version: standing.as_ref().map(|standing| standing.latest.clone()),
         deleted: standing.map(|standing| standing.deleted),
         sources_total,

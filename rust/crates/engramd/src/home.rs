@@ -28,6 +28,26 @@ const OWNER_SUBJECT: &str = "owner";
 const PRIVATE_DIR: u32 = 0o700;
 const PRIVATE_FILE: u32 = 0o600;
 
+/// How long an uncommitted upload stays untouched before expiry or a
+/// reclaim sweep drops it: reads `ENGRAM_UPLOAD_SECONDS` through one parser
+/// shared by the daemon and `engramd reclaim`.
+///
+/// # Errors
+/// `ENGRAM_UPLOAD_SECONDS` is present and is not a non-negative integer.
+pub fn upload_grace(env: &dyn Env) -> Result<std::time::Duration, String> {
+    let default = engram_data::ports::UploadLimits::default().kept_for;
+    let Some(raw) = env.var("ENGRAM_UPLOAD_SECONDS") else {
+        return Ok(default);
+    };
+    let text = raw
+        .to_str()
+        .ok_or_else(|| "ENGRAM_UPLOAD_SECONDS is not valid UTF-8".to_owned())?;
+    text.trim()
+        .parse::<u64>()
+        .map(std::time::Duration::from_secs)
+        .map_err(|error| format!("ENGRAM_UPLOAD_SECONDS is not a number of seconds: {error}"))
+}
+
 /// Read-only access to configuration variables, as the raw values a process
 /// environment holds: a path need not be UTF-8.
 pub trait Env {

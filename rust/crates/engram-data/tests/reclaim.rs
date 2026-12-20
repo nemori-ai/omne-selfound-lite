@@ -799,3 +799,45 @@ fn governance_keeps_every_version_under_a_rule_that_keeps_only_the_latest() {
     assert_eq!(governance_rows(&rig), before);
     expired(&rig, &text, 1);
 }
+
+#[test]
+fn fold_read_only_matches_state_and_refuses_a_hole() {
+    let rig = Rig::new();
+    declare(&rig);
+    put(&rig, 0, "latest/a.md", "one");
+    put(&rig, 1, "latest/a.md", "two");
+    let tenant = tenant();
+    let (head, view) = wait(engram_data::reclaim::fold_read_only(
+        &tenant,
+        rig.log.as_ref(),
+        rig.keyring.as_ref(),
+    ))
+    .unwrap();
+    assert_eq!(head.0, view.watermark().0);
+    assert_eq!(head.0, wait(rig.log.head(&tenant)).unwrap().0);
+    let live_view = rig.view();
+    let all = engram_data::ports::KeyRange {
+        start: Vec::new(),
+        end: vec![0xff],
+    };
+    let live_entries = wait(engram_data::state::scan_all(
+        live_view.as_ref(),
+        all.clone(),
+    ))
+    .unwrap();
+    drop(live_view);
+    let folded_entries = wait(engram_data::state::scan_all(view.as_ref(), all)).unwrap();
+    assert_eq!(folded_entries, live_entries);
+
+    // After reclaim, fold_read_only starts from the baseline and still matches.
+    let outcome = reclaim(&rig, NOW).unwrap();
+    assert!(matches!(outcome, Outcome::Reclaimed { versions: 1, .. }));
+    let (head2, view2) = wait(engram_data::reclaim::fold_read_only(
+        &tenant,
+        rig.log.as_ref(),
+        rig.keyring.as_ref(),
+    ))
+    .unwrap();
+    assert_eq!(head2.0, view2.watermark().0);
+    assert_eq!(head2.0, wait(rig.log.head(&tenant)).unwrap().0);
+}

@@ -261,7 +261,7 @@ impl Settings {
         if part_bytes == 0 {
             return Err("ENGRAM_PART_BYTES is 0; a part holds at least one byte".to_owned());
         }
-        let upload_seconds = env_u64("ENGRAM_UPLOAD_SECONDS", defaults.kept_for.as_secs())?;
+        let upload_grace = home::upload_grace(&ProcessEnv)?;
         Ok(Self {
             bind: std::env::var("ENGRAM_BIND").unwrap_or_else(|_| DEFAULT_BIND.to_owned()),
             model: ActiveModel {
@@ -284,7 +284,7 @@ impl Settings {
             uploads: UploadLimits {
                 part_bytes,
                 total_bytes: media_bytes,
-                kept_for: Duration::from_secs(upload_seconds),
+                kept_for: upload_grace,
             },
         })
     }

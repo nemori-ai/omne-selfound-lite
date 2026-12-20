@@ -300,7 +300,8 @@ impl Reclaim<'_> {
                 Some(id) => {
                     let installed = self.log.baseline(self.tenant).await?;
                     if installed.is_some_and(|baseline| baseline.id == id) {
-                        return self.finish(id).await;
+                        let (through, swept) = self.finish(id).await?;
+                        return Ok(Outcome::Finished { through, swept });
                     }
                     // Marked and never committed: the log is as it was.
                     self.log.clear_maintenance(self.tenant).await?;
@@ -365,9 +366,7 @@ impl Reclaim<'_> {
         self.log.install_baseline(self.tenant, &baseline).await?;
         #[cfg(debug_assertions)]
         crate::crash::stop_at("reclaim_after_baseline");
-        let Outcome::Finished { swept, .. } = self.finish(&id).await? else {
-            unreachable!("finish returns Finished");
-        };
+        let (_, swept) = self.finish(&id).await?;
         Ok(Outcome::Reclaimed {
             through: head,
             versions: plan.versions,
@@ -380,7 +379,7 @@ impl Reclaim<'_> {
     /// what the baseline folds to, wait for any backup hold, delete the old
     /// prefix, sweep unreferenced bytes, and clear the mark. Each step can
     /// be done again.
-    async fn finish(&self, id: &str) -> Result<Outcome, ReclaimError> {
+    async fn finish(&self, id: &str) -> Result<(Position, usize), ReclaimError> {
         let records = self
             .log
             .baseline_records(self.tenant, id)
@@ -416,10 +415,7 @@ impl Reclaim<'_> {
         let swept = self.sweep(view.as_ref(), &reclaimed_runs).await?;
         drop(view);
         self.log.clear_maintenance(self.tenant).await?;
-        Ok(Outcome::Finished {
-            through: Position::from(replaced),
-            swept,
-        })
+        Ok((Position::from(replaced), swept))
     }
 
     async fn sweep(
@@ -1022,7 +1018,8 @@ fn everything() -> KeyRange {
 /// root. Used by read-only commands such as export.
 ///
 /// # Errors
-/// The log cannot be read, or a record cannot be opened or folded.
+/// The log cannot be read, has a hole below `head`, or a record cannot be
+/// opened or folded.
 pub async fn fold_read_only(
     tenant: &TenantId,
     log: &dyn LogStore,
@@ -1031,19 +1028,36 @@ pub async fn fold_read_only(
     let head = log.head(tenant).await?;
     let mut folded = Scratch::default();
     let mut from = 1_u64;
+    let mut reached = 0_u64;
     while from <= head.0 {
         let page = log.read(tenant, Position::from(from), PAGE).await?;
         let Some(last) = page.last() else {
-            break;
+            return Err(ReclaimError::Seal(format!(
+                "the log has a hole at position {from} below head {}",
+                head.0
+            )));
         };
-        from = last.position().0 + 1;
+        let last_position = last.position().0;
+        if last_position < from {
+            return Err(ReclaimError::Seal(format!(
+                "the log did not advance past position {from}"
+            )));
+        }
         for sealed in page {
             if sealed.position().0 > head.0 {
                 break;
             }
+            reached = sealed.position().0;
             let opened = sealed.open_opened(tenant, keyring).await?;
             folded.fold(&opened).await?;
         }
+        from = last_position + 1;
+    }
+    if head.0 > 0 && reached < head.0 {
+        return Err(ReclaimError::Seal(format!(
+            "the log stopped at position {reached} before head {}",
+            head.0
+        )));
     }
     folded.watermark = head.0;
     Ok((head, Box::new(folded)))

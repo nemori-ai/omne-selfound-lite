@@ -254,10 +254,11 @@ impl BlobStore for FileContent {
                 let Some(blob) = entry.file_name().to_str().and_then(BlobId::new) else {
                     continue;
                 };
-                let modified = entry
-                    .metadata()
-                    .and_then(|metadata| metadata.modified())
-                    .map_err(content_io)?;
+                let modified = match entry.metadata().and_then(|metadata| metadata.modified()) {
+                    Ok(modified) => modified,
+                    Err(error) if error.kind() == std::io::ErrorKind::NotFound => continue,
+                    Err(error) => return Err(content_io(error)),
+                };
                 found.push((blob, modified));
             }
             found.sort_by(|left, right| left.0.as_str().cmp(right.0.as_str()));

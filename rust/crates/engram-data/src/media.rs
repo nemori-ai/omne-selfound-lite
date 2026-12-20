@@ -16,7 +16,7 @@
 //! is done and which run it made. A note and a part are sealed with the
 //! tenant's key and the run's key.
 
-use std::collections::HashMap;
+use std::collections::{BTreeSet, HashMap};
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::SystemTime;
 
@@ -997,13 +997,15 @@ pub async fn check_clear(
 /// - any run named by a current state `raw` entry (meaning at least one
 ///   kept version still cites it) is kept;
 /// - any run cited only by reclaimed stubs in `reclaimed_runs` (and not by
-///   any kept version) is removed regardless of age, together with its
-///   upload slot;
+///   any kept version) is removed regardless of age; its upload slot is
+///   dropped only when that slot still names the same reclaimed run (so a
+///   concurrent re-upload is never removed before its grace window);
 /// - any other upload slot untouched since before `before` is dropped, and
 ///   its run file removed;
 /// - any other finished run in `blobs/` modified before `before` is removed.
 ///
-/// Returns how many runs were removed.
+/// The caller holds the tenant's lease (no service is accepting uploads for
+/// this tenant). Returns how many runs were removed.
 ///
 /// # Errors
 /// The content role or key role failed.
@@ -1015,10 +1017,42 @@ pub(crate) async fn sweep_unreferenced(
     before: SystemTime,
     reclaimed_runs: &[(String, Option<String>)],
 ) -> Result<usize, ContentError> {
-    use std::collections::BTreeSet;
+    let kept = kept_runs(view).await?;
+    let tenant_key = tenant_key_if_present(keyring, tenant).await?;
+    let mut dropped: BTreeSet<String> = BTreeSet::new();
 
-    let mut kept_digests: BTreeSet<String> = BTreeSet::new();
-    let mut kept_blobs: BTreeSet<String> = BTreeSet::new();
+    sweep_reclaimed_runs(
+        blobs,
+        tenant,
+        tenant_key.as_ref(),
+        &kept,
+        reclaimed_runs,
+        &mut dropped,
+    )
+    .await?;
+    sweep_stale_slots(
+        blobs,
+        tenant,
+        tenant_key.as_ref(),
+        &kept,
+        before,
+        &mut dropped,
+    )
+    .await?;
+    sweep_aged_blobs(blobs, tenant, &kept, before, &mut dropped).await?;
+    Ok(dropped.len())
+}
+
+struct KeptRuns {
+    digests: BTreeSet<String>,
+    blobs: BTreeSet<String>,
+}
+
+async fn kept_runs(view: &dyn crate::ports::StateView) -> Result<KeptRuns, ContentError> {
+    let mut kept = KeptRuns {
+        digests: BTreeSet::new(),
+        blobs: BTreeSet::new(),
+    };
     for (key, value) in crate::state::scan_all(view, keys::raws())
         .await
         .map_err(|error| ContentError::Io(format!("the current state cannot be read: {error:?}")))?
@@ -1026,88 +1060,109 @@ pub(crate) async fn sweep_unreferenced(
         if let Some(digest) = keys::raw_of(&key) {
             let raw: RawMedia = decode("original bytes", &value)
                 .map_err(|error| ContentError::Io(format!("{error:?}")))?;
-            kept_digests.insert(digest);
-            kept_blobs.insert(raw.blob);
+            kept.digests.insert(digest);
+            kept.blobs.insert(raw.blob);
         }
     }
+    Ok(kept)
+}
 
-    let mut dropped_blobs: BTreeSet<String> = BTreeSet::new();
-    let tenant_key = match keyring.content_key(tenant, &KeySubject::Tenant).await {
-        Ok(key) => Some(key),
-        Err(crate::keyring::KeyringError::Missing(_)) => None,
-        Err(error) => return Err(keyring_error(error)),
-    };
+async fn tenant_key_if_present(
+    keyring: &Keyring,
+    tenant: &TenantId,
+) -> Result<Option<ContentKey>, ContentError> {
+    match keyring.content_key(tenant, &KeySubject::Tenant).await {
+        Ok(key) => Ok(Some(key)),
+        Err(crate::keyring::KeyringError::Missing(_)) => Ok(None),
+        Err(error) => Err(keyring_error(error)),
+    }
+}
 
-    // First, remove runs cited only by versions reclaimed into stubs
-    // (regardless of the upload grace period), together with their slots.
+async fn remove_unkept_blob(
+    blobs: &dyn BlobStore,
+    tenant: &TenantId,
+    kept: &KeptRuns,
+    name: &str,
+    dropped: &mut BTreeSet<String>,
+) -> Result<(), ContentError> {
+    if !kept.blobs.contains(name)
+        && let Some(blob) = BlobId::new(name)
+    {
+        blobs.remove(tenant, &blob).await?;
+        dropped.insert(name.to_owned());
+    }
+    Ok(())
+}
+
+async fn sweep_reclaimed_runs(
+    blobs: &dyn BlobStore,
+    tenant: &TenantId,
+    tenant_key: Option<&ContentKey>,
+    kept: &KeptRuns,
+    reclaimed_runs: &[(String, Option<String>)],
+    dropped: &mut BTreeSet<String>,
+) -> Result<(), ContentError> {
     for (digest_str, blob_name) in reclaimed_runs {
-        if kept_digests.contains(digest_str) {
+        if kept.digests.contains(digest_str) {
             continue;
         }
-        if let Some(name) = blob_name
-            && !kept_blobs.contains(name)
-            && let Some(blob) = BlobId::new(name)
-        {
-            blobs.remove(tenant, &blob).await?;
-            dropped_blobs.insert(name.clone());
+        if let Some(name) = blob_name {
+            remove_unkept_blob(blobs, tenant, kept, name, dropped).await?;
         }
-        if let Some(key) = &tenant_key
+        if let Some(key) = tenant_key
             && let Ok(digest) = Digest::try_from(digest_str.clone())
         {
             let slot = Media::named_slot(key, &digest)?;
-            if let Some(note) = open_upload_note(blobs, key, tenant, &slot).await? {
-                if !kept_blobs.contains(&note.blob)
-                    && let Some(blob) = BlobId::new(&note.blob)
-                {
-                    blobs.remove(tenant, &blob).await?;
-                    dropped_blobs.insert(note.blob);
-                }
+            if let Some(note) = open_upload_note(blobs, key, tenant, &slot).await?
+                && blob_name
+                    .as_deref()
+                    .is_none_or(|name| name == note.blob.as_str())
+            {
+                remove_unkept_blob(blobs, tenant, kept, &note.blob, dropped).await?;
                 blobs.drop_upload(tenant, &slot).await?;
             }
         }
     }
+    Ok(())
+}
 
-    // Second, drop upload slots (both open and completed-but-uncommitted)
-    // untouched since before `before`.
+async fn sweep_stale_slots(
+    blobs: &dyn BlobStore,
+    tenant: &TenantId,
+    tenant_key: Option<&ContentKey>,
+    kept: &KeptRuns,
+    before: SystemTime,
+    dropped: &mut BTreeSet<String>,
+) -> Result<(), ContentError> {
     for slot in blobs.untouched(tenant, before).await? {
-        let note = match &tenant_key {
+        let note = match tenant_key {
             Some(key) => open_upload_note(blobs, key, tenant, &slot).await?,
             None => None,
         };
-        match note {
-            Some(note) if kept_digests.contains(&note.digest) => {
-                // Already committed into current state: the upload note is
-                // no longer needed, while the run itself is kept.
-                blobs.drop_upload(tenant, &slot).await?;
-            }
-            Some(note) => {
-                if !kept_blobs.contains(&note.blob)
-                    && let Some(blob) = BlobId::new(&note.blob)
-                {
-                    blobs.remove(tenant, &blob).await?;
-                    dropped_blobs.insert(note.blob);
-                }
-                blobs.drop_upload(tenant, &slot).await?;
-            }
-            None => {
-                blobs.drop_upload(tenant, &slot).await?;
-            }
+        if let Some(note) = note
+            && !kept.digests.contains(&note.digest)
+        {
+            remove_unkept_blob(blobs, tenant, kept, &note.blob, dropped).await?;
         }
+        blobs.drop_upload(tenant, &slot).await?;
     }
+    Ok(())
+}
 
-    // Third, remove any finished run in `blobs/` that no kept version cites
-    // and that was written before `before`.
+async fn sweep_aged_blobs(
+    blobs: &dyn BlobStore,
+    tenant: &TenantId,
+    kept: &KeptRuns,
+    before: SystemTime,
+    dropped: &mut BTreeSet<String>,
+) -> Result<(), ContentError> {
     for (blob, modified) in blobs.list_blobs(tenant).await? {
-        if kept_blobs.contains(blob.as_str()) {
-            continue;
-        }
-        if modified < before {
+        if !kept.blobs.contains(blob.as_str()) && modified < before {
             blobs.remove(tenant, &blob).await?;
-            dropped_blobs.insert(blob.as_str().to_owned());
+            dropped.insert(blob.as_str().to_owned());
         }
     }
-
-    Ok(dropped_blobs.len())
+    Ok(())
 }
 
 async fn open_upload_note(
@@ -1140,21 +1195,23 @@ fn keyring_error(error: crate::keyring::KeyringError) -> ContentError {
     ContentError::Io(error.to_string())
 }
 
-/// Read a whole media object (sealed or legacy clear) into plaintext bytes.
+/// Stream a whole media object (sealed or legacy clear) into `sink`,
+/// checking every chunk and the whole-object digest as it goes.
 ///
 /// # Errors
 /// [`ContentError::Missing`] when absent; [`ContentError::Corrupt`] on
-/// integrity failure; a content or key role failure.
-pub async fn read_whole(
+/// integrity failure; a content, key role, or sink I/O failure.
+pub async fn read_into(
     blobs: &dyn BlobStore,
     keyring: &Keyring,
     view: &dyn crate::ports::StateView,
     tenant: &TenantId,
     digest: &Digest,
     size: u64,
-) -> Result<Vec<u8>, ContentError> {
+    sink: &mut (dyn std::io::Write + Send),
+) -> Result<(), ContentError> {
     if size == 0 {
-        return Ok(Vec::new());
+        return Ok(());
     }
     let stored = view
         .get(&keys::raw(digest.as_str()))
@@ -1163,52 +1220,76 @@ pub async fn read_whole(
             ContentError::Io(format!("the current state cannot be read: {error:?}"))
         })?;
     if let Some(bytes) = stored {
-        let raw: RawMedia = decode("original bytes", &bytes)
-            .map_err(|error| ContentError::Io(format!("{error:?}")))?;
-        let blob = BlobId::new(&raw.blob)
-            .ok_or_else(|| ContentError::Corrupt(format!("`{}` names no run", raw.blob)))?;
-        let key = match keyring
-            .content_key(tenant, &KeySubject::Blob(blob.clone()))
-            .await
-        {
-            Ok(key) => key,
-            Err(crate::keyring::KeyringError::Destroyed { .. }) => {
-                return Err(ContentError::Missing);
-            }
-            Err(error) => return Err(keyring_error(error)),
-        };
-        let binding = Binding {
-            tenant,
-            blob: &blob,
-            digest,
-            size: raw.size,
-        };
-        let header = self::stored(blobs, tenant, &blob, 0, HEADER_BYTES).await?;
-        let opener = chunks::Opener::new(&key, binding, &header).map_err(corrupt)?;
-        let mut out = Vec::with_capacity(usize::try_from(raw.size).unwrap_or(0));
-        let mut hasher = Sha256Hex::default();
-        for chunk in 0..binding.chunks() {
-            let plain_len = if chunk + 1 == binding.chunks() {
-                raw.size - chunk * CHUNK_BYTES
-            } else {
-                CHUNK_BYTES
-            };
-            let stored_len = plain_len + chunks::TAG_BYTES;
-            let offset = HEADER_BYTES + chunk * (CHUNK_BYTES + chunks::TAG_BYTES);
-            let sealed = self::stored(blobs, tenant, &blob, offset, stored_len).await?;
-            let plain = opener.open(chunk, &sealed).map_err(corrupt)?;
-            hasher.update(&plain);
-            out.extend_from_slice(&plain);
-        }
-        let computed = format!("sha256:{}", hasher.finish());
-        if crate::offset::wire(out.len()) != size || computed != digest.as_str() {
-            return Err(ContentError::Corrupt(format!(
-                "the bytes digest to {computed}, not {}",
-                digest.as_str()
-            )));
-        }
-        return Ok(out);
+        return stream_sealed(blobs, keyring, tenant, digest, size, &bytes, sink).await;
     }
+    stream_legacy(blobs, tenant, digest, size, sink).await
+}
+
+async fn stream_sealed(
+    blobs: &dyn BlobStore,
+    keyring: &Keyring,
+    tenant: &TenantId,
+    digest: &Digest,
+    size: u64,
+    raw_bytes: &[u8],
+    sink: &mut (dyn std::io::Write + Send),
+) -> Result<(), ContentError> {
+    let raw: RawMedia = decode("original bytes", raw_bytes)
+        .map_err(|error| ContentError::Io(format!("{error:?}")))?;
+    let blob = BlobId::new(&raw.blob)
+        .ok_or_else(|| ContentError::Corrupt(format!("`{}` names no run", raw.blob)))?;
+    let key = match keyring
+        .content_key(tenant, &KeySubject::Blob(blob.clone()))
+        .await
+    {
+        Ok(key) => key,
+        Err(crate::keyring::KeyringError::Destroyed { .. }) => {
+            return Err(ContentError::Missing);
+        }
+        Err(error) => return Err(keyring_error(error)),
+    };
+    let binding = Binding {
+        tenant,
+        blob: &blob,
+        digest,
+        size: raw.size,
+    };
+    let header = stored(blobs, tenant, &blob, 0, HEADER_BYTES).await?;
+    let opener = chunks::Opener::new(&key, binding, &header).map_err(corrupt)?;
+    let mut hasher = Sha256Hex::default();
+    let mut total = 0_u64;
+    for chunk in 0..binding.chunks() {
+        let plain_len = if chunk + 1 == binding.chunks() {
+            raw.size - chunk * CHUNK_BYTES
+        } else {
+            CHUNK_BYTES
+        };
+        let stored_len = plain_len + chunks::TAG_BYTES;
+        let offset = HEADER_BYTES + chunk * (CHUNK_BYTES + chunks::TAG_BYTES);
+        let sealed = stored(blobs, tenant, &blob, offset, stored_len).await?;
+        let plain = opener.open(chunk, &sealed).map_err(corrupt)?;
+        hasher.update(&plain);
+        sink.write_all(&plain)
+            .map_err(|error| ContentError::Io(format!("cannot write exported media: {error}")))?;
+        total += crate::offset::wire(plain.len());
+    }
+    let computed = format!("sha256:{}", hasher.finish());
+    if total != size || computed != digest.as_str() {
+        return Err(ContentError::Corrupt(format!(
+            "the bytes digest to {computed}, not {}",
+            digest.as_str()
+        )));
+    }
+    Ok(())
+}
+
+async fn stream_legacy(
+    blobs: &dyn BlobStore,
+    tenant: &TenantId,
+    digest: &Digest,
+    size: u64,
+    sink: &mut (dyn std::io::Write + Send),
+) -> Result<(), ContentError> {
     let Some(legacy_size) = blobs.legacy_len(tenant, digest).await? else {
         return Err(ContentError::Missing);
     };
@@ -1217,8 +1298,7 @@ pub async fn read_whole(
             "legacy bytes are {legacy_size} bytes, not {size}"
         )));
     }
-    check_clear(blobs, tenant, digest, size).await?;
-    let mut out = Vec::with_capacity(usize::try_from(size).unwrap_or(0));
+    let mut hasher = Sha256Hex::default();
     let mut offset = 0_u64;
     while offset < size {
         let piece = blobs
@@ -1229,10 +1309,19 @@ pub async fn read_whole(
                 "legacy bytes ended at {offset} of {size}"
             )));
         }
+        hasher.update(&piece);
+        sink.write_all(&piece)
+            .map_err(|error| ContentError::Io(format!("cannot write exported media: {error}")))?;
         offset += crate::offset::wire(piece.len());
-        out.extend_from_slice(&piece);
     }
-    Ok(out)
+    let computed = format!("sha256:{}", hasher.finish());
+    if offset != size || computed != digest.as_str() {
+        return Err(ContentError::Corrupt(format!(
+            "the bytes digest to {computed}, not {}",
+            digest.as_str()
+        )));
+    }
+    Ok(())
 }
 
 /// Every blob a tenant's media bytes are kept in, by digest, as the state

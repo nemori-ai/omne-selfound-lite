@@ -931,3 +931,153 @@ fn a_media_facade_prints_its_limits() {
         "{shown}"
     );
 }
+
+/// `media::read_into` streams a multi-chunk sealed run into a sink, refuses
+/// a wrong size or missing digest, and handles an empty object.
+#[test]
+fn read_into_streams_sealed_media_and_checks_integrity() {
+    let dir = tempfile::tempdir().unwrap();
+    let tenant = TenantId::try_from("tenant-a").unwrap();
+    let blobs = std::sync::Arc::new(FileContent::new(dir.path()));
+    let states = std::sync::Arc::new(FileState::new(dir.path()));
+    let keyring =
+        engram_conformance::master::keyring(std::sync::Arc::new(FileKeys::new(dir.path())));
+    let first_blobs = std::sync::Arc::clone(&blobs);
+    let first_states = std::sync::Arc::clone(&states);
+    let media = Media::new(
+        first_blobs,
+        std::sync::Arc::clone(&keyring),
+        first_states,
+        UploadLimits {
+            part_bytes: 16,
+            total_bytes: 256 * 1024,
+            kept_for: Duration::from_secs(3600),
+        },
+    );
+
+    let size = usize::try_from(CHUNK_BYTES).unwrap() + 123;
+    let payload: Vec<u8> = (0..size).map(|i| u8::try_from(i % 251).unwrap()).collect();
+    let digest = Digest::try_from(format!(
+        "sha256:{}",
+        engram_data::record::sha256_hex(&payload)
+    ))
+    .unwrap();
+    wait(media.put(&tenant, &digest, &payload)).unwrap();
+    let file = blob_file(dir.path());
+    let blob = BlobId::new(file.file_name().unwrap().to_str().unwrap()).unwrap();
+    let raw = serde_json::to_vec(&serde_json::json!({
+        "blob": blob.as_str(),
+        "size": u64::try_from(payload.len()).unwrap(),
+    }))
+    .unwrap();
+    wait(states.apply(
+        &tenant,
+        Position::from(1u64),
+        Position::from(1u64),
+        &[Write::Put(keys::raw(digest.as_str()), raw)],
+    ))
+    .unwrap();
+
+    let view = wait(states.view(&tenant)).unwrap();
+    let mut out = Vec::new();
+    wait(engram_data::media::read_into(
+        blobs.as_ref(),
+        keyring.as_ref(),
+        view.as_ref(),
+        &tenant,
+        &digest,
+        u64::try_from(payload.len()).unwrap(),
+        &mut out,
+    ))
+    .unwrap();
+    assert_eq!(out, payload);
+
+    let mut bad_out = Vec::new();
+    let wrong_size = wait(engram_data::media::read_into(
+        blobs.as_ref(),
+        keyring.as_ref(),
+        view.as_ref(),
+        &tenant,
+        &digest,
+        u64::try_from(payload.len() - 1).unwrap(),
+        &mut bad_out,
+    ));
+    assert!(matches!(wrong_size, Err(ContentError::Corrupt(_))));
+
+    let mut empty = Vec::new();
+    wait(engram_data::media::read_into(
+        blobs.as_ref(),
+        keyring.as_ref(),
+        view.as_ref(),
+        &tenant,
+        &digest,
+        0,
+        &mut empty,
+    ))
+    .unwrap();
+    assert_eq!(empty, Vec::<u8>::new());
+
+    let missing_digest = Digest::try_from(format!(
+        "sha256:{}",
+        engram_data::record::sha256_hex(b"absent")
+    ))
+    .unwrap();
+    let mut absent_out = Vec::new();
+    let missing = wait(engram_data::media::read_into(
+        blobs.as_ref(),
+        keyring.as_ref(),
+        view.as_ref(),
+        &tenant,
+        &missing_digest,
+        6,
+        &mut absent_out,
+    ));
+    assert!(matches!(missing, Err(ContentError::Missing)));
+}
+
+/// `media::read_into` streams legacy clear runs and refuses tampered bytes.
+#[test]
+fn read_into_streams_legacy_media_and_refuses_tampering() {
+    let dir = tempfile::tempdir().unwrap();
+    let tenant = TenantId::try_from("tenant-a").unwrap();
+    let blobs = FileContent::new(dir.path());
+    let states = FileState::new(dir.path());
+    let keyring =
+        engram_conformance::master::keyring(std::sync::Arc::new(FileKeys::new(dir.path())));
+    let view = wait(states.view(&tenant)).unwrap();
+
+    let legacy_bytes = b"legacy clear bytes for export streaming";
+    let legacy_hex = engram_data::record::sha256_hex(legacy_bytes);
+    let legacy_digest = Digest::try_from(format!("sha256:{legacy_hex}")).unwrap();
+    let legacy_dir = dir.path().join("tenant-a/content/sha256");
+    std::fs::create_dir_all(&legacy_dir).unwrap();
+    std::fs::write(legacy_dir.join(&legacy_hex), legacy_bytes).unwrap();
+
+    let mut legacy_out = Vec::new();
+    wait(engram_data::media::read_into(
+        &blobs,
+        keyring.as_ref(),
+        view.as_ref(),
+        &tenant,
+        &legacy_digest,
+        u64::try_from(legacy_bytes.len()).unwrap(),
+        &mut legacy_out,
+    ))
+    .unwrap();
+    assert_eq!(legacy_out, legacy_bytes);
+
+    let mut tampered = legacy_bytes.to_vec();
+    tampered[0] ^= 0xff;
+    std::fs::write(legacy_dir.join(&legacy_hex), &tampered).unwrap();
+    let mut tampered_out = Vec::new();
+    let corrupt = wait(engram_data::media::read_into(
+        &blobs,
+        keyring.as_ref(),
+        view.as_ref(),
+        &tenant,
+        &legacy_digest,
+        u64::try_from(legacy_bytes.len()).unwrap(),
+        &mut tampered_out,
+    ));
+    assert!(matches!(corrupt, Err(ContentError::Corrupt(_))));
+}

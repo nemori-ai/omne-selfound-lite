@@ -674,7 +674,8 @@ pub trait BlobStore: Send + Sync {
     ) -> Result<Vec<u8>, ContentError>;
     /// Delete the run; deleting what is not there changes nothing.
     async fn remove(&self, tenant: &TenantId, blob: &BlobId) -> Result<(), ContentError>;
-    /// Every completed run the tenant holds, with the time it was written.
+    /// Every completed run the tenant holds, with the time it was written,
+    /// in name order; a run still being written is not listed.
     async fn list_blobs(
         &self,
         tenant: &TenantId,
