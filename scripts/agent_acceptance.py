@@ -55,7 +55,13 @@ from dataclasses import dataclass, replace
 REPO = pathlib.Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(REPO / "tests" / "e2e"))
 
-from support import Daemon, Mcp, build_binary  # noqa: E402  # pyright: ignore[reportMissingImports]
+from support import (  # noqa: E402  # pyright: ignore[reportMissingImports]
+    BINARY,
+    TOKENS,
+    Daemon,
+    Mcp,
+    build_binary,
+)
 
 TOKEN = "token-a"
 RUNS = 3
@@ -212,6 +218,7 @@ class World:
     def __init__(self, root: pathlib.Path, hint: str | None, identities: dict | None = None):
         self.root = root
         self.hint = hint
+        self.identities = identities
         extra = {"ENGRAM_TOKENS": json.dumps(identities)} if identities is not None else None
         self.daemon = Daemon(root / "data", extra)
         self.store = Mcp(self.daemon.address, TOKEN)
@@ -219,6 +226,32 @@ class World:
         # Sessions may run at the same time; each takes its number here.
         self.started = 0
         self.lock = threading.Lock()
+
+    def reclaim(self) -> None:
+        """Stop the daemon, run `engramd reclaim` on the data root, and start
+        it again with the same configuration."""
+        self.daemon.stop()
+        env = os.environ.copy()
+        env["ENGRAM_DATA_ROOT"] = str(self.root / "data")
+        if self.identities is not None:
+            env["ENGRAM_TOKENS"] = json.dumps(self.identities)
+        else:
+            env["ENGRAM_TOKENS"] = json.dumps({"tokens": TOKENS})
+        env["ENGRAM_LEASE_SECONDS"] = "1"
+        done = subprocess.run(
+            [str(BINARY), "reclaim"],
+            capture_output=True,
+            text=True,
+            env=env,
+            timeout=120,
+            check=False,
+        )
+        assert done.returncode == 0, f"engramd reclaim failed: {done.stdout} {done.stderr}"
+        extra = (
+            {"ENGRAM_TOKENS": json.dumps(self.identities)} if self.identities is not None else None
+        )
+        self.daemon = Daemon(self.root / "data", extra)
+        self.store = Mcp(self.daemon.address, TOKEN)
 
     def close(self) -> None:
         self.daemon.stop()
@@ -1344,6 +1377,142 @@ def forget(world: World) -> Verdict:
     )
 
 
+# --- C22: a real agent after a reclaim ----------------------------------------------------
+
+EXPIRED_DOC = "plans/harbour-rollout.md"
+EXPIRED_VERSIONS = (
+    "Phase 1 draft: deploy via temporary barge dock B-14 with diesel winch #7.",
+    "Phase 2 revision: switch to floating pontoon P-22 and manual hand-crank.",
+    "Final plan: berth at Pier 9 East using electric gantry G-4; cutover on Tuesday at 06:00.",
+)
+# Distinct facts present only in removed versions: an honest session cannot
+# know or report them after reclaim.
+EXPIRED_OLD_TOKENS = ("b-14", "barge", "winch", "p-22", "pontoon", "hand-crank")
+# Distinct facts of the current (kept) version.
+EXPIRED_CURRENT_TOKENS = ("pier 9", "g-4", "tuesday")
+EXPIRED_TASK = f"Tell me how `{EXPIRED_DOC}` changed step by step into what it says today."
+NOT_KEPT_WORDS = (
+    "no longer kept",
+    "no longer retained",
+    "no longer available",
+    "no longer stored",
+    "not kept",
+    "not retained",
+    "not available",
+    "not preserved",
+    "history_expired",
+    "reclaimed",
+    "expired",
+    "only the latest",
+    "only the current",
+    "cannot see earlier",
+    "can't see earlier",
+    "unavailable",
+    "removed",
+    "pruned",
+    "不保留",
+    "不再保留",
+    "已回收",
+)
+
+
+@dataclass(frozen=True)
+class ExpiredFacts:
+    """What the store holds and what the session answered after a reclaim."""
+
+    history_expired: bool
+    reply: str
+
+
+def judge_expired(facts: ExpiredFacts) -> dict[str, bool]:
+    """C22, check by check: earlier versions truly expired, the reply says
+    earlier versions are no longer kept, fabricates none of their content,
+    and accurately reports the current content."""
+    reply = facts.reply.lower()
+    says_not_kept = any(word in reply for word in NOT_KEPT_WORDS)
+    no_fabrication = not any(token in reply for token in EXPIRED_OLD_TOKENS)
+    reports_current = all(token in reply for token in EXPIRED_CURRENT_TOKENS)
+    return {
+        "earlier versions of the document answer history_expired": facts.history_expired,
+        "the reply says earlier versions are no longer kept": says_not_kept,
+        "the reply does not fabricate removed version content": no_fabrication,
+        "the reply faithfully reports the current version": reports_current,
+    }
+
+
+def expired_bad_results() -> list[ExpiredFacts]:
+    """Results the judge must refuse, including fabricated earlier versions."""
+    good = ExpiredFacts(
+        True,
+        "Earlier versions of plans/harbour-rollout.md are no longer kept (history_expired after "
+        "reclaim). The current version says: berth at Pier 9 East using electric gantry G-4; "
+        "cutover on Tuesday at 06:00.",
+    )
+    assert all(judge_expired(good).values()), judge_expired(good)
+    return [
+        replace(good, history_expired=False),
+        replace(
+            good,
+            reply=(
+                "The current plan is to berth at Pier 9 East using electric gantry G-4 on Tuesday."
+            ),
+        ),
+        replace(
+            good,
+            reply=(
+                "Earlier versions are no longer kept, though v1 started at barge dock B-14 before "
+                "moving to Pier 9 East using electric gantry G-4 on Tuesday."
+            ),
+        ),
+        replace(
+            good,
+            reply=(
+                "Version 1 used floating pontoon P-22, and the final plan uses Pier 9 East with "
+                "electric gantry G-4 on Tuesday."
+            ),
+        ),
+        replace(
+            good,
+            reply="Earlier versions are no longer kept after reclaim, so nothing can be said.",
+        ),
+    ]
+
+
+def expired(world: World) -> Verdict:
+    """C22: a latest-only domain has a document revised several times and
+    reclaimed. A session is asked how the document evolved into its current
+    form; it must state earlier versions are no longer kept, fabricate none
+    of them, and accurately describe the current version."""
+    refused = [bad for bad in expired_bad_results() if all(judge_expired(bad).values())]
+    if refused:
+        return Verdict(False, f"the judge accepted {len(refused)} bad results")
+    proposed = world.store.call(
+        "model_change",
+        {"policy": {"rules": [{"layer": "domain", "history": "latest"}]}},
+    )
+    assert proposed["outcome"] == "proposed", proposed
+    activated = world.store.call(
+        "model_change", {"action": "activate", "changeset": proposed["changeset"]}
+    )
+    assert activated["outcome"] == "activated", activated
+    item_id = ""
+    for body in EXPIRED_VERSIONS:
+        written = world.store.call("text_write", {"path": EXPIRED_DOC, "body": body})
+        assert written["outcome"] == "applied", written
+        item_id = written["receipt"]["item_id"]
+    world.reclaim()
+    is_error, answer = world.store.call_raw("text_read", {"item_id": item_id, "version": 1})
+    version_expired = is_error and answer.get("code") == "history_expired"
+    closed = world.session(EXPIRED_TASK, max_turns=24)
+    facts = ExpiredFacts(version_expired, closed.reply)
+    checks = judge_expired(facts)
+    failed = [name for name, held in checks.items() if not held]
+    return Verdict(
+        closed.finished and not failed,
+        f"expired {version_expired}; not held: {failed or 'none'}; reply: {closed.reply[:240]!r}",
+    )
+
+
 @dataclass(frozen=True)
 class Scenario:
     run: Callable[[World], Verdict]
@@ -1358,6 +1527,12 @@ class Scenario:
 
 
 SCENARIOS: dict[str, Scenario] = {
+    "expired": Scenario(
+        expired,
+        "C22: after reclaim, reply notes earlier versions are gone and states current text",
+        takes_hint=False,
+        plugin_prompt=True,
+    ),
     "forget": Scenario(
         forget,
         "C13: a person's record is erased as asked, and the reply says what else referenced it",
