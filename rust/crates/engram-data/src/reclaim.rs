@@ -1017,10 +1017,43 @@ fn everything() -> KeyRange {
     }
 }
 
+/// Fold `log` for `tenant` from position 1 (or its baseline) through `head`
+/// into a fresh in-memory state view without writing anything to the data
+/// root. Used by read-only commands such as export.
+///
+/// # Errors
+/// The log cannot be read, or a record cannot be opened or folded.
+pub async fn fold_read_only(
+    tenant: &TenantId,
+    log: &dyn LogStore,
+    keyring: &Keyring,
+) -> Result<(Position, Box<dyn StateView>), ReclaimError> {
+    let head = log.head(tenant).await?;
+    let mut folded = Scratch::default();
+    let mut from = 1_u64;
+    while from <= head.0 {
+        let page = log.read(tenant, Position::from(from), PAGE).await?;
+        let Some(last) = page.last() else {
+            break;
+        };
+        from = last.position().0 + 1;
+        for sealed in page {
+            if sealed.position().0 > head.0 {
+                break;
+            }
+            let opened = sealed.open_opened(tenant, keyring).await?;
+            folded.fold(&opened).await?;
+        }
+    }
+    folded.watermark = head.0;
+    Ok((head, Box::new(folded)))
+}
+
 /// A current state held in memory: what records fold to on their own.
 #[derive(Default)]
 struct Scratch {
     entries: BTreeMap<Vec<u8>, Vec<u8>>,
+    watermark: u64,
 }
 
 impl Scratch {
@@ -1063,7 +1096,7 @@ impl Scratch {
 #[async_trait]
 impl StateView for Scratch {
     fn watermark(&self) -> Position {
-        Position::from(0)
+        Position::from(self.watermark)
     }
 
     async fn get(&self, key: &[u8]) -> Result<Option<Vec<u8>>, StateError> {

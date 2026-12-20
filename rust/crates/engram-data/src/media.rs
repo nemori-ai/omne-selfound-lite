@@ -1140,6 +1140,101 @@ fn keyring_error(error: crate::keyring::KeyringError) -> ContentError {
     ContentError::Io(error.to_string())
 }
 
+/// Read a whole media object (sealed or legacy clear) into plaintext bytes.
+///
+/// # Errors
+/// [`ContentError::Missing`] when absent; [`ContentError::Corrupt`] on
+/// integrity failure; a content or key role failure.
+pub async fn read_whole(
+    blobs: &dyn BlobStore,
+    keyring: &Keyring,
+    view: &dyn crate::ports::StateView,
+    tenant: &TenantId,
+    digest: &Digest,
+    size: u64,
+) -> Result<Vec<u8>, ContentError> {
+    if size == 0 {
+        return Ok(Vec::new());
+    }
+    let stored = view
+        .get(&keys::raw(digest.as_str()))
+        .await
+        .map_err(|error| {
+            ContentError::Io(format!("the current state cannot be read: {error:?}"))
+        })?;
+    if let Some(bytes) = stored {
+        let raw: RawMedia = decode("original bytes", &bytes)
+            .map_err(|error| ContentError::Io(format!("{error:?}")))?;
+        let blob = BlobId::new(&raw.blob)
+            .ok_or_else(|| ContentError::Corrupt(format!("`{}` names no run", raw.blob)))?;
+        let key = match keyring
+            .content_key(tenant, &KeySubject::Blob(blob.clone()))
+            .await
+        {
+            Ok(key) => key,
+            Err(crate::keyring::KeyringError::Destroyed { .. }) => {
+                return Err(ContentError::Missing);
+            }
+            Err(error) => return Err(keyring_error(error)),
+        };
+        let binding = Binding {
+            tenant,
+            blob: &blob,
+            digest,
+            size: raw.size,
+        };
+        let header = self::stored(blobs, tenant, &blob, 0, HEADER_BYTES).await?;
+        let opener = chunks::Opener::new(&key, binding, &header).map_err(corrupt)?;
+        let mut out = Vec::with_capacity(usize::try_from(raw.size).unwrap_or(0));
+        let mut hasher = Sha256Hex::default();
+        for chunk in 0..binding.chunks() {
+            let plain_len = if chunk + 1 == binding.chunks() {
+                raw.size - chunk * CHUNK_BYTES
+            } else {
+                CHUNK_BYTES
+            };
+            let stored_len = plain_len + chunks::TAG_BYTES;
+            let offset = HEADER_BYTES + chunk * (CHUNK_BYTES + chunks::TAG_BYTES);
+            let sealed = self::stored(blobs, tenant, &blob, offset, stored_len).await?;
+            let plain = opener.open(chunk, &sealed).map_err(corrupt)?;
+            hasher.update(&plain);
+            out.extend_from_slice(&plain);
+        }
+        let computed = format!("sha256:{}", hasher.finish());
+        if crate::offset::wire(out.len()) != size || computed != digest.as_str() {
+            return Err(ContentError::Corrupt(format!(
+                "the bytes digest to {computed}, not {}",
+                digest.as_str()
+            )));
+        }
+        return Ok(out);
+    }
+    let Some(legacy_size) = blobs.legacy_len(tenant, digest).await? else {
+        return Err(ContentError::Missing);
+    };
+    if legacy_size != size {
+        return Err(ContentError::Corrupt(format!(
+            "legacy bytes are {legacy_size} bytes, not {size}"
+        )));
+    }
+    check_clear(blobs, tenant, digest, size).await?;
+    let mut out = Vec::with_capacity(usize::try_from(size).unwrap_or(0));
+    let mut offset = 0_u64;
+    while offset < size {
+        let piece = blobs
+            .legacy_read(tenant, digest, offset, CHUNK_BYTES.min(size - offset))
+            .await?;
+        if piece.is_empty() {
+            return Err(ContentError::Corrupt(format!(
+                "legacy bytes ended at {offset} of {size}"
+            )));
+        }
+        offset += crate::offset::wire(piece.len());
+        out.extend_from_slice(&piece);
+    }
+    Ok(out)
+}
+
 /// Every blob a tenant's media bytes are kept in, by digest, as the state
 /// and the pending uploads name them: for tests and for commands that walk
 /// what is stored.

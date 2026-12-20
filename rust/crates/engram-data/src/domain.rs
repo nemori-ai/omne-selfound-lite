@@ -45,6 +45,40 @@ pub async fn exists(view: &dyn StateView, name: &str) -> Result<bool, StateError
     Ok(name == DEFAULT_DOMAIN || node(view, name).await?.is_some())
 }
 
+/// Every domain the tenant has, in name order: always the default domain,
+/// plus each live `_domain` node created in the system domain.
+///
+/// # Errors
+/// The view cannot be read.
+pub async fn list(view: &dyn StateView) -> Result<Vec<String>, StateError> {
+    let mut names = vec![DEFAULT_DOMAIN.to_owned()];
+    let mut after: Option<String> = None;
+    loop {
+        let page = structure::node_page_in(
+            view,
+            SYSTEM_DOMAIN,
+            domain_type(),
+            "",
+            after.as_deref(),
+            crate::state::SCAN_PAGE,
+        )
+        .await?;
+        let last = page.len() < crate::state::SCAN_PAGE;
+        for (key, _) in page {
+            if key != DEFAULT_DOMAIN {
+                names.push(key.clone());
+            }
+            after = Some(key);
+        }
+        if last {
+            break;
+        }
+    }
+    names.sort();
+    names.dedup();
+    Ok(names)
+}
+
 /// Where the domain `name` was created: the position of the record that
 /// made it, the start of the log for the default domain, and nothing for a
 /// domain that does not exist.

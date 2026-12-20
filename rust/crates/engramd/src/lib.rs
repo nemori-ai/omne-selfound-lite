@@ -3,6 +3,7 @@
 pub mod assemble;
 pub mod backup;
 pub mod commands;
+pub mod export;
 pub mod home;
 pub mod import;
 pub mod master;

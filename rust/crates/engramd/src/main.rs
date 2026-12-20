@@ -34,6 +34,7 @@ use engram_mcp::{ContentFace, EngramMcp, Runtime, TenantRuntime};
 use engramd::assemble::{self, Assembled};
 use engramd::backup;
 use engramd::commands::{self, FilesWork};
+use engramd::export;
 use engramd::home::{self, ProcessEnv, Startup};
 use engramd::master::{self, Making};
 use rmcp::transport::streamable_http_server::session::local::LocalSessionManager;
@@ -84,13 +85,17 @@ async fn run() -> Result<(), String> {
             return backup::restore(&startup, &args, writer_limits()?.lease).await;
         }
         Some("verify") => return backup::verify(&startup).await,
+        Some("export") => {
+            return export::export(&startup, &std::env::args().skip(2).collect::<Vec<_>>()).await;
+        }
         Some("identity") => {
             return identity_command(&startup, &std::env::args().skip(2).collect::<Vec<_>>());
         }
         Some(other) => {
             return Err(format!(
                 "unknown subcommand {other:?}; known: token, identity, rebuild-index, import, \
-                 rebuild-files, check-files, records, keys, reclaim, backup, restore, verify"
+                 rebuild-files, check-files, records, keys, reclaim, backup, restore, verify, \
+                 export"
             ));
         }
         None => {}

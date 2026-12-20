@@ -62,6 +62,30 @@ pub(crate) fn type_name_of(schema: &Schema, number: u64) -> Result<TypeName, Rea
 }
 
 /// A declared type as a caller reads it.
+/// Describe one declared type with its current count, as the read face shows it.
+///
+/// # Errors
+/// State metadata could not be converted into the contract shape.
+pub fn describe_type(
+    schema: &Schema,
+    decl: &TypeDecl,
+    count: u64,
+) -> Result<TypeDeclaration, ReadError> {
+    described(schema, decl, count)
+}
+
+/// Convert one live structure entry into its contract [`GraphItem`] shape.
+///
+/// # Errors
+/// A type or field name was missing from `schema` or invalid.
+pub fn graph_item_of(
+    schema: &Schema,
+    item_id: &ItemId,
+    entry: &StructEntry,
+) -> Result<GraphItem, ReadError> {
+    graph_item(schema, item_id, entry)
+}
+
 fn described(schema: &Schema, decl: &TypeDecl, count: u64) -> Result<TypeDeclaration, ReadError> {
     let fields = decl
         .fields
