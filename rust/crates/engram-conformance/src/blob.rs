@@ -61,6 +61,35 @@ pub async fn a_run_reads_back_and_a_missing_one_is_absent(blobs: &dyn BlobStore)
     blobs.remove(&tenant, &name).await.unwrap();
 }
 
+/// Listing a tenant's runs returns each finished run with its write time,
+/// in name order, and stops returning one once it is removed.
+pub async fn listing_runs_names_each_finished_run_until_removed(blobs: &dyn BlobStore) {
+    let tenant = tenant();
+    assert_eq!(blobs.list_blobs(&tenant).await.unwrap(), Vec::new());
+
+    let first = blob("b1");
+    let second = blob("b2");
+    for (name, bytes) in [(&second, b"two".as_slice()), (&first, b"one".as_slice())] {
+        let mut sink = blobs.create(&tenant, name).await.unwrap();
+        sink.append(bytes).await.unwrap();
+        sink.finish().await.unwrap();
+    }
+    // An unfinished sink is not listed.
+    let unfinished = blob("b3");
+    let mut open = blobs.create(&tenant, &unfinished).await.unwrap();
+    open.append(b"part").await.unwrap();
+
+    let listed = blobs.list_blobs(&tenant).await.unwrap();
+    let names: Vec<&str> = listed.iter().map(|(id, _)| id.as_str()).collect();
+    assert_eq!(names, vec!["b1", "b2"]);
+    drop(open);
+
+    blobs.remove(&tenant, &first).await.unwrap();
+    let listed = blobs.list_blobs(&tenant).await.unwrap();
+    let names: Vec<&str> = listed.iter().map(|(id, _)| id.as_str()).collect();
+    assert_eq!(names, vec!["b2"]);
+}
+
 /// A slot keeps its note and its parts: the note is replaced when kept
 /// again, a part is kept once and only its own bytes are answered as kept,
 /// dropping the parts keeps the note, dropping the slot removes both, and

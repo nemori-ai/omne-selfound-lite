@@ -245,6 +245,7 @@ macro_rules! blob_port {
         $crate::__cases! {
             $mode; blob; $new;
             a_run_reads_back_and_a_missing_one_is_absent,
+            listing_runs_names_each_finished_run_until_removed,
             a_slot_keeps_its_note_and_drops_its_parts_and_whole_self,
             a_slot_is_stale_only_before_it_was_touched
         }

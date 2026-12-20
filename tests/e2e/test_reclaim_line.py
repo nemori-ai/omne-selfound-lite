@@ -71,12 +71,17 @@ def started(home: pathlib.Path) -> tuple[ReclaimDaemon, Mcp]:
     return daemon, Mcp(daemon.address, daemon.run("token").stdout.strip())
 
 
-def reclaim(home: pathlib.Path, crash_at: str | None = None) -> subprocess.CompletedProcess[str]:
+def reclaim(
+    home: pathlib.Path,
+    crash_at: str | None = None,
+    extra: dict[str, str] | None = None,
+) -> subprocess.CompletedProcess[str]:
     env = {
         "PATH": os.environ["PATH"],
         "ENGRAM_HOME": str(home),
         "ENGRAM_LEASE_SECONDS": LEASE_SECONDS,
         **composition_env(home / "data", COMPOSITION),
+        **(extra or {}),
     }
     if crash_at is not None:
         env["ENGRAM_CRASH_AT"] = crash_at
@@ -477,3 +482,195 @@ def test_a_reclaim_retires_an_older_format_and_lets_erasure_be_declared(tmp_path
     finally:
         daemon.stop()
     assert scan(data, needles) == {needle: [] for needle in needles}
+
+
+def test_reclaim_sweeps_unreferenced_bytes_and_keeps_referenced_ones(home):
+    """C21: an uncommitted upload past its grace period is swept by reclaim
+    and submitting it afterwards answers `content_missing` with no dangling
+    reference; an uncommitted upload within its grace period stays; bytes
+    cited only by removed versions are swept; bytes cited by kept versions
+    stay readable."""
+    from test_erase_line import digest_of, put_bytes
+
+    kept_bytes = b"C21 kept media bytes 9b2a"
+    removed_bytes = b"C21 removed version bytes 3f4c"
+    orphan_old = b"C21 uncommitted orphan past grace 7d1e"
+    orphan_fresh = b"C21 uncommitted orphan within grace 5a8b"
+
+    daemon, client = started(home)
+    try:
+        declare(client)
+        token = daemon.run("token").stdout.strip()
+        # A media item under `latest/`: version 1's bytes will be removed by
+        # reclaim; version 2's bytes stay kept.
+        put_bytes(daemon, removed_bytes, token)
+        applied(
+            client.call(
+                "media_write",
+                {
+                    "path": "latest/m.bin",
+                    "media_type": "application/octet-stream",
+                    "size": len(removed_bytes),
+                    "digest": digest_of(removed_bytes),
+                },
+            )
+        )
+        put_bytes(daemon, kept_bytes, token)
+        applied(
+            client.call(
+                "media_write",
+                {
+                    "path": "latest/m.bin",
+                    "media_type": "application/octet-stream",
+                    "size": len(kept_bytes),
+                    "digest": digest_of(kept_bytes),
+                },
+            )
+        )
+        # Also a kept item under `kept/` whose earlier version is still promised.
+        kept_v1 = b"C21 kept version 1 bytes 11aa"
+        kept_v2 = b"C21 kept version 2 bytes 22bb"
+        for data_bytes in (kept_v1, kept_v2):
+            put_bytes(daemon, data_bytes, token)
+            applied(
+                client.call(
+                    "media_write",
+                    {
+                        "path": "kept/m.bin",
+                        "media_type": "application/octet-stream",
+                        "size": len(data_bytes),
+                        "digest": digest_of(data_bytes),
+                    },
+                )
+            )
+        # Two uploaded-but-never-committed runs: one aged past grace, one fresh.
+        put_bytes(daemon, orphan_old, token)
+        put_bytes(daemon, orphan_fresh, token)
+    finally:
+        daemon.stop()
+
+    blobs_dir = home / "data" / TENANT / "content" / "blobs"
+    uploads_dir = home / "data" / TENANT / "content" / "uploads"
+    before_blobs = sorted(p.name for p in blobs_dir.iterdir() if p.is_file())
+    assert len(before_blobs) == 6, before_blobs
+
+    old_time = time.time() - 7200
+    # First reclaim with a 1-hour grace window: only `removed_bytes` (cited
+    # solely by the removed v1 of `latest/m.bin`) is swept; both uncommitted
+    # uploads remain because they are within the grace period.
+    ran = reclaim(home, extra={"ENGRAM_UPLOAD_SECONDS": "3600"})
+    assert ran.returncode == 0, ran.stderr
+    after_first = sorted(p.name for p in blobs_dir.iterdir() if p.is_file())
+    assert len(after_first) == 5, (before_blobs, after_first)
+
+    # Both uncommitted uploads survived the grace window: commit `orphan_fresh`
+    # and keep `orphan_old` uncommitted to age out next.
+    daemon, client = started(home)
+    try:
+        applied(
+            client.call(
+                "media_write",
+                {
+                    "path": "kept/fresh.bin",
+                    "media_type": "application/octet-stream",
+                    "size": len(orphan_fresh),
+                    "digest": digest_of(orphan_fresh),
+                },
+            )
+        )
+        still_fresh = b"C21 second fresh upload within grace 6c9d"
+    finally:
+        daemon.stop()
+
+    blobs_before_fresh = set(p.name for p in blobs_dir.iterdir() if p.is_file())
+    slots_before_fresh = set(p.name for p in uploads_dir.iterdir() if p.is_dir())
+    for p in blobs_dir.iterdir():
+        os.utime(p, (old_time, old_time))
+    for slot_dir in uploads_dir.iterdir():
+        if slot_dir.is_dir():
+            for child in slot_dir.rglob("*"):
+                os.utime(child, (old_time, old_time))
+            os.utime(slot_dir, (old_time, old_time))
+
+    daemon, client = started(home)
+    try:
+        token = daemon.run("token").stdout.strip()
+        put_bytes(daemon, still_fresh, token)
+    finally:
+        daemon.stop()
+
+    new_blobs = set(p.name for p in blobs_dir.iterdir() if p.is_file()) - blobs_before_fresh
+    new_slots = set(p.name for p in uploads_dir.iterdir() if p.is_dir()) - slots_before_fresh
+    assert len(new_blobs) == 1 and len(new_slots) == 1, (new_blobs, new_slots)
+
+    # Reclaim again with 3600s grace: `orphan_old` (backdated 2h) is swept
+    # even though no log versions change, while `still_fresh` stays.
+    ran = reclaim(home, extra={"ENGRAM_UPLOAD_SECONDS": "3600"})
+    assert ran.returncode == 0, ran.stderr
+    after_second = set(p.name for p in blobs_dir.iterdir() if p.is_file())
+    # Kept: latest/m.bin v2, kept/m.bin v1 & v2, kept/fresh.bin, and still_fresh = 5.
+    assert len(after_second) == 5, after_second
+    assert new_blobs <= after_second, (new_blobs, after_second)
+
+    daemon, client = started(home)
+    try:
+        # Committing the swept orphan is refused as `content_missing` and
+        # leaves no dangling reference.
+        rejected = client.call(
+            "media_write",
+            {
+                "path": "kept/dangling.bin",
+                "media_type": "application/octet-stream",
+                "size": len(orphan_old),
+                "digest": digest_of(orphan_old),
+            },
+        )
+        assert rejected["outcome"] == "rejected", rejected
+        assert [v["code"] for v in rejected["violations"]] == ["content_missing"], rejected
+        stat_missing = client.call("media_stat", {"path": "kept/dangling.bin"})
+        assert stat_missing["outcome"] == "not_found", stat_missing
+
+        # The upload within grace can still be committed.
+        applied(
+            client.call(
+                "media_write",
+                {
+                    "path": "kept/within-grace.bin",
+                    "media_type": "application/octet-stream",
+                    "size": len(still_fresh),
+                    "digest": digest_of(still_fresh),
+                },
+            )
+        )
+
+        # Every kept version's bytes still read back intact over HTTP content GET.
+        import uploads
+
+        token = daemon.run("token").stdout.strip()
+        for path_name, expected in (
+            ("latest/m.bin", kept_bytes),
+            ("kept/m.bin", kept_v2),
+            ("kept/fresh.bin", orphan_fresh),
+            ("kept/within-grace.bin", still_fresh),
+        ):
+            got = client.call(
+                "media_read", {"path": path_name, "start": 0, "end": len(expected) - 1}
+            )
+            assert got["outcome"] == "served", (path_name, got)
+            status, body_bytes = uploads.call(
+                daemon.address, "GET", f"/content/{digest_of(expected)}", token=token
+            )
+            assert status == 200 and body_bytes == expected, (path_name, status, body_bytes)
+        # And kept/m.bin version 1 still reads back intact.
+        kept_item = client.call("media_stat", {"path": "kept/m.bin"})["item"]["item_id"]
+        got_v1 = client.call(
+            "media_read",
+            {"item_id": kept_item, "version": 1, "start": 0, "end": len(kept_v1) - 1},
+        )
+        assert got_v1["outcome"] == "served", got_v1
+        status, body_v1 = uploads.call(
+            daemon.address, "GET", f"/content/{digest_of(kept_v1)}", token=token
+        )
+        assert status == 200 and body_v1 == kept_v1, (status, body_v1)
+    finally:
+        daemon.stop()

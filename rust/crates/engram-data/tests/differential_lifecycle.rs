@@ -223,7 +223,9 @@ fn reclaimed(running: &Running) -> Value {
             log: composition.log.as_ref(),
             states: composition.states.as_ref(),
             keyring: running.keyring.as_ref(),
+            blobs: None,
             now: NOW,
+            upload_grace: std::time::Duration::from_secs(3600),
         }
         .run(),
     );

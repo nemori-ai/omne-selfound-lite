@@ -719,10 +719,10 @@ async fn value_kept(
             title,
             blob,
         } => {
-            if let Some(write) = note_run(view, digest, *size, blob.as_deref()).await? {
-                writes.push(write);
-            }
             if kept == Kept::Readable {
+                if let Some(write) = note_run(view, digest, *size, blob.as_deref()).await? {
+                    writes.push(write);
+                }
                 let held = state::refs(view, digest, item_id).await?.saturating_add(1);
                 writes.push(Write::Put(
                     keys::refs(digest, item_id),

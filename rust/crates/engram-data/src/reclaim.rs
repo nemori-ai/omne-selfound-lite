@@ -23,7 +23,7 @@
 //! over.
 
 use std::collections::{BTreeMap, BTreeSet};
-use std::time::Duration;
+use std::time::{Duration, UNIX_EPOCH};
 
 use async_trait::async_trait;
 use engram_contract::{Digest, ItemId, Position, TenantId, Version};
@@ -34,11 +34,12 @@ use serde_json::{Map, Value};
 use crate::fold::{self, FoldError};
 use crate::keyring::{Keyring, KeyringError};
 use crate::keys::{self, DEFAULT_DOMAIN};
+use crate::media;
 use crate::model;
 use crate::offset;
 use crate::ports::{
-    Baseline, Direction, KeyRange, LoadError, LogError, LogStore, StateError, StateStore,
-    StateView, Write,
+    Baseline, BlobStore, ContentError, Direction, KeyRange, LoadError, LogError, LogStore,
+    StateError, StateStore, StateView, Write,
 };
 use crate::record::{
     LogRecord, RecordedEffect, RecordedGathered, RecordedHunk, RecordedReceipt, RecordedReclaim,
@@ -122,6 +123,7 @@ pub enum ReclaimError {
     Differs(String),
     Log(LogError),
     State(StateError),
+    Content(ContentError),
     Keys(KeyringError),
     Seal(String),
 }
@@ -139,6 +141,7 @@ impl std::fmt::Display for ReclaimError {
             ),
             Self::Log(error) => write!(f, "the log: {error:?}"),
             Self::State(error) => write!(f, "the current state: {error:?}"),
+            Self::Content(error) => write!(f, "the content role: {error:?}"),
             Self::Keys(error) => write!(f, "the keys: {error}"),
             Self::Seal(error) => write!(f, "a record: {error}"),
         }
@@ -156,6 +159,12 @@ impl From<LogError> for ReclaimError {
 impl From<StateError> for ReclaimError {
     fn from(error: StateError) -> Self {
         Self::State(error)
+    }
+}
+
+impl From<ContentError> for ReclaimError {
+    fn from(error: ContentError) -> Self {
+        Self::Content(error)
     }
 }
 
@@ -200,16 +209,18 @@ impl From<LoadError> for ReclaimError {
 #[derive(Debug, Clone)]
 pub enum Outcome {
     /// Nothing in the log is past its promise: the log is as it was.
-    NothingToReclaim { head: Position },
+    NothingToReclaim { head: Position, swept: usize },
     /// The prefix through `through` is replaced; `versions` versions were
-    /// removed and `records` records changed.
+    /// removed, `records` records changed, and `swept` unreferenced media
+    /// runs were removed.
     Reclaimed {
         through: Position,
         versions: usize,
         records: usize,
+        swept: usize,
     },
     /// A reclaim that had committed was finished.
-    Finished { through: Position },
+    Finished { through: Position, swept: usize },
 }
 
 /// One tenant's stores, as a reclaim works on them.
@@ -218,8 +229,13 @@ pub struct Reclaim<'a> {
     pub log: &'a dyn LogStore,
     pub states: &'a dyn StateStore,
     pub keyring: &'a Keyring,
+    /// The content role, when the deployment holds one: unreferenced runs
+    /// and stale upload slots are swept from it.
+    pub blobs: Option<&'a dyn BlobStore>,
     /// Seconds since the Unix epoch: what a period of days is judged against.
     pub now: u64,
+    /// How long an uncommitted upload stays untouched before a sweep drops it.
+    pub upload_grace: Duration,
 }
 
 // The stores are trait objects with no Debug of their own.
@@ -299,7 +315,8 @@ impl Reclaim<'_> {
         let view = self.states.view(self.tenant).await?;
         let plan = self.plan(view.as_ref(), head.0).await?;
         if plan.changed == 0 {
-            return Ok(Outcome::NothingToReclaim { head });
+            let swept = self.sweep(view.as_ref(), &[]).await?;
+            return Ok(Outcome::NothingToReclaim { head, swept });
         }
         self.verify(view.as_ref(), &plan).await?;
         drop(view);
@@ -348,17 +365,21 @@ impl Reclaim<'_> {
         self.log.install_baseline(self.tenant, &baseline).await?;
         #[cfg(debug_assertions)]
         crate::crash::stop_at("reclaim_after_baseline");
-        self.finish(&id).await?;
+        let Outcome::Finished { swept, .. } = self.finish(&id).await? else {
+            unreachable!("finish returns Finished");
+        };
         Ok(Outcome::Reclaimed {
             through: head,
             versions: plan.versions,
             records: plan.changed,
+            swept,
         })
     }
 
     /// Finish a reclaim whose baseline `id` is installed: bring the state to
     /// what the baseline folds to, wait for any backup hold, delete the old
-    /// prefix, and clear the mark. Each step can be done again.
+    /// prefix, sweep unreferenced bytes, and clear the mark. Each step can
+    /// be done again.
     async fn finish(&self, id: &str) -> Result<Outcome, ReclaimError> {
         let records = self
             .log
@@ -372,7 +393,7 @@ impl Reclaim<'_> {
         };
         let through = last.position().0;
         let replaced = through.saturating_sub(1);
-        self.bring_state_to(&records, through).await?;
+        let reclaimed_runs = self.bring_state_to(&records, through).await?;
         #[cfg(debug_assertions)]
         crate::crash::stop_at("reclaim_after_state");
         while self.log.backup_held(self.tenant).await? {
@@ -391,23 +412,60 @@ impl Reclaim<'_> {
             .await?;
         #[cfg(debug_assertions)]
         crate::crash::stop_at("reclaim_before_sweep");
+        let view = self.states.view(self.tenant).await?;
+        let swept = self.sweep(view.as_ref(), &reclaimed_runs).await?;
+        drop(view);
         self.log.clear_maintenance(self.tenant).await?;
         Ok(Outcome::Finished {
             through: Position::from(replaced),
+            swept,
         })
+    }
+
+    async fn sweep(
+        &self,
+        view: &dyn StateView,
+        reclaimed_runs: &[(String, Option<String>)],
+    ) -> Result<usize, ReclaimError> {
+        let Some(blobs) = self.blobs else {
+            return Ok(0);
+        };
+        let now = UNIX_EPOCH + Duration::from_secs(self.now);
+        let before = now.checked_sub(self.upload_grace).unwrap_or(UNIX_EPOCH);
+        Ok(media::sweep_unreferenced(
+            blobs,
+            self.keyring,
+            view,
+            self.tenant,
+            before,
+            reclaimed_runs,
+        )
+        .await?)
     }
 
     /// Make the state what `records`, the baseline, folds to, at `through`.
     /// The state stands at the position before the reclaim record, or at
-    /// the record itself once a step that folded it has run.
+    /// the record itself once a step that folded it has run. Also returns
+    /// every `(digest, blob)` named by a reclaimed media stub in `records`.
     async fn bring_state_to(
         &self,
         records: &[SealedRecord],
         through: u64,
-    ) -> Result<(), ReclaimError> {
+    ) -> Result<Vec<(String, Option<String>)>, ReclaimError> {
         let mut folded = Scratch::default();
+        let mut reclaimed_runs = Vec::new();
         for sealed in records {
             let opened = sealed.open_opened(self.tenant, self.keyring).await?;
+            for effect in &opened.record.effects {
+                if let RecordedEffect::PutNode {
+                    reclaimed: Some(true),
+                    value: RecordedValue::Media { digest, blob, .. },
+                    ..
+                } = effect
+                {
+                    reclaimed_runs.push((digest.clone(), blob.clone()));
+                }
+            }
             folded.fold(&opened).await?;
         }
         let view = self.states.view(self.tenant).await?;
@@ -424,10 +482,10 @@ impl Reclaim<'_> {
                 )
                 .await?;
             self.states.settle(self.tenant).await?;
-            return Ok(());
+            return Ok(reclaimed_runs);
         }
         if watermark == through && writes.is_empty() {
-            return Ok(());
+            return Ok(reclaimed_runs);
         }
         Err(ReclaimError::Differs(format!(
             "the state stands at position {watermark}, and the baseline's record is at {through}; \
@@ -662,6 +720,15 @@ impl Reclaim<'_> {
                         .is_some_and(|gone| gone.versions.contains(&version))
             } else if let Some((_, item_id)) = keys::refs_of(key) {
                 plan.removed.contains_key(&item_id)
+            } else if let Some(digest) = keys::raw_of(key) {
+                // Original bytes cited only by removed versions have no
+                // references left after the reclaim, so their raw entry goes
+                // with them.
+                !folded.entries.contains_key(key)
+                    && !folded
+                        .entries
+                        .keys()
+                        .any(|k| keys::refs_of(k).is_some_and(|(d, _)| d == digest))
             } else {
                 false
             };

@@ -160,7 +160,9 @@ fn reclaim(rig: &Rig, now: u64) -> Result<Outcome, ReclaimError> {
             log: rig.log.as_ref(),
             states: rig.states.as_ref(),
             keyring: rig.keyring.as_ref(),
+            blobs: None,
             now,
+            upload_grace: std::time::Duration::from_secs(3600),
         }
         .run(),
     )

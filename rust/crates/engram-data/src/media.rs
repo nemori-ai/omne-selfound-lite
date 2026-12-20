@@ -991,6 +991,155 @@ pub async fn check_clear(
     Ok(())
 }
 
+/// The sealed bytes of `digest` as the state names them, and the slots of
+/// uploads whose notes name a digest or a run, swept of bytes no version
+/// cites any more:
+/// - any run named by a current state `raw` entry (meaning at least one
+///   kept version still cites it) is kept;
+/// - any run cited only by reclaimed stubs in `reclaimed_runs` (and not by
+///   any kept version) is removed regardless of age, together with its
+///   upload slot;
+/// - any other upload slot untouched since before `before` is dropped, and
+///   its run file removed;
+/// - any other finished run in `blobs/` modified before `before` is removed.
+///
+/// Returns how many runs were removed.
+///
+/// # Errors
+/// The content role or key role failed.
+pub(crate) async fn sweep_unreferenced(
+    blobs: &dyn BlobStore,
+    keyring: &Keyring,
+    view: &dyn crate::ports::StateView,
+    tenant: &TenantId,
+    before: SystemTime,
+    reclaimed_runs: &[(String, Option<String>)],
+) -> Result<usize, ContentError> {
+    use std::collections::BTreeSet;
+
+    let mut kept_digests: BTreeSet<String> = BTreeSet::new();
+    let mut kept_blobs: BTreeSet<String> = BTreeSet::new();
+    for (key, value) in crate::state::scan_all(view, keys::raws())
+        .await
+        .map_err(|error| ContentError::Io(format!("the current state cannot be read: {error:?}")))?
+    {
+        if let Some(digest) = keys::raw_of(&key) {
+            let raw: RawMedia = decode("original bytes", &value)
+                .map_err(|error| ContentError::Io(format!("{error:?}")))?;
+            kept_digests.insert(digest);
+            kept_blobs.insert(raw.blob);
+        }
+    }
+
+    let mut dropped_blobs: BTreeSet<String> = BTreeSet::new();
+    let tenant_key = match keyring.content_key(tenant, &KeySubject::Tenant).await {
+        Ok(key) => Some(key),
+        Err(crate::keyring::KeyringError::Missing(_)) => None,
+        Err(error) => return Err(keyring_error(error)),
+    };
+
+    // First, remove runs cited only by versions reclaimed into stubs
+    // (regardless of the upload grace period), together with their slots.
+    for (digest_str, blob_name) in reclaimed_runs {
+        if kept_digests.contains(digest_str) {
+            continue;
+        }
+        if let Some(name) = blob_name
+            && !kept_blobs.contains(name)
+            && let Some(blob) = BlobId::new(name)
+        {
+            blobs.remove(tenant, &blob).await?;
+            dropped_blobs.insert(name.clone());
+        }
+        if let Some(key) = &tenant_key
+            && let Ok(digest) = Digest::try_from(digest_str.clone())
+        {
+            let slot = Media::named_slot(key, &digest)?;
+            if let Some(note) = open_upload_note(blobs, key, tenant, &slot).await? {
+                if !kept_blobs.contains(&note.blob)
+                    && let Some(blob) = BlobId::new(&note.blob)
+                {
+                    blobs.remove(tenant, &blob).await?;
+                    dropped_blobs.insert(note.blob);
+                }
+                blobs.drop_upload(tenant, &slot).await?;
+            }
+        }
+    }
+
+    // Second, drop upload slots (both open and completed-but-uncommitted)
+    // untouched since before `before`.
+    for slot in blobs.untouched(tenant, before).await? {
+        let note = match &tenant_key {
+            Some(key) => open_upload_note(blobs, key, tenant, &slot).await?,
+            None => None,
+        };
+        match note {
+            Some(note) if kept_digests.contains(&note.digest) => {
+                // Already committed into current state: the upload note is
+                // no longer needed, while the run itself is kept.
+                blobs.drop_upload(tenant, &slot).await?;
+            }
+            Some(note) => {
+                if !kept_blobs.contains(&note.blob)
+                    && let Some(blob) = BlobId::new(&note.blob)
+                {
+                    blobs.remove(tenant, &blob).await?;
+                    dropped_blobs.insert(note.blob);
+                }
+                blobs.drop_upload(tenant, &slot).await?;
+            }
+            None => {
+                blobs.drop_upload(tenant, &slot).await?;
+            }
+        }
+    }
+
+    // Third, remove any finished run in `blobs/` that no kept version cites
+    // and that was written before `before`.
+    for (blob, modified) in blobs.list_blobs(tenant).await? {
+        if kept_blobs.contains(blob.as_str()) {
+            continue;
+        }
+        if modified < before {
+            blobs.remove(tenant, &blob).await?;
+            dropped_blobs.insert(blob.as_str().to_owned());
+        }
+    }
+
+    Ok(dropped_blobs.len())
+}
+
+async fn open_upload_note(
+    blobs: &dyn BlobStore,
+    tenant_key: &ContentKey,
+    tenant: &TenantId,
+    slot: &UploadSlot,
+) -> Result<Option<UploadNote>, ContentError> {
+    let Some(kept) = blobs.upload_note(tenant, slot).await? else {
+        return Ok(None);
+    };
+    let Some((nonce, sealed)) = kept.split_first_chunk::<12>() else {
+        return Err(ContentError::Corrupt(
+            "an upload's note is cut short".to_owned(),
+        ));
+    };
+    let plain = tenant_key
+        .open(nonce, sealed, &Media::note_bound(tenant, slot))
+        .map_err(|_| ContentError::Corrupt("an upload's note does not open".to_owned()))?;
+    serde_json::from_slice(&plain)
+        .map(Some)
+        .map_err(|error| ContentError::Corrupt(format!("an upload's note does not read: {error}")))
+}
+
+#[expect(
+    clippy::needless_pass_by_value,
+    reason = "the signature `map_err` calls with an owned error"
+)]
+fn keyring_error(error: crate::keyring::KeyringError) -> ContentError {
+    ContentError::Io(error.to_string())
+}
+
 /// Every blob a tenant's media bytes are kept in, by digest, as the state
 /// and the pending uploads name them: for tests and for commands that walk
 /// what is stored.

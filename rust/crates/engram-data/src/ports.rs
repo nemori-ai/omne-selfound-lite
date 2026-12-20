@@ -674,6 +674,11 @@ pub trait BlobStore: Send + Sync {
     ) -> Result<Vec<u8>, ContentError>;
     /// Delete the run; deleting what is not there changes nothing.
     async fn remove(&self, tenant: &TenantId, blob: &BlobId) -> Result<(), ContentError>;
+    /// Every completed run the tenant holds, with the time it was written.
+    async fn list_blobs(
+        &self,
+        tenant: &TenantId,
+    ) -> Result<Vec<(BlobId, SystemTime)>, ContentError>;
 
     /// Keep `note` as what the upload in `slot` is, making the slot when it
     /// is new. It counts as the sender touching the upload.
